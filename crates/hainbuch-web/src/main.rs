@@ -1,6 +1,6 @@
 use hainbuch_core::{
     BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind,
-    MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput,
+    MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SolveReport};
@@ -116,6 +116,7 @@ struct ApiState<'a> {
     evaluated_features: usize,
     diagnostics: &'a [FeatureDiagnostic],
     sketch_reports: &'a HashMap<FeatureId, SolveReport>,
+    reference_geometry: &'a [RefGeometry],
     mesh: ApiMesh<'a>,
 }
 
@@ -250,6 +251,7 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         evaluated_features: st.last_build.evaluated_features,
         diagnostics: &st.last_build.diagnostics,
         sketch_reports: &st.last_build.sketch_reports,
+        reference_geometry: &st.last_build.reference_geometry,
         mesh: ApiMesh {
             positions: &active_mesh.positions,
             normals: &active_mesh.normals,

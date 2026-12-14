@@ -455,6 +455,20 @@
         <span>Kreismuster</span>
       </button>
     </div>
+    <div class="tool-group ribbon-pane" data-pane="features">
+      <button class="tool-btn" id="btn-add-refplane">
+        <svg viewBox="0 0 24 24"><polygon points="4,15 10,6 20,9 14,18"/><path d="M2 18h18" stroke-dasharray="2 2"/></svg>
+        <span>Bezugsebene</span>
+      </button>
+      <button class="tool-btn" id="btn-add-refaxis">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="2" x2="12" y2="22" stroke-dasharray="4 2 1 2"/><circle cx="12" cy="12" r="2.2"/></svg>
+        <span>Bezugsachse</span>
+      </button>
+      <button class="tool-btn" id="btn-add-refpoint">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><path d="M12 5v4M12 15v4M5 12h4M15 12h4"/></svg>
+        <span>Bezugspunkt</span>
+      </button>
+    </div>
 
     <!-- TAB: SKETCH (Full Industrial 2D Constraint Sketcher) -->
     <div class="tool-group ribbon-pane" data-pane="sketch" style="display:none">
@@ -770,21 +784,54 @@ const PLANE_FRAMES = {
   Right: { label: 'Ebene Rechts (YZ)', u: new THREE.Vector3(0,0,-1), v: new THREE.Vector3(0,1,0), n: new THREE.Vector3(1,0,0) },
 };
 
-function planeOrigin(base, offset) { return PLANE_FRAMES[base].n.clone().multiplyScalar(offset); }
-function planeToWorld(base, offset, u, v) {
-  const f = PLANE_FRAMES[base];
-  return planeOrigin(base, offset).addScaledVector(f.u, u).addScaledVector(f.v, v);
+function frameOf(planeOrBase, angleDeg = 0) {
+  const base = typeof planeOrBase === 'string' ? planeOrBase : (planeOrBase?.base || 'Top');
+  const ang = typeof planeOrBase === 'string' ? angleDeg : (planeOrBase?.angle_deg || 0);
+  const f0 = PLANE_FRAMES[base] || PLANE_FRAMES.Top;
+  if (Math.abs(ang) < 1e-6) return { label: f0.label, u: f0.u, v: f0.v, n: f0.n };
+  const rad = ang * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
+  return {
+    label: f0.label,
+    u: f0.u.clone(),
+    v: f0.v.clone().multiplyScalar(c).addScaledVector(f0.n, s),
+    n: f0.n.clone().multiplyScalar(c).addScaledVector(f0.v, -s),
+  };
 }
-function worldToPlaneUV(base, offset, worldPt) {
-  const f = PLANE_FRAMES[base];
-  const d = worldPt.clone().sub(planeOrigin(base, offset));
+function planeOrigin(planeOrBase, offsetMaybe = 0) {
+  const base = typeof planeOrBase === 'string' ? planeOrBase : (planeOrBase?.base || 'Top');
+  const off = typeof planeOrBase === 'string' ? (offsetMaybe || 0) : (planeOrBase?.offset_mm || 0);
+  return (PLANE_FRAMES[base] || PLANE_FRAMES.Top).n.clone().multiplyScalar(off);
+}
+function planeToWorld(planeOrBase, uOrOff, vOrU, maybeV) {
+  if (typeof planeOrBase === 'string') {
+    const f = frameOf(planeOrBase, 0);
+    return planeOrigin(planeOrBase, uOrOff).addScaledVector(f.u, vOrU).addScaledVector(f.v, maybeV);
+  }
+  const f = frameOf(planeOrBase);
+  return planeOrigin(planeOrBase).addScaledVector(f.u, uOrOff).addScaledVector(f.v, vOrU);
+}
+function worldToPlaneUV(planeOrBase, worldPtOrOff, maybeWorldPt) {
+  if (typeof planeOrBase === 'string') {
+    const f = frameOf(planeOrBase, 0);
+    const d = maybeWorldPt.clone().sub(planeOrigin(planeOrBase, worldPtOrOff));
+    return [d.dot(f.u), d.dot(f.v)];
+  }
+  const f = frameOf(planeOrBase);
+  const d = worldPtOrOff.clone().sub(planeOrigin(planeOrBase));
   return [d.dot(f.u), d.dot(f.v)];
 }
 function worldToScreen(worldPt) {
   const p = worldPt.clone().project(camera);
   return { x: (p.x * 0.5 + 0.5) * vp.clientWidth, y: (0.5 - p.y * 0.5) * vp.clientHeight, z: p.z };
 }
-function planeUVToScreen(u, v) { return worldToScreen(planeToWorld(sketchPlane.base, sketchPlane.offset_mm, u, v)); }
+function planeUVToScreen(u, v) { return worldToScreen(planeToWorld(sketchPlane, u, v)); }
+function curPlaneRef() {
+  return {
+    base: selectedWorkPlane.base,
+    offset_mm: selectedWorkPlane.offset_mm || 0,
+    angle_deg: selectedWorkPlane.angle_deg || 0,
+  };
+}
 
 // Subtle Industrial Reference Planes (hidden until toggled or empty part)
 const planesGroup = new THREE.Group();
@@ -808,6 +855,66 @@ planesGroup.add(makeRefPlane('Top',   150, -Math.PI / 2, 0));
 planesGroup.add(makeRefPlane('Right', 150, 0, Math.PI / 2));
 scene.add(planesGroup);
 
+const refGroup = new THREE.Group();
+scene.add(refGroup);
+
+function disposeObject3D(root) {
+  while (root.children.length) {
+    const ch = root.children[0];
+    disposeObject3D(ch);
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach(m => m.dispose());
+      else ch.material.dispose();
+    }
+    root.remove(ch);
+  }
+}
+
+function updateRefGeometry(items) {
+  disposeObject3D(refGroup);
+  for (const item of items) {
+    if (item.Plane) {
+      const p = item.Plane;
+      const sel = p.id === selectedFeatureId;
+      const color = sel ? 0xc8102e : 0x155ec2;
+      const f = p.frame;
+      const mat = new THREE.Matrix4().makeBasis(
+        new THREE.Vector3(...f.u_axis),
+        new THREE.Vector3(...f.v_axis),
+        new THREE.Vector3(...f.normal)
+      );
+      mat.setPosition(...f.origin);
+      const grp = new THREE.Group();
+      grp.applyMatrix4(mat);
+      const pg = new THREE.PlaneGeometry(140, 140);
+      grp.add(new THREE.Mesh(pg, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: sel ? 0.14 : 0.07, side: THREE.DoubleSide, depthWrite: false })));
+      grp.add(new THREE.LineSegments(new THREE.EdgesGeometry(pg), new THREE.LineBasicMaterial({ color, transparent: true, opacity: sel ? 0.85 : 0.55 })));
+      refGroup.add(grp);
+    } else if (item.Axis) {
+      const a = item.Axis;
+      const sel = a.id === selectedFeatureId;
+      const color = sel ? 0xc8102e : 0x155ec2;
+      const orig = new THREE.Vector3(...a.origin);
+      const dir = new THREE.Vector3(...a.direction).normalize();
+      const g = new THREE.BufferGeometry().setFromPoints([
+        orig.clone().addScaledVector(dir, -95),
+        orig.clone().addScaledVector(dir, 95),
+      ]);
+      const line = new THREE.Line(g, new THREE.LineDashedMaterial({ color, dashSize: 6, gapSize: 3, transparent: true, opacity: 0.9 }));
+      line.computeLineDistances();
+      refGroup.add(line);
+    } else if (item.Point) {
+      const pt = item.Point;
+      const sel = pt.id === selectedFeatureId;
+      const color = sel ? 0xc8102e : 0x155ec2;
+      const m = new THREE.Mesh(new THREE.SphereGeometry(2.6, 16, 12), new THREE.MeshBasicMaterial({ color }));
+      m.position.set(...pt.position);
+      refGroup.add(m);
+    }
+  }
+}
+
 let highlightEdgeLine = null;
 let selectedEdgeId = 0;
 
@@ -825,11 +932,11 @@ let currentState = null;
 let selectedFeatureId = null;
 let rebuildTimer = null;
 
-let selectedWorkPlane = { base: 'Top', offset_mm: 0, label: 'Ebene Oben (XZ)' };
+let selectedWorkPlane = { base: 'Top', offset_mm: 0, angle_deg: 0, label: 'Ebene Oben (XZ)' };
 
 // Active 2D Industrial Constraint Sketch State
 let sketchActive = false;
-let sketchPlane = { base: 'Top', offset_mm: 0, label: 'Ebene Oben (XZ)' };
+let sketchPlane = { base: 'Top', offset_mm: 0, angle_deg: 0, label: 'Ebene Oben (XZ)' };
 let sketchTool = 'circle';
 let sketchDoc = null;
 let solveReport = null;
@@ -1142,7 +1249,7 @@ function drawCornerTriad(cx, cy) {
 
 function highlightSelectedPlane() {
   Object.entries(planeMeshes).forEach(([key, obj]) => {
-    const active = selectedWorkPlane.base === key && Math.abs(selectedWorkPlane.offset_mm) < 0.01;
+    const active = selectedWorkPlane.base === key && Math.abs(selectedWorkPlane.offset_mm) < 0.01 && Math.abs(selectedWorkPlane.angle_deg || 0) < 0.01;
     obj.mesh.material.color.setHex(active ? 0xc8102e : 0x64748b);
     obj.mesh.material.opacity = active ? 0.12 : 0.05;
     obj.line.material.color.setHex(active ? 0xc8102e : 0x64748b);
@@ -1152,9 +1259,12 @@ function highlightSelectedPlane() {
   });
 }
 
-function selectWorkPlane(base, offset_mm, customLabel = null) {
-  const offTxt = Math.abs(offset_mm) > 0.05 ? ` (${offset_mm >= 0 ? '+' : ''}${fmtDe(offset_mm, 1)} mm)` : '';
-  selectedWorkPlane = { base, offset_mm, label: customLabel || `${PLANE_FRAMES[base].label}${offTxt}` };
+function selectWorkPlane(base, offset_mm, customLabel = null, angle_deg = 0) {
+  const offTxt = Math.abs(offset_mm) > 0.05 ? `${offset_mm >= 0 ? '+' : ''}${fmtDe(offset_mm, 1)} mm` : '';
+  const angTxt = Math.abs(angle_deg) > 0.05 ? `${angle_deg >= 0 ? '+' : ''}${fmtDe(angle_deg, 1)}°` : '';
+  const extra = [offTxt, angTxt].filter(Boolean).join(', ');
+  const label = customLabel || `${PLANE_FRAMES[base].label}${extra ? ` (${extra})` : ''}`;
+  selectedWorkPlane = { base, offset_mm, angle_deg, label };
   highlightSelectedPlane();
   const btn = document.getElementById('btn-sketch-selected');
   btn.textContent = `Skizze auf ${selectedWorkPlane.label}`;
@@ -1162,18 +1272,19 @@ function selectWorkPlane(base, offset_mm, customLabel = null) {
   document.getElementById('pick-hud').textContent = `Auswahl: ${selectedWorkPlane.label}`;
 }
 
-function snapCameraNormalTo(base, offset_mm) {
-  const f = PLANE_FRAMES[base], center = planeOrigin(base, offset_mm);
+function snapCameraNormalTo(pOrBase, offsetMaybe = 0) {
+  const p = typeof pOrBase === 'string' ? { base: pOrBase, offset_mm: offsetMaybe, angle_deg: 0 } : pOrBase;
+  const f = frameOf(p), center = planeOrigin(p);
   const dist = Math.max(camera.position.distanceTo(controls.target), 195);
   controls.target.copy(center);
-  if (base === 'Top') camera.up.set(0, 0, -1); else camera.up.set(0, 1, 0);
+  camera.up.copy(f.v);
   camera.position.copy(center).addScaledVector(f.n, dist);
   camera.lookAt(center); camera.updateMatrixWorld(true); controls.update();
 }
 
 function enterSketchMode(planeRef) {
   sketchActive = true;
-  sketchPlane = { ...planeRef };
+  sketchPlane = { angle_deg: 0, ...planeRef };
   sketchDoc = emptySketchDoc();
   solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = [];
   measureMode = false;
@@ -1183,7 +1294,7 @@ function enterSketchMode(planeRef) {
   setActiveRibbonTab('sketch');
   if (window.innerWidth <= 860) sidebar.classList.add('collapsed');
   resize();
-  snapCameraNormalTo(sketchPlane.base, sketchPlane.offset_mm);
+  snapCameraNormalTo(sketchPlane);
   setSketchTool('circle');
   updateSolveBadge();
 }
@@ -1227,11 +1338,11 @@ function rayIntersectSketchPlane(clientX, clientY) {
   const ndc = new THREE.Vector2(((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1, -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1);
   camera.updateMatrixWorld(true);
   raycaster.setFromCamera(ndc, camera);
-  const f = PLANE_FRAMES[sketchPlane.base];
-  const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(f.n, planeOrigin(sketchPlane.base, sketchPlane.offset_mm));
+  const f = frameOf(sketchPlane);
+  const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(f.n, planeOrigin(sketchPlane));
   const hitPt = new THREE.Vector3();
   if (!raycaster.ray.intersectPlane(threePlane, hitPt)) return null;
-  const [rawU, rawV] = worldToPlaneUV(sketchPlane.base, sketchPlane.offset_mm, hitPt);
+  const [rawU, rawV] = worldToPlaneUV(sketchPlane, hitPt);
   let u = Math.round(rawU), v = Math.round(rawV);
   snapTarget = null;
   const o0 = planeUVToScreen(0, 0), o1 = planeUVToScreen(1, 0);
@@ -1467,7 +1578,7 @@ async function commitSketchAndFeature(mode) {
   const skCount = doc.features.filter(f => f.kind.Sketch).length + 1;
   doc.features.push({
     id: skId, name: `Skizze${skCount} (${sketchPlane.label})`, suppressed: false,
-    kind: { Sketch: { plane: { base: sketchPlane.base, offset_mm: sketchPlane.offset_mm }, sketch: sketchDoc } },
+    kind: { Sketch: { plane: { base: sketchPlane.base, offset_mm: sketchPlane.offset_mm || 0, angle_deg: sketchPlane.angle_deg || 0 }, sketch: sketchDoc } },
   });
 
   const featId = doc.next_id++;
@@ -1625,10 +1736,10 @@ async function pushDocNow() {
 
 function featureCode(kind) {
   const k = Object.keys(kind)[0];
-  return ({ Sketch:'SK', ExtrudeBoss:'EX', ExtrudeCut:'CT', HoleWizard:'HL', CircularHolePattern:'LK', Fillet:'FL', Chamfer:'CH', Shell:'SH', LoftConic:'LF', RevolveBoss:'RV', MirrorBody:'MR', SweepPipe:'SW', Draft:'DR', LinearPattern:'LP', CircularBodyPattern:'CP', Rib:'RB', MultiSketchLoft:'ML', ImportedStep:'ST' })[k] || 'FT';
+  return ({ Sketch:'SK', ExtrudeBoss:'EX', ExtrudeCut:'CT', HoleWizard:'HL', CircularHolePattern:'LK', Fillet:'FL', Chamfer:'CH', Shell:'SH', LoftConic:'LF', RevolveBoss:'RV', MirrorBody:'MR', SweepPipe:'SW', Draft:'DR', LinearPattern:'LP', CircularBodyPattern:'CP', Rib:'RB', MultiSketchLoft:'ML', ImportedStep:'ST', RefPlane:'EB', RefAxis:'AX', RefPoint:'PT' })[k] || 'FT';
 }
 function kindLabelDe(k) {
-  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import' })[k] || k;
+  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import', RefPlane:'Bezugsebene', RefAxis:'Bezugsachse', RefPoint:'Bezugspunkt' })[k] || k;
 }
 function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.id === selectedFeatureId) || null; }
 
@@ -1695,6 +1806,7 @@ function renderUI() {
     `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
 
   highlightSelectedPlane();
+  updateRefGeometry(currentState.reference_geometry || []);
   renderProps();
 }
 
@@ -1734,7 +1846,9 @@ function renderProps() {
   box.appendChild(title);
 
   if (kindKey === 'Sketch') {
+    k.plane.angle_deg = k.plane.angle_deg || 0;
     addParamControl(box, 'Ebenen-Versatz', k.plane.offset_mm, -80, 120, 1, 'mm', v => k.plane.offset_mm = v);
+    addParamControl(box, 'Ebenen-Winkel', k.plane.angle_deg, -85, 85, 1, '°', v => k.plane.angle_deg = v);
     k.sketch.entities.forEach(e => {
       if (e.Circle) addParamControl(box, `Kreis #${e.Circle.id} Ø`, e.Circle.radius * 2, 4, 240, 1, 'mm', v => e.Circle.radius = v / 2);
       else if (e.Rectangle) {
@@ -1830,8 +1944,58 @@ function renderProps() {
     addParamControl(box, 'Anzahl Z', k.count_z, 1, 6, 1, 'Stk', v => k.count_z = Math.round(v));
     addParamControl(box, 'Abstand Z', k.spacing_z_mm, 10, 160, 2, 'mm', v => k.spacing_z_mm = v);
   } else if (kindKey === 'CircularBodyPattern') {
+    const axes = currentState.doc.features.filter(x => x.kind.RefAxis && x.id !== f.id);
+    const selWrap = document.createElement('div'); selWrap.className = 'prop-field';
+    const selLbl = document.createElement('div'); selLbl.className = 'prop-hdr'; selLbl.textContent = 'Rotationsachse';
+    const sel = document.createElement('select');
+    sel.style.cssText = 'width:100%;height:26px;border:1px solid var(--border);border-radius:3px;font-size:12px;padding:0 6px;background:var(--bg-0);color:var(--text-1)';
+    const defOpt = document.createElement('option'); defOpt.value = ''; defOpt.textContent = 'Standard (Ebenen-Normale)';
+    sel.appendChild(defOpt);
+    axes.forEach(ax => {
+      const o = document.createElement('option'); o.value = String(ax.id); o.textContent = `#${ax.id} ${ax.name}`;
+      sel.appendChild(o);
+    });
+    sel.value = k.axis_ref ? String(k.axis_ref) : '';
+    sel.onchange = () => { k.axis_ref = sel.value ? Number(sel.value) : null; pushDocNow(); };
+    selWrap.append(selLbl, sel); box.appendChild(selWrap);
     addParamControl(box, 'Anzahl', k.count, 2, 12, 1, 'Stk', v => k.count = Math.round(v));
     addParamControl(box, 'Winkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
+  } else if (kindKey === 'RefPlane') {
+    k.plane.angle_deg = k.plane.angle_deg || 0;
+    const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:4px;margin-bottom:8px';
+    [['Front','Vorne'],['Top','Oben'],['Right','Rechts']].forEach(([b, lbl]) => {
+      const bt = document.createElement('button'); bt.className = 'mini-btn' + (k.plane.base === b ? ' red' : '');
+      bt.textContent = lbl; bt.style.flex = '1';
+      bt.onclick = () => { k.plane.base = b; pushDocNow(); };
+      row.appendChild(bt);
+    });
+    box.appendChild(row);
+    addParamControl(box, 'Versatz', k.plane.offset_mm, -120, 120, 1, 'mm', v => k.plane.offset_mm = v);
+    addParamControl(box, 'Winkel', k.plane.angle_deg, -85, 85, 1, '°', v => k.plane.angle_deg = v);
+    const skBtn = document.createElement('button'); skBtn.className = 'mini-btn red'; skBtn.style.width = '100%';
+    skBtn.textContent = 'Auf Ebene skizzieren';
+    skBtn.onclick = () => {
+      selectWorkPlane(k.plane.base, k.plane.offset_mm || 0, f.name, k.plane.angle_deg || 0);
+      enterSketchMode(selectedWorkPlane);
+    };
+    box.appendChild(skBtn);
+  } else if (kindKey === 'RefAxis') {
+    const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:4px;margin-bottom:8px';
+    [['X-Achse',[1,0,0]],['Y-Achse',[0,1,0]],['Z-Achse',[0,0,1]]].forEach(([lbl, vec]) => {
+      const active = Math.abs(k.direction[0]-vec[0]) < 1e-3 && Math.abs(k.direction[1]-vec[1]) < 1e-3 && Math.abs(k.direction[2]-vec[2]) < 1e-3;
+      const bt = document.createElement('button'); bt.className = 'mini-btn' + (active ? ' red' : '');
+      bt.textContent = lbl; bt.style.flex = '1';
+      bt.onclick = () => { k.direction = [...vec]; pushDocNow(); };
+      row.appendChild(bt);
+    });
+    box.appendChild(row);
+    addParamControl(box, 'Ursprung X', k.origin[0], -100, 100, 1, 'mm', v => k.origin[0] = v);
+    addParamControl(box, 'Ursprung Y', k.origin[1], -100, 100, 1, 'mm', v => k.origin[1] = v);
+    addParamControl(box, 'Ursprung Z', k.origin[2], -100, 100, 1, 'mm', v => k.origin[2] = v);
+  } else if (kindKey === 'RefPoint') {
+    addParamControl(box, 'Position X', k.position[0], -150, 150, 1, 'mm', v => k.position[0] = v);
+    addParamControl(box, 'Position Y', k.position[1], -150, 150, 1, 'mm', v => k.position[1] = v);
+    addParamControl(box, 'Position Z', k.position[2], -150, 150, 1, 'mm', v => k.position[2] = v);
   }
 }
 
@@ -1978,7 +2142,7 @@ document.getElementById('btn-sketch-selected').onclick = () => enterSketchMode(s
 ['circle', 'rect', 'slot', 'poly', 'dim', 'trim', 'orbit'].forEach(t => {
   document.getElementById(`sk-tool-${t}`).onclick = () => setSketchTool(t);
 });
-document.getElementById('sk-normal-to').onclick = () => snapCameraNormalTo(sketchPlane.base, sketchPlane.offset_mm);
+document.getElementById('sk-normal-to').onclick = () => snapCameraNormalTo(sketchPlane);
 document.getElementById('sk-close-poly').onclick = async () => {
   if (polyDraftPts.length >= 3) { await commitPolygonToSketchDoc(polyDraftPts); polyDraftPts = []; }
 };
@@ -2041,15 +2205,18 @@ function addFeature(name, kind) {
 }
 
 document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', { SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false } });
-document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', { Draft: { neutral_plane: { base: 'Top', offset_mm: 0 }, angle_deg: 5.0 } });
-document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungsrippe', { Rib: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x1_mm: -35, y1_mm: 0, x2_mm: 35, y2_mm: 0, thickness_mm: 8, height_mm: 14 } });
+document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', { Draft: { neutral_plane: { base: 'Top', offset_mm: 0, angle_deg: 0 }, angle_deg: 5.0 } });
+document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungsrippe', { Rib: { plane: curPlaneRef(), x1_mm: -35, y1_mm: 0, x2_mm: 35, y2_mm: 0, thickness_mm: 8, height_mm: 14 } });
 document.getElementById('btn-add-linpat').onclick = () => addFeature('Lineares Muster (2×1)', { LinearPattern: { count_x: 2, spacing_x_mm: 120, count_z: 1, spacing_z_mm: 120 } });
-document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', { CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0 }, count: 4, total_angle_deg: 360 } });
-document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', { LoftConic: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false } });
+document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', { CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0, angle_deg: 0 }, axis_ref: null, count: 4, total_angle_deg: 360 } });
+document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', { LoftConic: { plane: curPlaneRef(), bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false } });
 document.getElementById('btn-add-shell').onclick = () => addFeature('Wandung (3,0 mm)', { Shell: { remove_face_ids: [], face_signatures: [], thickness_mm: 3.0 } });
-document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', { MirrorBody: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, fuse: true } });
-document.getElementById('btn-add-hole').onclick = () => addFeature('Bohrung M10', { HoleWizard: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x_mm: 24, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } });
-document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8× M6)', { CircularHolePattern: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bolt_circle_dia_mm: 76, hole_dia_mm: 6.6, count: 8, start_angle_deg: 22.5, depth_mm: 30, through_all: true } });
+document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', { MirrorBody: { plane: curPlaneRef(), fuse: true } });
+document.getElementById('btn-add-hole').onclick = () => addFeature('Bohrung M10', { HoleWizard: { plane: curPlaneRef(), x_mm: 24, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } });
+document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8× M6)', { CircularHolePattern: { plane: curPlaneRef(), bolt_circle_dia_mm: 76, hole_dia_mm: 6.6, count: 8, start_angle_deg: 22.5, depth_mm: 30, through_all: true } });
+document.getElementById('btn-add-refplane').onclick = () => addFeature('Bezugsebene', { RefPlane: { plane: curPlaneRef() } });
+document.getElementById('btn-add-refaxis').onclick = () => addFeature('Bezugsachse', { RefAxis: { origin: [0, 0, 0], direction: [0, 1, 0] } });
+document.getElementById('btn-add-refpoint').onclick = () => addFeature('Bezugspunkt', { RefPoint: { position: [0, 0, 0] } });
 document.getElementById('btn-add-fillet').onclick = () => {
   const eids = selectedEdgeId ? [selectedEdgeId] : [];
   const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
