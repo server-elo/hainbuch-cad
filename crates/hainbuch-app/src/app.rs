@@ -5,7 +5,7 @@ use egui::{Color32, FontId, RichText, Sense, Vec2};
 use glam::Vec3;
 use hainbuch_core::{
     BasePlane, FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind, PartDocument, PlaneRef,
-    UndoHistory,
+    RebuildCache, UndoHistory,
 };
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SketchEntity};
@@ -36,6 +36,7 @@ struct MeasurePick {
 pub struct HainbuchCadApp {
     doc: PartDocument,
     undo: UndoHistory,
+    rebuild_cache: RebuildCache,
     current_file: Option<PathBuf>,
 
     solid: Option<BrepSolid>,
@@ -94,6 +95,7 @@ impl HainbuchCadApp {
         let mut app = Self {
             doc,
             undo: UndoHistory::default(),
+            rebuild_cache: RebuildCache::default(),
             current_file: None,
             solid: None,
             mesh: Arc::new(RenderMesh::default()),
@@ -132,7 +134,7 @@ impl HainbuchCadApp {
     }
 
     fn rebuild(&mut self) {
-        let out = self.doc.rebuild(0.15);
+        let out = self.doc.rebuild_incremental(&mut self.rebuild_cache, 0.15);
         self.solid = out.solid;
         self.mesh = Arc::new(out.mesh);
         self.mesh_revision = self.mesh_revision.wrapping_add(1);
