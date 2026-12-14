@@ -1631,7 +1631,7 @@ function renderUI() {
   const volCm3 = fmtDe(mp.volume_mm3 / 1000, 1);
   const areaCm2 = fmtDe(mp.surface_area_mm2 / 100, 1);
   document.getElementById('st-left').textContent = `${doc.name}`;
-  document.getElementById('st-right').textContent = `MMGS | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | ${Math.round(currentState.rebuild_ms)} ms`;
+  document.getElementById('st-right').textContent = `MMGS | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | Cache ${currentState.reused_features ?? 0}/${doc.features.length} | ${Math.round(currentState.rebuild_ms)} ms`;
   document.getElementById('eval-mass-summary').innerHTML =
     `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
 
@@ -1776,6 +1776,35 @@ function renderProps() {
   }
 }
 
+function edgeSig(em) {
+  return {
+    midpoint: em.midpoint,
+    length_mm: em.length_mm,
+    is_circular: em.is_circular,
+    radius_mm: em.radius_mm,
+    curve_type: em.curve_type,
+    tangent: em.tangent,
+    bbox_min: em.bbox_min,
+    bbox_max: em.bbox_max,
+    adjacent_normals: em.adjacent_normals || [],
+    adjacent_surface_types: em.adjacent_surface_types || [],
+  };
+}
+
+function faceSig(fm) {
+  return {
+    centroid: fm.centroid,
+    normal: fm.normal,
+    is_planar: fm.is_planar,
+    is_cylindrical: fm.is_cylindrical,
+    radius_mm: fm.radius_mm,
+    surface_type: fm.surface_type,
+    bbox_min: fm.bbox_min,
+    bbox_max: fm.bbox_max,
+    area_mm2: fm.area_mm2,
+  };
+}
+
 // 3D Part, Edge & Face Picking
 let downPos = null;
 renderer.domElement.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
@@ -1795,7 +1824,7 @@ renderer.domElement.addEventListener('pointerup', e => {
       const k = activeFeat.kind[activeKey]; k.edge_signatures = k.edge_signatures || [];
       const idx = k.edge_ids.indexOf(pickedEdge);
       if (idx >= 0) { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); }
-      else { k.edge_ids.push(pickedEdge); if (em) k.edge_signatures.push({ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm }); }
+      else { k.edge_ids.push(pickedEdge); if (em) k.edge_signatures.push(edgeSig(em)); }
       hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
       pushDocNow();
       return;
@@ -1832,7 +1861,7 @@ renderer.domElement.addEventListener('pointerup', e => {
         const k = activeFeat.kind.Shell; k.face_signatures = k.face_signatures || [];
         const idx = k.remove_face_ids.indexOf(fid);
         if (idx >= 0) { k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); }
-        else { k.remove_face_ids.push(fid); k.face_signatures.push({ centroid: fmeta.centroid, normal: fmeta.normal, is_planar: fmeta.is_planar, is_cylindrical: fmeta.is_cylindrical, radius_mm: fmeta.radius_mm }); }
+        else { k.remove_face_ids.push(fid); k.face_signatures.push(faceSig(fmeta)); }
         pushDocNow();
         return;
       }
@@ -1959,13 +1988,13 @@ document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8
 document.getElementById('btn-add-fillet').onclick = () => {
   const eids = selectedEdgeId ? [selectedEdgeId] : [];
   const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
-  const sigs = em ? [{ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm }] : [];
+  const sigs = em ? [edgeSig(em)] : [];
   addFeature('Verrundung (R1,0)', { Fillet: { edge_ids: eids, edge_signatures: sigs, radius_mm: 1.0 } });
 };
 document.getElementById('btn-add-chamfer').onclick = () => {
   const eids = selectedEdgeId ? [selectedEdgeId] : [];
   const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
-  const sigs = em ? [{ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm }] : [];
+  const sigs = em ? [edgeSig(em)] : [];
   addFeature('Fase (1,0 mm)', { Chamfer: { edge_ids: eids, edge_signatures: sigs, distance_mm: 1.0 } });
 };
 

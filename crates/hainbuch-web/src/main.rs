@@ -1,6 +1,6 @@
 use hainbuch_core::{
-    BasePlane, CoreError, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind,
-    PartDocument, PlaneRef, RebuildOutput,
+    BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind,
+    MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SolveReport};
@@ -67,6 +67,7 @@ impl Default for SectionConfig {
 struct ServerState {
     doc: PartDocument,
     last_build: RebuildOutput,
+    cache: RebuildCache,
     section: SectionConfig,
     section_mesh: Option<RenderMesh>,
     request_seq: u64,
@@ -111,6 +112,8 @@ struct ApiState<'a> {
     mass_grams: f64,
     mass_props: hainbuch_kernel::MassProperties,
     rebuild_ms: f64,
+    reused_features: usize,
+    evaluated_features: usize,
     diagnostics: &'a [FeatureDiagnostic],
     sketch_reports: &'a HashMap<FeatureId, SolveReport>,
     mesh: ApiMesh<'a>,
@@ -216,6 +219,9 @@ fn sample_hainbuch_bracket() -> PartDocument {
         length_mm: 16.0,
         is_circular: false,
         radius_mm: 0.0,
+        curve_type: Some(CurveKind::Line),
+        tangent: Some([0.0, 1.0, 0.0]),
+        ..Default::default()
     };
     doc.push_feature(
         "Verrundung1 (R5,0 mm Plattenecken)",
@@ -240,6 +246,8 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         mass_grams: st.last_build.mass_grams,
         mass_props: st.last_build.mass_props,
         rebuild_ms: st.last_build.elapsed_ms,
+        reused_features: st.last_build.reused_features,
+        evaluated_features: st.last_build.evaluated_features,
         diagnostics: &st.last_build.diagnostics,
         sketch_reports: &st.last_build.sketch_reports,
         mesh: ApiMesh {
@@ -265,18 +273,25 @@ fn json_error(stream: &mut TcpStream, status: &str, code: &str, msg: &str) {
     send_response(stream, status, "application/json", "", &bytes);
 }
 
-fn reserve_build_slot(state: &Mutex<ServerState>) -> (u64, SectionConfig) {
+fn reserve_build_slot(state: &Mutex<ServerState>, take_cache: bool) -> (u64, SectionConfig, RebuildCache) {
     let mut guard = lock_state(state);
     guard.request_seq += 1;
-    (guard.request_seq, guard.section)
+    let cache = if take_cache {
+        std::mem::take(&mut guard.cache)
+    } else {
+        RebuildCache::default()
+    };
+    (guard.request_seq, guard.section, cache)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_build(
     stream: &mut TcpStream,
     state: &Mutex<ServerState>,
     seq: u64,
     doc: PartDocument,
     rebuilt: RebuildOutput,
+    cache: RebuildCache,
     sec_mesh: Option<RenderMesh>,
     reset_section: Option<SectionConfig>,
 ) {
@@ -290,7 +305,10 @@ fn apply_build(
             guard.doc_revision = seq;
             guard.doc = doc;
             guard.last_build = rebuilt;
+            guard.cache = cache;
             guard.section_mesh = sec_mesh;
+        } else if guard.cache.is_empty() {
+            guard.cache = cache;
         }
         (serialize_state(&guard), stale)
     };
@@ -692,10 +710,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         },
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
             Ok(new_doc) => {
-                let (seq, sec) = reserve_build_slot(&state);
-                let rebuilt = new_doc.rebuild(0.18);
+                let (seq, sec, mut cache) = reserve_build_slot(&state, true);
+                let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-                apply_build(&mut stream, &state, seq, new_doc, rebuilt, sec_mesh, None);
+                apply_build(&mut stream, &state, seq, new_doc, rebuilt, cache, sec_mesh, None);
             }
             Err(err @ CoreError::UnsupportedVersion { .. }) => {
                 json_error(&mut stream, "400 Bad Request", "unsupported_version", &err.to_string());
@@ -705,39 +723,39 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             }
         },
         ("POST", "/api/preset/empty") => {
-            let (seq, mut sec) = reserve_build_slot(&state);
+            let (seq, mut sec, mut cache) = reserve_build_slot(&state, false);
             sec.enabled = false;
             let doc = PartDocument::empty("Neues_Bauteil");
-            let rebuilt = doc.rebuild(0.18);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, None, Some(sec));
+            let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, None, Some(sec));
         }
         ("POST", "/api/preset/flange") => {
-            let (seq, sec) = reserve_build_slot(&state);
+            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = PartDocument::sample_hainbuch_flange();
-            let rebuilt = doc.rebuild(0.18);
+            let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/collet") => {
-            let (seq, sec) = reserve_build_slot(&state);
+            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_collet();
-            let rebuilt = doc.rebuild(0.18);
+            let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/manifold") => {
-            let (seq, sec) = reserve_build_slot(&state);
+            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_manifold();
-            let rebuilt = doc.rebuild(0.18);
+            let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/bracket") => {
-            let (seq, sec) = reserve_build_slot(&state);
+            let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = sample_hainbuch_bracket();
-            let rebuilt = doc.rebuild(0.18);
+            let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("GET", "/api/export/step") => handle_export(&mut stream, &state, "step"),
         ("GET", "/api/export/stl") => handle_export(&mut stream, &state, "stl"),
@@ -766,7 +784,8 @@ fn main() {
     let addr = format!("127.0.0.1:{port}");
 
     let doc = PartDocument::sample_hainbuch_flange();
-    let last_build = doc.rebuild(0.18);
+    let mut cache = RebuildCache::default();
+    let last_build = doc.rebuild_incremental(&mut cache, 0.18);
     println!(
         "Hainbuch CAD Web Server ready on http://{addr} (initial rebuild {:.1} ms, {} faces, {:.3} kg)",
         last_build.elapsed_ms,
@@ -777,6 +796,7 @@ fn main() {
     let state = Arc::new(Mutex::new(ServerState {
         doc,
         last_build,
+        cache,
         section: SectionConfig::default(),
         section_mesh: None,
         request_seq: 0,
