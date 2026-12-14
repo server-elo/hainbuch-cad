@@ -3,124 +3,140 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>HAINBUCH CAD — Parametrisches 3D-CAD</title>
+  <title>HAINBUCH CAD — Precision 3D Engineering</title>
   <style>
     :root {
-      --bg: #f6f7f9;
+      --obsidian: #13161b;
+      --obsidian-2: #1c2129;
       --surface: #ffffff;
-      --panel: rgba(255, 255, 255, 0.97);
-      --border: #e2e5ea;
-      --accent: #d1121a;
-      --accent-dark: #a90d14;
-      --accent-soft: #fdecee;
-      --text: #16181d;
-      --muted: #606773;
-      --warn: #b81017;
-      --sw-blue: #1565c0;
+      --surface-alt: #f6f8fa;
+      --border: #dce1e8;
+      --border-strong: #c5ccd6;
+      --red: #c8102e;
+      --red-hover: #a50c25;
+      --red-tint: #fdf1f3;
+      --text: #151921;
+      --text-2: #4b5563;
+      --text-3: #7b8494;
+      --sw-blue: #155ec2;
       --sw-black: #111827;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     }
+
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      color: var(--text); background: var(--bg);
+      font-family: var(--sans); color: var(--text); background: var(--surface-alt);
+      font-size: 12.5px; -webkit-font-smoothing: antialiased;
     }
+    .tnum { font-variant-numeric: tabular-nums; }
     #app { display: flex; flex-direction: column; width: 100%; height: 100%; }
-    #top-stripe { height: 3px; background: var(--accent); flex-shrink: 0; }
 
+    /* ===== 1. Industrial Top Title & Menu Bar ===== */
+    #topbar {
+      height: 40px; background: var(--obsidian); color: #f3f4f6;
+      display: flex; align-items: center; padding: 0 12px; gap: 10px;
+      border-bottom: 2px solid var(--red); flex-shrink: 0;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding-right: 12px; border-right: 1px solid #2b313c; flex-shrink: 0;
+    }
+    .brand-name { font-weight: 800; font-size: 13.5px; letter-spacing: 1.4px; color: #ffffff; }
+    .brand-tag {
+      font-size: 9.5px; font-weight: 700; letter-spacing: 0.9px;
+      color: #fff; background: var(--red); padding: 2px 5px; border-radius: 3px;
+    }
+
+    .nav-tabs { display: flex; align-items: center; gap: 2px; height: 100%; overflow-x: auto; scrollbar-width: none; }
+    .nav-tabs::-webkit-scrollbar, #ribbon::-webkit-scrollbar, #hud::-webkit-scrollbar { display: none; }
+    .nav-tab {
+      appearance: none; border: none; background: transparent; color: #9ca3af;
+      font-size: 12px; font-weight: 600; padding: 0 12px; height: 100%;
+      cursor: pointer; position: relative; white-space: nowrap; transition: color .15s;
+    }
+    .nav-tab:hover { color: #ffffff; }
+    .nav-tab.active { color: #ffffff; }
+    .nav-tab.active::after {
+      content: ""; position: absolute; left: 8px; right: 8px; bottom: 0;
+      height: 2px; background: var(--red);
+    }
+
+    .top-right { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .top-btn {
+      appearance: none; border: 1px solid #323946; background: var(--obsidian-2);
+      color: #e5e7eb; font-size: 11.5px; font-weight: 600;
+      padding: 5px 10px; border-radius: 4px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px; text-decoration: none;
+    }
+    .top-btn:hover { background: #272d38; border-color: #4b5563; color: #fff; }
+    .top-btn.accent { background: var(--red); border-color: var(--red); color: #fff; }
+    .top-btn.accent:hover { background: var(--red-hover); border-color: var(--red-hover); }
+
+    /* ===== 2. CommandManager Ribbon ===== */
     #ribbon {
-      display: flex; align-items: center; gap: 6px; padding: 7px 10px;
       background: var(--surface); border-bottom: 1px solid var(--border);
-      overflow-x: auto; white-space: nowrap; flex-shrink: 0;
+      display: flex; align-items: stretch; padding: 5px 10px; gap: 8px;
+      overflow-x: auto; scrollbar-width: none; flex-shrink: 0; min-height: 56px;
     }
-    .brand-wrap {
-      display: inline-flex; align-items: center; gap: 7px;
-      margin-right: 4px; padding-right: 4px; flex-shrink: 0;
+    .tool-group {
+      display: flex; align-items: center; gap: 4px;
+      padding-right: 10px; border-right: 1px solid var(--border); flex-shrink: 0;
     }
-    .brand-text { font-weight: 900; font-size: 15px; letter-spacing: 0.7px; color: #16181d; line-height: 1; }
-    .brand-cad { background: var(--accent); color: #fff; font-size: 10px; font-weight: 800; padding: 2px 5px; border-radius: 4px; letter-spacing: 0.6px; }
+    .tool-group:last-child { border-right: none; padding-right: 0; }
+    .tool-btn {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: var(--text); border-radius: 5px; padding: 5px 9px;
+      display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 3px; cursor: pointer; min-width: 58px; transition: all .12s;
+    }
+    .tool-btn svg { width: 18px; height: 18px; stroke: #2c3440; stroke-width: 1.6; fill: none; }
+    .tool-btn span { font-size: 10.5px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+    .tool-btn:hover { background: var(--surface-alt); border-color: var(--border); }
+    .tool-btn:hover svg { stroke: var(--red); }
+    .tool-btn.active { background: var(--red-tint); border-color: #e9a8b3; }
+    .tool-btn.active svg { stroke: var(--red); }
+    .tool-btn.active span { color: var(--red); }
+    .tool-btn.primary { background: var(--red); border-color: var(--red); }
+    .tool-btn.primary svg { stroke: #ffffff; }
+    .tool-btn.primary span { color: #ffffff; }
+    .tool-btn.primary:hover { background: var(--red-hover); }
 
-    .btn {
-      appearance: none; border: 1px solid var(--border); background: #fff;
-      color: var(--text); font-size: 12px; font-weight: 600;
-      padding: 6px 10px; border-radius: 6px; cursor: pointer; flex-shrink: 0;
+    /* Inline Compact Controls inside Ribbon (e.g. Sketch Depth / End Conditions) */
+    .ribbon-field {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: var(--surface-alt); border: 1px solid var(--border);
+      padding: 4px 8px; border-radius: 5px; flex-shrink: 0;
     }
-    .btn:hover { border-color: #c7ccd4; background: #fafbfc; }
-    .btn:active { transform: scale(0.97); }
-    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-    .btn.primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
-    .btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-    .btn.dark { background: #16181d; color: #fff; border-color: #16181d; }
-    .sep { width: 1px; height: 22px; background: var(--border); flex-shrink: 0; }
+    .ribbon-field label { font-size: 11px; font-weight: 600; color: var(--text-2); }
+    .num-input {
+      width: 62px; padding: 3px 6px; border: 1px solid var(--border-strong);
+      border-radius: 4px; font-size: 12px; font-weight: 600; font-family: var(--mono);
+      text-align: right; background: #fff; color: var(--text);
+    }
+    .num-input:focus { outline: none; border-color: var(--red); box-shadow: 0 0 0 2px rgba(200,16,46,0.14); }
+    .chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; color: var(--text-2); cursor: pointer; }
+    .chk input { accent-color: var(--red); margin: 0; }
 
-    /* Industrial 2D Sketch Mode Bar */
-    #sketch-bar {
-      display: none; flex-direction: column; gap: 6px; padding: 7px 10px;
-      background: #fff6f6; border-bottom: 2px solid var(--accent);
-      flex-shrink: 0;
+    .solve-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 4px;
+      border: 1px solid var(--border); background: #fff; flex-shrink: 0;
     }
-    #sketch-bar.visible { display: flex; }
-    .sk-row {
-      display: flex; align-items: center; gap: 6px;
-      overflow-x: auto; white-space: nowrap;
-    }
-    .sk-badge {
-      background: var(--accent); color: #fff; font-size: 11px; font-weight: 800;
-      padding: 4px 8px; border-radius: 5px; letter-spacing: 0.3px; flex-shrink: 0;
-    }
-    .solve-pill {
-      font-size: 11px; font-weight: 800; padding: 4px 8px; border-radius: 5px;
-      flex-shrink: 0; border: 1px solid transparent;
-    }
-    .solve-under { background: #e8f1fc; color: var(--sw-blue); border-color: #b7d3f7; }
-    .solve-full  { background: #eceff3; color: var(--sw-black); border-color: #9ca3af; }
-    .solve-over  { background: #fdecee; color: var(--accent); border-color: #f4a4aa; }
+    .solve-dot { width: 7px; height: 7px; border-radius: 50%; }
+    .solve-under { color: var(--sw-blue); border-color: #bfd5f5; background: #f2f7fe; }
+    .solve-under .solve-dot { background: var(--sw-blue); }
+    .solve-full { color: var(--sw-black); border-color: #cbd2dc; background: #f3f4f6; }
+    .solve-full .solve-dot { background: #16a34a; }
+    .solve-over { color: var(--red); border-color: #f1b0ba; background: var(--red-tint); }
+    .solve-over .solve-dot { background: var(--red); }
 
-    .num-in {
-      width: 66px; padding: 5px 6px; border: 1px solid #d1d5db;
-      border-radius: 5px; font-size: 12.5px; font-weight: 700; text-align: center;
-      background: #fff; color: var(--text);
-    }
-    .num-in:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
-    .chk-lbl {
-      display: inline-flex; align-items: center; gap: 4px;
-      font-size: 12px; font-weight: 600; color: var(--text); flex-shrink: 0;
-    }
-
-    /* Clean Fullscreen / Hide-UI Mode for Sketching & Drawing */
-    #app.ui-hidden #ribbon,
-    #app.ui-hidden #hud,
-    #app.ui-hidden #bottom-hud,
-    #app.ui-hidden #status,
-    #app.ui-hidden #section-hud,
-    #app.ui-hidden #sketch-bar { display: none !important; }
-    #app.ui-hidden #sidebar { transform: translateX(-105%); display: none; }
-
-    #floating-ui-toggle {
-      position: absolute; top: 10px; right: 10px; z-index: 25;
-      display: flex; gap: 5px; align-items: center;
-    }
-    #btn-hide-ui {
-      background: rgba(255, 255, 255, 0.94); border: 1px solid var(--border);
-      color: var(--text); font-size: 12px; font-weight: 700;
-      padding: 5px 9px; border-radius: 7px; cursor: pointer;
-      box-shadow: 0 3px 12px rgba(20, 24, 30, 0.12);
-    }
-    #app.ui-hidden #btn-hide-ui {
-      background: var(--accent); color: #fff; border-color: var(--accent);
-    }
-    #floating-sk-quick {
-      display: none; gap: 5px; align-items: center;
-    }
-    #app.ui-hidden.sketch-on #floating-sk-quick {
-      display: flex;
-    }
-
+    /* ===== 3. Workspace Layout ===== */
     #main { position: relative; flex: 1; display: flex; overflow: hidden; }
     #viewport {
-      flex: 1; position: relative;
-      background: linear-gradient(180deg, #eceff3 0%, #ffffff 68%, #f4f5f7 100%);
-      touch-action: none;
+      flex: 1; position: relative; overflow: hidden; touch-action: none;
+      background: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #eef1f5 68%, #e2e7ee 100%);
     }
     #viewport canvas.webgl-canvas { display: block; width: 100%; height: 100%; }
     #sketch2d {
@@ -129,101 +145,209 @@
     }
     #sketch2d.drawing { pointer-events: auto; cursor: crosshair; }
 
+    /* ===== 4. FeatureManager & PropertyManager Sidebar ===== */
     #sidebar {
-      width: 330px; max-width: 88vw; background: var(--panel);
+      width: 300px; max-width: 86vw; background: var(--surface);
       border-right: 1px solid var(--border); display: flex; flex-direction: column;
-      overflow: hidden; z-index: 20; transition: transform 0.2s ease;
+      overflow: hidden; z-index: 20; transition: transform .18s ease;
     }
-    @media (max-width: 820px) {
-      #sidebar {
-        position: absolute; top: 0; bottom: 0; left: 0;
-        box-shadow: 4px 0 24px rgba(0,0,0,0.16);
-      }
+    @media (max-width: 860px) {
+      #sidebar { position: absolute; top: 0; bottom: 0; left: 0; box-shadow: 8px 0 28px rgba(15,23,42,0.16); }
       #sidebar.collapsed { transform: translateX(-105%); }
     }
-    @media (min-width: 821px) {
+    @media (min-width: 861px) {
       #sidebar.collapsed { display: none; }
     }
-    .pane-sec { padding: 10px 12px; border-bottom: 1px solid var(--border); background: #fff; }
-    .pane-title {
-      font-size: 11px; font-weight: 800; text-transform: uppercase;
-      color: var(--accent); margin-bottom: 6px; letter-spacing: 0.6px;
-    }
-    #tree { flex: 0 1 36%; overflow-y: auto; padding: 6px 8px; border-bottom: 1px solid var(--border); background: #fff; }
-    #props { flex: 1; overflow-y: auto; padding: 10px 12px; background: #fcfcfd; }
 
-    .plane-row {
+    .sec-hdr {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 4px 6px; border-radius: 5px; font-size: 12.5px; cursor: pointer;
+      padding: 7px 12px; background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      font-size: 10.5px; font-weight: 700; letter-spacing: 0.7px;
+      text-transform: uppercase; color: var(--text-3);
     }
-    .plane-row:hover { background: #f5f6f8; }
-    .plane-row.selected { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+    .pane-block { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    select.cad-select {
+      width: 100%; padding: 6px 8px; border: 1px solid var(--border-strong);
+      border-radius: 4px; background: #fff; color: var(--text);
+      font-size: 12px; font-weight: 500;
+    }
+    select.cad-select:focus { outline: none; border-color: var(--red); }
 
+    .mini-btn {
+      appearance: none; border: 1px solid var(--border-strong); background: #fff;
+      color: var(--text-2); font-size: 11px; font-weight: 600;
+      padding: 3px 7px; border-radius: 4px; cursor: pointer;
+    }
+    .mini-btn:hover { border-color: var(--red); color: var(--red); }
+    .mini-btn.red { background: var(--red); border-color: var(--red); color: #fff; }
+    .mini-btn.red:hover { background: var(--red-hover); }
+
+    .plane-item {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 7px; border-radius: 4px; cursor: pointer; font-size: 12px;
+      color: var(--text-2);
+    }
+    .plane-item:hover { background: var(--surface-alt); }
+    .plane-item.selected { background: var(--red-tint); color: var(--red); font-weight: 600; }
+    .plane-left { display: inline-flex; align-items: center; gap: 6px; }
+    .plane-swatch { width: 10px; height: 10px; border-radius: 2px; border: 1.5px solid currentColor; }
+
+    #tree { flex: 0 1 38%; overflow-y: auto; padding: 4px 6px; border-bottom: 1px solid var(--border); }
     .feat-row {
-      display: flex; align-items: center; gap: 6px; padding: 6px 8px;
-      border-radius: 6px; font-size: 13px; cursor: pointer;
+      display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+      border-radius: 4px; font-size: 12px; cursor: pointer; color: var(--text);
     }
-    .feat-row:hover { background: #f6f7f9; }
-    .feat-row.selected { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
-    .feat-row.suppressed { opacity: 0.45; text-decoration: line-through; }
-    .feat-icon { font-family: ui-monospace, monospace; font-size: 11px; color: var(--accent); font-weight: 800; }
-    .feat-del { margin-left: auto; border: none; background: transparent; color: var(--muted); font-size: 14px; cursor: pointer; padding: 0 4px; }
-    .feat-del:hover { color: var(--accent); }
-    .rollback-line {
-      font-size: 11px; color: var(--accent); font-weight: 700; text-align: center;
-      padding: 3px 0; border-top: 2px solid var(--accent); margin: 5px 2px;
+    .feat-row:hover { background: var(--surface-alt); }
+    .feat-row.selected { background: var(--red-tint); color: var(--red); font-weight: 600; }
+    .feat-row.suppressed { opacity: 0.42; text-decoration: line-through; }
+    .feat-code {
+      font-family: var(--mono); font-size: 10px; font-weight: 700;
+      color: var(--text-3); background: var(--surface-alt); border: 1px solid var(--border);
+      padding: 1px 4px; border-radius: 3px; min-width: 24px; text-align: center;
     }
+    .feat-row.selected .feat-code { color: var(--red); border-color: #e9a8b3; background: #fff; }
+    .feat-del {
+      margin-left: auto; border: none; background: transparent; color: #9ca3af;
+      font-size: 14px; line-height: 1; cursor: pointer; padding: 0 4px; border-radius: 3px;
+    }
+    .feat-del:hover { color: var(--red); background: rgba(200,16,46,0.08); }
+    .rollback-bar {
+      display: flex; align-items: center; gap: 6px; margin: 5px 4px;
+      color: var(--red); font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;
+    }
+    .rollback-bar::before, .rollback-bar::after { content: ""; flex: 1; height: 2px; background: var(--red); }
 
-    .field { margin-bottom: 10px; }
-    .field label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 4px; color: var(--muted); }
-    .field input[type="range"] { width: 100%; accent-color: var(--accent); }
-    .field input[type="number"], .field input[type="text"], .field select {
-      width: 100%; padding: 6px 8px; border: 1px solid var(--border);
-      border-radius: 6px; font-size: 13px; background: #fff; color: var(--text);
+    #props { flex: 1; overflow-y: auto; padding: 10px 12px; background: #fafbfc; }
+    .prop-field { margin-bottom: 10px; }
+    .prop-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 4px; gap: 6px;
     }
-    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .prop-hdr span { font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+    .prop-field input[type="range"] { width: 100%; accent-color: var(--red); height: 4px; cursor: pointer; }
     .chip {
       display: inline-flex; align-items: center; gap: 4px;
-      background: var(--accent-soft); color: var(--accent); border: 1px solid #f4b4b9;
-      padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: var(--red-tint); color: var(--red); border: 1px solid #e9a8b3;
+      padding: 2px 7px; border-radius: 3px; font-size: 11px; font-weight: 600; cursor: pointer;
     }
 
+    /* ===== 5. Heads-Up Viewport Controls & Precision Popover ===== */
     #hud {
       position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
-      display: flex; gap: 4px; padding: 5px 8px; border-radius: 8px;
-      background: rgba(255, 255, 255, 0.94); border: 1px solid var(--border);
-      box-shadow: 0 4px 16px rgba(20, 24, 30, 0.08); z-index: 12;
-      max-width: calc(100% - 16px); overflow-x: auto;
+      display: flex; align-items: center; gap: 2px; padding: 3px;
+      border-radius: 6px; background: rgba(255, 255, 255, 0.9);
+      backdrop-filter: blur(8px); border: 1px solid var(--border);
+      box-shadow: 0 2px 12px rgba(15, 23, 42, 0.08); z-index: 12;
+      max-width: calc(100% - 110px); overflow-x: auto; scrollbar-width: none;
     }
-    #hud .btn { padding: 4px 8px; font-size: 11.5px; }
+    .hud-btn {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: var(--text-2); font-size: 11px; font-weight: 600;
+      padding: 4px 7px; border-radius: 4px; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .hud-btn svg { width: 14px; height: 14px; stroke: currentColor; stroke-width: 1.7; fill: none; }
+    .hud-btn:hover { background: var(--surface-alt); color: var(--text); }
+    .hud-btn.active { background: var(--red-tint); color: var(--red); border-color: #e9a8b3; }
+    .hud-sep { width: 1px; height: 16px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
 
+    #floating-corner {
+      position: absolute; top: 10px; right: 10px; z-index: 25;
+      display: flex; align-items: center; gap: 5px;
+    }
+    #btn-hide-ui {
+      appearance: none; background: rgba(255,255,255,0.92); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); color: var(--text-2);
+      font-size: 11px; font-weight: 600; padding: 5px 9px; border-radius: 5px;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+      box-shadow: 0 2px 10px rgba(15,23,42,0.08);
+    }
+    #btn-hide-ui svg { width: 14px; height: 14px; stroke: currentColor; stroke-width: 1.7; fill: none; }
+    #btn-hide-ui:hover { border-color: var(--red); color: var(--red); }
+    #app.ui-hidden #btn-hide-ui { background: var(--obsidian); color: #fff; border-color: var(--obsidian); }
+
+    #floating-sk-quick { display: none; gap: 5px; align-items: center; }
+    #app.ui-hidden.sketch-on #floating-sk-quick { display: flex; }
+
+    #app.ui-hidden #topbar,
+    #app.ui-hidden #ribbon,
+    #app.ui-hidden #hud,
+    #app.ui-hidden #bottom-hud,
+    #app.ui-hidden #status,
+    #app.ui-hidden #section-hud,
+    #app.ui-hidden #inline-dim-box { display: none !important; }
+    #app.ui-hidden #sidebar { transform: translateX(-105%); display: none; }
+
+    /* Section View Popover */
+    #section-hud {
+      position: absolute; right: 10px; top: 48px; z-index: 14;
+      background: rgba(255,255,255,0.96); border: 1px solid var(--border);
+      border-top: 2px solid var(--red); padding: 10px 12px; border-radius: 6px;
+      width: 220px; display: none; box-shadow: 0 6px 20px rgba(15,23,42,0.12);
+    }
+
+    /* Inline Numeric Precision Input Popover (Replaces crude window.prompt!) */
+    #inline-dim-box {
+      position: absolute; top: 54px; left: 50%; transform: translateX(-50%);
+      z-index: 26; display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+      max-width: calc(100% - 20px);
+      background: var(--obsidian); color: #fff; padding: 8px 12px; border-radius: 6px;
+      border-top: 2px solid var(--red); box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    }
+    #inline-dim-box.visible { display: flex; }
+    #inline-dim-label { font-size: 11.5px; font-weight: 600; color: #e5e7eb; white-space: nowrap; }
+    #inline-dim-val {
+      width: 96px; padding: 4px 7px; border: 1px solid #4b5563; border-radius: 4px;
+      background: #1f2530; color: #fff; font-family: var(--mono); font-size: 12.5px; font-weight: 700;
+    }
+    #inline-dim-val:focus { outline: none; border-color: var(--red); }
+
+    /* Bottom Selection & Action Bar inside Viewport */
     #bottom-hud {
-      position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 12;
+      position: absolute; left: 12px; right: 88px; bottom: 12px; z-index: 12;
       display: flex; align-items: center; gap: 8px; flex-wrap: wrap; pointer-events: none;
     }
+
+    @media (max-width: 720px) {
+      .top-right { display: none; }
+      .brand { padding-right: 8px; gap: 6px; }
+      .nav-tab { padding: 0 9px; font-size: 11.5px; }
+      #hud { left: 10px; transform: none; max-width: calc(100% - 116px); }
+      #bottom-hud { left: 10px; right: 82px; bottom: 10px; }
+      #pick-hud { font-size: 11px; padding: 5px 9px; }
+    }
+    @media (max-width: 520px) {
+      .brand-name { display: none; }
+    }
     #pick-hud {
-      background: rgba(22, 24, 29, 0.9); color: #fff; font-size: 12px;
-      padding: 7px 11px; border-radius: 6px; border-left: 3px solid var(--accent);
-      pointer-events: auto;
+      background: rgba(19, 22, 27, 0.88); backdrop-filter: blur(6px);
+      color: #f3f4f6; font-size: 11.5px; font-weight: 500;
+      padding: 6px 11px; border-radius: 5px; border-left: 3px solid var(--red);
+      pointer-events: auto; font-variant-numeric: tabular-nums;
     }
     #btn-sketch-selected {
       display: none; pointer-events: auto;
-      box-shadow: 0 4px 14px rgba(209, 18, 26, 0.35);
+      appearance: none; background: var(--red); color: #fff; border: none;
+      font-size: 11.5px; font-weight: 700; padding: 7px 12px; border-radius: 5px;
+      cursor: pointer; box-shadow: 0 4px 14px rgba(200,16,46,0.32);
     }
-    #btn-sketch-selected.visible { display: inline-block; }
+    #btn-sketch-selected.visible { display: inline-flex; align-items: center; gap: 6px; }
+    #btn-sketch-selected:hover { background: var(--red-hover); }
 
-    #section-hud {
-      position: absolute; right: 10px; top: 54px; z-index: 12;
-      background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--accent);
-      padding: 8px 10px; border-radius: 8px; width: 225px; display: none;
-      box-shadow: 0 4px 16px rgba(0,0,0,0.1);
-    }
+    /* Status Bar */
     #status {
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-      padding: 6px 12px; background: #fff; border-top: 1px solid var(--border);
-      font-size: 11.5px; color: var(--muted); flex-shrink: 0; overflow-x: auto; white-space: nowrap;
+      height: 26px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px; background: var(--surface); border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--text-3); flex-shrink: 0; gap: 12px;
+      overflow-x: auto; white-space: nowrap;
     }
-    #diag { color: var(--warn); font-size: 12px; padding: 6px 12px; background: #fdecee; border-top: 1px solid #f4c2c7; display: none; }
+    #st-left { font-weight: 600; color: var(--text-2); }
+    #st-right { font-family: var(--mono); color: var(--text-2); }
+    #diag {
+      color: var(--red); font-size: 11.5px; font-weight: 600; padding: 6px 10px;
+      background: var(--red-tint); border-top: 1px solid #f1b0ba; display: none;
+    }
   </style>
   <script type="importmap">
     {
@@ -236,183 +360,375 @@
 </head>
 <body>
 <div id="app">
-  <div id="top-stripe"></div>
-  <div id="ribbon">
-    <button class="btn primary" id="btn-toggle-sidebar">☰ Modellbaum</button>
-    <div class="brand-wrap" title="HAINBUCH CAD">
-      <svg width="26" height="26" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Hainbuch Logo">
-        <rect width="36" height="36" rx="6" fill="#D1121A"/>
-        <polygon points="18,4 30,11 30,25 18,32 6,25 6,11" fill="none" stroke="#FFFFFF" stroke-width="2.4"/>
-        <path d="M12 11.5V24.5M24 11.5V24.5M12 18H24" stroke="#FFFFFF" stroke-width="3" stroke-linecap="square"/>
+  <!-- 1. Precision Dark Title & Navigation Bar -->
+  <header id="topbar">
+    <button class="top-btn" id="btn-toggle-sidebar" title="Modellbaum ein-/ausblenden" style="padding:5px 7px">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+    </button>
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 36 36" fill="none" aria-label="Hainbuch CAD Logo">
+        <rect width="36" height="36" rx="5" fill="#C8102E"/>
+        <polygon points="18,4 30,11 30,25 18,32 6,25 6,11" fill="none" stroke="#FFFFFF" stroke-width="2.2"/>
+        <path d="M12.5 11.5V24.5M23.5 11.5V24.5M12.5 18H23.5" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="square"/>
       </svg>
-      <span class="brand-text">HAINBUCH</span>
-      <span class="brand-cad">CAD</span>
+      <span class="brand-name">HAINBUCH</span>
+      <span class="brand-tag">CAD</span>
     </div>
-    <span class="sep"></span>
-    <button class="btn" id="btn-preset-empty">Neu (Leer)</button>
-    <button class="btn" id="btn-preset-flange">Spannflansch</button>
-    <button class="btn" id="btn-preset-collet">Spannkopf SK65</button>
-    <button class="btn" id="btn-preset-manifold">Kühlblock (M3)</button>
-    <button class="btn" id="btn-preset-bracket">Spannbock</button>
-    <span class="sep"></span>
-    <button class="btn primary" id="btn-start-sketch">✏️ Skizze starten</button>
-    <button class="btn" id="btn-add-sweep">+ Sweep/Rohr</button>
-    <button class="btn" id="btn-add-draft">+ Formschräge</button>
-    <button class="btn" id="btn-add-rib">+ Rippe</button>
-    <button class="btn" id="btn-add-linpat">+ Lin. Muster</button>
-    <button class="btn" id="btn-add-circpat">+ Kreismuster</button>
-    <button class="btn" id="btn-add-loft">+ Ausformung</button>
-    <button class="btn" id="btn-add-shell">+ Wandung</button>
-    <button class="btn" id="btn-add-mirror">+ Spiegeln</button>
-    <button class="btn" id="btn-add-hole">+ ISO-Bohrung</button>
-    <button class="btn" id="btn-add-bolt">+ Lochkreis</button>
-    <button class="btn" id="btn-add-fillet">+ Verrundung</button>
-    <button class="btn" id="btn-add-chamfer">+ Fase</button>
-    <span class="sep"></span>
-    <button class="btn" id="btn-measure">Messen</button>
-    <a class="btn primary" href="/api/export/step" style="text-decoration:none">STEP</a>
-    <a class="btn" href="/api/export/iges" style="text-decoration:none">IGES</a>
-    <a class="btn" href="/api/export/stl" style="text-decoration:none">STL</a>
-    <a class="btn" href="/api/export/brep" style="text-decoration:none">BREP</a>
+
+    <nav class="nav-tabs" id="nav-tabs">
+      <button class="nav-tab active" data-tab="features">Features</button>
+      <button class="nav-tab" data-tab="sketch">Skizze</button>
+      <button class="nav-tab" data-tab="evaluate">Auswerten</button>
+      <button class="nav-tab" data-tab="library">Vorlagen</button>
+      <button class="nav-tab" data-tab="export">Export</button>
+    </nav>
+
+    <div class="top-right">
+      <button class="top-btn accent" id="btn-top-sketch">Skizze</button>
+      <a class="top-btn" href="/api/export/step">STEP</a>
+    </div>
+  </header>
+
+  <!-- 2. Tabbed CommandManager Ribbon (dynamically shows active tab or Sketch Mode tools) -->
+  <div id="ribbon">
+    <!-- TAB: FEATURES -->
+    <div class="tool-group ribbon-pane" data-pane="features">
+      <button class="tool-btn primary" id="btn-start-sketch">
+        <svg viewBox="0 0 24 24"><path d="M4 20h16M5 16l9.5-9.5 3 3L8 19H5v-3z"/></svg>
+        <span>Skizze</span>
+      </button>
+      <button class="tool-btn" id="btn-add-loft">
+        <svg viewBox="0 0 24 24"><ellipse cx="12" cy="18" rx="8" ry="3"/><ellipse cx="12" cy="6" rx="4.5" ry="2"/><path d="M4 18L7.5 6M20 18L16.5 6"/></svg>
+        <span>Ausformung</span>
+      </button>
+      <button class="tool-btn" id="btn-add-sweep">
+        <svg viewBox="0 0 24 24"><path d="M4 18c0-6 5-6 8-6s8 0 8-6"/><circle cx="4" cy="18" r="2.2"/><circle cx="20" cy="6" r="2.2"/></svg>
+        <span>Sweep / Rohr</span>
+      </button>
+      <button class="tool-btn" id="btn-add-rib">
+        <svg viewBox="0 0 24 24"><path d="M4 19h16M6 19V7l12 12"/></svg>
+        <span>Rippe</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="features">
+      <button class="tool-btn" id="btn-add-hole">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+        <span>ISO-Bohrung</span>
+      </button>
+      <button class="tool-btn" id="btn-add-bolt">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" stroke-dasharray="2 2"/><circle cx="12" cy="5" r="1.5"/><circle cx="18" cy="15.5" r="1.5"/><circle cx="6" cy="15.5" r="1.5"/></svg>
+        <span>Lochkreis</span>
+      </button>
+      <button class="tool-btn" id="btn-add-fillet">
+        <svg viewBox="0 0 24 24"><path d="M4 19V11a7 7 0 0 1 7-7h9"/><path d="M4 19h16" stroke-dasharray="2 2"/></svg>
+        <span>Verrundung</span>
+      </button>
+      <button class="tool-btn" id="btn-add-chamfer">
+        <svg viewBox="0 0 24 24"><path d="M4 19V11l7-7h9"/><path d="M4 19h16" stroke-dasharray="2 2"/></svg>
+        <span>Fase</span>
+      </button>
+      <button class="tool-btn" id="btn-add-shell">
+        <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/><rect x="7" y="8" width="10" height="8"/></svg>
+        <span>Wandung</span>
+      </button>
+      <button class="tool-btn" id="btn-add-draft">
+        <svg viewBox="0 0 24 24"><path d="M5 19h14l-2-14H7L5 19z"/><path d="M3 19h18" stroke-dasharray="2 2"/></svg>
+        <span>Formschräge</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="features">
+      <button class="tool-btn" id="btn-add-mirror">
+        <svg viewBox="0 0 24 24"><path d="M12 3v18" stroke-dasharray="3 2"/><path d="M4 8l5 4-5 4V8zM20 8l-5 4 5 4V8z"/></svg>
+        <span>Spiegeln</span>
+      </button>
+      <button class="tool-btn" id="btn-add-linpat">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="6" height="6"/><rect x="13" y="4" width="6" height="6"/><rect x="3" y="14" width="6" height="6"/><rect x="13" y="14" width="6" height="6"/></svg>
+        <span>Lin. Muster</span>
+      </button>
+      <button class="tool-btn" id="btn-add-circpat">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="12" cy="19" r="2"/><circle cx="5" cy="12" r="2"/></svg>
+        <span>Kreismuster</span>
+      </button>
+    </div>
+
+    <!-- TAB: SKETCH (Full Industrial 2D Constraint Sketcher) -->
+    <div class="tool-group ribbon-pane" data-pane="sketch" style="display:none">
+      <span class="solve-badge solve-under" id="sk-solve-pill"><span class="solve-dot"></span><span id="sk-solve-text">Bereit</span></span>
+      <button class="tool-btn active" id="sk-tool-circle">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="1.2"/></svg>
+        <span>Kreis</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-rect">
+        <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12"/><circle cx="4" cy="6" r="1.2"/><circle cx="20" cy="18" r="1.2"/></svg>
+        <span>Rechteck</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-slot">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="8" width="17" height="8" rx="4"/><path d="M7.5 12h9" stroke-dasharray="2 2"/></svg>
+        <span>Langloch</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-poly">
+        <svg viewBox="0 0 24 24"><path d="M5 18L9 6l9 3-3 9H5z"/><circle cx="5" cy="18" r="1.2"/><circle cx="9" cy="6" r="1.2"/></svg>
+        <span>Linienzug</span>
+      </button>
+      <button class="tool-btn" id="sk-close-poly" style="display:none">
+        <svg viewBox="0 0 24 24"><path d="M5 12l5 5L19 7"/></svg>
+        <span>Schließen</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="sketch" style="display:none">
+      <button class="tool-btn" id="sk-tool-dim">
+        <svg viewBox="0 0 24 24"><path d="M4 17h16M4 13v6M20 13v6M7 15l-3 2 3 2M17 15l3 2-3 2"/><path d="M9 10h6"/></svg>
+        <span>Smart-Maß</span>
+      </button>
+      <button class="tool-btn" id="sk-quick-add">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+        <span>Exakt mm</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-trim">
+        <svg viewBox="0 0 24 24"><path d="M4 20L20 4M7 7l10 10" stroke-dasharray="3 2"/></svg>
+        <span>Trimmen</span>
+      </button>
+      <button class="tool-btn" id="sk-op-offset">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1" stroke-dasharray="2 2"/></svg>
+        <span>Offset</span>
+      </button>
+      <button class="tool-btn" id="sk-op-mirror-y">
+        <svg viewBox="0 0 24 24"><path d="M12 3v18" stroke-dasharray="2 2"/><path d="M4 7h5v10H4zM15 7h5v10h-5z"/></svg>
+        <span>Spiegeln Y</span>
+      </button>
+      <button class="tool-btn" id="sk-tool-orbit">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><ellipse cx="12" cy="12" rx="8" ry="3.2"/></svg>
+        <span>3D Drehen</span>
+      </button>
+      <button class="tool-btn" id="sk-normal-to">
+        <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>
+        <span>Senkrecht</span>
+      </button>
+      <button class="tool-btn" id="sk-undo">
+        <svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        <span>Zurück</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="sketch" style="display:none">
+      <div class="ribbon-field">
+        <label for="sk-depth">Tiefe</label>
+        <input class="num-input" id="sk-depth" type="number" value="20" min="1" max="500" step="1" />
+        <label>mm</label>
+        <label class="chk"><input type="checkbox" id="sk-sym" />Mittig</label>
+        <label class="chk"><input type="checkbox" id="sk-through" />Durch</label>
+        <label class="chk"><input type="checkbox" id="sk-rev" />Umkehr</label>
+      </div>
+      <button class="tool-btn primary" id="sk-finish-boss">
+        <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        <span>Austragen</span>
+      </button>
+      <button class="tool-btn" id="sk-finish-cut">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+        <span>Schnitt</span>
+      </button>
+      <button class="tool-btn" id="sk-finish-revolve">
+        <svg viewBox="0 0 24 24"><path d="M12 3v18" stroke-dasharray="2 2"/><path d="M16 6a7 7 0 1 1-8 0"/></svg>
+        <span>Rotation</span>
+      </button>
+      <button class="tool-btn" id="sk-cancel">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        <span>Beenden</span>
+      </button>
+    </div>
+
+    <!-- TAB: EVALUATE -->
+    <div class="tool-group ribbon-pane" data-pane="evaluate" style="display:none">
+      <button class="tool-btn" id="btn-measure">
+        <svg viewBox="0 0 24 24"><path d="M3 17L17 3l4 4L7 21H3v-4z"/><path d="M11 9l2 2M8 12l2 2M14 6l2 2"/></svg>
+        <span>Messen</span>
+      </button>
+      <button class="tool-btn" id="btn-eval-section">
+        <svg viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M4 7h8v10H4z"/><path d="M12 7h8v10h-8" stroke-dasharray="2 2"/></svg>
+        <span>Volumenschnitt</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="evaluate" style="display:none">
+      <div class="ribbon-field" id="eval-mass-summary">
+        <span class="tnum" style="font-size:11.5px;font-weight:600;color:var(--text)">Masse &amp; Volumen werden berechnet…</span>
+      </div>
+    </div>
+
+    <!-- TAB: LIBRARY / PRESETS -->
+    <div class="tool-group ribbon-pane" data-pane="library" style="display:none">
+      <button class="tool-btn primary" id="btn-preset-empty">
+        <svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6z"/><path d="M14 3v6h6M12 12v6M9 15h6"/></svg>
+        <span>Neues Teil</span>
+      </button>
+      <button class="tool-btn" id="btn-preset-flange">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/></svg>
+        <span>Spannflansch</span>
+      </button>
+      <button class="tool-btn" id="btn-preset-collet">
+        <svg viewBox="0 0 24 24"><path d="M6 19l2-14h8l2 14H6zM12 5v14"/></svg>
+        <span>Spannkopf SK65</span>
+      </button>
+      <button class="tool-btn" id="btn-preset-manifold">
+        <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1"/><path d="M4 12c4 0 4-3 8-3s4 3 8 3"/></svg>
+        <span>Kühlblock M3</span>
+      </button>
+      <button class="tool-btn" id="btn-preset-bracket">
+        <svg viewBox="0 0 24 24"><path d="M5 5v14h14v-5H10V5H5z"/></svg>
+        <span>Spannbock</span>
+      </button>
+    </div>
+
+    <!-- TAB: EXPORT -->
+    <div class="tool-group ribbon-pane" data-pane="export" style="display:none">
+      <a class="tool-btn primary" href="/api/export/step" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>STEP AP214</span>
+      </a>
+      <a class="tool-btn" href="/api/export/iges" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>IGES (.igs)</span>
+      </a>
+      <a class="tool-btn" href="/api/export/stl" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>STL (3D-Druck)</span>
+      </a>
+      <a class="tool-btn" href="/api/export/brep" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>OCCT BREP</span>
+      </a>
+    </div>
   </div>
 
-  <!-- Milestone 2 Industrial 2D Constraint Sketcher Toolbar -->
-  <div id="sketch-bar">
-    <div class="sk-row">
-      <span class="sk-badge" id="sk-plane-label">SKIZZE: Ebene Oben</span>
-      <span class="solve-pill solve-under" id="sk-solve-pill">● Unterdefiniert</span>
-      <button class="btn active" id="sk-tool-circle">◯ Kreis</button>
-      <button class="btn" id="sk-tool-rect">▭ Rechteck</button>
-      <button class="btn" id="sk-tool-slot">⬭ Langloch</button>
-      <button class="btn" id="sk-tool-poly">⬠ Linie/Polygon</button>
-      <button class="btn" id="sk-tool-dim">📏 Smart-Maß</button>
-      <button class="btn" id="sk-tool-trim">✂ Trimmen</button>
-      <button class="btn" id="sk-tool-orbit">🔄 3D Drehen</button>
-      <button class="btn" id="sk-normal-to">⊥ Senkrecht</button>
-      <button class="btn" id="sk-close-poly" style="display:none">✓ Kontur schließen</button>
-    </div>
-    <div class="sk-row">
-      <button class="btn" id="sk-op-offset">◎ Offset</button>
-      <button class="btn" id="sk-op-mirror-y">⇄ Spiegeln (Y)</button>
-      <button class="btn" id="sk-op-mirror-x">⇅ Spiegeln (X)</button>
-      <button class="btn" id="sk-quick-add">+ Exaktes Maß</button>
-      <button class="btn" id="sk-undo">↶ Rückgängig</button>
-      <span class="sep"></span>
-      <label style="font-size:12px;font-weight:700">Tiefe:</label>
-      <input class="num-in" id="sk-depth" type="number" value="20" min="1" max="500" step="1" />
-      <span style="font-size:12px;font-weight:600;color:var(--muted)">mm</span>
-      <label class="chk-lbl"><input type="checkbox" id="sk-sym" /> Mittig</label>
-      <label class="chk-lbl"><input type="checkbox" id="sk-through" /> Durch alles</label>
-      <label class="chk-lbl"><input type="checkbox" id="sk-rev" /> ⇄ Richtung</label>
-      <span class="sep"></span>
-      <button class="btn primary" id="sk-finish-boss">+ Austragen</button>
-      <button class="btn dark" id="sk-finish-cut">− Schnitt</button>
-      <button class="btn" id="sk-finish-revolve">↻ Drehen (360°)</button>
-      <button class="btn" id="sk-cancel">✕ Abbrechen</button>
-    </div>
-  </div>
-
+  <!-- 3. Main CAD Workspace -->
   <div id="main">
     <aside id="sidebar">
-      <div class="pane-sec">
-        <div class="pane-title">Bauteil & Werkstoff</div>
-        <div class="field" style="margin-bottom:8px">
-          <select id="mat-select">
-            <option value="AlloySteel42CrMo4">Vergütungsstahl 42CrMo4 (7,85 g/cm³)</option>
-            <option value="Aluminum6061">Aluminium 6061-T6 (2,70 g/cm³)</option>
-            <option value="Stainless304">Edelstahl 1.4301 / V2A (8,00 g/cm³)</option>
-            <option value="TitaniumTi6Al4V">Titan Ti-6Al-4V (4,43 g/cm³)</option>
-            <option value="BrassCuZn39Pb3">Messing CuZn39Pb3 (8,47 g/cm³)</option>
-            <option value="PomDelrin">POM-C Delrin (1,41 g/cm³)</option>
-          </select>
-        </div>
+      <div class="sec-hdr">
+        <span>FeatureManager</span>
+        <span class="tnum" id="rb-label" style="color:var(--red)"></span>
+      </div>
 
-        <div class="pane-title" style="margin-top:6px">Referenzebenen (Ebene wählen)</div>
+      <div class="pane-block">
+        <select class="cad-select" id="mat-select" style="margin-bottom:8px">
+          <option value="AlloySteel42CrMo4">Vergütungsstahl 42CrMo4 (7,85 g/cm³)</option>
+          <option value="Aluminum6061">Aluminium 6061-T6 (2,70 g/cm³)</option>
+          <option value="Stainless304">Edelstahl 1.4301 / V2A (8,00 g/cm³)</option>
+          <option value="TitaniumTi6Al4V">Titan Ti-6Al-4V (4,43 g/cm³)</option>
+          <option value="BrassCuZn39Pb3">Messing CuZn39Pb3 (8,47 g/cm³)</option>
+          <option value="PomDelrin">POM-C Delrin (1,41 g/cm³)</option>
+        </select>
+
         <div id="plane-list" style="margin-bottom:8px">
-          <div class="plane-row" data-plane="Front">
-            <span>🟥 Ebene Vorne (XY)</span>
-            <button class="btn primary" style="padding:2px 7px;font-size:11px" data-sketch-plane="Front">Skizzieren</button>
+          <div class="plane-item" data-plane="Front">
+            <span class="plane-left"><span class="plane-swatch" style="color:#c8102e"></span>Ebene Vorne (XY)</span>
+            <button class="mini-btn" data-sketch-plane="Front">Skizze</button>
           </div>
-          <div class="plane-row selected" data-plane="Top">
-            <span>⬜ Ebene Oben (XZ)</span>
-            <button class="btn primary" style="padding:2px 7px;font-size:11px" data-sketch-plane="Top">Skizzieren</button>
+          <div class="plane-item selected" data-plane="Top">
+            <span class="plane-left"><span class="plane-swatch" style="color:#374151"></span>Ebene Oben (XZ)</span>
+            <button class="mini-btn" data-sketch-plane="Top">Skizze</button>
           </div>
-          <div class="plane-row" data-plane="Right">
-            <span>🔴 Ebene Rechts (YZ)</span>
-            <button class="btn primary" style="padding:2px 7px;font-size:11px" data-sketch-plane="Right">Skizzieren</button>
+          <div class="plane-item" data-plane="Right">
+            <span class="plane-left"><span class="plane-swatch" style="color:#6b7280"></span>Ebene Rechts (YZ)</span>
+            <button class="mini-btn" data-sketch-plane="Right">Skizze</button>
           </div>
         </div>
 
-        <div class="row">
-          <span style="font-size:11.5px;font-weight:700;color:var(--accent)">Rückstellung:</span>
-          <button class="btn" id="btn-rb-up" style="padding:3px 7px">▲ Hoch</button>
-          <button class="btn" id="btn-rb-down" style="padding:3px 7px">▼ Runter</button>
-          <button class="btn" id="btn-rb-end" style="padding:3px 7px">Ende</button>
-          <span id="rb-label" style="font-size:11.5px;margin-left:auto;font-weight:700"></span>
+        <div style="display:flex;align-items:center;gap:4px">
+          <span style="font-size:11px;font-weight:700;color:var(--text-3);margin-right:auto">Rückstellung</span>
+          <button class="mini-btn" id="btn-rb-up">Zurück</button>
+          <button class="mini-btn" id="btn-rb-down">Vor</button>
+          <button class="mini-btn" id="btn-rb-end">Ende</button>
         </div>
       </div>
 
       <div id="tree"></div>
       <div id="diag"></div>
+
+      <div class="sec-hdr"><span>PropertyManager</span></div>
       <div id="props">
-        <div class="pane-title">Eigenschaften (PropertyManager)</div>
-        <div id="props-body" style="font-size:12.5px;color:var(--muted)">
-          Tippe eine Ebene/Fläche zum Skizzieren an—oder wähle eine Verrundung/Fase/Wandung im Modellbaum und tippe gezielt 3D-Kanten/Flächen an.
+        <div id="props-body" style="font-size:12px;color:var(--text-3);line-height:1.45">
+          Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum zur parametrischen Bearbeitung.
         </div>
       </div>
     </aside>
 
     <div id="viewport">
       <canvas id="sketch2d"></canvas>
-      <div id="floating-ui-toggle">
+
+      <!-- Clean Fullscreen / Hide-UI Floating Toggle -->
+      <div id="floating-corner">
         <div id="floating-sk-quick">
-          <button class="btn primary" id="fl-boss" style="padding:5px 8px;font-size:11.5px">+ Austragen</button>
-          <button class="btn dark" id="fl-cut" style="padding:5px 8px;font-size:11.5px">− Schnitt</button>
-          <button class="btn" id="fl-undo" style="padding:5px 8px;font-size:11.5px">↶</button>
+          <button class="mini-btn red" id="fl-boss">Austragen</button>
+          <button class="mini-btn" id="fl-cut">Schnitt</button>
+          <button class="mini-btn" id="fl-undo">Zurück</button>
         </div>
-        <button id="btn-hide-ui" title="Oberfläche zum Zeichnen aus-/einblenden">👁 Ausblenden</button>
+        <button id="btn-hide-ui" title="Werkzeugleisten aus-/einblenden">
+          <svg viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span id="hide-ui-label">Vollbild</span>
+        </button>
       </div>
+
+      <!-- Minimalist Heads-Up View Toolbar -->
       <div id="hud">
-        <button class="btn" id="v-fit">Einpassen</button>
-        <button class="btn" id="v-iso">Iso</button>
-        <button class="btn" id="v-front">Vorne</button>
-        <button class="btn" id="v-top">Oben</button>
-        <button class="btn" id="v-right">Rechts</button>
-        <button class="btn active" id="v-edges">Kanten</button>
-        <button class="btn active" id="v-planes">Ebenen</button>
-        <button class="btn" id="v-wire">Draht</button>
-        <button class="btn" id="v-sec">Schnitt</button>
+        <button class="hud-btn" id="v-fit" title="Einpassen (F)">
+          <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+          <span>Fit</span>
+        </button>
+        <span class="hud-sep"></span>
+        <button class="hud-btn" id="v-iso">Iso</button>
+        <button class="hud-btn" id="v-front">Vorne</button>
+        <button class="hud-btn" id="v-top">Oben</button>
+        <button class="hud-btn" id="v-right">Rechts</button>
+        <span class="hud-sep"></span>
+        <button class="hud-btn active" id="v-edges">Kanten</button>
+        <button class="hud-btn" id="v-planes">Ebenen</button>
+        <button class="hud-btn" id="v-wire">Draht</button>
+        <button class="hud-btn" id="v-sec">Schnitt</button>
       </div>
+
+      <!-- Inline Precision Dimension Input (No crude browser prompt!) -->
+      <div id="inline-dim-box">
+        <span id="inline-dim-label">Durchmesser (mm):</span>
+        <input id="inline-dim-val" type="text" inputmode="decimal" />
+        <button class="mini-btn red" id="inline-dim-ok">OK</button>
+        <button class="mini-btn" id="inline-dim-cancel" style="background:#2b313c;border-color:#3d4654;color:#e5e7eb">Abbrechen</button>
+      </div>
+
+      <!-- Section View Control -->
       <div id="section-hud">
-        <div style="font-size:11.5px;font-weight:700;margin-bottom:5px">Volumenschnitt (B-Rep)</div>
-        <div class="row" style="margin-bottom:6px">
-          <button class="btn active" id="sec-ax-Z" style="padding:2px 8px">Z</button>
-          <button class="btn" id="sec-ax-X" style="padding:2px 8px">X</button>
-          <button class="btn" id="sec-ax-Y" style="padding:2px 8px">Y</button>
-          <span style="margin-left:auto;font-size:11.5px;font-weight:700"><span id="sec-val">0</span> mm</span>
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-3);margin-bottom:6px">B-Rep Volumenschnitt</div>
+        <div style="display:flex;align-items:center;gap:4px;margin-bottom:8px">
+          <button class="mini-btn red" id="sec-ax-Z">Z</button>
+          <button class="mini-btn" id="sec-ax-X">X</button>
+          <button class="mini-btn" id="sec-ax-Y">Y</button>
+          <span class="tnum" style="margin-left:auto;font-family:var(--mono);font-size:12px;font-weight:700"><span id="sec-val">0</span> mm</span>
         </div>
-        <input id="sec-slider" type="range" min="-70" max="70" step="1" value="0" style="width:100%" />
+        <input id="sec-slider" type="range" min="-70" max="70" step="1" value="0" style="width:100%;accent-color:var(--red)" />
       </div>
+
+      <!-- Viewport Status & Context Action -->
       <div id="bottom-hud">
-        <div id="pick-hud">Tippe eine Ebene, Fläche oder Kante an → „Auf Ebene skizzieren“</div>
-        <button class="btn primary" id="btn-sketch-selected">✏️ Auf dieser Ebene skizzieren</button>
+        <div id="pick-hud">Ebene oder Bauteilfläche wählen · Orbit: Ziehen · Zoom: Scroll / Pinch</div>
+        <button id="btn-sketch-selected">Auf Ebene skizzieren</button>
       </div>
     </div>
   </div>
 
-  <div id="status">
-    <span id="st-left">HAINBUCH CAD · OpenCASCADE 7.9.3 (M2)</span>
-    <span id="st-right">Wird geladen...</span>
-  </div>
+  <!-- 4. Technical Status Bar -->
+  <footer id="status">
+    <span id="st-left">HAINBUCH CAD · OpenCASCADE 7.9.3</span>
+    <span id="st-right" class="tnum">MMGS · Bereit</span>
+  </footer>
 </div>
 
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const vp = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
 renderer.domElement.className = 'webgl-canvas';
 vp.insertBefore(renderer.domElement, vp.firstChild);
 
@@ -420,31 +736,33 @@ const skCanvas = document.getElementById('sketch2d');
 const skCtx = skCanvas.getContext('2d');
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(38, 1, 0.2, 5000);
-camera.position.set(135, 110, 145);
+// Industrial Studio PMREM Environment Map for realistic machined steel & aluminum reflections!
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = envTex;
+
+const camera = new THREE.PerspectiveCamera(36, 1, 0.2, 5000);
+camera.position.set(145, 112, 150);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
-controls.dampingFactor = 0.08;
+controls.dampingFactor = 0.075;
 controls.target.set(0, 20, 0);
 
-// Studio CAD Lighting (White & Red Industrial Aesthetic)
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8e959f, 0.95));
-const key = new THREE.DirectionalLight(0xffffff, 1.35);
-key.position.set(120, 180, 100);
-scene.add(key);
-const fill = new THREE.DirectionalLight(0xfff2f2, 0.55);
-fill.position.set(-140, 80, -110);
-scene.add(fill);
-const rim = new THREE.DirectionalLight(0xffffff, 0.45);
-rim.position.set(20, -100, -160);
-scene.add(rim);
+// Precision CAD 3-Point Studio Lighting
+scene.add(new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.65));
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
+keyLight.position.set(130, 210, 120);
+scene.add(keyLight);
+const fillLight = new THREE.DirectionalLight(0xeef2f7, 0.45);
+fillLight.position.set(-150, 90, -120);
+scene.add(fillLight);
 
-const grid = new THREE.GridHelper(260, 26, 0xd1121a, 0xd8dde4);
-grid.material.opacity = 0.42;
+// Subtle precision floor grid (cool technical grey, non-distracting)
+const grid = new THREE.GridHelper(240, 24, 0xb6c0cc, 0xd9dfe7);
+grid.material.opacity = 0.52;
 grid.material.transparent = true;
 scene.add(grid);
-scene.add(new THREE.AxesHelper(38));
 
 const PLANE_FRAMES = {
   Front: { label: 'Ebene Vorne (XY)', u: new THREE.Vector3(1,0,0), v: new THREE.Vector3(0,1,0), n: new THREE.Vector3(0,0,1) },
@@ -468,36 +786,35 @@ function worldToScreen(worldPt) {
 }
 function planeUVToScreen(u, v) { return worldToScreen(planeToWorld(sketchPlane.base, sketchPlane.offset_mm, u, v)); }
 
-// Clickable 3D Reference Planes
+// Subtle Industrial Reference Planes (hidden until toggled or empty part)
 const planesGroup = new THREE.Group();
+planesGroup.visible = false;
 const planeMeshes = {};
-function makeRefPlane(baseKey, size, fillHex, borderHex, rotX, rotY) {
+function makeRefPlane(baseKey, size, rotX, rotY) {
   const g = new THREE.Group();
   const planeGeom = new THREE.PlaneGeometry(size, size);
-  const planeMat = new THREE.MeshBasicMaterial({ color: fillHex, transparent: true, opacity: 0.11, side: THREE.DoubleSide, depthWrite: false });
+  const planeMat = new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.06, side: THREE.DoubleSide, depthWrite: false });
   const mesh = new THREE.Mesh(planeGeom, planeMat);
-  mesh.userData = { refPlane: baseKey, baseOpacity: 0.11, baseColor: fillHex };
+  mesh.userData = { refPlane: baseKey };
   g.add(mesh);
-  const line = new THREE.LineSegments(new THREE.EdgesGeometry(planeGeom), new THREE.LineBasicMaterial({ color: borderHex, transparent: true, opacity: 0.72 }));
+  const line = new THREE.LineSegments(new THREE.EdgesGeometry(planeGeom), new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.55 }));
   g.add(line);
   g.rotation.set(rotX, rotY, 0);
-  planeMeshes[baseKey] = { group: g, mesh, line, baseColor: fillHex, borderColor: borderHex };
+  planeMeshes[baseKey] = { group: g, mesh, line };
   return g;
 }
-planesGroup.add(makeRefPlane('Front', 150, 0xd1121a, 0xd1121a, 0, 0));
-planesGroup.add(makeRefPlane('Top',   150, 0xffffff, 0x374151, -Math.PI / 2, 0));
-planesGroup.add(makeRefPlane('Right', 150, 0xf87171, 0x991b1b, 0, Math.PI / 2));
+planesGroup.add(makeRefPlane('Front', 150, 0, 0));
+planesGroup.add(makeRefPlane('Top',   150, -Math.PI / 2, 0));
+planesGroup.add(makeRefPlane('Right', 150, 0, Math.PI / 2));
 scene.add(planesGroup);
 
-// Highlighted picked 3D edges overlay
 let highlightEdgeLine = null;
 let selectedEdgeId = 0;
-let selectedFaceId = 0;
 
 let sectionConfig = { enabled: false, axis: 'Z', offset_mm: 0 };
 let sectionTimer = null;
 let showEdges = true;
-let showPlanes = true;
+let showPlanes = false;
 let wireframeOnly = false;
 let measureMode = false;
 let measurePts = [];
@@ -510,23 +827,64 @@ let rebuildTimer = null;
 
 let selectedWorkPlane = { base: 'Top', offset_mm: 0, label: 'Ebene Oben (XZ)' };
 
-// Active 2D Industrial Constraint Sketch State (backed directly by Rust Sketch2D!)
+// Active 2D Industrial Constraint Sketch State
 let sketchActive = false;
 let sketchPlane = { base: 'Top', offset_mm: 0, label: 'Ebene Oben (XZ)' };
-let sketchTool = 'circle'; // 'circle'|'rect'|'slot'|'poly'|'dim'|'trim'|'orbit'
-let sketchDoc = null;      // Real Rust Sketch2D JSON { entities, constraints, next_entity_id, next_constraint_id }
-let solveReport = null;    // Latest Rust SolveReport { status, degrees_of_freedom, max_residual, entity_status }
-let sketchDrag = null;     // Live rubber-band preview { type, ... }
+let sketchTool = 'circle';
+let sketchDoc = null;
+let solveReport = null;
+let sketchDrag = null;
 let sketchStartUV = null;
 let sketchCursorUV = null;
 let polyDraftPts = [];
 let activePointerId = null;
 
-const raycaster = new THREE.Raycaster();
+// Inline Precision Input Popover controller (replaces window.prompt)
+let inlineCallback = null;
+const inlineBox = document.getElementById('inline-dim-box');
+const inlineLabel = document.getElementById('inline-dim-label');
+const inlineVal = document.getElementById('inline-dim-val');
 
-function emptySketchDoc() {
-  return { entities: [], constraints: [], next_entity_id: 1, next_constraint_id: 1 };
+function openInlineInput(labelText, defaultVal, onConfirm) {
+  inlineLabel.textContent = labelText;
+  inlineVal.value = defaultVal;
+  inlineCallback = onConfirm;
+  inlineBox.classList.add('visible');
+  setTimeout(() => { inlineVal.focus(); inlineVal.select(); }, 10);
 }
+function closeInlineInput() {
+  inlineBox.classList.remove('visible');
+  inlineCallback = null;
+}
+document.getElementById('inline-dim-ok').onclick = () => {
+  const cb = inlineCallback, val = inlineVal.value;
+  closeInlineInput();
+  if (cb) cb(val);
+};
+document.getElementById('inline-dim-cancel').onclick = closeInlineInput;
+inlineVal.addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('inline-dim-ok').click();
+  if (e.key === 'Escape') closeInlineInput();
+});
+
+const raycaster = new THREE.Raycaster();
+function emptySketchDoc() { return { entities: [], constraints: [], next_entity_id: 1, next_constraint_id: 1 }; }
+
+function setActiveRibbonTab(tabName) {
+  document.querySelectorAll('.nav-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
+  document.querySelectorAll('.ribbon-pane').forEach(p => {
+    p.style.display = (p.dataset.pane === tabName) ? 'flex' : 'none';
+  });
+}
+document.querySelectorAll('.nav-tab').forEach(t => {
+  t.onclick = () => {
+    if (t.dataset.tab === 'sketch' && !sketchActive) {
+      enterSketchMode(selectedWorkPlane);
+    } else {
+      setActiveRibbonTab(t.dataset.tab);
+    }
+  };
+});
 
 function resize() {
   const w = vp.clientWidth, h = vp.clientHeight;
@@ -550,152 +908,115 @@ function animate() {
 animate();
 
 function fmtDe(num, digits = 1) { return Number(num).toFixed(digits).replace('.', ','); }
-
 function getSketchPoint(id) {
   if (!sketchDoc) return null;
-  for (const e of sketchDoc.entities) {
-    if (e.Point && e.Point.id === id) return e.Point;
-  }
+  for (const e of sketchDoc.entities) if (e.Point && e.Point.id === id) return e.Point;
   return null;
 }
 
 async function solveSketchLive() {
   if (!sketchDoc) return;
-  const r = await fetch('/api/sketch/solve', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(sketchDoc),
-  });
+  const r = await fetch('/api/sketch/solve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sketchDoc) });
   if (r.ok) {
     const data = await r.json();
-    sketchDoc = data.sketch;
-    solveReport = data.report;
+    sketchDoc = data.sketch; solveReport = data.report;
     updateSolveBadge();
   }
 }
 
 async function runSketchOp(op, value = 0, entity_id = 0) {
   if (!sketchDoc) return;
-  const r = await fetch('/api/sketch/op', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sketch: sketchDoc, op, value, entity_id }),
-  });
+  const r = await fetch('/api/sketch/op', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sketch: sketchDoc, op, value, entity_id }) });
   if (r.ok) {
     const data = await r.json();
-    sketchDoc = data.sketch;
-    solveReport = data.report;
+    sketchDoc = data.sketch; solveReport = data.report;
     updateSolveBadge();
   }
 }
 
 function updateSolveBadge() {
   const pill = document.getElementById('sk-solve-pill');
+  const txt = document.getElementById('sk-solve-text');
   if (!solveReport || !sketchDoc || !sketchDoc.entities.length) {
-    pill.className = 'solve-pill solve-under';
-    pill.textContent = '● Bereit (0 Konturen)';
+    pill.className = 'solve-badge solve-under'; txt.textContent = sketchPlane.label;
     return;
   }
   if (solveReport.status === 'FullyDefined') {
-    pill.className = 'solve-pill solve-full';
-    pill.textContent = '● Voll definiert (Schwarz)';
+    pill.className = 'solve-badge solve-full'; txt.textContent = 'Voll definiert';
   } else if (solveReport.status === 'OverDefined') {
-    pill.className = 'solve-pill solve-over';
-    pill.textContent = '● Überdefiniert (Rot)';
+    pill.className = 'solve-badge solve-over'; txt.textContent = 'Überdefiniert';
   } else {
-    pill.className = 'solve-pill solve-under';
-    pill.textContent = `● Unterdefiniert (Blau · ${Math.max(0, solveReport.degrees_of_freedom)} DOF)`;
+    pill.className = 'solve-badge solve-under'; txt.textContent = `Unterdefiniert (${Math.max(0, solveReport.degrees_of_freedom)} DOF)`;
   }
 }
 
-function entityStrokeColor(id, isPreview = false) {
-  if (isPreview) return '#d1121a';
+function entityStrokeColor(id) {
   const st = solveReport?.entity_status?.[id] || solveReport?.status || 'UnderDefined';
-  if (st === 'FullyDefined') return '#111827'; // SolidWorks Black
-  if (st === 'OverDefined') return '#d1121a';  // SolidWorks Red
-  return '#1565c0';                            // SolidWorks Blue
+  if (st === 'FullyDefined') return '#111827';
+  if (st === 'OverDefined') return '#c8102e';
+  return '#155ec2';
 }
 
 // =========================================================================
-// Industrial 2D CAD Sketch Canvas Renderer (Blue/Black/Red + Dimensions)
+// Precision 2D Technical CAD Overlay (ISO 128 Dimension Aesthetics)
 // =========================================================================
 function drawSketchOverlay2D() {
   const w = vp.clientWidth, h = vp.clientHeight;
   skCtx.clearRect(0, 0, w, h);
+
+  // Draw compact precision XYZ triad in bottom-right corner at all times
+  drawCornerTriad(w - 42, h - 42);
+
   if (!sketchActive || !sketchDoc) return;
 
-  // 10 mm sketch grid projected onto exact 3D plane
   const half = 100;
   skCtx.lineWidth = 1;
   for (let i = -half; i <= half; i += 10) {
     const major = (i % 50 === 0);
-    skCtx.strokeStyle = major ? 'rgba(209, 18, 26, 0.34)' : 'rgba(209, 18, 26, 0.13)';
+    skCtx.strokeStyle = major ? 'rgba(200, 16, 46, 0.22)' : 'rgba(100, 116, 139, 0.14)';
     const a1 = planeUVToScreen(-half, i), b1 = planeUVToScreen(half, i);
     skCtx.beginPath(); skCtx.moveTo(a1.x, a1.y); skCtx.lineTo(b1.x, b1.y); skCtx.stroke();
     const a2 = planeUVToScreen(i, -half), b2 = planeUVToScreen(i, half);
     skCtx.beginPath(); skCtx.moveTo(a2.x, a2.y); skCtx.lineTo(b2.x, b2.y); skCtx.stroke();
   }
 
-  // Plane frame + Origin crosshair
-  const c0 = planeUVToScreen(-half, -half), c1 = planeUVToScreen(half, -half), c2 = planeUVToScreen(half, half), c3 = planeUVToScreen(-half, half);
-  skCtx.strokeStyle = 'rgba(209, 18, 26, 0.72)';
-  skCtx.lineWidth = 1.6;
-  skCtx.beginPath(); skCtx.moveTo(c0.x, c0.y); skCtx.lineTo(c1.x, c1.y); skCtx.lineTo(c2.x, c2.y); skCtx.lineTo(c3.x, c3.y); skCtx.closePath(); skCtx.stroke();
-
-  const o0 = planeUVToScreen(0, 0), ox = planeUVToScreen(14, 0), oy = planeUVToScreen(0, 14);
-  skCtx.strokeStyle = '#d1121a'; skCtx.lineWidth = 2.4;
+  // Crisp Origin Datum Crosshair
+  const o0 = planeUVToScreen(0, 0), ox = planeUVToScreen(12, 0), oy = planeUVToScreen(0, 12);
+  skCtx.strokeStyle = '#c8102e'; skCtx.lineWidth = 1.8;
   skCtx.beginPath(); skCtx.moveTo(o0.x, o0.y); skCtx.lineTo(ox.x, ox.y); skCtx.moveTo(o0.x, o0.y); skCtx.lineTo(oy.x, oy.y); skCtx.stroke();
-  skCtx.fillStyle = '#d1121a'; skCtx.beginPath(); skCtx.arc(o0.x, o0.y, 4, 0, Math.PI * 2); skCtx.fill();
+  skCtx.fillStyle = '#c8102e'; skCtx.beginPath(); skCtx.arc(o0.x, o0.y, 3, 0, Math.PI * 2); skCtx.fill();
 
-  const drawLabel = (sx, sy, text, bg = 'rgba(22, 24, 29, 0.9)') => {
-    skCtx.font = '700 11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  const drawDimTag = (sx, sy, text, accent = false) => {
+    skCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
     const tw = skCtx.measureText(text).width + 12;
-    const th = 21;
-    skCtx.fillStyle = bg;
-    skCtx.beginPath(); skCtx.roundRect(sx - tw / 2, sy - th / 2, tw, th, 5); skCtx.fill();
+    const th = 20;
+    skCtx.fillStyle = accent ? '#c8102e' : 'rgba(19, 22, 27, 0.88)';
+    skCtx.beginPath(); skCtx.roundRect(sx - tw / 2, sy - th / 2, tw, th, 3); skCtx.fill();
     skCtx.fillStyle = '#ffffff'; skCtx.textAlign = 'center'; skCtx.textBaseline = 'middle';
     skCtx.fillText(text, sx, sy);
   };
 
   const drawSlot2D = (x1, y1, x2, y2, width, stroke, fill, isPreview) => {
-    const dx = x2 - x1, dy = y2 - y1;
-    const len = Math.hypot(dx, dy);
-    const r = Math.max(width * 0.5, 1);
-    const ang = Math.atan2(dy, dx);
+    const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy);
+    const r = Math.max(width * 0.5, 1), ang = Math.atan2(dy, dx);
     const pts = [];
-    const steps = 24;
-    for (let i = 0; i <= steps; i++) {
-      const a = ang - Math.PI / 2 + (i / steps) * Math.PI;
-      pts.push(planeUVToScreen(x2 + Math.cos(a) * r, y2 + Math.sin(a) * r));
-    }
-    for (let i = 0; i <= steps; i++) {
-      const a = ang + Math.PI / 2 + (i / steps) * Math.PI;
-      pts.push(planeUVToScreen(x1 + Math.cos(a) * r, y1 + Math.sin(a) * r));
-    }
-    skCtx.strokeStyle = stroke; skCtx.fillStyle = fill; skCtx.lineWidth = isPreview ? 3.0 : 2.6;
-    skCtx.beginPath();
-    pts.forEach((p, i) => i === 0 ? skCtx.moveTo(p.x, p.y) : skCtx.lineTo(p.x, p.y));
-    skCtx.closePath(); skCtx.fill(); skCtx.stroke();
-
-    // Centerline dashed
+    for (let i = 0; i <= 24; i++) { const a = ang - Math.PI / 2 + (i / 24) * Math.PI; pts.push(planeUVToScreen(x2 + Math.cos(a) * r, y2 + Math.sin(a) * r)); }
+    for (let i = 0; i <= 24; i++) { const a = ang + Math.PI / 2 + (i / 24) * Math.PI; pts.push(planeUVToScreen(x1 + Math.cos(a) * r, y1 + Math.sin(a) * r)); }
+    skCtx.strokeStyle = stroke; skCtx.fillStyle = fill; skCtx.lineWidth = isPreview ? 2.4 : 2.0;
+    skCtx.beginPath(); pts.forEach((p, i) => i === 0 ? skCtx.moveTo(p.x, p.y) : skCtx.lineTo(p.x, p.y)); skCtx.closePath();
+    skCtx.fill(); skCtx.stroke();
     const p1 = planeUVToScreen(x1, y1), p2 = planeUVToScreen(x2, y2);
-    skCtx.setLineDash([4, 3]); skCtx.lineWidth = 1.2;
-    skCtx.beginPath(); skCtx.moveTo(p1.x, p1.y); skCtx.lineTo(p2.x, p2.y); skCtx.stroke();
-    skCtx.setLineDash([]);
+    skCtx.setLineDash([4, 3]); skCtx.lineWidth = 1; skCtx.beginPath(); skCtx.moveTo(p1.x, p1.y); skCtx.lineTo(p2.x, p2.y); skCtx.stroke(); skCtx.setLineDash([]);
     const mid = planeUVToScreen((x1 + x2) * 0.5, (y1 + y2) * 0.5);
-    drawLabel(mid.x, mid.y - 20, `Langloch ${fmtDe(len,1)} × B${fmtDe(width,1)} mm`, isPreview ? '#d1121a' : stroke);
+    drawDimTag(mid.x, mid.y - 18, `${fmtDe(len,1)} × B${fmtDe(width,1)}`, isPreview);
   };
 
-  // Render committed Rust Sketch2D entities with genuine Blue/Black/Red coloring!
   for (const ent of sketchDoc.entities) {
     if (ent.Circle) {
-      const c = ent.Circle;
-      const pt = getSketchPoint(c.center);
+      const c = ent.Circle, pt = getSketchPoint(c.center);
       if (!pt) continue;
       const stroke = entityStrokeColor(c.id);
-      skCtx.strokeStyle = stroke;
-      skCtx.fillStyle = 'rgba(209, 18, 26, 0.09)';
-      skCtx.lineWidth = 2.6;
+      skCtx.strokeStyle = stroke; skCtx.fillStyle = 'rgba(21, 94, 194, 0.08)'; skCtx.lineWidth = 2.0;
       skCtx.beginPath();
       for (let i = 0; i <= 64; i++) {
         const a = (i / 64) * Math.PI * 2;
@@ -703,43 +1024,35 @@ function drawSketchOverlay2D() {
         if (i === 0) skCtx.moveTo(p.x, p.y); else skCtx.lineTo(p.x, p.y);
       }
       skCtx.closePath(); skCtx.fill(); skCtx.stroke();
-      const cp = planeUVToScreen(pt.x, pt.y);
-      const rp = planeUVToScreen(pt.x + c.radius * 0.707, pt.y + c.radius * 0.707);
-      skCtx.fillStyle = stroke; skCtx.beginPath(); skCtx.arc(cp.x, cp.y, 3.2, 0, Math.PI * 2); skCtx.fill();
-      drawLabel(rp.x + 24, rp.y - 12, `Ø ${fmtDe(c.radius * 2, 1)} mm`, stroke);
+      const cp = planeUVToScreen(pt.x, pt.y), rp = planeUVToScreen(pt.x + c.radius * 0.707, pt.y + c.radius * 0.707);
+      skCtx.fillStyle = stroke; skCtx.beginPath(); skCtx.arc(cp.x, cp.y, 2.6, 0, Math.PI * 2); skCtx.fill();
+      drawDimTag(rp.x + 24, rp.y - 12, `Ø${fmtDe(c.radius * 2, 1)}`, false);
     } else if (ent.Rectangle) {
-      const r = ent.Rectangle;
-      const stroke = entityStrokeColor(r.id);
+      const r = ent.Rectangle, stroke = entityStrokeColor(r.id);
       const hw = r.width * 0.5, hh = r.height * 0.5;
       const p0 = planeUVToScreen(r.cx - hw, r.cy - hh), p1 = planeUVToScreen(r.cx + hw, r.cy - hh),
             p2 = planeUVToScreen(r.cx + hw, r.cy + hh), p3 = planeUVToScreen(r.cx - hw, r.cy + hh);
-      skCtx.strokeStyle = stroke; skCtx.fillStyle = 'rgba(209, 18, 26, 0.09)'; skCtx.lineWidth = 2.6;
+      skCtx.strokeStyle = stroke; skCtx.fillStyle = 'rgba(21, 94, 194, 0.08)'; skCtx.lineWidth = 2.0;
       skCtx.beginPath(); skCtx.moveTo(p0.x, p0.y); skCtx.lineTo(p1.x, p1.y); skCtx.lineTo(p2.x, p2.y); skCtx.lineTo(p3.x, p3.y); skCtx.closePath();
       skCtx.fill(); skCtx.stroke();
       const tm = planeUVToScreen(r.cx, r.cy + hh), sm = planeUVToScreen(r.cx + hw, r.cy);
-      drawLabel(tm.x, tm.y - 14, `${fmtDe(r.width, 1)} mm`, stroke);
-      drawLabel(sm.x + 30, sm.y, `${fmtDe(r.height, 1)} mm`, stroke);
+      drawDimTag(tm.x, tm.y - 14, `${fmtDe(r.width, 1)}`, false);
+      drawDimTag(sm.x + 26, sm.y, `${fmtDe(r.height, 1)}`, false);
     } else if (ent.Slot) {
       const s = ent.Slot;
-      const stroke = entityStrokeColor(s.id);
-      drawSlot2D(s.x1, s.y1, s.x2, s.y2, s.width, stroke, 'rgba(209, 18, 26, 0.11)', false);
+      drawSlot2D(s.x1, s.y1, s.x2, s.y2, s.width, entityStrokeColor(s.id), 'rgba(21, 94, 194, 0.09)', false);
     } else if (ent.Line) {
-      const l = ent.Line;
-      const pa = getSketchPoint(l.start), pb = getSketchPoint(l.end);
+      const l = ent.Line, pa = getSketchPoint(l.start), pb = getSketchPoint(l.end);
       if (!pa || !pb) continue;
-      const stroke = entityStrokeColor(l.id);
-      const sa = planeUVToScreen(pa.x, pa.y), sb = planeUVToScreen(pb.x, pb.y);
-      skCtx.strokeStyle = stroke; skCtx.lineWidth = 2.6;
+      const stroke = entityStrokeColor(l.id), sa = planeUVToScreen(pa.x, pa.y), sb = planeUVToScreen(pb.x, pb.y);
+      skCtx.strokeStyle = stroke; skCtx.lineWidth = 2.0;
       skCtx.beginPath(); skCtx.moveTo(sa.x, sa.y); skCtx.lineTo(sb.x, sb.y); skCtx.stroke();
-      skCtx.fillStyle = stroke;
-      skCtx.beginPath(); skCtx.arc(sa.x, sa.y, 3, 0, Math.PI * 2); skCtx.arc(sb.x, sb.y, 3, 0, Math.PI * 2); skCtx.fill();
     }
   }
 
-  // Render active drag preview
   if (sketchDrag) {
     if (sketchDrag.type === 'circle') {
-      skCtx.strokeStyle = '#d1121a'; skCtx.fillStyle = 'rgba(209, 18, 26, 0.16)'; skCtx.lineWidth = 3;
+      skCtx.strokeStyle = '#c8102e'; skCtx.fillStyle = 'rgba(200, 16, 46, 0.11)'; skCtx.lineWidth = 2.4;
       skCtx.beginPath();
       for (let i = 0; i <= 64; i++) {
         const a = (i / 64) * Math.PI * 2;
@@ -748,52 +1061,74 @@ function drawSketchOverlay2D() {
       }
       skCtx.closePath(); skCtx.fill(); skCtx.stroke();
       const rp = planeUVToScreen(sketchDrag.cx + sketchDrag.r * 0.707, sketchDrag.cy + sketchDrag.r * 0.707);
-      drawLabel(rp.x + 26, rp.y - 12, `Ø ${fmtDe(sketchDrag.r * 2, 1)} mm`, '#d1121a');
+      drawDimTag(rp.x + 24, rp.y - 12, `Ø${fmtDe(sketchDrag.r * 2, 1)}`, true);
     } else if (sketchDrag.type === 'rect') {
       const hw = sketchDrag.w * 0.5, hh = sketchDrag.h * 0.5;
       const p0 = planeUVToScreen(sketchDrag.cx - hw, sketchDrag.cy - hh), p1 = planeUVToScreen(sketchDrag.cx + hw, sketchDrag.cy - hh),
             p2 = planeUVToScreen(sketchDrag.cx + hw, sketchDrag.cy + hh), p3 = planeUVToScreen(sketchDrag.cx - hw, sketchDrag.cy + hh);
-      skCtx.strokeStyle = '#d1121a'; skCtx.fillStyle = 'rgba(209, 18, 26, 0.16)'; skCtx.lineWidth = 3;
+      skCtx.strokeStyle = '#c8102e'; skCtx.fillStyle = 'rgba(200, 16, 46, 0.11)'; skCtx.lineWidth = 2.4;
       skCtx.beginPath(); skCtx.moveTo(p0.x, p0.y); skCtx.lineTo(p1.x, p1.y); skCtx.lineTo(p2.x, p2.y); skCtx.lineTo(p3.x, p3.y); skCtx.closePath();
       skCtx.fill(); skCtx.stroke();
       const tm = planeUVToScreen(sketchDrag.cx, sketchDrag.cy + hh), sm = planeUVToScreen(sketchDrag.cx + hw, sketchDrag.cy);
-      drawLabel(tm.x, tm.y - 14, `${fmtDe(sketchDrag.w, 1)} mm`, '#d1121a');
-      drawLabel(sm.x + 30, sm.y, `${fmtDe(sketchDrag.h, 1)} mm`, '#d1121a');
+      drawDimTag(tm.x, tm.y - 14, `${fmtDe(sketchDrag.w, 1)}`, true);
+      drawDimTag(sm.x + 26, sm.y, `${fmtDe(sketchDrag.h, 1)}`, true);
     } else if (sketchDrag.type === 'slot') {
-      drawSlot2D(sketchDrag.x1, sketchDrag.y1, sketchDrag.x2, sketchDrag.y2, sketchDrag.width, '#d1121a', 'rgba(209, 18, 26, 0.16)', true);
+      drawSlot2D(sketchDrag.x1, sketchDrag.y1, sketchDrag.x2, sketchDrag.y2, sketchDrag.width, '#c8102e', 'rgba(200, 16, 46, 0.11)', true);
     }
   }
 
-  // Active polygon rubber-band
   if (polyDraftPts.length >= 1) {
     const pts = [...polyDraftPts];
     if (sketchCursorUV && sketchTool === 'poly') pts.push(sketchCursorUV);
     const spts = pts.map(([u, v]) => planeUVToScreen(u, v));
-    skCtx.strokeStyle = '#d1121a'; skCtx.lineWidth = 2.8;
+    skCtx.strokeStyle = '#c8102e'; skCtx.lineWidth = 2.2;
     skCtx.beginPath(); spts.forEach((p, i) => i === 0 ? skCtx.moveTo(p.x, p.y) : skCtx.lineTo(p.x, p.y)); skCtx.stroke();
     spts.forEach((p, i) => {
-      skCtx.fillStyle = i === 0 ? '#16a34a' : '#d1121a';
-      skCtx.beginPath(); skCtx.arc(p.x, p.y, i === 0 ? 6 : 3.5, 0, Math.PI * 2); skCtx.fill();
+      skCtx.fillStyle = i === 0 ? '#16a34a' : '#c8102e';
+      skCtx.beginPath(); skCtx.arc(p.x, p.y, i === 0 ? 5 : 3, 0, Math.PI * 2); skCtx.fill();
     });
     if (sketchCursorUV && sketchTool === 'poly') {
       const last = polyDraftPts[polyDraftPts.length - 1];
       const len = Math.hypot(sketchCursorUV[0] - last[0], sketchCursorUV[1] - last[1]);
       if (len > 0.5) {
         const mid = planeUVToScreen((last[0] + sketchCursorUV[0]) * 0.5, (last[1] + sketchCursorUV[1]) * 0.5);
-        const badge = Math.abs(sketchCursorUV[1] - last[1]) < 0.01 ? ' [H]' : (Math.abs(sketchCursorUV[0] - last[0]) < 0.01 ? ' [V]' : '');
-        drawLabel(mid.x, mid.y - 16, `${fmtDe(len, 1)} mm${badge}`, '#d1121a');
+        const badge = Math.abs(sketchCursorUV[1] - last[1]) < 0.01 ? ' H' : (Math.abs(sketchCursorUV[0] - last[0]) < 0.01 ? ' V' : '');
+        drawDimTag(mid.x, mid.y - 16, `${fmtDe(len, 1)}${badge}`, true);
       }
     }
   }
 }
 
+function drawCornerTriad(cx, cy) {
+  const q = camera.quaternion.clone().invert();
+  const axes = [
+    { v: new THREE.Vector3(1, 0, 0).applyQuaternion(q), lbl: 'X', col: '#c8102e' },
+    { v: new THREE.Vector3(0, 1, 0).applyQuaternion(q), lbl: 'Y', col: '#16a34a' },
+    { v: new THREE.Vector3(0, 0, 1).applyQuaternion(q), lbl: 'Z', col: '#155ec2' },
+  ].sort((a, b) => a.v.z - b.v.z);
+
+  const len = 24;
+  skCtx.font = '700 10px ui-monospace, monospace';
+  skCtx.textAlign = 'center'; skCtx.textBaseline = 'middle';
+  for (const ax of axes) {
+    const ex = cx + ax.v.x * len, ey = cy - ax.v.y * len;
+    skCtx.strokeStyle = ax.col; skCtx.lineWidth = 1.8;
+    skCtx.beginPath(); skCtx.moveTo(cx, cy); skCtx.lineTo(ex, ey); skCtx.stroke();
+    skCtx.fillStyle = ax.col;
+    skCtx.fillText(ax.lbl, cx + ax.v.x * (len + 9), cy - ax.v.y * (len + 9));
+  }
+  skCtx.fillStyle = '#4b5563';
+  skCtx.beginPath(); skCtx.arc(cx, cy, 2.5, 0, Math.PI * 2); skCtx.fill();
+}
+
 function highlightSelectedPlane() {
   Object.entries(planeMeshes).forEach(([key, obj]) => {
     const active = selectedWorkPlane.base === key && Math.abs(selectedWorkPlane.offset_mm) < 0.01;
-    obj.mesh.material.opacity = active ? 0.22 : obj.mesh.userData.baseOpacity;
-    obj.line.material.color.setHex(active ? 0xd1121a : obj.borderColor);
+    obj.mesh.material.color.setHex(active ? 0xc8102e : 0x64748b);
+    obj.mesh.material.opacity = active ? 0.12 : 0.05;
+    obj.line.material.color.setHex(active ? 0xc8102e : 0x64748b);
   });
-  document.querySelectorAll('.plane-row').forEach(r => {
+  document.querySelectorAll('.plane-item').forEach(r => {
     r.classList.toggle('selected', r.dataset.plane === selectedWorkPlane.base);
   });
 }
@@ -803,39 +1138,31 @@ function selectWorkPlane(base, offset_mm, customLabel = null) {
   selectedWorkPlane = { base, offset_mm, label: customLabel || `${PLANE_FRAMES[base].label}${offTxt}` };
   highlightSelectedPlane();
   const btn = document.getElementById('btn-sketch-selected');
-  btn.textContent = `✏️ Auf ${selectedWorkPlane.label} skizzieren`;
+  btn.textContent = `Skizze auf ${selectedWorkPlane.label}`;
   btn.classList.add('visible');
-  document.getElementById('pick-hud').textContent = `Gewählte Ebene: ${selectedWorkPlane.label}`;
+  document.getElementById('pick-hud').textContent = `Auswahl: ${selectedWorkPlane.label}`;
 }
 
 function snapCameraNormalTo(base, offset_mm) {
-  const f = PLANE_FRAMES[base];
-  const center = planeOrigin(base, offset_mm);
+  const f = PLANE_FRAMES[base], center = planeOrigin(base, offset_mm);
   const dist = Math.max(camera.position.distanceTo(controls.target), 195);
   controls.target.copy(center);
   if (base === 'Top') camera.up.set(0, 0, -1); else camera.up.set(0, 1, 0);
   camera.position.copy(center).addScaledVector(f.n, dist);
-  camera.lookAt(center);
-  camera.updateMatrixWorld(true);
-  controls.update();
+  camera.lookAt(center); camera.updateMatrixWorld(true); controls.update();
 }
 
 function enterSketchMode(planeRef) {
   sketchActive = true;
   sketchPlane = { ...planeRef };
   sketchDoc = emptySketchDoc();
-  solveReport = null;
-  sketchDrag = null;
-  sketchStartUV = null;
-  sketchCursorUV = null;
-  polyDraftPts = [];
+  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchCursorUV = null; polyDraftPts = [];
   measureMode = false;
   document.getElementById('btn-measure').classList.remove('active');
   document.getElementById('btn-sketch-selected').classList.remove('visible');
-  document.getElementById('sketch-bar').classList.add('visible');
   document.getElementById('app').classList.add('sketch-on');
-  document.getElementById('sk-plane-label').textContent = `SKIZZE: ${sketchPlane.label}`;
-  if (window.innerWidth <= 820) sidebar.classList.add('collapsed');
+  setActiveRibbonTab('sketch');
+  if (window.innerWidth <= 860) sidebar.classList.add('collapsed');
   resize();
   snapCameraNormalTo(sketchPlane.base, sketchPlane.offset_mm);
   setSketchTool('circle');
@@ -843,27 +1170,18 @@ function enterSketchMode(planeRef) {
 }
 
 function exitSketchMode() {
-  sketchActive = false;
-  sketchDoc = null;
-  solveReport = null;
-  sketchDrag = null;
-  sketchStartUV = null;
-  sketchCursorUV = null;
-  polyDraftPts = [];
-  activePointerId = null;
-  camera.up.set(0, 1, 0);
-  controls.enabled = true;
+  sketchActive = false; sketchDoc = null; solveReport = null;
+  sketchDrag = null; sketchStartUV = null; sketchCursorUV = null; polyDraftPts = []; activePointerId = null;
+  camera.up.set(0, 1, 0); controls.enabled = true;
   skCanvas.classList.remove('drawing');
   document.getElementById('app').classList.remove('sketch-on');
-  document.getElementById('sketch-bar').classList.remove('visible');
-  document.getElementById('pick-hud').textContent = 'Tippe eine Ebene, Fläche oder Kante an → „Auf Ebene skizzieren“';
+  closeInlineInput();
+  setActiveRibbonTab('features');
+  document.getElementById('pick-hud').textContent = 'Ebene oder Bauteilfläche wählen · Orbit: Ziehen · Zoom: Scroll / Pinch';
 }
 
 function setSketchTool(tool) {
-  sketchTool = tool;
-  polyDraftPts = [];
-  sketchDrag = null;
-  sketchStartUV = null;
+  sketchTool = tool; polyDraftPts = []; sketchDrag = null; sketchStartUV = null;
   const isOrbit = (tool === 'orbit');
   controls.enabled = isOrbit;
   if (isOrbit) camera.up.set(0, 1, 0);
@@ -872,25 +1190,22 @@ function setSketchTool(tool) {
   ['circle', 'rect', 'slot', 'poly', 'dim', 'trim', 'orbit'].forEach(t => {
     document.getElementById(`sk-tool-${t}`).classList.toggle('active', t === tool);
   });
-  document.getElementById('sk-close-poly').style.display = (tool === 'poly') ? 'inline-block' : 'none';
+  document.getElementById('sk-close-poly').style.display = (tool === 'poly') ? 'inline-flex' : 'none';
   const hints = {
-    circle: 'KREIS: Auf Ebene tippen & aufziehen (Mitte → Ø mm)',
-    rect: 'RECHTECK: Diagonal aufziehen (B × H mm)',
-    slot: 'LANGLOCH (SLOT): Von Mitte 1 nach Mitte 2 ziehen — exakte B-Rep-Bögen!',
-    poly: 'POLYGON: Eckpunkte antippen (H/V-Fang aktiv), dann grünen Startpunkt oder „✓ Kontur schließen“',
-    dim: 'SMART-BEMAßUNG: Tippe einen Kreis, ein Rechteck oder Langloch an, um exakte mm zu setzen',
-    trim: 'TRIMMEN: Tippe eine Skizzen-Kontur an, um sie zu entfernen',
-    orbit: '3D-ANSICHT: Frei drehen & zoomen — danach wieder Zeichenwerkzeug wählen',
+    circle: 'Kreis: Mittelpunkt antippen und Radius aufziehen',
+    rect: 'Rechteck: Diagonal aufziehen',
+    slot: 'Langloch: Von Mittelpunkt 1 nach Mittelpunkt 2 ziehen',
+    poly: 'Linienzug: Punkte antippen (H/V-Fang aktiv), zum Schließen Startpunkt antippen',
+    dim: 'Smart-Maß: Kontur antippen für exakte Millimeter-Bemaßung',
+    trim: 'Trimmen: Skizzenelement antippen zum Entfernen',
+    orbit: '3D-Ansicht: Frei drehen und zoomen',
   };
   document.getElementById('pick-hud').textContent = hints[tool];
 }
 
 function rayIntersectSketchPlane(clientX, clientY) {
   const rect = skCanvas.getBoundingClientRect();
-  const ndc = new THREE.Vector2(
-    ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
-    -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1
-  );
+  const ndc = new THREE.Vector2(((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1, -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1);
   camera.updateMatrixWorld(true);
   raycaster.setFromCamera(ndc, camera);
   const f = PLANE_FRAMES[sketchPlane.base];
@@ -899,8 +1214,7 @@ function rayIntersectSketchPlane(clientX, clientY) {
   if (!raycaster.ray.intersectPlane(threePlane, hitPt)) return null;
   let [u, v] = worldToPlaneUV(sketchPlane.base, sketchPlane.offset_mm, hitPt);
   if (Math.hypot(u, v) < 4.0) return [0, 0];
-  u = Math.round(u);
-  v = Math.round(v);
+  u = Math.round(u); v = Math.round(v);
   if (sketchTool === 'poly' && polyDraftPts.length > 0) {
     const prev = polyDraftPts[polyDraftPts.length - 1];
     if (Math.abs(u - prev[0]) <= 3) u = prev[0];
@@ -913,26 +1227,18 @@ function findNearestSketchEntity(u, v) {
   let best = null, bestDist = 14;
   for (const ent of sketchDoc.entities) {
     if (ent.Circle) {
-      const pt = getSketchPoint(ent.Circle.center);
-      if (!pt) continue;
+      const pt = getSketchPoint(ent.Circle.center); if (!pt) continue;
       const d = Math.abs(Math.hypot(u - pt.x, v - pt.y) - ent.Circle.radius);
       if (d < bestDist) { bestDist = d; best = ent; }
     } else if (ent.Rectangle) {
-      const r = ent.Rectangle;
-      const dx = Math.abs(u - r.cx) - r.width * 0.5;
-      const dy = Math.abs(v - r.cy) - r.height * 0.5;
+      const r = ent.Rectangle, dx = Math.abs(u - r.cx) - r.width * 0.5, dy = Math.abs(v - r.cy) - r.height * 0.5;
       const d = Math.min(Math.abs(dx), Math.abs(dy));
       if (dx < 8 && dy < 8 && d < bestDist) { bestDist = d; best = ent; }
     } else if (ent.Slot) {
-      const s = ent.Slot;
-      const mx = (s.x1 + s.x2) * 0.5, my = (s.y1 + s.y2) * 0.5;
-      const d = Math.hypot(u - mx, v - my);
-      if (d < Math.max(s.width, Math.hypot(s.x2 - s.x1, s.y2 - s.y1) * 0.6) && d < bestDist + 20) {
-        bestDist = Math.min(bestDist, d); best = ent;
-      }
+      const s = ent.Slot, d = Math.hypot(u - (s.x1 + s.x2) * 0.5, v - (s.y1 + s.y2) * 0.5);
+      if (d < Math.max(s.width, Math.hypot(s.x2 - s.x1, s.y2 - s.y1) * 0.6) && d < bestDist + 20) { bestDist = Math.min(bestDist, d); best = ent; }
     } else if (ent.Line) {
-      const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end);
-      if (!a || !b) continue;
+      const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end); if (!a || !b) continue;
       const abx = b.x - a.x, aby = b.y - a.y;
       const t = Math.max(0, Math.min(1, ((u - a.x)*abx + (v - a.y)*aby) / Math.max(abx*abx + aby*aby, 1e-6)));
       const d = Math.hypot(u - (a.x + t*abx), v - (a.y + t*aby));
@@ -942,9 +1248,6 @@ function findNearestSketchEntity(u, v) {
   return best;
 }
 
-// =========================================================================
-// Sketch Canvas Pointer Handlers
-// =========================================================================
 skCanvas.addEventListener('pointerdown', async e => {
   if (!sketchActive || sketchTool === 'orbit') return;
   e.preventDefault(); e.stopPropagation();
@@ -956,36 +1259,36 @@ skCanvas.addEventListener('pointerdown', async e => {
 
   if (sketchTool === 'dim') {
     const ent = findNearestSketchEntity(uv[0], uv[1]);
-    if (!ent) { document.getElementById('pick-hud').textContent = 'Keine Kontur getroffen — direkt auf Kante/Kreis tippen'; return; }
+    if (!ent) { document.getElementById('pick-hud').textContent = 'Kontur direkt auf der Linie/Kante antippen'; return; }
     if (ent.Circle) {
-      const raw = prompt('Kreis-Durchmesser (mm):', String(Math.round(ent.Circle.radius * 2 * 10) / 10));
-      const d = raw ? parseFloat(raw.replace(',', '.')) : NaN;
-      if (d > 0.5) {
-        ent.Circle.radius = d * 0.5;
-        sketchDoc.constraints.push({ Radius: { id: sketchDoc.next_constraint_id++, circle: ent.Circle.id, value: d * 0.5 } });
-        const cpt = getSketchPoint(ent.Circle.center);
-        if (cpt) cpt.fixed = true;
-        await solveSketchLive();
-      }
+      openInlineInput('Durchmesser Ø (mm):', String(Math.round(ent.Circle.radius * 2 * 10) / 10), async raw => {
+        const d = parseFloat(raw.replace(',', '.'));
+        if (d > 0.5) {
+          ent.Circle.radius = d * 0.5;
+          sketchDoc.constraints.push({ Radius: { id: sketchDoc.next_constraint_id++, circle: ent.Circle.id, value: d * 0.5 } });
+          const cpt = getSketchPoint(ent.Circle.center); if (cpt) cpt.fixed = true;
+          await solveSketchLive();
+        }
+      });
     } else if (ent.Rectangle) {
-      const raw = prompt('Rechteck Breite x Höhe (mm):', `${ent.Rectangle.width}x${ent.Rectangle.height}`);
-      if (raw) {
+      openInlineInput('Rechteck B × H (mm):', `${ent.Rectangle.width}x${ent.Rectangle.height}`, async raw => {
         const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
         if (m.length >= 2) { ent.Rectangle.width = m[0]; ent.Rectangle.height = m[1]; await solveSketchLive(); }
-      }
+      });
     } else if (ent.Slot) {
-      const raw = prompt('Langloch-Breite (mm):', String(ent.Slot.width));
-      const w = raw ? parseFloat(raw.replace(',', '.')) : NaN;
-      if (w > 0.5) { ent.Slot.width = w; await solveSketchLive(); }
+      openInlineInput('Langloch-Breite (mm):', String(ent.Slot.width), async raw => {
+        const w = parseFloat(raw.replace(',', '.'));
+        if (w > 0.5) { ent.Slot.width = w; await solveSketchLive(); }
+      });
     } else if (ent.Line) {
       const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end);
-      const curL = Math.hypot(b.x - a.x, b.y - a.y);
-      const raw = prompt('Linienlänge (mm):', curL.toFixed(1));
-      const val = raw ? parseFloat(raw.replace(',', '.')) : NaN;
-      if (val > 0.5) {
-        sketchDoc.constraints.push({ Distance: { id: sketchDoc.next_constraint_id++, a: ent.Line.start, b: ent.Line.end, value: val } });
-        await solveSketchLive();
-      }
+      openInlineInput('Linienlänge (mm):', Math.hypot(b.x - a.x, b.y - a.y).toFixed(1), async raw => {
+        const val = parseFloat(raw.replace(',', '.'));
+        if (val > 0.5) {
+          sketchDoc.constraints.push({ Distance: { id: sketchDoc.next_constraint_id++, a: ent.Line.start, b: ent.Line.end, value: val } });
+          await solveSketchLive();
+        }
+      });
     }
     return;
   }
@@ -995,7 +1298,6 @@ skCanvas.addEventListener('pointerdown', async e => {
     if (ent) {
       const id = (ent.Circle || ent.Rectangle || ent.Slot || ent.Line).id;
       await runSketchOp('trim', 0, id);
-      document.getElementById('pick-hud').textContent = `✂ Element #${id} entfernt`;
     }
     return;
   }
@@ -1017,7 +1319,7 @@ skCanvas.addEventListener('pointerdown', async e => {
       }
     }
     polyDraftPts.push(uv);
-    document.getElementById('pick-hud').textContent = `Polygon: ${polyDraftPts.length} Pkt. (X=${uv[0]}, Y=${uv[1]} mm) — grünen Startpunkt oder „✓ Kontur schließen“`;
+    document.getElementById('pick-hud').textContent = `Linienzug: ${polyDraftPts.length} Punkte (X ${uv[0]} · Y ${uv[1]} mm)`;
   }
 });
 
@@ -1032,34 +1334,29 @@ skCanvas.addEventListener('pointermove', e => {
     if (sketchTool === 'circle') {
       const r = Math.max(2, Math.round(Math.hypot(uv[0] - sketchStartUV[0], uv[1] - sketchStartUV[1])));
       sketchDrag = { type: 'circle', cx: sketchStartUV[0], cy: sketchStartUV[1], r };
-      document.getElementById('pick-hud').textContent = `Kreis: Mitte (${sketchStartUV[0]}, ${sketchStartUV[1]}) · Ø ${r * 2} mm`;
+      document.getElementById('pick-hud').textContent = `Kreis · Mitte (${sketchStartUV[0]}, ${sketchStartUV[1]}) · Ø ${r * 2} mm`;
     } else if (sketchTool === 'rect') {
-      const w = Math.max(2, Math.abs(uv[0] - sketchStartUV[0]));
-      const h = Math.max(2, Math.abs(uv[1] - sketchStartUV[1]));
+      const w = Math.max(2, Math.abs(uv[0] - sketchStartUV[0])), h = Math.max(2, Math.abs(uv[1] - sketchStartUV[1]));
       sketchDrag = { type: 'rect', cx: (uv[0] + sketchStartUV[0]) * 0.5, cy: (uv[1] + sketchStartUV[1]) * 0.5, w, h };
-      document.getElementById('pick-hud').textContent = `Rechteck: ${w} × ${h} mm`;
+      document.getElementById('pick-hud').textContent = `Rechteck · ${w} × ${h} mm`;
     } else if (sketchTool === 'slot') {
       let x2 = uv[0], y2 = uv[1];
       if (Math.abs(y2 - sketchStartUV[1]) <= 3) y2 = sketchStartUV[1];
       if (Math.abs(x2 - sketchStartUV[0]) <= 3) x2 = sketchStartUV[0];
-      const len = Math.hypot(x2 - sketchStartUV[0], y2 - sketchStartUV[1]);
       sketchDrag = { type: 'slot', x1: sketchStartUV[0], y1: sketchStartUV[1], x2, y2, width: 12 };
-      document.getElementById('pick-hud').textContent = `Langloch: Achsabstand ${fmtDe(len,1)} mm · Breite 12 mm`;
+      document.getElementById('pick-hud').textContent = `Langloch · Achsabstand ${fmtDe(Math.hypot(x2 - sketchStartUV[0], y2 - sketchStartUV[1]), 1)} mm`;
     }
   }
 });
 
 skCanvas.addEventListener('pointerup', async e => {
-  if (!sketchActive || sketchTool === 'orbit') return;
-  if (activePointerId !== e.pointerId) return;
+  if (!sketchActive || sketchTool === 'orbit' || activePointerId !== e.pointerId) return;
   e.preventDefault();
   try { skCanvas.releasePointerCapture(e.pointerId); } catch {}
   activePointerId = null;
 
   if (sketchStartUV && sketchDrag) {
-    const d = sketchDrag;
-    sketchDrag = null;
-    sketchStartUV = null;
+    const d = sketchDrag; sketchDrag = null; sketchStartUV = null;
     if (d.type === 'circle') {
       const cid = sketchDoc.next_entity_id++;
       sketchDoc.entities.push({ Point: { id: cid, x: d.cx, y: d.cy, fixed: false, construction: false } });
@@ -1070,7 +1367,6 @@ skCanvas.addEventListener('pointerup', async e => {
       sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2, width: d.width, construction: false } });
     }
     await solveSketchLive();
-    document.getElementById('pick-hud').textContent = '✓ Kontur hinzugefügt — Smart-Maß nutzen oder „+ Austragen“ / „− Schnitt“!';
   }
 });
 
@@ -1084,23 +1380,16 @@ async function commitPolygonToSketchDoc(pts) {
     const a = pids[i], b = pids[(i + 1) % pids.length];
     sketchDoc.entities.push({ Line: { id: sketchDoc.next_entity_id++, start: a, end: b, construction: false } });
     const pa = pts[i], pb = pts[(i + 1) % pts.length];
-    if (Math.abs(pa[1] - pb[1]) < 0.01) {
-      sketchDoc.constraints.push({ Horizontal: { id: sketchDoc.next_constraint_id++, a, b } });
-    } else if (Math.abs(pa[0] - pb[0]) < 0.01) {
-      sketchDoc.constraints.push({ Vertical: { id: sketchDoc.next_constraint_id++, a, b } });
-    }
+    if (Math.abs(pa[1] - pb[1]) < 0.01) sketchDoc.constraints.push({ Horizontal: { id: sketchDoc.next_constraint_id++, a, b } });
+    else if (Math.abs(pa[0] - pb[0]) < 0.01) sketchDoc.constraints.push({ Vertical: { id: sketchDoc.next_constraint_id++, a, b } });
   }
   await solveSketchLive();
-  document.getElementById('pick-hud').textContent = '✓ Polygon geschlossen (mit H/V-Zwangsbedingungen) — bereit für 3D!';
 }
 
 async function commitSketchAndFeature(mode) {
-  if (polyDraftPts.length >= 3) {
-    await commitPolygonToSketchDoc(polyDraftPts);
-    polyDraftPts = [];
-  }
+  if (polyDraftPts.length >= 3) { await commitPolygonToSketchDoc(polyDraftPts); polyDraftPts = []; }
   if (!sketchDoc || !sketchDoc.entities.length) {
-    document.getElementById('pick-hud').textContent = 'Bitte zuerst eine Kontur zeichnen (Kreis, Rechteck, Langloch, Polygon oder + Exaktes Maß)!';
+    document.getElementById('pick-hud').textContent = 'Zuerst mindestens eine geschlossene Kontur zeichnen';
     return;
   }
   await solveSketchLive();
@@ -1113,9 +1402,7 @@ async function commitSketchAndFeature(mode) {
   const skId = doc.next_id++;
   const skCount = doc.features.filter(f => f.kind.Sketch).length + 1;
   doc.features.push({
-    id: skId,
-    name: `Skizze${skCount} (${sketchPlane.label})`,
-    suppressed: false,
+    id: skId, name: `Skizze${skCount} (${sketchPlane.label})`, suppressed: false,
     kind: { Sketch: { plane: { base: sketchPlane.base, offset_mm: sketchPlane.offset_mm }, sketch: sketchDoc } },
   });
 
@@ -1131,59 +1418,38 @@ async function commitSketchAndFeature(mode) {
   selectedFeatureId = featId;
   exitSketchMode();
   await pushDocNow();
-  setView(1, 0.82, 1);
-  fitCamera();
+  setView(1, 0.78, 1); fitCamera();
 }
 
-// =========================================================================
-// Direct 3D B-Rep Edge Picking (Screen-Space Ray-Segment Proximity!)
-// =========================================================================
 function pick3DEdge(clientX, clientY, maxPx = 11) {
   if (!currentState?.mesh?.edge_positions?.length) return null;
   const rect = renderer.domElement.getBoundingClientRect();
   const cx = clientX - rect.left, cy = clientY - rect.top;
-  const epos = currentState.mesh.edge_positions;
-  const eids = currentState.mesh.edge_segment_ids || [];
+  const epos = currentState.mesh.edge_positions, eids = currentState.mesh.edge_segment_ids || [];
   let bestId = null, bestDist = maxPx;
   const vA = new THREE.Vector3(), vB = new THREE.Vector3();
-  const segCount = Math.floor(epos.length / 2);
-  for (let s = 0; s < segCount; s++) {
+  for (let s = 0; s < Math.floor(epos.length / 2); s++) {
     vA.set(...epos[2 * s]); vB.set(...epos[2 * s + 1]);
     const sa = worldToScreen(vA), sb = worldToScreen(vB);
     if (sa.z > 1 || sb.z > 1) continue;
-    const dx = sb.x - sa.x, dy = sb.y - sa.y;
-    const len2 = dx * dx + dy * dy;
+    const dx = sb.x - sa.x, dy = sb.y - sa.y, len2 = dx * dx + dy * dy;
     const t = len2 < 1e-4 ? 0 : Math.max(0, Math.min(1, ((cx - sa.x)*dx + (cy - sa.y)*dy) / len2));
     const dist = Math.hypot(cx - (sa.x + t*dx), cy - (sa.y + t*dy));
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestId = eids[2 * s];
-    }
+    if (dist < bestDist) { bestDist = dist; bestId = eids[2 * s]; }
   }
   return bestId;
 }
 
 function updateHighlightedEdgeMesh(edgeIds) {
-  if (highlightEdgeLine) {
-    scene.remove(highlightEdgeLine);
-    highlightEdgeLine.geometry.dispose();
-    highlightEdgeLine.material.dispose();
-    highlightEdgeLine = null;
-  }
+  if (highlightEdgeLine) { scene.remove(highlightEdgeLine); highlightEdgeLine.geometry.dispose(); highlightEdgeLine.material.dispose(); highlightEdgeLine = null; }
   if (!currentState?.mesh?.edge_positions?.length || !edgeIds.length) return;
-  const set = new Set(edgeIds);
-  const epos = currentState.mesh.edge_positions;
-  const eids = currentState.mesh.edge_segment_ids || [];
+  const set = new Set(edgeIds), epos = currentState.mesh.edge_positions, eids = currentState.mesh.edge_segment_ids || [];
   const pts = [];
-  for (let s = 0; s < Math.floor(epos.length / 2); s++) {
-    if (set.has(eids[2 * s])) {
-      pts.push(...epos[2 * s], ...epos[2 * s + 1]);
-    }
-  }
+  for (let s = 0; s < Math.floor(epos.length / 2); s++) if (set.has(eids[2 * s])) pts.push(...epos[2 * s], ...epos[2 * s + 1]);
   if (!pts.length) return;
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  highlightEdgeLine = new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color: 0xd1121a }));
+  highlightEdgeLine = new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color: 0xc8102e }));
   scene.add(highlightEdgeLine);
 }
 
@@ -1196,12 +1462,17 @@ function updateScene(state, fit = false) {
   const sec = state.section || { enabled: false, axis: 'Z', offset_mm: 0 };
   sectionConfig = { ...sec };
 
+  // Show reference planes automatically when document is empty
+  if (!m.positions.length && !showPlanes) {
+    showPlanes = true; planesGroup.visible = true;
+    document.getElementById('v-planes').classList.add('active');
+  }
+
   const capFaceIds = new Set();
   if (sec.enabled) {
     for (const f of m.faces) {
       if (!f.is_planar) continue;
-      const [nx, ny, nz] = f.normal;
-      const [cx, cy, cz] = f.centroid;
+      const [nx, ny, nz] = f.normal, [cx, cy, cz] = f.centroid;
       const onCut =
         (sec.axis === 'Z' && Math.abs(nz) > 0.98 && Math.abs(cz - sec.offset_mm) < 0.25) ||
         (sec.axis === 'X' && Math.abs(nx) > 0.98 && Math.abs(cx - sec.offset_mm) < 0.25) ||
@@ -1216,7 +1487,7 @@ function updateScene(state, fit = false) {
     const norm = new Float32Array(m.normals.length * 3);
     const col = new Float32Array(m.positions.length * 3);
     const [br, bg, bb] = state.material_color;
-    const cr = 0.84, cg = 0.20, cb = 0.24;
+    const cr = 0.78, cg = 0.14, cb = 0.20;
     for (let i = 0; i < m.positions.length; i++) {
       pos[3*i] = m.positions[i][0]; pos[3*i+1] = m.positions[i][1]; pos[3*i+2] = m.positions[i][2];
       norm[3*i] = m.normals[i][0]; norm[3*i+1] = m.normals[i][1]; norm[3*i+2] = m.normals[i][2];
@@ -1228,8 +1499,13 @@ function updateScene(state, fit = false) {
     geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geom.setIndex(m.indices);
 
+    const isPlastic = state.doc.material === 'PomDelrin';
     const mat = new THREE.MeshStandardMaterial({
-      vertexColors: true, metalness: 0.42, roughness: 0.34, side: THREE.FrontSide,
+      vertexColors: true,
+      metalness: isPlastic ? 0.08 : 0.78,
+      roughness: isPlastic ? 0.48 : 0.28,
+      envMapIntensity: 0.9,
+      side: THREE.FrontSide,
       polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     });
     solidMesh = new THREE.Mesh(geom, mat);
@@ -1244,7 +1520,7 @@ function updateScene(state, fit = false) {
       epos[3*i] = m.edge_positions[i][0]; epos[3*i+1] = m.edge_positions[i][1]; epos[3*i+2] = m.edge_positions[i][2];
     }
     egeom.setAttribute('position', new THREE.BufferAttribute(epos, 3));
-    edgeLines = new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x181a1f }));
+    edgeLines = new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x1e242c, transparent: true, opacity: 0.85 }));
     edgeLines.visible = showEdges || wireframeOnly;
     scene.add(edgeLines);
   }
@@ -1260,12 +1536,12 @@ function fitCamera() {
   const mp = currentState.mass_props;
   const lo = new THREE.Vector3(...mp.bbox_min), hi = new THREE.Vector3(...mp.bbox_max);
   const diag = lo.distanceTo(hi);
-  if (diag < 1) { controls.target.set(0, 0, 0); camera.position.set(140, 110, 140); controls.update(); return; }
+  if (diag < 1) { controls.target.set(0, 0, 0); camera.position.set(145, 112, 150); controls.update(); return; }
   const center = lo.clone().add(hi).multiplyScalar(0.5);
   controls.target.copy(center);
   const dir = camera.position.clone().sub(controls.target).normalize();
-  if (dir.lengthSq() < 0.01) dir.set(1, 0.8, 1).normalize();
-  camera.position.copy(center).addScaledVector(dir, diag * 1.45);
+  if (dir.lengthSq() < 0.01) dir.set(1, 0.78, 1).normalize();
+  camera.position.copy(center).addScaledVector(dir, diag * 1.48);
   controls.update();
 }
 
@@ -1276,10 +1552,7 @@ function setView(x, y, z) {
   controls.update();
 }
 
-async function fetchState(fit = false) {
-  const r = await fetch('/api/state');
-  updateScene(await r.json(), fit);
-}
+async function fetchState(fit = false) { updateScene(await (await fetch('/api/state')).json(), fit); }
 function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(pushDocNow, 110); }
 async function pushDocNow() {
   if (!currentState) return;
@@ -1287,81 +1560,82 @@ async function pushDocNow() {
   if (r.ok) updateScene(await r.json(), false);
 }
 
-function featureIcon(kind) {
+function featureCode(kind) {
   const k = Object.keys(kind)[0];
-  return ({ Sketch:'[S]', ExtrudeBoss:'[+]', ExtrudeCut:'[-]', HoleWizard:'[O]', CircularHolePattern:'[*]', Fillet:'[R]', Chamfer:'[F]', Shell:'[W]', LoftConic:'[L]', RevolveBoss:'[↻]', MirrorBody:'[⇄]', SweepPipe:'[∿]', Draft:'[∠]', LinearPattern:'[▦]', CircularBodyPattern:'[◎]', Rib:'[⊥]', MultiSketchLoft:'[⟐]', ImportedStep:'[I]' })[k] || '[F]';
+  return ({ Sketch:'SK', ExtrudeBoss:'EX', ExtrudeCut:'CT', HoleWizard:'HL', CircularHolePattern:'LK', Fillet:'FL', Chamfer:'CH', Shell:'SH', LoftConic:'LF', RevolveBoss:'RV', MirrorBody:'MR', SweepPipe:'SW', Draft:'DR', LinearPattern:'LP', CircularBodyPattern:'CP', Rib:'RB', MultiSketchLoft:'ML', ImportedStep:'ST' })[k] || 'FT';
 }
 function kindLabelDe(k) {
-  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'Bohrungsassistent', CircularHolePattern:'Lochkreis-Muster', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung (Shell)', LoftConic:'Ausformung (Loft)', RevolveBoss:'Rotation (Drehteil)', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge (Draft)', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreisförmiges Muster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import' })[k] || k;
+  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import' })[k] || k;
 }
-
-function activeFeatureNode() {
-  return currentState?.doc?.features?.find(x => x.id === selectedFeatureId) || null;
-}
+function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.id === selectedFeatureId) || null; }
 
 function renderUI() {
   const doc = currentState.doc;
   document.getElementById('mat-select').value = doc.material;
-  const total = doc.features.length;
-  const limit = doc.rollback_count ?? total;
+  const total = doc.features.length, limit = doc.rollback_count ?? total;
   document.getElementById('rb-label').textContent = `${limit}/${total}`;
 
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
   doc.features.forEach((f, idx) => {
     if (idx === limit) {
-      const rb = document.createElement('div'); rb.className = 'rollback-line'; rb.textContent = 'Rückstellleiste'; tree.appendChild(rb);
+      const rb = document.createElement('div'); rb.className = 'rollback-bar'; rb.textContent = 'Rückstellung'; tree.appendChild(rb);
     }
     const row = document.createElement('div');
     row.className = 'feat-row' + (f.id === selectedFeatureId ? ' selected' : '') + ((f.suppressed || idx >= limit) ? ' suppressed' : '');
     const cb = document.createElement('input');
-    cb.type = 'checkbox'; cb.checked = !f.suppressed;
+    cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
     cb.onclick = (e) => { e.stopPropagation(); f.suppressed = !cb.checked; pushDocNow(); };
-    const ic = document.createElement('span'); ic.className = 'feat-icon'; ic.textContent = featureIcon(f.kind);
-    const lbl = document.createElement('span'); lbl.textContent = f.name;
+    const code = document.createElement('span'); code.className = 'feat-code'; code.textContent = featureCode(f.kind);
+    const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.overflow = 'hidden'; lbl.style.textOverflow = 'ellipsis'; lbl.style.whiteSpace = 'nowrap';
     const del = document.createElement('button'); del.className = 'feat-del'; del.textContent = '×';
-    del.onclick = (e) => {
-      e.stopPropagation();
-      doc.features = doc.features.filter(x => x.id !== f.id);
-      if (selectedFeatureId === f.id) selectedFeatureId = null;
-      pushDocNow();
-    };
-    row.append(cb, ic, lbl, del);
+    del.onclick = (e) => { e.stopPropagation(); doc.features = doc.features.filter(x => x.id !== f.id); if (selectedFeatureId === f.id) selectedFeatureId = null; pushDocNow(); };
+    row.append(cb, code, lbl, del);
     row.onclick = () => { selectedFeatureId = f.id; renderUI(); };
     tree.appendChild(row);
   });
   if (limit === total) {
-    const rb = document.createElement('div'); rb.className = 'rollback-line'; rb.textContent = 'Rückstellleiste'; tree.appendChild(rb);
+    const rb = document.createElement('div'); rb.className = 'rollback-bar'; rb.textContent = 'Rückstellung'; tree.appendChild(rb);
   }
 
   const diagEl = document.getElementById('diag');
   if (currentState.diagnostics.length) {
     diagEl.style.display = 'block';
-    diagEl.textContent = currentState.diagnostics.map(d => `Feature #${d.feature_id}: ${d.message}`).join(' | ');
-  } else {
-    diagEl.style.display = 'none';
-  }
+    diagEl.textContent = currentState.diagnostics.map(d => `Feature #${d.feature_id}: ${d.message}`).join(' · ');
+  } else diagEl.style.display = 'none';
 
   const mp = currentState.mass_props;
+  const massKg = fmtDe(currentState.mass_grams / 1000, 3);
+  const volCm3 = fmtDe(mp.volume_mm3 / 1000, 1);
+  const areaCm2 = fmtDe(mp.surface_area_mm2 / 100, 1);
   document.getElementById('st-left').textContent = `${doc.name} · ${currentState.material_name}`;
-  document.getElementById('st-right').textContent =
-    `Masse ${fmtDe(currentState.mass_grams/1000, 3)} kg | Vol. ${fmtDe(mp.volume_mm3/1000, 1)} cm³ | ${mp.num_faces}F/${mp.num_edges}K | OCCT ${Math.round(currentState.rebuild_ms)} ms`;
+  document.getElementById('st-right').textContent = `MMGS | ${massKg} kg | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | ${Math.round(currentState.rebuild_ms)} ms`;
+  document.getElementById('eval-mass-summary').innerHTML =
+    `<span class="tnum" style="font-size:11.5px;font-weight:600">Masse: <b>${massKg} kg</b> &nbsp;·&nbsp; Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
 
   highlightSelectedPlane();
   renderProps();
 }
 
-function addSlider(container, label, val, min, max, step, unit, onChange) {
-  const div = document.createElement('div'); div.className = 'field';
-  const lbl = document.createElement('label');
-  const valSpan = document.createElement('span');
-  const digits = step < 1 ? 1 : 0;
-  valSpan.textContent = `${fmtDe(val, digits)} ${unit}`;
-  lbl.innerHTML = `<span>${label}</span>`; lbl.appendChild(valSpan);
+// Precision CAD Parameter Control (Slider + Direct Numeric Input)
+function addParamControl(container, label, val, min, max, step, unit, onChange) {
+  const div = document.createElement('div'); div.className = 'prop-field';
+  const hdr = document.createElement('div'); hdr.className = 'prop-hdr';
+  const lbl = document.createElement('span'); lbl.textContent = label;
+  const right = document.createElement('div'); right.style.cssText = 'display:flex;align-items:center;gap:4px';
+  const num = document.createElement('input');
+  num.type = 'number'; num.className = 'num-input'; num.step = step; num.min = min; num.max = max;
+  num.value = Number(val).toFixed(step < 1 ? 1 : 0);
+  const uSpan = document.createElement('span'); uSpan.textContent = unit; uSpan.style.cssText = 'font-size:11px;color:var(--text-3)';
+  right.append(num, uSpan);
+  hdr.append(lbl, right);
+
   const rng = document.createElement('input');
   rng.type = 'range'; rng.min = min; rng.max = max; rng.step = step; rng.value = val;
-  rng.oninput = () => { const v = parseFloat(rng.value); valSpan.textContent = `${fmtDe(v, digits)} ${unit}`; onChange(v); schedulePushDoc(); };
-  div.append(lbl, rng); container.appendChild(div);
+  rng.oninput = () => { const v = parseFloat(rng.value); num.value = v.toFixed(step < 1 ? 1 : 0); onChange(v); schedulePushDoc(); };
+  num.onchange = () => { const v = parseFloat(num.value); if (!isNaN(v)) { rng.value = v; onChange(v); pushDocNow(); } };
+
+  div.append(hdr, rng); container.appendChild(div);
 }
 
 function renderProps() {
@@ -1369,130 +1643,118 @@ function renderProps() {
   box.innerHTML = '';
   const f = activeFeatureNode();
   if (!f) {
-    box.textContent = 'Tippe eine Ebene/Fläche zum Skizzieren an—oder wähle eine Verrundung/Fase/Wandung im Modellbaum und tippe gezielt 3D-Kanten/Flächen an.';
+    box.textContent = 'Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum.';
     return;
   }
-  const kindKey = Object.keys(f.kind)[0];
-  const k = f.kind[kindKey];
-
+  const kindKey = Object.keys(f.kind)[0], k = f.kind[kindKey];
   const title = document.createElement('div');
-  title.style.cssText = 'font-weight:700;margin-bottom:8px;color:var(--accent)';
-  title.textContent = `${f.name} (${kindLabelDe(kindKey)})`;
+  title.style.cssText = 'font-weight:700;font-size:12.5px;margin-bottom:10px;color:var(--text);padding-bottom:6px;border-bottom:1px solid var(--border)';
+  title.textContent = `${f.name} — ${kindLabelDe(kindKey)}`;
   box.appendChild(title);
 
   if (kindKey === 'Sketch') {
-    addSlider(box, 'Ebenen-Versatz', k.plane.offset_mm, -80, 120, 1, 'mm', v => k.plane.offset_mm = v);
+    addParamControl(box, 'Ebenen-Versatz', k.plane.offset_mm, -80, 120, 1, 'mm', v => k.plane.offset_mm = v);
     k.sketch.entities.forEach(e => {
-      if (e.Circle) addSlider(box, `Kreis #${e.Circle.id} Ø`, e.Circle.radius * 2, 4, 240, 1, 'mm', v => e.Circle.radius = v / 2);
+      if (e.Circle) addParamControl(box, `Kreis #${e.Circle.id} Ø`, e.Circle.radius * 2, 4, 240, 1, 'mm', v => e.Circle.radius = v / 2);
       else if (e.Rectangle) {
-        addSlider(box, `Rechteck #${e.Rectangle.id} Breite`, e.Rectangle.width, 4, 240, 1, 'mm', v => e.Rectangle.width = v);
-        addSlider(box, `Rechteck #${e.Rectangle.id} Höhe`, e.Rectangle.height, 4, 240, 1, 'mm', v => e.Rectangle.height = v);
-        addSlider(box, `Rechteck #${e.Rectangle.id} Versatz Y`, e.Rectangle.cy, -80, 80, 1, 'mm', v => e.Rectangle.cy = v);
-      } else if (e.Slot) {
-        addSlider(box, `Langloch #${e.Slot.id} Breite`, e.Slot.width, 2, 60, 0.5, 'mm', v => e.Slot.width = v);
-      }
+        addParamControl(box, `Rechteck #${e.Rectangle.id} Breite`, e.Rectangle.width, 4, 240, 1, 'mm', v => e.Rectangle.width = v);
+        addParamControl(box, `Rechteck #${e.Rectangle.id} Höhe`, e.Rectangle.height, 4, 240, 1, 'mm', v => e.Rectangle.height = v);
+        addParamControl(box, `Rechteck #${e.Rectangle.id} Pos. Y`, e.Rectangle.cy, -80, 80, 1, 'mm', v => e.Rectangle.cy = v);
+      } else if (e.Slot) addParamControl(box, `Langloch #${e.Slot.id} Breite`, e.Slot.width, 2, 60, 0.5, 'mm', v => e.Slot.width = v);
     });
   } else if (kindKey === 'ExtrudeBoss' || kindKey === 'ExtrudeCut') {
-    addSlider(box, 'Tiefe / Höhe', k.depth_mm, 2, 160, 1, 'mm', v => k.depth_mm = v);
+    addParamControl(box, 'Tiefe / Höhe', k.depth_mm, 2, 160, 1, 'mm', v => k.depth_mm = v);
     const revBtn = document.createElement('button');
-    revBtn.className = 'btn' + (k.reverse ? ' active' : '');
-    revBtn.textContent = k.reverse ? 'Richtung umgekehrt ✓' : '⇄ Richtung umkehren';
+    revBtn.className = 'mini-btn' + (k.reverse ? ' red' : '');
+    revBtn.textContent = k.reverse ? 'Richtung umgekehrt' : 'Richtung umkehren';
     revBtn.onclick = () => { k.reverse = !k.reverse; pushDocNow(); };
     box.appendChild(revBtn);
   } else if (kindKey === 'HoleWizard') {
-    const presets = document.createElement('div'); presets.className = 'row'; presets.style.marginBottom = '8px';
+    const presets = document.createElement('div'); presets.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px';
     [['M6', 6.6], ['M8', 9.0], ['M10', 11.0], ['M12', 13.5], ['M16', 17.5]].forEach(([lbl, d]) => {
-      const b = document.createElement('button'); b.className = 'btn'; b.textContent = lbl;
+      const b = document.createElement('button'); b.className = 'mini-btn'; b.textContent = lbl;
       b.onclick = () => { k.diameter_mm = d; pushDocNow(); }; presets.appendChild(b);
     });
     box.appendChild(presets);
-    addSlider(box, 'Bohrungs-Ø', k.diameter_mm, 2, 80, 0.5, 'mm', v => k.diameter_mm = v);
-    addSlider(box, 'Position X', k.x_mm, -80, 80, 1, 'mm', v => k.x_mm = v);
-    addSlider(box, 'Position Y', k.y_mm, -80, 80, 1, 'mm', v => k.y_mm = v);
-    addSlider(box, 'Flachsenkung Ø', k.counterbore_dia_mm, 0, 90, 0.5, 'mm', v => k.counterbore_dia_mm = v);
-    addSlider(box, 'Senktiefe', k.counterbore_depth_mm, 0, 40, 0.5, 'mm', v => k.counterbore_depth_mm = v);
+    addParamControl(box, 'Bohrungs-Ø', k.diameter_mm, 2, 80, 0.5, 'mm', v => k.diameter_mm = v);
+    addParamControl(box, 'Position X', k.x_mm, -80, 80, 1, 'mm', v => k.x_mm = v);
+    addParamControl(box, 'Position Y', k.y_mm, -80, 80, 1, 'mm', v => k.y_mm = v);
+    addParamControl(box, 'Flachsenkung Ø', k.counterbore_dia_mm, 0, 90, 0.5, 'mm', v => k.counterbore_dia_mm = v);
+    addParamControl(box, 'Senktiefe', k.counterbore_depth_mm, 0, 40, 0.5, 'mm', v => k.counterbore_depth_mm = v);
   } else if (kindKey === 'CircularHolePattern') {
-    addSlider(box, 'Teilkreis-Ø', k.bolt_circle_dia_mm, 20, 200, 1, 'mm', v => k.bolt_circle_dia_mm = v);
-    addSlider(box, 'Bohrungs-Ø', k.hole_dia_mm, 2, 30, 0.5, 'mm', v => k.hole_dia_mm = v);
-    addSlider(box, 'Anzahl Bohrungen', k.count, 2, 16, 1, 'Stk.', v => k.count = Math.round(v));
-    addSlider(box, 'Startwinkel', k.start_angle_deg, 0, 90, 5, '°', v => k.start_angle_deg = v);
+    addParamControl(box, 'Teilkreis-Ø', k.bolt_circle_dia_mm, 20, 200, 1, 'mm', v => k.bolt_circle_dia_mm = v);
+    addParamControl(box, 'Bohrungs-Ø', k.hole_dia_mm, 2, 30, 0.5, 'mm', v => k.hole_dia_mm = v);
+    addParamControl(box, 'Anzahl', k.count, 2, 16, 1, 'Stk', v => k.count = Math.round(v));
+    addParamControl(box, 'Startwinkel', k.start_angle_deg, 0, 90, 5, '°', v => k.start_angle_deg = v);
   } else if (kindKey === 'Fillet' || kindKey === 'Chamfer') {
-    if (kindKey === 'Fillet') addSlider(box, 'Verrundungsradius', k.radius_mm, 0.2, 6.0, 0.1, 'mm', v => k.radius_mm = v);
-    else addSlider(box, 'Fasenabstand (45°)', k.distance_mm, 0.2, 6.0, 0.1, 'mm', v => k.distance_mm = v);
+    if (kindKey === 'Fillet') addParamControl(box, 'Radius', k.radius_mm, 0.2, 6.0, 0.1, 'mm', v => k.radius_mm = v);
+    else addParamControl(box, 'Abstand (45°)', k.distance_mm, 0.2, 6.0, 0.1, 'mm', v => k.distance_mm = v);
     k.edge_signatures = k.edge_signatures || [];
     const info = document.createElement('div');
-    info.style.cssText = 'font-size:11.5px;color:var(--muted);margin-bottom:6px';
+    info.style.cssText = 'font-size:11px;color:var(--text-3);margin-bottom:6px';
     info.textContent = k.edge_ids.length
-      ? `Gezielte Kanten (${k.edge_ids.length}, topologisch gesichert): Tippe im 3D-Viewport weitere Kanten an.`
-      : 'Modus: ALLE scharfen Kanten — tippe eine 3D-Kante an, um gezielt einzelne Kanten zu wählen!';
+      ? `${k.edge_ids.length} Kante(n) topologisch ausgewählt — weitere 3D-Kanten im Viewport antippen.`
+      : 'Alle scharfen Kanten aktiv — 3D-Kante antippen für gezielte Auswahl.';
     box.appendChild(info);
     if (k.edge_ids.length) {
-      const chips = document.createElement('div'); chips.className = 'row'; chips.style.marginBottom = '6px';
+      const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
       k.edge_ids.forEach((eid, idx) => {
         const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Kante #${eid} ×`;
-        sp.style.cursor = 'pointer';
         sp.onclick = () => { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); pushDocNow(); };
         chips.appendChild(sp);
       });
       box.appendChild(chips);
-      const clr = document.createElement('button'); clr.className = 'btn'; clr.textContent = 'Alle Kanten verwenden';
+      const clr = document.createElement('button'); clr.className = 'mini-btn'; clr.textContent = 'Alle Kanten';
       clr.onclick = () => { k.edge_ids = []; k.edge_signatures = []; pushDocNow(); };
       box.appendChild(clr);
     }
   } else if (kindKey === 'Shell') {
-    addSlider(box, 'Wandstärke', k.thickness_mm, 0.5, 15.0, 0.5, 'mm', v => k.thickness_mm = v);
+    addParamControl(box, 'Wandstärke', k.thickness_mm, 0.5, 15.0, 0.5, 'mm', v => k.thickness_mm = v);
     k.face_signatures = k.face_signatures || [];
     const info = document.createElement('div');
-    info.style.cssText = 'font-size:11.5px;color:var(--muted);margin-bottom:6px';
-    info.textContent = k.remove_face_ids.length
-      ? `Geöffnete Flächen (${k.remove_face_ids.length}, topologisch gesichert) — tippe weitere 3D-Flächen an.`
-      : 'Standard: Oberste Fläche offen — tippe eine beliebige 3D-Fläche an, um sie gezielt zu öffnen!';
+    info.style.cssText = 'font-size:11px;color:var(--text-3);margin-bottom:6px';
+    info.textContent = k.remove_face_ids.length ? `${k.remove_face_ids.length} Fläche(n) geöffnet.` : 'Standard: Oberseite offen — 3D-Fläche antippen zum Umschalten.';
     box.appendChild(info);
-    if (k.remove_face_ids.length) {
-      const clr = document.createElement('button'); clr.className = 'btn'; clr.textContent = 'Standard (Oberseite)';
-      clr.onclick = () => { k.remove_face_ids = []; k.face_signatures = []; pushDocNow(); };
-      box.appendChild(clr);
-    }
   } else if (kindKey === 'LoftConic') {
-    addSlider(box, 'Unterer Ø', k.bottom_dia_mm, 10, 200, 1, 'mm', v => k.bottom_dia_mm = v);
-    addSlider(box, 'Mittlerer Ø', k.mid_dia_mm, 10, 200, 1, 'mm', v => k.mid_dia_mm = v);
-    addSlider(box, 'Oberer Ø', k.top_dia_mm, 10, 200, 1, 'mm', v => k.top_dia_mm = v);
-    addSlider(box, 'Höhe', k.height_mm, 10, 200, 1, 'mm', v => k.height_mm = v);
+    addParamControl(box, 'Unten Ø', k.bottom_dia_mm, 10, 200, 1, 'mm', v => k.bottom_dia_mm = v);
+    addParamControl(box, 'Mitte Ø', k.mid_dia_mm, 10, 200, 1, 'mm', v => k.mid_dia_mm = v);
+    addParamControl(box, 'Oben Ø', k.top_dia_mm, 10, 200, 1, 'mm', v => k.top_dia_mm = v);
+    addParamControl(box, 'Höhe', k.height_mm, 10, 200, 1, 'mm', v => k.height_mm = v);
   } else if (kindKey === 'RevolveBoss') {
-    addSlider(box, 'Drehwinkel', k.angle_deg, 15, 360, 5, '°', v => k.angle_deg = v);
+    addParamControl(box, 'Drehwinkel', k.angle_deg, 15, 360, 5, '°', v => k.angle_deg = v);
   } else if (kindKey === 'MirrorBody') {
-    addSlider(box, 'Spiegelebene Versatz', k.plane.offset_mm, -100, 100, 1, 'mm', v => k.plane.offset_mm = v);
+    addParamControl(box, 'Spiegelebene', k.plane.offset_mm, -100, 100, 1, 'mm', v => k.plane.offset_mm = v);
   } else if (kindKey === 'SweepPipe') {
-    addSlider(box, 'Rohr-Außen-Ø', k.outer_dia_mm, 3, 50, 0.5, 'mm', v => k.outer_dia_mm = v);
-    addSlider(box, 'Wandstärke (0 = Voll/Kanal)', k.wall_mm, 0, 10, 0.5, 'mm', v => k.wall_mm = v);
+    addParamControl(box, 'Außen-Ø', k.outer_dia_mm, 3, 50, 0.5, 'mm', v => k.outer_dia_mm = v);
+    addParamControl(box, 'Wandstärke', k.wall_mm, 0, 10, 0.5, 'mm', v => k.wall_mm = v);
     if (k.spine_points && k.spine_points.length >= 3) {
-      addSlider(box, 'Bogen-Auslenkung Z', k.spine_points[1][2], -35, 35, 1, 'mm', v => k.spine_points[1][2] = v);
-      addSlider(box, 'Höhe Y', k.spine_points[1][1], 5, 80, 1, 'mm', v => { k.spine_points.forEach(p => p[1] = v); });
+      addParamControl(box, 'Bogen Z', k.spine_points[1][2], -35, 35, 1, 'mm', v => k.spine_points[1][2] = v);
+      addParamControl(box, 'Höhe Y', k.spine_points[1][1], 5, 80, 1, 'mm', v => { k.spine_points.forEach(p => p[1] = v); });
     }
     const cutBtn = document.createElement('button');
-    cutBtn.className = 'btn' + (k.cut ? ' active' : '');
-    cutBtn.textContent = k.cut ? 'Modus: Kanal ausschneiden (−)' : 'Modus: Rohr hinzufügen (+)';
+    cutBtn.className = 'mini-btn' + (k.cut ? ' red' : '');
+    cutBtn.textContent = k.cut ? 'Modus: Kanal ausschneiden' : 'Modus: Rohr hinzufügen';
     cutBtn.onclick = () => { k.cut = !k.cut; pushDocNow(); };
     box.appendChild(cutBtn);
   } else if (kindKey === 'Draft') {
-    addSlider(box, 'Formschrägen-Winkel', k.angle_deg, -20, 20, 0.5, '°', v => k.angle_deg = v);
-    addSlider(box, 'Neutrale Ebene Versatz', k.neutral_plane.offset_mm, -50, 80, 1, 'mm', v => k.neutral_plane.offset_mm = v);
+    addParamControl(box, 'Formschräge', k.angle_deg, -20, 20, 0.5, '°', v => k.angle_deg = v);
+    addParamControl(box, 'Neutrale Ebene', k.neutral_plane.offset_mm, -50, 80, 1, 'mm', v => k.neutral_plane.offset_mm = v);
   } else if (kindKey === 'Rib') {
-    addSlider(box, 'Rippen-Dicke', k.thickness_mm, 2, 30, 0.5, 'mm', v => k.thickness_mm = v);
-    addSlider(box, 'Rippen-Höhe', k.height_mm, 2, 60, 1, 'mm', v => k.height_mm = v);
-    addSlider(box, 'Ebenen-Höhe', k.plane.offset_mm, 0, 100, 1, 'mm', v => k.plane.offset_mm = v);
+    addParamControl(box, 'Rippen-Dicke', k.thickness_mm, 2, 30, 0.5, 'mm', v => k.thickness_mm = v);
+    addParamControl(box, 'Rippen-Höhe', k.height_mm, 2, 60, 1, 'mm', v => k.height_mm = v);
+    addParamControl(box, 'Ebenen-Höhe', k.plane.offset_mm, 0, 100, 1, 'mm', v => k.plane.offset_mm = v);
   } else if (kindKey === 'LinearPattern') {
-    addSlider(box, 'Anzahl X', k.count_x, 1, 6, 1, 'Stk.', v => k.count_x = Math.round(v));
-    addSlider(box, 'Abstand X', k.spacing_x_mm, 10, 160, 2, 'mm', v => k.spacing_x_mm = v);
-    addSlider(box, 'Anzahl Z', k.count_z, 1, 6, 1, 'Stk.', v => k.count_z = Math.round(v));
-    addSlider(box, 'Abstand Z', k.spacing_z_mm, 10, 160, 2, 'mm', v => k.spacing_z_mm = v);
+    addParamControl(box, 'Anzahl X', k.count_x, 1, 6, 1, 'Stk', v => k.count_x = Math.round(v));
+    addParamControl(box, 'Abstand X', k.spacing_x_mm, 10, 160, 2, 'mm', v => k.spacing_x_mm = v);
+    addParamControl(box, 'Anzahl Z', k.count_z, 1, 6, 1, 'Stk', v => k.count_z = Math.round(v));
+    addParamControl(box, 'Abstand Z', k.spacing_z_mm, 10, 160, 2, 'mm', v => k.spacing_z_mm = v);
   } else if (kindKey === 'CircularBodyPattern') {
-    addSlider(box, 'Anzahl Instanzen', k.count, 2, 12, 1, 'Stk.', v => k.count = Math.round(v));
-    addSlider(box, 'Gesamtwinkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
+    addParamControl(box, 'Anzahl', k.count, 2, 12, 1, 'Stk', v => k.count = Math.round(v));
+    addParamControl(box, 'Winkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
   }
 }
 
-// 3D Part, Edge (for Fillet/Chamfer) & Face (for Shell/Sketch) Picking
+// 3D Part, Edge & Face Picking
 let downPos = null;
 renderer.domElement.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
 renderer.domElement.addEventListener('pointerup', e => {
@@ -1500,91 +1762,71 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 7) return;
 
   const hud = document.getElementById('pick-hud');
-  const activeFeat = activeFeatureNode();
-  const activeKey = activeFeat ? Object.keys(activeFeat.kind)[0] : null;
+  const activeFeat = activeFeatureNode(), activeKey = activeFeat ? Object.keys(activeFeat.kind)[0] : null;
 
-  // 1. Direct 3D Edge Picking (especially when Fillet/Chamfer is active, or close click on any sharp edge)
   const pickedEdge = pick3DEdge(e.clientX, e.clientY, (activeKey === 'Fillet' || activeKey === 'Chamfer') ? 14 : 7);
   if (pickedEdge && !measureMode) {
     selectedEdgeId = pickedEdge;
     updateHighlightedEdgeMesh([pickedEdge]);
     const em = currentState.mesh.edges.find(ed => ed.id === pickedEdge);
     if (activeKey === 'Fillet' || activeKey === 'Chamfer') {
-      const k = activeFeat.kind[activeKey];
-      k.edge_signatures = k.edge_signatures || [];
+      const k = activeFeat.kind[activeKey]; k.edge_signatures = k.edge_signatures || [];
       const idx = k.edge_ids.indexOf(pickedEdge);
-      if (idx >= 0) {
-        k.edge_ids.splice(idx, 1);
-        k.edge_signatures.splice(idx, 1);
-      } else {
-        k.edge_ids.push(pickedEdge);
-        if (em) k.edge_signatures.push({ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm });
-      }
-      hud.textContent = `Kante #${pickedEdge} zu ${activeFeat.name} aktualisiert (${k.edge_ids.length} gewählt)`;
+      if (idx >= 0) { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); }
+      else { k.edge_ids.push(pickedEdge); if (em) k.edge_signatures.push({ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm }); }
+      hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
       pushDocNow();
       return;
     } else if (em) {
       hud.textContent = em.is_circular
-        ? `Kante #${em.id} · Kreis Ø${fmtDe(em.radius_mm * 2, 2)} mm (R${fmtDe(em.radius_mm, 2)} mm) · L=${fmtDe(em.length_mm, 1)} mm`
+        ? `Kante #${em.id} · Kreis Ø${fmtDe(em.radius_mm * 2, 2)} mm (R${fmtDe(em.radius_mm, 2)}) · L ${fmtDe(em.length_mm, 1)} mm`
         : `Kante #${em.id} · Länge ${fmtDe(em.length_mm, 2)} mm`;
       return;
     }
   }
 
-  // 2. Raycast 3D Solid Faces
   const rect = renderer.domElement.getBoundingClientRect();
-  const ndc = new THREE.Vector2(
-    ((e.clientX - rect.left) / rect.width) * 2 - 1,
-    -((e.clientY - rect.top) / rect.height) * 2 + 1
-  );
+  const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
 
   if (solidMesh && solidMesh.visible) {
     const hits = raycaster.intersectObject(solidMesh);
     if (hits.length) {
-      const hit = hits[0];
-      const fid = currentState.mesh.vert_face_ids[hit.face.a];
+      const hit = hits[0], fid = currentState.mesh.vert_face_ids[hit.face.a];
       const fmeta = currentState.mesh.faces.find(f => f.id === fid);
-      selectedFaceId = fid;
       if (measureMode) {
         if (measurePts.length >= 2) measurePts = [];
         measurePts.push(hit.point.clone());
         if (measurePts.length === 1) {
-          hud.textContent = `Messpunkt 1 (${fmtDe(hit.point.x,1)} / ${fmtDe(hit.point.y,1)} / ${fmtDe(hit.point.z,1)}) — 2. Punkt antippen`;
+          hud.textContent = `Punkt 1 (${fmtDe(hit.point.x,1)}, ${fmtDe(hit.point.y,1)}, ${fmtDe(hit.point.z,1)}) — Punkt 2 wählen`;
         } else {
           const d = measurePts[0].distanceTo(measurePts[1]);
           const dx = Math.abs(measurePts[1].x - measurePts[0].x), dy = Math.abs(measurePts[1].y - measurePts[0].y), dz = Math.abs(measurePts[1].z - measurePts[0].z);
-          hud.textContent = `Abstand: ${fmtDe(d,2)} mm  (ΔX ${fmtDe(dx,1)} · ΔY ${fmtDe(dy,1)} · ΔZ ${fmtDe(dz,1)})`;
+          hud.textContent = `Abstand: ${fmtDe(d,2)} mm  |  ΔX ${fmtDe(dx,1)} · ΔY ${fmtDe(dy,1)} · ΔZ ${fmtDe(dz,1)} mm`;
         }
         return;
       }
       if (activeKey === 'Shell' && fmeta) {
-        const k = activeFeat.kind.Shell;
-        k.face_signatures = k.face_signatures || [];
+        const k = activeFeat.kind.Shell; k.face_signatures = k.face_signatures || [];
         const idx = k.remove_face_ids.indexOf(fid);
         if (idx >= 0) { k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); }
-        else {
-          k.remove_face_ids.push(fid);
-          k.face_signatures.push({ centroid: fmeta.centroid, normal: fmeta.normal, is_planar: fmeta.is_planar, is_cylindrical: fmeta.is_cylindrical, radius_mm: fmeta.radius_mm });
-        }
-        hud.textContent = `Wandung: Fläche #${fid} umgeschaltet (${k.remove_face_ids.length} offen)`;
+        else { k.remove_face_ids.push(fid); k.face_signatures.push({ centroid: fmeta.centroid, normal: fmeta.normal, is_planar: fmeta.is_planar, is_cylindrical: fmeta.is_cylindrical, radius_mm: fmeta.radius_mm }); }
         pushDocNow();
         return;
       }
       if (fmeta) {
         if (fmeta.is_planar) {
-          const [nx, ny, nz] = fmeta.normal;
-          const [cx, cy, cz] = fmeta.centroid;
+          const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
           let base = 'Top', off = cy;
           if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) { base = 'Top'; off = cy; }
           else if (Math.abs(nz) >= Math.abs(nx)) { base = 'Front'; off = cz; }
           else { base = 'Right'; off = cx; }
-          selectWorkPlane(base, Math.round(off * 10) / 10, `Fläche #${fid} (${base === 'Top' ? 'Oben' : base === 'Front' ? 'Vorne' : 'Rechts'} ${fmtDe(off,1)} mm)`);
-          hud.textContent = `Fläche #${fid} gewählt (${fmtDe(fmeta.area_mm2, 0)} mm²) — bereit zum Skizzieren!`;
+          selectWorkPlane(base, Math.round(off * 10) / 10, `Fläche #${fid} (${fmtDe(off,1)} mm)`);
+          hud.textContent = `Ebene Fläche #${fid} · ${fmtDe(fmeta.area_mm2, 0)} mm²`;
         } else {
           hud.textContent = fmeta.is_cylindrical
-            ? `Fläche #${fid} · Zylinder Ø${fmtDe(fmeta.radius_mm * 2, 2)} mm · Fläche ${fmtDe(fmeta.area_mm2, 0)} mm²`
-            : `Fläche #${fid} · Verrundung / Freiform · Fläche ${fmtDe(fmeta.area_mm2, 0)} mm²`;
+            ? `Zylinderfläche #${fid} · Ø${fmtDe(fmeta.radius_mm * 2, 2)} mm · ${fmtDe(fmeta.area_mm2, 0)} mm²`
+            : `Freiformfläche #${fid} · ${fmtDe(fmeta.area_mm2, 0)} mm²`;
         }
         return;
       }
@@ -1599,27 +1841,28 @@ renderer.domElement.addEventListener('pointerup', e => {
 
 // UI Wiring
 const sidebar = document.getElementById('sidebar');
-if (window.innerWidth <= 820) sidebar.classList.add('collapsed');
+if (window.innerWidth <= 860) sidebar.classList.add('collapsed');
 document.getElementById('btn-toggle-sidebar').onclick = () => sidebar.classList.toggle('collapsed');
 
-// Hide/Show UI toggle for full-screen sketching & writing
 const appRoot = document.getElementById('app');
 const btnHideUi = document.getElementById('btn-hide-ui');
+const hideUiLabel = document.getElementById('hide-ui-label');
 btnHideUi.onclick = () => {
   const hidden = appRoot.classList.toggle('ui-hidden');
-  btnHideUi.textContent = hidden ? '👁 Menüs zeigen' : '👁 Ausblenden';
+  hideUiLabel.textContent = hidden ? 'Menüs zeigen' : 'Vollbild';
   setTimeout(resize, 30);
 };
 document.getElementById('fl-boss').onclick = () => commitSketchAndFeature('boss');
 document.getElementById('fl-cut').onclick = () => commitSketchAndFeature('cut');
 document.getElementById('fl-undo').onclick = () => document.getElementById('sk-undo').click();
 
-document.querySelectorAll('.plane-row').forEach(r => { r.onclick = () => selectWorkPlane(r.dataset.plane, 0); });
+document.querySelectorAll('.plane-item').forEach(r => { r.onclick = () => selectWorkPlane(r.dataset.plane, 0); });
 document.querySelectorAll('[data-sketch-plane]').forEach(btn => {
   btn.onclick = (e) => { e.stopPropagation(); selectWorkPlane(btn.dataset.sketchPlane, 0); enterSketchMode(selectedWorkPlane); };
 });
 
 document.getElementById('btn-start-sketch').onclick = () => enterSketchMode(selectedWorkPlane);
+document.getElementById('btn-top-sketch').onclick = () => enterSketchMode(selectedWorkPlane);
 document.getElementById('btn-sketch-selected').onclick = () => enterSketchMode(selectedWorkPlane);
 
 ['circle', 'rect', 'slot', 'poly', 'dim', 'trim', 'orbit'].forEach(t => {
@@ -1629,42 +1872,35 @@ document.getElementById('sk-normal-to').onclick = () => snapCameraNormalTo(sketc
 document.getElementById('sk-close-poly').onclick = async () => {
   if (polyDraftPts.length >= 3) { await commitPolygonToSketchDoc(polyDraftPts); polyDraftPts = []; }
 };
-document.getElementById('sk-op-offset').onclick = async () => {
-  const raw = prompt('Offset-Abstand in mm (+ außen / - innen):', '5');
-  const v = raw ? parseFloat(raw.replace(',', '.')) : NaN;
-  if (!isNaN(v) && Math.abs(v) > 0.05) await runSketchOp('offset', v, 0);
+document.getElementById('sk-op-offset').onclick = () => {
+  openInlineInput('Offset-Abstand (mm):', '5', async raw => {
+    const v = parseFloat(raw.replace(',', '.'));
+    if (!isNaN(v) && Math.abs(v) > 0.05) await runSketchOp('offset', v, 0);
+  });
 };
 document.getElementById('sk-op-mirror-y').onclick = () => runSketchOp('mirror_y', 0, 0);
-document.getElementById('sk-op-mirror-x').onclick = () => runSketchOp('mirror_x', 0, 0);
-document.getElementById('sk-quick-add').onclick = async () => {
+document.getElementById('sk-quick-add').onclick = () => {
   if (sketchTool === 'rect') {
-    const raw = prompt('Exaktes Rechteck (Breite x Höhe in mm, z. B. 80x50):', '80x50');
-    if (!raw) return;
-    const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
-    if (m.length >= 2) {
-      sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: 0, cy: 0, width: m[0], height: m[1], construction: false } });
-      await solveSketchLive();
-    }
+    openInlineInput('Rechteck B × H (mm):', '80x50', async raw => {
+      const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
+      if (m.length >= 2) { sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: 0, cy: 0, width: m[0], height: m[1], construction: false } }); await solveSketchLive(); }
+    });
   } else if (sketchTool === 'slot') {
-    const raw = prompt('Exaktes Langloch (Achsabstand x Breite in mm, z. B. 40x14):', '40x14');
-    if (!raw) return;
-    const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
-    if (m.length >= 2) {
-      sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: -m[0]*0.5, y1: 0, x2: m[0]*0.5, y2: 0, width: m[1], construction: false } });
-      await solveSketchLive();
-    }
+    openInlineInput('Langloch L × B (mm):', '40x14', async raw => {
+      const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
+      if (m.length >= 2) { sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: -m[0]*0.5, y1: 0, x2: m[0]*0.5, y2: 0, width: m[1], construction: false } }); await solveSketchLive(); }
+    });
   } else {
-    const raw = prompt('Exakter Kreis-Durchmesser in mm (z. B. 60):', '60');
-    if (!raw) return;
-    const d = parseFloat(raw.replace(',', '.'));
-    if (d > 0.5) {
-      const cid = sketchDoc.next_entity_id++;
-      const circleId = sketchDoc.next_entity_id++;
-      sketchDoc.entities.push({ Point: { id: cid, x: 0, y: 0, fixed: true, construction: false } });
-      sketchDoc.entities.push({ Circle: { id: circleId, center: cid, radius: d * 0.5, construction: false } });
-      sketchDoc.constraints.push({ Radius: { id: sketchDoc.next_constraint_id++, circle: circleId, value: d * 0.5 } });
-      await solveSketchLive();
-    }
+    openInlineInput('Kreis Ø (mm):', '60', async raw => {
+      const d = parseFloat(raw.replace(',', '.'));
+      if (d > 0.5) {
+        const cid = sketchDoc.next_entity_id++, circleId = sketchDoc.next_entity_id++;
+        sketchDoc.entities.push({ Point: { id: cid, x: 0, y: 0, fixed: true, construction: false } });
+        sketchDoc.entities.push({ Circle: { id: circleId, center: cid, radius: d * 0.5, construction: false } });
+        sketchDoc.constraints.push({ Radius: { id: sketchDoc.next_constraint_id++, circle: circleId, value: d * 0.5 } });
+        await solveSketchLive();
+      }
+    });
   }
 };
 document.getElementById('sk-undo').onclick = async () => {
@@ -1677,14 +1913,8 @@ document.getElementById('sk-finish-revolve').onclick = () => commitSketchAndFeat
 document.getElementById('sk-cancel').onclick = exitSketchMode;
 
 document.getElementById('mat-select').onchange = (e) => { currentState.doc.material = e.target.value; pushDocNow(); };
-document.getElementById('btn-rb-up').onclick = () => {
-  const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n;
-  if (cur > 0) { currentState.doc.rollback_count = cur - 1; pushDocNow(); }
-};
-document.getElementById('btn-rb-down').onclick = () => {
-  const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n;
-  if (cur < n) { currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); }
-};
+document.getElementById('btn-rb-up').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { currentState.doc.rollback_count = cur - 1; pushDocNow(); } };
+document.getElementById('btn-rb-down').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); } };
 document.getElementById('btn-rb-end').onclick = () => { currentState.doc.rollback_count = null; pushDocNow(); };
 
 function addFeature(name, kind) {
@@ -1695,41 +1925,21 @@ function addFeature(name, kind) {
   pushDocNow();
 }
 
-document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', {
-  SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false }
-});
-document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', {
-  Draft: { neutral_plane: { base: 'Top', offset_mm: 0 }, angle_deg: 5.0 }
-});
-document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungsrippe', {
-  Rib: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x1_mm: -35, y1_mm: 0, x2_mm: 35, y2_mm: 0, thickness_mm: 8, height_mm: 14 }
-});
-document.getElementById('btn-add-linpat').onclick = () => addFeature('Lineares Muster (2×1)', {
-  LinearPattern: { count_x: 2, spacing_x_mm: 120, count_z: 1, spacing_z_mm: 120 }
-});
-document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', {
-  CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0 }, count: 4, total_angle_deg: 360 }
-});
-document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', {
-  LoftConic: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false }
-});
-document.getElementById('btn-add-shell').onclick = () => addFeature('Wandung (3,0 mm)', {
-  Shell: { remove_face_ids: [], face_signatures: [], thickness_mm: 3.0 }
-});
-document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', {
-  MirrorBody: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, fuse: true }
-});
-document.getElementById('btn-add-hole').onclick = () => addFeature('Bohrung M10', {
-  HoleWizard: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x_mm: 24, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 }
-});
-document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8× M6)', {
-  CircularHolePattern: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bolt_circle_dia_mm: 76, hole_dia_mm: 6.6, count: 8, start_angle_deg: 22.5, depth_mm: 30, through_all: true }
-});
+document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', { SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false } });
+document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', { Draft: { neutral_plane: { base: 'Top', offset_mm: 0 }, angle_deg: 5.0 } });
+document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungsrippe', { Rib: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x1_mm: -35, y1_mm: 0, x2_mm: 35, y2_mm: 0, thickness_mm: 8, height_mm: 14 } });
+document.getElementById('btn-add-linpat').onclick = () => addFeature('Lineares Muster (2×1)', { LinearPattern: { count_x: 2, spacing_x_mm: 120, count_z: 1, spacing_z_mm: 120 } });
+document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', { CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0 }, count: 4, total_angle_deg: 360 } });
+document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', { LoftConic: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false } });
+document.getElementById('btn-add-shell').onclick = () => addFeature('Wandung (3,0 mm)', { Shell: { remove_face_ids: [], face_signatures: [], thickness_mm: 3.0 } });
+document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', { MirrorBody: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, fuse: true } });
+document.getElementById('btn-add-hole').onclick = () => addFeature('Bohrung M10', { HoleWizard: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x_mm: 24, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } });
+document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8× M6)', { CircularHolePattern: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bolt_circle_dia_mm: 76, hole_dia_mm: 6.6, count: 8, start_angle_deg: 22.5, depth_mm: 30, through_all: true } });
 document.getElementById('btn-add-fillet').onclick = () => {
   const eids = selectedEdgeId ? [selectedEdgeId] : [];
   const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
   const sigs = em ? [{ midpoint: em.midpoint, length_mm: em.length_mm, is_circular: em.is_circular, radius_mm: em.radius_mm }] : [];
-  addFeature('Verrundung (R1,0 mm)', { Fillet: { edge_ids: eids, edge_signatures: sigs, radius_mm: 1.0 } });
+  addFeature('Verrundung (R1,0)', { Fillet: { edge_ids: eids, edge_signatures: sigs, radius_mm: 1.0 } });
 };
 document.getElementById('btn-add-chamfer').onclick = () => {
   const eids = selectedEdgeId ? [selectedEdgeId] : [];
@@ -1738,70 +1948,51 @@ document.getElementById('btn-add-chamfer').onclick = () => {
   addFeature('Fase (1,0 mm)', { Chamfer: { edge_ids: eids, edge_signatures: sigs, distance_mm: 1.0 } });
 };
 
-document.getElementById('btn-preset-empty').onclick = async () => {
+async function loadPreset(ep) {
   exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
-  updateScene(await (await fetch('/api/preset/empty', { method: 'POST' })).json(), true);
-  selectWorkPlane('Top', 0);
-};
-document.getElementById('btn-preset-flange').onclick = async () => {
-  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
-  updateScene(await (await fetch('/api/preset/flange', { method: 'POST' })).json(), true);
-};
-document.getElementById('btn-preset-collet').onclick = async () => {
-  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
-  updateScene(await (await fetch('/api/preset/collet', { method: 'POST' })).json(), true);
-};
-document.getElementById('btn-preset-manifold').onclick = async () => {
-  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
-  updateScene(await (await fetch('/api/preset/manifold', { method: 'POST' })).json(), true);
-};
-document.getElementById('btn-preset-bracket').onclick = async () => {
-  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
-  updateScene(await (await fetch('/api/preset/bracket', { method: 'POST' })).json(), true);
-};
+  updateScene(await (await fetch(ep, { method: 'POST' })).json(), true);
+  setActiveRibbonTab('features');
+}
+document.getElementById('btn-preset-empty').onclick = async () => { await loadPreset('/api/preset/empty'); selectWorkPlane('Top', 0); };
+document.getElementById('btn-preset-flange').onclick = () => loadPreset('/api/preset/flange');
+document.getElementById('btn-preset-collet').onclick = () => loadPreset('/api/preset/collet');
+document.getElementById('btn-preset-manifold').onclick = () => loadPreset('/api/preset/manifold');
+document.getElementById('btn-preset-bracket').onclick = () => loadPreset('/api/preset/bracket');
+
 document.getElementById('btn-measure').onclick = (e) => {
   if (sketchActive) exitSketchMode();
   measureMode = !measureMode; measurePts = [];
-  e.target.classList.toggle('active', measureMode);
-  document.getElementById('pick-hud').textContent = measureMode
-    ? 'MESSMODUS: 2 Punkte am 3D-Bauteil antippen'
-    : 'Tippe eine Ebene, Fläche oder Kante an → „Auf Ebene skizzieren“';
+  e.currentTarget.classList.toggle('active', measureMode);
+  document.getElementById('pick-hud').textContent = measureMode ? 'Messmodus: Zwei Punkte am Bauteil auswählen' : 'Ebene oder Bauteilfläche wählen · Orbit: Ziehen · Zoom: Scroll / Pinch';
 };
 
 document.getElementById('v-fit').onclick = fitCamera;
-document.getElementById('v-iso').onclick = () => setView(1, 0.82, 1);
+document.getElementById('v-iso').onclick = () => setView(1, 0.78, 1);
 document.getElementById('v-front').onclick = () => setView(0, 0, 1);
 document.getElementById('v-top').onclick = () => setView(0, 1, 0.001);
 document.getElementById('v-right').onclick = () => setView(1, 0, 0);
-document.getElementById('v-edges').onclick = (e) => {
-  showEdges = !showEdges; e.target.classList.toggle('active', showEdges);
-  if (edgeLines) edgeLines.visible = showEdges || wireframeOnly;
-};
-document.getElementById('v-planes').onclick = (e) => {
-  showPlanes = !showPlanes; e.target.classList.toggle('active', showPlanes);
-  planesGroup.visible = showPlanes;
-};
-document.getElementById('v-wire').onclick = (e) => {
-  wireframeOnly = !wireframeOnly; e.target.classList.toggle('active', wireframeOnly);
-  if (solidMesh) solidMesh.visible = !wireframeOnly;
-  if (edgeLines) edgeLines.visible = showEdges || wireframeOnly;
-};
+document.getElementById('v-edges').onclick = (e) => { showEdges = !showEdges; e.currentTarget.classList.toggle('active', showEdges); if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
+document.getElementById('v-planes').onclick = (e) => { showPlanes = !showPlanes; e.currentTarget.classList.toggle('active', showPlanes); planesGroup.visible = showPlanes; };
+document.getElementById('v-wire').onclick = (e) => { wireframeOnly = !wireframeOnly; e.currentTarget.classList.toggle('active', wireframeOnly); if (solidMesh) solidMesh.visible = !wireframeOnly; if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
 
 async function pushSectionNow() {
   const r = await fetch('/api/section', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sectionConfig) });
   if (r.ok) updateScene(await r.json(), false);
 }
 function schedulePushSection() { clearTimeout(sectionTimer); sectionTimer = setTimeout(pushSectionNow, 90); }
-document.getElementById('v-sec').onclick = (e) => {
+function toggleSection() {
   sectionConfig.enabled = !sectionConfig.enabled;
-  e.target.classList.toggle('active', sectionConfig.enabled);
+  document.getElementById('v-sec').classList.toggle('active', sectionConfig.enabled);
+  document.getElementById('btn-eval-section').classList.toggle('active', sectionConfig.enabled);
   document.getElementById('section-hud').style.display = sectionConfig.enabled ? 'block' : 'none';
   pushSectionNow();
-};
+}
+document.getElementById('v-sec').onclick = toggleSection;
+document.getElementById('btn-eval-section').onclick = toggleSection;
 ['Z', 'X', 'Y'].forEach(ax => {
   document.getElementById(`sec-ax-${ax}`).onclick = () => {
     sectionConfig.axis = ax;
-    ['Z', 'X', 'Y'].forEach(a => document.getElementById(`sec-ax-${a}`).classList.toggle('active', a === ax));
+    ['Z', 'X', 'Y'].forEach(a => document.getElementById(`sec-ax-${a}`).classList.toggle('red', a === ax));
     if (sectionConfig.enabled) pushSectionNow();
   };
 });
