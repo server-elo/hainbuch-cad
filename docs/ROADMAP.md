@@ -37,10 +37,20 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Phase 2b – CAD-Kern: Analytischer Solver & Referenzgeometrie *(Nächster Schritt)*
+## Phase 2b – Exakter Solver & Skizzen-Beziehungen *(Umgesetzt)*
 
-- **Analytischer & dünnbesetzter Constraint-Solver:** Analytische Ableitungen pro Constraint-Typ plus Sparse-Jacobi-Struktur für große Skizzen, Konfliktlokalisierung und automatische Beziehungen/Fangpunkte.
-- **Referenzgeometrie:** Benutzerdefinierte Bezugsebenen (Winkel, Abstand, Achse + Punkt), Bezugsachsen und Bezugspunkte.
+- **Forward-Mode Automatic Differentiation (`crates/hainbuch-sketch/src/ad.rs`):** Exakte partielle Ableitungen über Dual-Zahlen statt numerischer Differenzen für alle 16 Bedingungstypen.
+- **Dünnbesetzte Jacobi-Matrix (`jacobian_sparse`):** Schnelle Normalengleichungs-Akkumulation ($J^T J$ und $-J^T r$), die auch große Skizzen (z. B. 40 verknüpfte Rechtecke / 240 Variablen) im einstelligen Millisekundenbereich löst.
+- **Redundanz-Lokalisierung (`redundant_constraints`):** Modifiziertes Gram-Schmidt identifiziert überzählige Bedingungs-IDs und zeigt sie direkt in Diagnose und UI an.
+- **Automatische Beziehungen & Fangpunkte:** `infer_relations` (Horizontal, Vertikal, Deckungsgleich, Konzentrisch), `Auto-Bez.`-Werkzeug im Ribbon und interaktive Fangpunkte mit visuellem Fangring im Web-Skizzierer.
+
+---
+
+## Phase 2c – Referenzgeometrie *(Nächster Schritt)*
+
+- Benutzerdefinierte Bezugsebenen mit Abstand und Winkel (über Kante/Achse + Fläche).
+- Bezugsachsen und Bezugspunkte für komplexe Muster, Rotationen und Lofts.
+- Direktes Skizzieren auf jeder erstellten Bezugsebene im FeatureManager.
 
 ---
 
