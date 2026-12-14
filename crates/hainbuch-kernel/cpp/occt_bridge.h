@@ -1,0 +1,118 @@
+#pragma once
+
+#include <TopoDS_Shape.hxx>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "rust/cxx.h"
+
+namespace hainbuch {
+
+struct FaceMeta;
+struct EdgeMeta;
+struct TessellationResult;
+struct MassPropsResult;
+
+struct ShapeHandle {
+    TopoDS_Shape shape;
+    ShapeHandle() = default;
+    explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
+};
+
+std::unique_ptr<ShapeHandle> make_box(
+    double dx, double dy, double dz,
+    double ox, double oy, double oz);
+
+std::unique_ptr<ShapeHandle> make_cylinder(
+    double radius, double height,
+    double ox, double oy, double oz,
+    double ax, double ay, double az);
+
+std::unique_ptr<ShapeHandle> extrude_polygon(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    rust::Slice<const double> pts_xy,
+    double depth,
+    bool symmetric);
+
+std::unique_ptr<ShapeHandle> extrude_circle(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    double cx, double cy, double radius,
+    double depth,
+    bool symmetric);
+
+/// Mixed analytical wire extrusion: `seg_types` (0 = Line, 1 = Arc3Pt),
+/// `seg_coords` has 6 doubles per segment: `[x0, y0, xm, ym, x1, y1]` (xm, ym ignored for Line).
+std::unique_ptr<ShapeHandle> extrude_wire_segments(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    rust::Slice<const uint8_t> seg_types,
+    rust::Slice<const double> seg_coords,
+    double depth,
+    bool symmetric);
+
+std::unique_ptr<ShapeHandle> revolve_polygon(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    rust::Slice<const double> pts_xy,
+    double ax_ox, double ax_oy, double ax_oz,
+    double ax_dx, double ax_dy, double ax_dz,
+    double angle_deg);
+
+std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b);
+std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b);
+std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b);
+
+std::unique_ptr<ShapeHandle> apply_fillet(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double radius);
+
+std::unique_ptr<ShapeHandle> apply_chamfer(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double distance);
+
+std::unique_ptr<ShapeHandle> apply_shell(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> remove_face_ids,
+    double thickness);
+
+std::unique_ptr<ShapeHandle> make_loft_circles(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double nx, double ny, double nz,
+    rust::Slice<const double> heights,
+    rust::Slice<const double> radii,
+    bool ruled);
+
+std::unique_ptr<ShapeHandle> mirror_shape(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    bool fuse_with_original);
+
+TessellationResult tessellate_shape(
+    const ShapeHandle& shape,
+    double linear_deflection,
+    double angular_deflection);
+
+MassPropsResult compute_mass_props(const ShapeHandle& shape);
+
+void export_step_file(const ShapeHandle& shape, rust::Str path);
+std::unique_ptr<ShapeHandle> import_step_file(rust::Str path);
+void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection);
+void export_iges_file(const ShapeHandle& shape, rust::Str path);
+void export_brep_file(const ShapeHandle& shape, rust::Str path);
+
+} // namespace hainbuch

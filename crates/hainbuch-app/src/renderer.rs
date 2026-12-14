@@ -1,0 +1,642 @@
+use bytemuck::{Pod, Zeroable};
+use egui_wgpu::wgpu;
+use glam::Mat4;
+use hainbuch_kernel::RenderMesh;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    ShadedWithEdges,
+    Shaded,
+    Wireframe,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    face_id: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineVertex {
+    pos: [f32; 3],
+    color: [f32; 4],
+    edge_id: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CadUniforms {
+    view_proj: [[f32; 4]; 4],
+    eye_pos: [f32; 4],
+    base_color: [f32; 4],
+    section_plane: [f32; 4], // xyz = normal, w = offset (active if flags.x > 0.5)
+    highlight_ids: [u32; 4], // x=hover_face, y=sel_face, z=hover_edge, w=sel_edge
+    flags: [f32; 4],         // x=section_enabled, y=0, z=0, w=0
+}
+
+const MESH_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    eye_pos: vec4<f32>,
+    base_color: vec4<f32>,
+    section_plane: vec4<f32>,
+    highlight_ids: vec4<u32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) face_id: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_norm: vec3<f32>,
+    @location(2) @interpolate(flat) face_id: u32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = u.view_proj * vec4<f32>(in.pos, 1.0);
+    out.world_pos = in.pos;
+    out.world_norm = normalize(in.normal);
+    out.face_id = in.face_id;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (u.flags.x > 0.5) {
+        let d = dot(in.world_pos, u.section_plane.xyz) - u.section_plane.w;
+        if (d > 0.0) {
+            discard;
+        }
+    }
+
+    var n = normalize(in.world_norm);
+    if (!front_facing) {
+        n = -n;
+    }
+    let v = normalize(u.eye_pos.xyz - in.world_pos);
+
+    // SolidWorks-inspired 3-point CAD studio lighting
+    let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.45));
+    let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.50));
+    let rim_dir = normalize(vec3<f32>(0.10, -0.50, -0.85));
+
+    let diff_key = max(dot(n, key_dir), 0.0);
+    let diff_fill = max(dot(n, fill_dir), 0.0);
+    let diff_rim = max(dot(n, rim_dir), 0.0);
+
+    let h_key = normalize(key_dir + v);
+    let spec = pow(max(dot(n, h_key), 0.0), 42.0) * 0.34;
+    let hemi = mix(vec3<f32>(0.24, 0.27, 0.31), vec3<f32>(0.42, 0.46, 0.52), n.y * 0.5 + 0.5);
+
+    var albedo = u.base_color.rgb;
+    if (!front_facing) {
+        // Section interior tint
+        albedo = vec3<f32>(0.38, 0.52, 0.68);
+    }
+    if (in.face_id != 0u && in.face_id == u.highlight_ids.y) {
+        albedo = mix(albedo, vec3<f32>(0.15, 0.56, 0.96), 0.58);
+    } else if (in.face_id != 0u && in.face_id == u.highlight_ids.x) {
+        albedo = mix(albedo, vec3<f32>(0.98, 0.58, 0.14), 0.48);
+    }
+
+    let lit = albedo * (hemi + diff_key * 0.68 + diff_fill * 0.28 + diff_rim * 0.14) + vec3<f32>(spec);
+    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const LINE_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    eye_pos: vec4<f32>,
+    base_color: vec4<f32>,
+    section_plane: vec4<f32>,
+    highlight_ids: vec4<u32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) edge_id: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) edge_id: u32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    var p = u.view_proj * vec4<f32>(in.pos, 1.0);
+    // Slight depth bias so B-Rep edges render cleanly on top of coplanar faces
+    p.z = p.z - 0.00025 * p.w;
+    out.clip_pos = p;
+    out.world_pos = in.pos;
+    out.color = in.color;
+    out.edge_id = in.edge_id;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.edge_id != 0u && u.flags.x > 0.5) {
+        let d = dot(in.world_pos, u.section_plane.xyz) - u.section_plane.w;
+        if (d > 0.02) {
+            discard;
+        }
+    }
+    var col = in.color;
+    if (in.edge_id != 0u) {
+        if (in.edge_id == u.highlight_ids.w) {
+            col = vec4<f32>(0.10, 0.65, 1.0, 1.0);
+        } else if (in.edge_id == u.highlight_ids.z) {
+            col = vec4<f32>(1.0, 0.56, 0.08, 1.0);
+        }
+    }
+    return col;
+}
+"#;
+
+pub struct CadGpuResources {
+    mesh_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+
+    mesh_vbuf: Option<wgpu::Buffer>,
+    mesh_ibuf: Option<wgpu::Buffer>,
+    mesh_index_count: u32,
+
+    edge_vbuf: Option<wgpu::Buffer>,
+    edge_vert_count: u32,
+
+    grid_vbuf: wgpu::Buffer,
+    grid_vert_count: u32,
+
+    planes_vbuf: wgpu::Buffer,
+    planes_vert_count: u32,
+
+    uploaded_revision: u64,
+}
+
+impl CadGpuResources {
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cad_uniforms"),
+            size: std::mem::size_of::<CadUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cad_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cad_bg"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cad_pl"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cad_mesh_shader"),
+            source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
+        });
+
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cad_mesh_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cad_line_shader"),
+            source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()),
+        });
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cad_line_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &line_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LineVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32,
+                            offset: 28,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &line_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let grid_verts = build_grid_and_triad();
+        let grid_vbuf = create_buf(device, "cad_grid", &grid_verts, wgpu::BufferUsages::VERTEX);
+        let planes_verts = build_ref_planes();
+        let planes_vbuf = create_buf(
+            device,
+            "cad_planes",
+            &planes_verts,
+            wgpu::BufferUsages::VERTEX,
+        );
+
+        Self {
+            mesh_pipeline,
+            line_pipeline,
+            uniform_buffer,
+            bind_group,
+            mesh_vbuf: None,
+            mesh_ibuf: None,
+            mesh_index_count: 0,
+            edge_vbuf: None,
+            edge_vert_count: 0,
+            grid_vbuf,
+            grid_vert_count: grid_verts.len() as u32,
+            planes_vbuf,
+            planes_vert_count: planes_verts.len() as u32,
+            uploaded_revision: 0,
+        }
+    }
+
+    pub fn upload_mesh_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: &RenderMesh,
+        revision: u64,
+    ) {
+        if self.uploaded_revision == revision {
+            return;
+        }
+        self.uploaded_revision = revision;
+
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            self.mesh_vbuf = None;
+            self.mesh_ibuf = None;
+            self.mesh_index_count = 0;
+        } else {
+            let verts: Vec<MeshVertex> = mesh
+                .positions
+                .iter()
+                .zip(mesh.normals.iter())
+                .zip(mesh.vert_face_ids.iter())
+                .map(|((&pos, &normal), &face_id)| MeshVertex {
+                    pos,
+                    normal,
+                    face_id,
+                    _pad: 0,
+                })
+                .collect();
+            self.mesh_vbuf = Some(create_buf(
+                device,
+                "cad_mesh_vb",
+                &verts,
+                wgpu::BufferUsages::VERTEX,
+            ));
+            self.mesh_ibuf = Some(create_buf(
+                device,
+                "cad_mesh_ib",
+                &mesh.indices,
+                wgpu::BufferUsages::INDEX,
+            ));
+            self.mesh_index_count = mesh.indices.len() as u32;
+        }
+
+        if mesh.edge_positions.is_empty() {
+            self.edge_vbuf = None;
+            self.edge_vert_count = 0;
+        } else {
+            let edges: Vec<LineVertex> = mesh
+                .edge_positions
+                .iter()
+                .zip(mesh.edge_segment_ids.iter())
+                .map(|(&pos, &edge_id)| LineVertex {
+                    pos,
+                    color: [0.08, 0.10, 0.13, 0.95],
+                    edge_id,
+                    _pad: [0; 3],
+                })
+                .collect();
+            self.edge_vbuf = Some(create_buf(
+                device,
+                "cad_edge_vb",
+                &edges,
+                wgpu::BufferUsages::VERTEX,
+            ));
+            self.edge_vert_count = edges.len() as u32;
+        }
+    }
+}
+
+pub struct CadViewportCallback {
+    pub mesh: Arc<RenderMesh>,
+    pub revision: u64,
+    pub view_proj: Mat4,
+    pub eye_pos: [f32; 3],
+    pub base_color: [f32; 3],
+    pub display_mode: DisplayMode,
+    pub show_grid: bool,
+    pub show_planes: bool,
+    pub section_enabled: bool,
+    pub section_offset: f32,
+    pub hover_face: u32,
+    pub selected_face: u32,
+    pub hover_edge: u32,
+    pub selected_edge: u32,
+}
+
+impl egui_wgpu::CallbackTrait for CadViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(res) = callback_resources.get_mut::<CadGpuResources>() else {
+            return Vec::new();
+        };
+        res.upload_mesh_if_needed(device, &self.mesh, self.revision);
+
+        let uniforms = CadUniforms {
+            view_proj: self.view_proj.to_cols_array_2d(),
+            eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
+            base_color: [
+                self.base_color[0],
+                self.base_color[1],
+                self.base_color[2],
+                1.0,
+            ],
+            section_plane: [0.0, 0.0, 1.0, self.section_offset],
+            highlight_ids: [
+                self.hover_face,
+                self.selected_face,
+                self.hover_edge,
+                self.selected_edge,
+            ],
+            flags: [if self.section_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(res) = callback_resources.get::<CadGpuResources>() else {
+            return;
+        };
+
+        if self.show_grid {
+            render_pass.set_pipeline(&res.line_pipeline);
+            render_pass.set_bind_group(0, &res.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, res.grid_vbuf.slice(..));
+            render_pass.draw(0..res.grid_vert_count, 0..1);
+        }
+
+        if self.show_planes {
+            render_pass.set_pipeline(&res.line_pipeline);
+            render_pass.set_bind_group(0, &res.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, res.planes_vbuf.slice(..));
+            render_pass.draw(0..res.planes_vert_count, 0..1);
+        }
+
+        if self.display_mode != DisplayMode::Wireframe {
+            if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
+                if res.mesh_index_count > 0 {
+                    render_pass.set_pipeline(&res.mesh_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, vb.slice(..));
+                    render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..res.mesh_index_count, 0, 0..1);
+                }
+            }
+        }
+
+        if self.display_mode != DisplayMode::Shaded {
+            if let Some(evb) = &res.edge_vbuf {
+                if res.edge_vert_count > 0 {
+                    render_pass.set_pipeline(&res.line_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, evb.slice(..));
+                    render_pass.draw(0..res.edge_vert_count, 0..1);
+                }
+            }
+        }
+    }
+}
+
+fn create_buf<T: Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(data),
+        usage,
+    })
+}
+
+fn push_line(out: &mut Vec<LineVertex>, a: [f32; 3], b: [f32; 3], color: [f32; 4]) {
+    out.push(LineVertex {
+        pos: a,
+        color,
+        edge_id: 0,
+        _pad: [0; 3],
+    });
+    out.push(LineVertex {
+        pos: b,
+        color,
+        edge_id: 0,
+        _pad: [0; 3],
+    });
+}
+
+fn build_grid_and_triad() -> Vec<LineVertex> {
+    let mut v = Vec::new();
+    let half = 150.0_f32;
+    let step = 10.0_f32;
+    let count = (half / step) as i32;
+    for i in -count..=count {
+        let p = i as f32 * step;
+        let major = i % 5 == 0;
+        let col = if major {
+            [0.52, 0.57, 0.64, 0.42]
+        } else {
+            [0.62, 0.67, 0.73, 0.22]
+        };
+        push_line(&mut v, [-half, 0.0, p], [half, 0.0, p], col);
+        push_line(&mut v, [p, 0.0, -half], [p, 0.0, half], col);
+    }
+
+    // Origin triad (X=Red, Y=Green, Z=Blue)
+    let ax = 35.0;
+    push_line(&mut v, [0.0, 0.05, 0.0], [ax, 0.05, 0.0], [0.92, 0.22, 0.22, 1.0]);
+    push_line(&mut v, [0.0, 0.05, 0.0], [0.0, ax, 0.0], [0.18, 0.76, 0.28, 1.0]);
+    push_line(&mut v, [0.0, 0.05, 0.0], [0.0, 0.05, ax], [0.18, 0.48, 0.96, 1.0]);
+    v
+}
+
+fn build_ref_planes() -> Vec<LineVertex> {
+    let mut v = Vec::new();
+    let s = 70.0_f32;
+    // Front Plane (XY) - Blue outline
+    let c_front = [0.20, 0.55, 0.95, 0.65];
+    push_line(&mut v, [-s, -s, 0.0], [s, -s, 0.0], c_front);
+    push_line(&mut v, [s, -s, 0.0], [s, s, 0.0], c_front);
+    push_line(&mut v, [s, s, 0.0], [-s, s, 0.0], c_front);
+    push_line(&mut v, [-s, s, 0.0], [-s, -s, 0.0], c_front);
+    // Top Plane (XZ) - Green outline
+    let c_top = [0.20, 0.75, 0.45, 0.65];
+    push_line(&mut v, [-s, 0.0, -s], [s, 0.0, -s], c_top);
+    push_line(&mut v, [s, 0.0, -s], [s, 0.0, s], c_top);
+    push_line(&mut v, [s, 0.0, s], [-s, 0.0, s], c_top);
+    push_line(&mut v, [-s, 0.0, s], [-s, 0.0, -s], c_top);
+    // Right Plane (YZ) - Orange outline
+    let c_right = [0.95, 0.55, 0.20, 0.65];
+    push_line(&mut v, [0.0, -s, -s], [0.0, s, -s], c_right);
+    push_line(&mut v, [0.0, s, -s], [0.0, s, s], c_right);
+    push_line(&mut v, [0.0, s, s], [0.0, -s, s], c_right);
+    push_line(&mut v, [0.0, -s, s], [0.0, -s, -s], c_right);
+    v
+}

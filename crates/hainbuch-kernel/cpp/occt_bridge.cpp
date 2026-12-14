@@ -1,0 +1,813 @@
+#include "occt_bridge.h"
+#include "hainbuch-kernel/src/lib.rs.h"
+
+#include <Bnd_Box.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepFilletAPI_MakeChamfer.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
+#include <BRepGProp.hxx>
+#include <BRepGProp_Face.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepOffsetAPI_MakeThickSolid.hxx>
+#include <BRepOffsetAPI_ThruSections.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Tool.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <GCPnts_UniformDeflection.hxx>
+#include <GProp_GProps.hxx>
+#include <GeomAbs_CurveType.hxx>
+#include <GeomAbs_SurfaceType.hxx>
+#include <IGESControl_Writer.hxx>
+#include <Poly_Triangulation.hxx>
+#include <STEPControl_Reader.hxx>
+#include <STEPControl_Writer.hxx>
+#include <Standard_Failure.hxx>
+#include <StlAPI_Writer.hxx>
+#include <TopAbs_Orientation.hxx>
+#include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_ListOfShape.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Ax2.hxx>
+#include <gp_Circ.hxx>
+#include <gp_Cylinder.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Vec.hxx>
+
+#include <cmath>
+#include <stdexcept>
+
+namespace hainbuch {
+
+static std::string to_std_string(rust::Str s) {
+    return std::string(s.data(), s.size());
+}
+
+std::unique_ptr<ShapeHandle> make_box(
+    double dx, double dy, double dz,
+    double ox, double oy, double oz) {
+    if (dx <= 1e-6 || dy <= 1e-6 || dz <= 1e-6) {
+        throw std::runtime_error("Box dimensions must be positive");
+    }
+    BRepPrimAPI_MakeBox mk(gp_Pnt(ox, oy, oz), dx, dy, dz);
+    mk.Build();
+    if (!mk.IsDone()) {
+        throw std::runtime_error("OCCT MakeBox failed");
+    }
+    return std::make_unique<ShapeHandle>(mk.Shape());
+}
+
+std::unique_ptr<ShapeHandle> make_cylinder(
+    double radius, double height,
+    double ox, double oy, double oz,
+    double ax, double ay, double az) {
+    if (radius <= 1e-6 || height <= 1e-6) {
+        throw std::runtime_error("Cylinder radius and height must be positive");
+    }
+    gp_Ax2 axis(gp_Pnt(ox, oy, oz), gp_Dir(ax, ay, az));
+    BRepPrimAPI_MakeCylinder mk(axis, radius, height);
+    mk.Build();
+    if (!mk.IsDone()) {
+        throw std::runtime_error("OCCT MakeCylinder failed");
+    }
+    return std::make_unique<ShapeHandle>(mk.Shape());
+}
+
+std::unique_ptr<ShapeHandle> extrude_polygon(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    rust::Slice<const double> pts_xy,
+    double depth,
+    bool symmetric) {
+    if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
+        throw std::runtime_error("Polygon requires at least 3 2D points");
+    }
+    if (std::abs(depth) <= 1e-6) {
+        throw std::runtime_error("Extrude depth must be non-zero");
+    }
+
+    double shift = symmetric ? -0.5 * depth : 0.0;
+    BRepBuilderAPI_MakePolygon poly;
+    size_t n_pts = pts_xy.size() / 2;
+    for (size_t i = 0; i < n_pts; ++i) {
+        double x = pts_xy[2 * i];
+        double y = pts_xy[2 * i + 1];
+        double px = ox + x * ux + y * vx + shift * nx;
+        double py = oy + x * uy + y * vy + shift * ny;
+        double pz = oz + x * uz + y * vz + shift * nz;
+        poly.Add(gp_Pnt(px, py, pz));
+    }
+    poly.Close();
+    if (!poly.IsDone()) {
+        throw std::runtime_error("OCCT MakePolygon failed");
+    }
+
+    BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+    if (!mk_face.IsDone()) {
+        throw std::runtime_error("OCCT MakeFace from polygon failed");
+    }
+
+    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+    prism.Build();
+    if (!prism.IsDone()) {
+        throw std::runtime_error("OCCT MakePrism failed");
+    }
+    return std::make_unique<ShapeHandle>(prism.Shape());
+}
+
+std::unique_ptr<ShapeHandle> extrude_circle(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    double cx, double cy, double radius,
+    double depth,
+    bool symmetric) {
+    if (radius <= 1e-6 || std::abs(depth) <= 1e-6) {
+        throw std::runtime_error("Circle radius and depth must be non-zero");
+    }
+
+    double shift = symmetric ? -0.5 * depth : 0.0;
+    gp_Pnt center(
+        ox + cx * ux + cy * vx + shift * nx,
+        oy + cx * uy + cy * vy + shift * ny,
+        oz + cx * uz + cy * vz + shift * nz);
+    gp_Ax2 ax2(center, gp_Dir(nx, ny, nz), gp_Dir(ux, uy, uz));
+    gp_Circ circ(ax2, radius);
+    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ);
+    TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
+    BRepBuilderAPI_MakeFace mk_face(wire, true);
+    if (!mk_face.IsDone()) {
+        throw std::runtime_error("OCCT MakeFace from circle failed");
+    }
+
+    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+    prism.Build();
+    if (!prism.IsDone()) {
+        throw std::runtime_error("OCCT MakePrism (circle) failed");
+    }
+    return std::make_unique<ShapeHandle>(prism.Shape());
+}
+
+std::unique_ptr<ShapeHandle> extrude_wire_segments(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    rust::Slice<const uint8_t> seg_types,
+    rust::Slice<const double> seg_coords,
+    double depth,
+    bool symmetric) {
+    size_t n_seg = seg_types.size();
+    if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
+        throw std::runtime_error("Invalid wire segment array for analytical extrusion");
+    }
+    if (std::abs(depth) <= 1e-6) {
+        throw std::runtime_error("Extrude depth must be non-zero");
+    }
+
+    double shift = symmetric ? -0.5 * depth : 0.0;
+    auto to_pnt = [&](double x, double y) -> gp_Pnt {
+        return gp_Pnt(
+            ox + x * ux + y * vx + shift * nx,
+            oy + x * uy + y * vy + shift * ny,
+            oz + x * uz + y * vz + shift * nz);
+    };
+
+    BRepBuilderAPI_MakeWire mk_wire;
+    for (size_t i = 0; i < n_seg; ++i) {
+        double x0 = seg_coords[6 * i + 0];
+        double y0 = seg_coords[6 * i + 1];
+        double xm = seg_coords[6 * i + 2];
+        double ym = seg_coords[6 * i + 3];
+        double x1 = seg_coords[6 * i + 4];
+        double y1 = seg_coords[6 * i + 5];
+
+        gp_Pnt p0 = to_pnt(x0, y0);
+        gp_Pnt p1 = to_pnt(x1, y1);
+        if (p0.Distance(p1) < 1e-6) {
+            continue;
+        }
+
+        if (seg_types[i] == 1) {
+            gp_Pnt pm = to_pnt(xm, ym);
+            GC_MakeArcOfCircle arc(p0, pm, p1);
+            if (!arc.IsDone()) {
+                throw std::runtime_error("OCCT GC_MakeArcOfCircle failed (collinear or degenerate arc)");
+            }
+            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(arc.Value());
+            mk_wire.Add(edge);
+        } else {
+            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(p0, p1);
+            mk_wire.Add(edge);
+        }
+    }
+
+    if (!mk_wire.IsDone()) {
+        throw std::runtime_error("OCCT MakeWire (analytical segments) failed");
+    }
+    BRepBuilderAPI_MakeFace mk_face(mk_wire.Wire(), true);
+    if (!mk_face.IsDone()) {
+        throw std::runtime_error("OCCT MakeFace from analytical wire failed");
+    }
+    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+    prism.Build();
+    if (!prism.IsDone()) {
+        throw std::runtime_error("OCCT MakePrism (analytical wire) failed");
+    }
+    return std::make_unique<ShapeHandle>(prism.Shape());
+}
+
+std::unique_ptr<ShapeHandle> revolve_polygon(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    rust::Slice<const double> pts_xy,
+    double ax_ox, double ax_oy, double ax_oz,
+    double ax_dx, double ax_dy, double ax_dz,
+    double angle_deg) {
+    if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
+        throw std::runtime_error("Revolve profile requires at least 3 2D points");
+    }
+    BRepBuilderAPI_MakePolygon poly;
+    size_t n_pts = pts_xy.size() / 2;
+    for (size_t i = 0; i < n_pts; ++i) {
+        double x = pts_xy[2 * i];
+        double y = pts_xy[2 * i + 1];
+        poly.Add(gp_Pnt(
+            ox + x * ux + y * vx,
+            oy + x * uy + y * vy,
+            oz + x * uz + y * vz));
+    }
+    poly.Close();
+    BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+    if (!mk_face.IsDone()) {
+        throw std::runtime_error("OCCT MakeFace for revolve failed");
+    }
+
+    gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
+    double angle_rad = angle_deg * M_PI / 180.0;
+    BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, angle_rad, true);
+    revol.Build();
+    if (!revol.IsDone()) {
+        throw std::runtime_error("OCCT MakeRevol failed");
+    }
+    return std::make_unique<ShapeHandle>(revol.Shape());
+}
+
+std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
+    BRepAlgoAPI_Fuse op(a.shape, b.shape);
+    op.SetFuzzyValue(1e-5);
+    op.Build();
+    if (!op.IsDone()) {
+        throw std::runtime_error("OCCT Boolean Fuse failed");
+    }
+    return std::make_unique<ShapeHandle>(op.Shape());
+}
+
+std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
+    BRepAlgoAPI_Cut op(a.shape, b.shape);
+    op.SetFuzzyValue(1e-5);
+    op.Build();
+    if (!op.IsDone()) {
+        throw std::runtime_error("OCCT Boolean Cut failed");
+    }
+    return std::make_unique<ShapeHandle>(op.Shape());
+}
+
+std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
+    BRepAlgoAPI_Common op(a.shape, b.shape);
+    op.SetFuzzyValue(1e-5);
+    op.Build();
+    if (!op.IsDone()) {
+        throw std::runtime_error("OCCT Boolean Common failed");
+    }
+    return std::make_unique<ShapeHandle>(op.Shape());
+}
+
+std::unique_ptr<ShapeHandle> apply_fillet(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double radius) {
+    if (radius <= 1e-5) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    TopTools_IndexedMapOfShape edge_map;
+    TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+    if (edge_map.IsEmpty()) {
+        throw std::runtime_error("No edges available for fillet");
+    }
+    TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+    TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+
+    auto is_sharp_edge = [&](const TopoDS_Edge& edge) -> bool {
+        if (BRep_Tool::Degenerated(edge)) return false;
+        if (!edge_faces.Contains(edge)) return false;
+        const TopTools_ListOfShape& flist = edge_faces.FindFromKey(edge);
+        if (flist.Extent() < 2) return false;
+        const TopoDS_Face& f1 = TopoDS::Face(flist.First());
+        const TopoDS_Face& f2 = TopoDS::Face(flist.Last());
+        if (f1.IsSame(f2)) return false; // skip cylindrical/periodic seam edges
+        return true;
+    };
+
+    BRepFilletAPI_MakeFillet mk(shape.shape);
+    int added = 0;
+    if (edge_ids.empty()) {
+        for (int i = 1; i <= edge_map.Extent(); ++i) {
+            const TopoDS_Edge& edge = TopoDS::Edge(edge_map(i));
+            if (is_sharp_edge(edge)) {
+                mk.Add(radius, edge);
+                added++;
+            }
+        }
+    } else {
+        for (uint32_t eid : edge_ids) {
+            if (eid >= 1 && static_cast<int>(eid) <= edge_map.Extent()) {
+                const TopoDS_Edge& edge = TopoDS::Edge(edge_map(static_cast<int>(eid)));
+                if (is_sharp_edge(edge)) {
+                    mk.Add(radius, edge);
+                    added++;
+                }
+            }
+        }
+    }
+
+    if (added == 0) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    try {
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("OCCT Fillet could not be built (radius may be too large for selected edges)");
+        }
+        return std::make_unique<ShapeHandle>(mk.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Fillet error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> apply_chamfer(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double distance) {
+    if (distance <= 1e-5) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    TopTools_IndexedMapOfShape edge_map;
+    TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+    TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+    TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+
+    BRepFilletAPI_MakeChamfer mk(shape.shape);
+    int added = 0;
+    auto add_edge = [&](int idx) {
+        if (idx < 1 || idx > edge_map.Extent()) return;
+        const TopoDS_Edge& edge = TopoDS::Edge(edge_map(idx));
+        if (BRep_Tool::Degenerated(edge)) return;
+        if (edge_faces.Contains(edge)) {
+            const TopTools_ListOfShape& faces = edge_faces.FindFromKey(edge);
+            if (faces.Extent() >= 2 && !faces.First().IsSame(faces.Last())) {
+                mk.Add(distance, edge);
+                added++;
+            }
+        }
+    };
+
+    if (edge_ids.empty()) {
+        for (int i = 1; i <= edge_map.Extent(); ++i) {
+            add_edge(i);
+        }
+    } else {
+        for (uint32_t eid : edge_ids) {
+            add_edge(static_cast<int>(eid));
+        }
+    }
+
+    if (added == 0) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    try {
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("OCCT Chamfer could not be built (distance may be too large)");
+        }
+        return std::make_unique<ShapeHandle>(mk.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Chamfer error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> apply_shell(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> remove_face_ids,
+    double thickness) {
+    if (std::abs(thickness) <= 1e-4) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    TopTools_IndexedMapOfShape face_map;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+    if (face_map.IsEmpty()) {
+        throw std::runtime_error("No faces available for Shell");
+    }
+
+    TopTools_ListOfShape faces_to_remove;
+    if (remove_face_ids.empty()) {
+        // Default: open the highest planar face (+Y) so Shell hollows from the top like SOLIDWORKS
+        int best_idx = 1;
+        double best_y = -1e18;
+        for (int i = 1; i <= face_map.Extent(); ++i) {
+            const TopoDS_Face& f = TopoDS::Face(face_map(i));
+            BRepAdaptor_Surface surf(f, true);
+            if (surf.GetType() == GeomAbs_Plane) {
+                GProp_GProps sp;
+                BRepGProp::SurfaceProperties(f, sp);
+                gp_Pnt c = sp.CentreOfMass();
+                if (c.Y() > best_y) {
+                    best_y = c.Y();
+                    best_idx = i;
+                }
+            }
+        }
+        faces_to_remove.Append(face_map(best_idx));
+    } else {
+        for (uint32_t fid : remove_face_ids) {
+            if (fid >= 1 && static_cast<int>(fid) <= face_map.Extent()) {
+                faces_to_remove.Append(face_map(static_cast<int>(fid)));
+            }
+        }
+    }
+
+    try {
+        BRepOffsetAPI_MakeThickSolid mk;
+        mk.MakeThickSolidByJoin(shape.shape, faces_to_remove, -std::abs(thickness), 1e-3);
+        if (!mk.IsDone()) {
+            throw std::runtime_error("OCCT Shell (MakeThickSolid) failed — try smaller wall thickness");
+        }
+        return std::make_unique<ShapeHandle>(mk.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Shell error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_loft_circles(
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double nx, double ny, double nz,
+    rust::Slice<const double> heights,
+    rust::Slice<const double> radii,
+    bool ruled) {
+    if (heights.size() < 2 || heights.size() != radii.size()) {
+        throw std::runtime_error("Loft requires at least 2 matching height/radius sections");
+    }
+    try {
+        BRepOffsetAPI_ThruSections loft(true, ruled, 1e-5);
+        gp_Dir n_dir(nx, ny, nz);
+        gp_Dir u_dir(ux, uy, uz);
+        for (size_t i = 0; i < heights.size(); ++i) {
+            double h = heights[i];
+            double r = radii[i];
+            if (r <= 1e-4) {
+                throw std::runtime_error("Loft section radius must be positive");
+            }
+            gp_Pnt center(ox + nx * h, oy + ny * h, oz + nz * h);
+            gp_Ax2 ax2(center, n_dir, u_dir);
+            gp_Circ circ(ax2, r);
+            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ);
+            TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
+            loft.AddWire(wire);
+        }
+        loft.Build();
+        if (!loft.IsDone()) {
+            throw std::runtime_error("OCCT Loft (ThruSections) failed");
+        }
+        return std::make_unique<ShapeHandle>(loft.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Loft error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> mirror_shape(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    bool fuse_with_original) {
+    gp_Trsf trsf;
+    gp_Ax2 mirror_plane(gp_Pnt(ox, oy, oz), gp_Dir(nx, ny, nz));
+    trsf.SetMirror(mirror_plane);
+    BRepBuilderAPI_Transform xform(shape.shape, trsf, true);
+    if (!xform.IsDone()) {
+        throw std::runtime_error("OCCT Mirror transform failed");
+    }
+    TopoDS_Shape mirrored = xform.Shape();
+    if (!fuse_with_original) {
+        return std::make_unique<ShapeHandle>(mirrored);
+    }
+    BRepAlgoAPI_Fuse fuse(shape.shape, mirrored);
+    fuse.SetFuzzyValue(1e-4);
+    fuse.Build();
+    if (!fuse.IsDone()) {
+        throw std::runtime_error("OCCT Mirror + Fuse failed");
+    }
+    return std::make_unique<ShapeHandle>(fuse.Shape());
+}
+
+TessellationResult tessellate_shape(
+    const ShapeHandle& shape,
+    double linear_deflection,
+    double angular_deflection) {
+    TessellationResult out;
+    if (shape.shape.IsNull()) {
+        return out;
+    }
+
+    BRepMesh_IncrementalMesh mesher(shape.shape, linear_deflection, false, angular_deflection, true);
+    mesher.Perform();
+
+    TopTools_IndexedMapOfShape face_map;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+
+    for (int f_idx = 1; f_idx <= face_map.Extent(); ++f_idx) {
+        const TopoDS_Face& face = TopoDS::Face(face_map(f_idx));
+        TopLoc_Location loc;
+        Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
+
+        // Compute face metadata for inspection & Measure tool
+        FaceMeta fmeta{};
+        fmeta.id = static_cast<uint32_t>(f_idx);
+        GProp_GProps sprops;
+        BRepGProp::SurfaceProperties(face, sprops);
+        fmeta.area = sprops.Mass();
+        gp_Pnt com = sprops.CentreOfMass();
+        fmeta.cx = static_cast<float>(com.X());
+        fmeta.cy = static_cast<float>(com.Y());
+        fmeta.cz = static_cast<float>(com.Z());
+        fmeta.nx = 0.0f;
+        fmeta.ny = 0.0f;
+        fmeta.nz = 1.0f;
+        fmeta.is_planar = false;
+        fmeta.is_cylindrical = false;
+        fmeta.radius = 0.0;
+
+        BRepAdaptor_Surface surf(face, true);
+        if (surf.GetType() == GeomAbs_Plane) {
+            fmeta.is_planar = true;
+            gp_Dir dir = surf.Plane().Axis().Direction();
+            if (face.Orientation() == TopAbs_REVERSED) {
+                dir.Reverse();
+            }
+            fmeta.nx = static_cast<float>(dir.X());
+            fmeta.ny = static_cast<float>(dir.Y());
+            fmeta.nz = static_cast<float>(dir.Z());
+        } else if (surf.GetType() == GeomAbs_Cylinder) {
+            fmeta.is_cylindrical = true;
+            gp_Cylinder cyl = surf.Cylinder();
+            fmeta.radius = cyl.Radius();
+            gp_Dir dir = cyl.Axis().Direction();
+            fmeta.nx = static_cast<float>(dir.X());
+            fmeta.ny = static_cast<float>(dir.Y());
+            fmeta.nz = static_cast<float>(dir.Z());
+        }
+        out.faces.push_back(fmeta);
+
+        if (tri.IsNull()) {
+            continue;
+        }
+
+        const gp_Trsf& trsf = loc.Transformation();
+        bool reversed = (face.Orientation() == TopAbs_REVERSED);
+        BRepGProp_Face gprop_face(face);
+        bool has_uv = tri->HasUVNodes();
+
+        uint32_t base_vert = static_cast<uint32_t>(out.positions.size() / 3);
+        int nb_nodes = tri->NbNodes();
+        for (int n = 1; n <= nb_nodes; ++n) {
+            gp_Pnt p = tri->Node(n).Transformed(trsf);
+            out.positions.push_back(static_cast<float>(p.X()));
+            out.positions.push_back(static_cast<float>(p.Y()));
+            out.positions.push_back(static_cast<float>(p.Z()));
+
+            gp_Vec norm(0.0, 0.0, 1.0);
+            if (has_uv) {
+                gp_Pnt2d uv = tri->UVNode(n);
+                gp_Pnt dummy_p;
+                gprop_face.Normal(uv.X(), uv.Y(), dummy_p, norm);
+                double mag = norm.Magnitude();
+                if (mag > 1e-12) {
+                    norm /= mag;
+                } else {
+                    norm.SetCoord(0.0, 0.0, 1.0);
+                }
+            } else if (fmeta.is_planar) {
+                norm.SetCoord(fmeta.nx, fmeta.ny, fmeta.nz);
+            }
+            out.normals.push_back(static_cast<float>(norm.X()));
+            out.normals.push_back(static_cast<float>(norm.Y()));
+            out.normals.push_back(static_cast<float>(norm.Z()));
+            out.vert_face_ids.push_back(static_cast<uint32_t>(f_idx));
+        }
+
+        int nb_tris = tri->NbTriangles();
+        for (int t = 1; t <= nb_tris; ++t) {
+            int i1, i2, i3;
+            tri->Triangle(t).Get(i1, i2, i3);
+            if (reversed) {
+                std::swap(i2, i3);
+            }
+            out.indices.push_back(base_vert + static_cast<uint32_t>(i1 - 1));
+            out.indices.push_back(base_vert + static_cast<uint32_t>(i2 - 1));
+            out.indices.push_back(base_vert + static_cast<uint32_t>(i3 - 1));
+        }
+    }
+
+    // Extract sharp B-Rep edge polylines for crisp CAD wireframe & interactive edge picking
+    TopTools_IndexedMapOfShape edge_map;
+    TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+    TopTools_IndexedDataMapOfShapeListOfShape edge_faces_map;
+    TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces_map);
+    for (int e_idx = 1; e_idx <= edge_map.Extent(); ++e_idx) {
+        const TopoDS_Edge& edge = TopoDS::Edge(edge_map(e_idx));
+        if (BRep_Tool::Degenerated(edge)) {
+            continue;
+        }
+        // Skip periodic cylindrical UV seam edges so cylinders look crisp like SolidWorks
+        if (edge_faces_map.Contains(edge)) {
+            const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
+            if (fl.Extent() == 1 || (fl.Extent() == 2 && fl.First().IsSame(fl.Last()))) {
+                continue;
+            }
+        }
+        BRepAdaptor_Curve curve(edge);
+        double first = curve.FirstParameter();
+        double last = curve.LastParameter();
+        if (!std::isfinite(first) || !std::isfinite(last)) {
+            continue;
+        }
+
+        EdgeMeta emeta{};
+        emeta.id = static_cast<uint32_t>(e_idx);
+        GProp_GProps lprops;
+        BRepGProp::LinearProperties(edge, lprops);
+        emeta.length = lprops.Mass();
+        gp_Pnt mid = curve.Value(0.5 * (first + last));
+        emeta.mx = static_cast<float>(mid.X());
+        emeta.my = static_cast<float>(mid.Y());
+        emeta.mz = static_cast<float>(mid.Z());
+        emeta.is_circular = (curve.GetType() == GeomAbs_Circle);
+        emeta.radius = emeta.is_circular ? curve.Circle().Radius() : 0.0;
+        out.edges.push_back(emeta);
+
+        GCPnts_UniformDeflection disc(curve, linear_deflection * 0.5, true);
+        if (disc.IsDone() && disc.NbPoints() >= 2) {
+            int np = disc.NbPoints();
+            for (int k = 1; k < np; ++k) {
+                gp_Pnt p0 = disc.Value(k);
+                gp_Pnt p1 = disc.Value(k + 1);
+                out.edge_positions.push_back(static_cast<float>(p0.X()));
+                out.edge_positions.push_back(static_cast<float>(p0.Y()));
+                out.edge_positions.push_back(static_cast<float>(p0.Z()));
+                out.edge_positions.push_back(static_cast<float>(p1.X()));
+                out.edge_positions.push_back(static_cast<float>(p1.Y()));
+                out.edge_positions.push_back(static_cast<float>(p1.Z()));
+                out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+            }
+        }
+    }
+
+    return out;
+}
+
+MassPropsResult compute_mass_props(const ShapeHandle& shape) {
+    MassPropsResult out{};
+    if (shape.shape.IsNull()) {
+        return out;
+    }
+
+    GProp_GProps vprops;
+    BRepGProp::VolumeProperties(shape.shape, vprops);
+    out.volume_mm3 = vprops.Mass();
+    gp_Pnt com = vprops.CentreOfMass();
+    out.com_x = com.X();
+    out.com_y = com.Y();
+    out.com_z = com.Z();
+
+    GProp_GProps sprops;
+    BRepGProp::SurfaceProperties(shape.shape, sprops);
+    out.surface_area_mm2 = sprops.Mass();
+
+    Bnd_Box bbox;
+    BRepBndLib::Add(shape.shape, bbox);
+    if (!bbox.IsVoid()) {
+        bbox.Get(
+            out.bbox_min_x, out.bbox_min_y, out.bbox_min_z,
+            out.bbox_max_x, out.bbox_max_y, out.bbox_max_z);
+    }
+
+    TopTools_IndexedMapOfShape faces, edges, solids;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, faces);
+    TopExp::MapShapes(shape.shape, TopAbs_EDGE, edges);
+    TopExp::MapShapes(shape.shape, TopAbs_SOLID, solids);
+    out.num_faces = static_cast<uint32_t>(faces.Extent());
+    out.num_edges = static_cast<uint32_t>(edges.Extent());
+    out.num_solids = static_cast<uint32_t>(solids.Extent());
+
+    return out;
+}
+
+void export_step_file(const ShapeHandle& shape, rust::Str path) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("Cannot export empty shape to STEP");
+    }
+    STEPControl_Writer writer;
+    IFSelect_ReturnStatus st = writer.Transfer(shape.shape, STEPControl_AsIs);
+    if (st != IFSelect_RetDone) {
+        throw std::runtime_error("OCCT STEP transfer failed");
+    }
+    std::string p = to_std_string(path);
+    if (writer.Write(p.c_str()) != IFSelect_RetDone) {
+        throw std::runtime_error("OCCT STEP write failed: " + p);
+    }
+}
+
+std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
+    STEPControl_Reader reader;
+    std::string p = to_std_string(path);
+    IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
+    if (st != IFSelect_RetDone) {
+        throw std::runtime_error("OCCT STEP read failed: " + p);
+    }
+    reader.TransferRoots();
+    TopoDS_Shape s = reader.OneShape();
+    if (s.IsNull()) {
+        throw std::runtime_error("Imported STEP file contained no valid geometry");
+    }
+    return std::make_unique<ShapeHandle>(s);
+}
+
+void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("Cannot export empty shape to STL");
+    }
+    BRepMesh_IncrementalMesh mesher(shape.shape, deflection, false, 0.25, true);
+    mesher.Perform();
+    StlAPI_Writer writer;
+    writer.ASCIIMode() = false;
+    std::string p = to_std_string(path);
+    if (!writer.Write(shape.shape, p.c_str())) {
+        throw std::runtime_error("OCCT STL write failed: " + p);
+    }
+}
+
+void export_iges_file(const ShapeHandle& shape, rust::Str path) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("Cannot export empty shape to IGES");
+    }
+    IGESControl_Writer writer;
+    writer.AddShape(shape.shape);
+    writer.ComputeModel();
+    std::string p = to_std_string(path);
+    if (!writer.Write(p.c_str())) {
+        throw std::runtime_error("OCCT IGES write failed: " + p);
+    }
+}
+
+void export_brep_file(const ShapeHandle& shape, rust::Str path) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("Cannot export empty shape to BREP");
+    }
+    std::string p = to_std_string(path);
+    if (!BRepTools::Write(shape.shape, p.c_str())) {
+        throw std::runtime_error("OCCT BREP write failed: " + p);
+    }
+}
+
+} // namespace hainbuch

@@ -1,0 +1,1062 @@
+//! Parametric feature tree, rollback bar, material library, undo/redo, and .hcad persistence.
+
+use hainbuch_kernel::{BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh};
+use hainbuch_sketch::{ClosedProfile2D, Sketch2D, WireSegment2D};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use thiserror::Error;
+
+pub type FeatureId = u32;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("Kernel error: {0}")]
+    Kernel(#[from] KernelError),
+    #[error("Sketch {0} not found")]
+    MissingSketch(FeatureId),
+    #[error("Feature has no closed profiles")]
+    NoProfiles,
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BasePlane {
+    Front,
+    Top,
+    Right,
+}
+
+impl BasePlane {
+    pub fn label(self) -> &'static str {
+        match self {
+            BasePlane::Front => "Ebene Vorne",
+            BasePlane::Top => "Ebene Oben",
+            BasePlane::Right => "Ebene Rechts",
+        }
+    }
+
+    pub fn frame(self) -> PlaneFrame {
+        match self {
+            BasePlane::Front => PlaneFrame::front(),
+            BasePlane::Top => PlaneFrame::top(),
+            BasePlane::Right => PlaneFrame::right(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlaneRef {
+    pub base: BasePlane,
+    pub offset_mm: f64,
+}
+
+impl PlaneRef {
+    pub fn new(base: BasePlane, offset_mm: f64) -> Self {
+        Self { base, offset_mm }
+    }
+
+    pub fn to_frame(self) -> PlaneFrame {
+        self.base.frame().offset(self.offset_mm)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaterialKind {
+    AlloySteel42CrMo4,
+    Aluminum6061,
+    Stainless304,
+    TitaniumTi6Al4V,
+    BrassCuZn39Pb3,
+    PomDelrin,
+}
+
+impl MaterialKind {
+    pub const ALL: [MaterialKind; 6] = [
+        MaterialKind::AlloySteel42CrMo4,
+        MaterialKind::Aluminum6061,
+        MaterialKind::Stainless304,
+        MaterialKind::TitaniumTi6Al4V,
+        MaterialKind::BrassCuZn39Pb3,
+        MaterialKind::PomDelrin,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => "Vergütungsstahl 42CrMo4 (7,85 g/cm³)",
+            MaterialKind::Aluminum6061 => "Aluminium 6061-T6 (2,70 g/cm³)",
+            MaterialKind::Stainless304 => "Edelstahl 1.4301 / V2A (8,00 g/cm³)",
+            MaterialKind::TitaniumTi6Al4V => "Titan Ti-6Al-4V (4,43 g/cm³)",
+            MaterialKind::BrassCuZn39Pb3 => "Messing CuZn39Pb3 (8,47 g/cm³)",
+            MaterialKind::PomDelrin => "POM-C Delrin (1,41 g/cm³)",
+        }
+    }
+
+    /// Density in g/cm³ (also equals mg/mm³).
+    pub fn density_g_cm3(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 7.85,
+            MaterialKind::Aluminum6061 => 2.70,
+            MaterialKind::Stainless304 => 8.00,
+            MaterialKind::TitaniumTi6Al4V => 4.43,
+            MaterialKind::BrassCuZn39Pb3 => 8.47,
+            MaterialKind::PomDelrin => 1.41,
+        }
+    }
+
+    /// Linear RGB base color for CAD shading.
+    pub fn base_color(self) -> [f32; 3] {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => [0.64, 0.68, 0.73],
+            MaterialKind::Aluminum6061 => [0.78, 0.81, 0.85],
+            MaterialKind::Stainless304 => [0.74, 0.75, 0.77],
+            MaterialKind::TitaniumTi6Al4V => [0.58, 0.56, 0.54],
+            MaterialKind::BrassCuZn39Pb3 => [0.82, 0.68, 0.34],
+            MaterialKind::PomDelrin => [0.22, 0.24, 0.27],
+        }
+    }
+}
+
+/// Persistent geometric/topological signature for an edge so targeted Fillets & Chamfers
+/// survive upstream parametric sketch/depth edits even when OCCT renumbers raw edge indices.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeSignature {
+    pub midpoint: [f32; 3],
+    pub length_mm: f64,
+    pub is_circular: bool,
+    pub radius_mm: f64,
+}
+
+impl From<&EdgeInfo> for EdgeSignature {
+    fn from(e: &EdgeInfo) -> Self {
+        Self {
+            midpoint: e.midpoint,
+            length_mm: e.length_mm,
+            is_circular: e.is_circular,
+            radius_mm: e.radius_mm,
+        }
+    }
+}
+
+/// Persistent geometric/topological signature for a face so targeted Shell openings
+/// survive upstream edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceSignature {
+    pub centroid: [f32; 3],
+    pub normal: [f32; 3],
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+}
+
+impl From<&FaceInfo> for FaceSignature {
+    fn from(f: &FaceInfo) -> Self {
+        Self {
+            centroid: f.centroid,
+            normal: f.normal,
+            is_planar: f.is_planar,
+            is_cylindrical: f.is_cylindrical,
+            radius_mm: f.radius_mm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FeatureKind {
+    Sketch {
+        plane: PlaneRef,
+        sketch: Sketch2D,
+    },
+    ExtrudeBoss {
+        sketch_id: FeatureId,
+        depth_mm: f64,
+        symmetric: bool,
+        reverse: bool,
+    },
+    ExtrudeCut {
+        sketch_id: FeatureId,
+        depth_mm: f64,
+        through_all: bool,
+        symmetric: bool,
+        reverse: bool,
+    },
+    HoleWizard {
+        plane: PlaneRef,
+        x_mm: f64,
+        y_mm: f64,
+        diameter_mm: f64,
+        depth_mm: f64,
+        through_all: bool,
+        counterbore_dia_mm: f64,
+        counterbore_depth_mm: f64,
+    },
+    CircularHolePattern {
+        plane: PlaneRef,
+        bolt_circle_dia_mm: f64,
+        hole_dia_mm: f64,
+        count: u32,
+        start_angle_deg: f64,
+        depth_mm: f64,
+        through_all: bool,
+    },
+    Fillet {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        radius_mm: f64,
+    },
+    Chamfer {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        distance_mm: f64,
+    },
+    Shell {
+        remove_face_ids: Vec<u32>,
+        #[serde(default)]
+        face_signatures: Vec<FaceSignature>,
+        thickness_mm: f64,
+    },
+    LoftConic {
+        plane: PlaneRef,
+        bottom_dia_mm: f64,
+        mid_dia_mm: f64,
+        top_dia_mm: f64,
+        height_mm: f64,
+        ruled: bool,
+    },
+    RevolveBoss {
+        sketch_id: FeatureId,
+        angle_deg: f64,
+    },
+    MirrorBody {
+        plane: PlaneRef,
+        fuse: bool,
+    },
+    ImportedStep {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureNode {
+    pub id: FeatureId,
+    pub name: String,
+    pub suppressed: bool,
+    pub kind: FeatureKind,
+}
+
+impl FeatureNode {
+    pub fn icon(&self) -> &'static str {
+        match &self.kind {
+            FeatureKind::Sketch { .. } => "[S]",
+            FeatureKind::ExtrudeBoss { .. } => "[+]",
+            FeatureKind::ExtrudeCut { .. } => "[-]",
+            FeatureKind::HoleWizard { .. } => "[O]",
+            FeatureKind::CircularHolePattern { .. } => "[*]",
+            FeatureKind::Fillet { .. } => "[R]",
+            FeatureKind::Chamfer { .. } => "[F]",
+            FeatureKind::Shell { .. } => "[W]",
+            FeatureKind::LoftConic { .. } => "[L]",
+            FeatureKind::RevolveBoss { .. } => "[↻]",
+            FeatureKind::MirrorBody { .. } => "[⇄]",
+            FeatureKind::ImportedStep { .. } => "[I]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartDocument {
+    pub name: String,
+    pub material: MaterialKind,
+    pub features: Vec<FeatureNode>,
+    /// Optional rollback cutoff (number of features evaluated from the start).
+    pub rollback_count: Option<usize>,
+    next_id: FeatureId,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeatureDiagnostic {
+    pub feature_id: FeatureId,
+    pub message: String,
+}
+
+pub struct RebuildOutput {
+    pub solid: Option<BrepSolid>,
+    pub mesh: RenderMesh,
+    pub mass_props: MassProperties,
+    pub mass_grams: f64,
+    pub diagnostics: Vec<FeatureDiagnostic>,
+    pub elapsed_ms: f64,
+}
+
+impl Default for PartDocument {
+    fn default() -> Self {
+        Self::sample_hainbuch_flange()
+    }
+}
+
+impl PartDocument {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            material: MaterialKind::AlloySteel42CrMo4,
+            features: Vec::new(),
+            rollback_count: None,
+            next_id: 1,
+        }
+    }
+
+    /// Creates a realistic parametric Hainbuch precision clamping flange on launch.
+    pub fn sample_hainbuch_flange() -> Self {
+        let mut doc = Self::empty("Hainbuch_Spannflansch_DN110");
+        doc.material = MaterialKind::AlloySteel42CrMo4;
+
+        // 1. Base Flange Sketch (Ø110 mm on Top Plane)
+        let mut sk_base = Sketch2D::new();
+        sk_base.add_circle(0.0, 0.0, 55.0, false);
+        let sk_base_id = doc.push_feature(
+            "Skizze1 (Grundflansch Ø110)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk_base,
+            },
+        );
+
+        doc.push_feature(
+            "Austragen1 (Flansch 18 mm)",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_base_id,
+                depth_mm: 18.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // 2. Precision Clamping Hub Sketch (Ø64 mm at Y = 18 mm)
+        let mut sk_hub = Sketch2D::new();
+        sk_hub.add_circle(0.0, 0.0, 32.0, false);
+        let sk_hub_id = doc.push_feature(
+            "Skizze2 (Spannnabe Ø64)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 18.0),
+                sketch: sk_hub,
+            },
+        );
+
+        doc.push_feature(
+            "Austragen2 (Spannnabe)",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_hub_id,
+                depth_mm: 28.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // 3. Keyway / Indexing Slot Sketch on top of hub (cleanly exits OD without slivers)
+        let mut sk_key = Sketch2D::new();
+        sk_key.add_rectangle(0.0, 29.0, 12.0, 18.0, false);
+        let sk_key_id = doc.push_feature(
+            "Skizze3 (Mitnehmernut)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 36.0),
+                sketch: sk_key,
+            },
+        );
+
+        doc.push_feature(
+            "Schnitt1 (Mitnehmernut)",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_key_id,
+                depth_mm: 14.0,
+                through_all: false,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // 4. Central Precision Bore (Ø34 mm through all)
+        let mut sk_bore = Sketch2D::new();
+        sk_bore.add_circle(0.0, 0.0, 17.0, false);
+        let sk_bore_id = doc.push_feature(
+            "Skizze4 (Zentralbohrung Ø34)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk_bore,
+            },
+        );
+
+        doc.push_feature(
+            "Schnitt2 (Durchgangsbohrung)",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_bore_id,
+                depth_mm: 60.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // 5. 6x M10 Mounting Bolt Circle (Ø88 mm pitch circle, Ø10.5 mm clearance holes)
+        doc.push_feature(
+            "Lochkreis1 (6× M10, TK Ø88)",
+            FeatureKind::CircularHolePattern {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                bolt_circle_dia_mm: 88.0,
+                hole_dia_mm: 10.5,
+                count: 6,
+                start_angle_deg: 0.0,
+                depth_mm: 24.0,
+                through_all: true,
+            },
+        );
+
+        // 6. Machined Edge Fillet (1.0 mm)
+        doc.push_feature(
+            "Verrundung1 (R1,0 mm)",
+            FeatureKind::Fillet {
+                edge_ids: Vec::new(),
+                edge_signatures: Vec::new(),
+                radius_mm: 1.0,
+            },
+        );
+
+        doc
+    }
+
+    pub fn push_feature(&mut self, name: impl Into<String>, kind: FeatureKind) -> FeatureId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.features.push(FeatureNode {
+            id,
+            name: name.into(),
+            suppressed: false,
+            kind,
+        });
+        id
+    }
+
+    pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
+        self.features.iter().find(|f| f.id == id)
+    }
+
+    pub fn feature_mut(&mut self, id: FeatureId) -> Option<&mut FeatureNode> {
+        self.features.iter_mut().find(|f| f.id == id)
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
+        let json = std::fs::read_to_string(path)?;
+        let doc: Self = serde_json::from_str(&json)?;
+        Ok(doc)
+    }
+
+    /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
+    pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {
+        let t0 = Instant::now();
+        let limit = self
+            .rollback_count
+            .unwrap_or(self.features.len())
+            .min(self.features.len());
+
+        let mut sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)> = HashMap::new();
+        let mut current_solid: Option<BrepSolid> = None;
+        let mut diagnostics = Vec::new();
+
+        for feat in &self.features[..limit] {
+            if feat.suppressed {
+                continue;
+            }
+            match &feat.kind {
+                FeatureKind::Sketch { plane, sketch } => {
+                    let mut sk = sketch.clone();
+                    let _ = sk.solve();
+                    let profiles = sk.extract_profiles();
+                    sketches.insert(feat.id, (plane.to_frame(), profiles));
+                }
+                FeatureKind::ExtrudeBoss {
+                    sketch_id,
+                    depth_mm,
+                    symmetric,
+                    reverse,
+                } => {
+                    if let Some((frame, profiles)) = sketches.get(sketch_id) {
+                        let depth = if *reverse { -*depth_mm } else { *depth_mm };
+                        for prof in profiles {
+                            match extrude_profile(*frame, prof, depth, *symmetric) {
+                                Ok(part) => {
+                                    current_solid = match current_solid {
+                                        None => Some(part),
+                                        Some(prev) => match prev.fuse(&part) {
+                                            Ok(fused) => Some(fused),
+                                            Err(e) => {
+                                                diagnostics.push(FeatureDiagnostic {
+                                                    feature_id: feat.id,
+                                                    message: e.to_string(),
+                                                });
+                                                Some(prev)
+                                            }
+                                        },
+                                    };
+                                }
+                                Err(e) => diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                }),
+                            }
+                        }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic {
+                            feature_id: feat.id,
+                            message: format!("Referenced sketch #{sketch_id} not found"),
+                        });
+                    }
+                }
+                FeatureKind::ExtrudeCut {
+                    sketch_id,
+                    depth_mm,
+                    through_all,
+                    symmetric,
+                    reverse,
+                } => {
+                    if let (Some((frame, profiles)), Some(base)) =
+                        (sketches.get(sketch_id), current_solid.take())
+                    {
+                        let effective_depth = if *through_all { 500.0 } else { *depth_mm };
+                        let depth = if *reverse {
+                            -effective_depth
+                        } else {
+                            effective_depth
+                        };
+                        let sym = *symmetric || *through_all;
+                        let mut acc = base;
+                        for prof in profiles {
+                            match extrude_profile(*frame, prof, depth, sym) {
+                                Ok(tool) => match acc.cut(&tool) {
+                                    Ok(cut_res) => acc = cut_res,
+                                    Err(e) => diagnostics.push(FeatureDiagnostic {
+                                        feature_id: feat.id,
+                                        message: e.to_string(),
+                                    }),
+                                },
+                                Err(e) => diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                }),
+                            }
+                        }
+                        current_solid = Some(acc);
+                    }
+                }
+                FeatureKind::HoleWizard {
+                    plane,
+                    x_mm,
+                    y_mm,
+                    diameter_mm,
+                    depth_mm,
+                    through_all,
+                    counterbore_dia_mm,
+                    counterbore_depth_mm,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let frame = plane.to_frame();
+                        let r = (diameter_mm * 0.5).max(0.2);
+                        let d = if *through_all { 500.0 } else { *depth_mm };
+                        let mut acc = base;
+                        match BrepSolid::extrude_circle(frame, [*x_mm, *y_mm], r, d, *through_all) {
+                            Ok(hole) => match acc.cut(&hole) {
+                                Ok(res) => acc = res,
+                                Err(e) => diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                }),
+                            },
+                            Err(e) => diagnostics.push(FeatureDiagnostic {
+                                feature_id: feat.id,
+                                message: e.to_string(),
+                            }),
+                        }
+                        if *counterbore_dia_mm > *diameter_mm && *counterbore_depth_mm > 0.05 {
+                            if let Ok(cb) = BrepSolid::extrude_circle(
+                                frame,
+                                [*x_mm, *y_mm],
+                                *counterbore_dia_mm * 0.5,
+                                *counterbore_depth_mm,
+                                false,
+                            ) {
+                                if let Ok(res) = acc.cut(&cb) {
+                                    acc = res;
+                                }
+                            }
+                        }
+                        current_solid = Some(acc);
+                    }
+                }
+                FeatureKind::CircularHolePattern {
+                    plane,
+                    bolt_circle_dia_mm,
+                    hole_dia_mm,
+                    count,
+                    start_angle_deg,
+                    depth_mm,
+                    through_all,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let frame = plane.to_frame();
+                        let bcr = bolt_circle_dia_mm * 0.5;
+                        let hr = (hole_dia_mm * 0.5).max(0.2);
+                        let d = if *through_all { 500.0 } else { *depth_mm };
+                        let n = (*count).max(1);
+                        let mut acc = base;
+                        for i in 0..n {
+                            let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64))
+                                .to_radians();
+                            let cx = bcr * ang.cos();
+                            let cy = bcr * ang.sin();
+                            match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
+                                Ok(hole) => match acc.cut(&hole) {
+                                    Ok(res) => acc = res,
+                                    Err(e) => diagnostics.push(FeatureDiagnostic {
+                                        feature_id: feat.id,
+                                        message: e.to_string(),
+                                    }),
+                                },
+                                Err(e) => diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                }),
+                            }
+                        }
+                        current_solid = Some(acc);
+                    }
+                }
+                FeatureKind::Fillet {
+                    edge_ids,
+                    edge_signatures,
+                    radius_mm,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let resolved = resolve_edge_targets(&base, edge_ids, edge_signatures);
+                        match base.fillet(&resolved, *radius_mm) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::Chamfer {
+                    edge_ids,
+                    edge_signatures,
+                    distance_mm,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let resolved = resolve_edge_targets(&base, edge_ids, edge_signatures);
+                        match base.chamfer(&resolved, *distance_mm) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::Shell {
+                    remove_face_ids,
+                    face_signatures,
+                    thickness_mm,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let resolved = resolve_face_targets(&base, remove_face_ids, face_signatures);
+                        match base.shell(&resolved, *thickness_mm) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::LoftConic {
+                    plane,
+                    bottom_dia_mm,
+                    mid_dia_mm,
+                    top_dia_mm,
+                    height_mm,
+                    ruled,
+                } => {
+                    let frame = plane.to_frame();
+                    let heights = [0.0, *height_mm * 0.5, *height_mm];
+                    let radii = [
+                        (*bottom_dia_mm * 0.5).max(1.0),
+                        (*mid_dia_mm * 0.5).max(1.0),
+                        (*top_dia_mm * 0.5).max(1.0),
+                    ];
+                    match BrepSolid::loft_circles(frame, &heights, &radii, *ruled) {
+                        Ok(part) => {
+                            current_solid = match current_solid {
+                                None => Some(part),
+                                Some(prev) => prev.fuse(&part).ok().or(Some(part)),
+                            };
+                        }
+                        Err(e) => diagnostics.push(FeatureDiagnostic {
+                            feature_id: feat.id,
+                            message: e.to_string(),
+                        }),
+                    }
+                }
+                FeatureKind::RevolveBoss {
+                    sketch_id,
+                    angle_deg,
+                } => {
+                    if let Some((frame, profiles)) = sketches.get(sketch_id) {
+                        for prof in profiles {
+                            if let ClosedProfile2D::Polygon { points, .. } = prof {
+                                // Revolve around the sketch plane's V-axis through origin
+                                match BrepSolid::revolve_polygon(
+                                    *frame,
+                                    points,
+                                    frame.origin,
+                                    frame.v_axis,
+                                    *angle_deg,
+                                ) {
+                                    Ok(part) => {
+                                        current_solid = match current_solid {
+                                            None => Some(part),
+                                            Some(prev) => prev.fuse(&part).ok().or(Some(part)),
+                                        };
+                                    }
+                                    Err(e) => diagnostics.push(FeatureDiagnostic {
+                                        feature_id: feat.id,
+                                        message: e.to_string(),
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+                FeatureKind::MirrorBody { plane, fuse } => {
+                    if let Some(base) = current_solid.take() {
+                        match base.mirror(plane.to_frame(), *fuse) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::ImportedStep { path } => match BrepSolid::import_step(path) {
+                    Ok(imported) => {
+                        current_solid = match current_solid {
+                            None => Some(imported),
+                            Some(prev) => prev.fuse(&imported).ok().or(Some(imported)),
+                        };
+                    }
+                    Err(e) => diagnostics.push(FeatureDiagnostic {
+                        feature_id: feat.id,
+                        message: e.to_string(),
+                    }),
+                },
+            }
+        }
+
+        let (mesh, mass_props) = if let Some(ref solid) = current_solid {
+            (
+                solid.tessellate(linear_deflection, 0.25),
+                solid.mass_properties(),
+            )
+        } else {
+            (RenderMesh::default(), MassProperties::default())
+        };
+
+        // 1 cm³ = 1000 mm³
+        let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
+
+        RebuildOutput {
+            solid: current_solid,
+            mesh,
+            mass_props,
+            mass_grams,
+            diagnostics,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+fn resolve_edge_targets(
+    solid: &BrepSolid,
+    raw_ids: &[u32],
+    sigs: &[EdgeSignature],
+) -> Vec<u32> {
+    if sigs.is_empty() {
+        return raw_ids.to_vec();
+    }
+    let mesh = solid.tessellate(0.5, 0.5);
+    let mut out = Vec::with_capacity(sigs.len());
+    for sig in sigs {
+        let mut best_id = None;
+        let mut best_score = f64::MAX;
+        for e in &mesh.edges {
+            if e.is_circular != sig.is_circular {
+                continue;
+            }
+            let dx = (e.midpoint[0] - sig.midpoint[0]) as f64;
+            let dy = (e.midpoint[1] - sig.midpoint[1]) as f64;
+            let dz = (e.midpoint[2] - sig.midpoint[2]) as f64;
+            let pos_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let rad_diff = (e.radius_mm - sig.radius_mm).abs();
+            let len_diff = (e.length_mm - sig.length_mm).abs();
+            let score = pos_dist + rad_diff * 0.5 + len_diff * 0.1;
+            if score < best_score {
+                best_score = score;
+                best_id = Some(e.id);
+            }
+        }
+        if let Some(id) = best_id {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    if out.is_empty() {
+        raw_ids.to_vec()
+    } else {
+        out
+    }
+}
+
+fn resolve_face_targets(
+    solid: &BrepSolid,
+    raw_ids: &[u32],
+    sigs: &[FaceSignature],
+) -> Vec<u32> {
+    if sigs.is_empty() {
+        return raw_ids.to_vec();
+    }
+    let mesh = solid.tessellate(0.5, 0.5);
+    let mut out = Vec::with_capacity(sigs.len());
+    for sig in sigs {
+        let mut best_id = None;
+        let mut best_score = f64::MAX;
+        for f in &mesh.faces {
+            if f.is_planar != sig.is_planar {
+                continue;
+            }
+            let ndot = (f.normal[0] * sig.normal[0]
+                + f.normal[1] * sig.normal[1]
+                + f.normal[2] * sig.normal[2]) as f64;
+            let normal_pen = (1.0 - ndot).max(0.0) * 100.0;
+            let dx = (f.centroid[0] - sig.centroid[0]) as f64;
+            let dy = (f.centroid[1] - sig.centroid[1]) as f64;
+            let dz = (f.centroid[2] - sig.centroid[2]) as f64;
+            let pos_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let score = pos_dist + normal_pen;
+            if score < best_score {
+                best_score = score;
+                best_id = Some(f.id);
+            }
+        }
+        if let Some(id) = best_id {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    if out.is_empty() {
+        raw_ids.to_vec()
+    } else {
+        out
+    }
+}
+
+fn extrude_profile(
+    plane: PlaneFrame,
+    profile: &ClosedProfile2D,
+    depth: f64,
+    symmetric: bool,
+) -> Result<BrepSolid, KernelError> {
+    match profile {
+        ClosedProfile2D::Circle { cx, cy, radius, .. } => {
+            BrepSolid::extrude_circle(plane, [*cx, *cy], *radius, depth, symmetric)
+        }
+        ClosedProfile2D::Polygon { points, .. } => {
+            BrepSolid::extrude_polygon(plane, points, depth, symmetric)
+        }
+        ClosedProfile2D::WireLoop { segments, .. } => {
+            let mut types = Vec::with_capacity(segments.len());
+            let mut coords = Vec::with_capacity(segments.len() * 6);
+            for seg in segments {
+                match *seg {
+                    WireSegment2D::Line { start, end } => {
+                        types.push(0);
+                        coords.extend_from_slice(&[start[0], start[1], 0.0, 0.0, end[0], end[1]]);
+                    }
+                    WireSegment2D::Arc3Pt { start, mid, end } => {
+                        types.push(1);
+                        coords.extend_from_slice(&[
+                            start[0], start[1], mid[0], mid[1], end[0], end[1],
+                        ]);
+                    }
+                }
+            }
+            BrepSolid::extrude_wire_segments(plane, &types, &coords, depth, symmetric)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UndoHistory {
+    undo_stack: Vec<PartDocument>,
+    redo_stack: Vec<PartDocument>,
+}
+
+impl UndoHistory {
+    pub fn push(&mut self, snapshot: PartDocument) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self, current: PartDocument) -> Option<PartDocument> {
+        let prev = self.undo_stack.pop()?;
+        self.redo_stack.push(current);
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: PartDocument) -> Option<PartDocument> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(current);
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_hainbuch_flange_rebuilds_cleanly() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.15);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            out.diagnostics
+        );
+        assert!(out.solid.is_some());
+        assert!(out.mass_props.volume_mm3 > 100_000.0);
+        assert!(out.mass_grams > 1000.0); // > 1 kg of alloy steel
+        assert!(!out.mesh.indices.is_empty());
+        assert!(!out.mesh.edge_positions.is_empty());
+    }
+
+    #[test]
+    fn analytical_slot_and_topological_edge_naming_survive_edit() {
+        let mut doc = PartDocument::empty("SlotPlate");
+        let mut sk_plate = Sketch2D::new();
+        sk_plate.add_rectangle(0.0, 0.0, 100.0, 60.0, false);
+        let s1 = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk_plate,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut sk_slot = Sketch2D::new();
+        sk_slot.add_slot(-20.0, 0.0, 20.0, 0.0, 14.0, false);
+        let s2 = doc.push_feature(
+            "Skizze2 (Langloch)",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk_slot,
+            },
+        );
+        doc.push_feature(
+            "Schnitt1 (Langloch)",
+            FeatureKind::ExtrudeCut {
+                sketch_id: s2,
+                depth_mm: 20.0,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let pre = doc.rebuild(0.2);
+        assert!(pre.diagnostics.is_empty(), "{:?}", pre.diagnostics);
+        // Grab a circular arc edge of the slot via semantic signature
+        let slot_edge = pre
+            .mesh
+            .edges
+            .iter()
+            .find(|e| e.is_circular && (e.radius_mm - 7.0).abs() < 0.2)
+            .expect("analytical cylindrical slot edge R=7mm");
+        let sig = EdgeSignature::from(slot_edge);
+
+        doc.push_feature(
+            "Verrundung1",
+            FeatureKind::Fillet {
+                edge_ids: vec![slot_edge.id],
+                edge_signatures: vec![sig],
+                radius_mm: 1.5,
+            },
+        );
+
+        let out1 = doc.rebuild(0.2);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+        // Edit plate width upstream (100 -> 120 mm) and verify targeted fillet still resolves cleanly!
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.features[0].kind {
+            if let hainbuch_sketch::SketchEntity::Rectangle { width, .. } = &mut sketch.entities[0] {
+                *width = 120.0;
+            }
+        }
+        let out2 = doc.rebuild(0.2);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(out2.mass_props.volume_mm3 > out1.mass_props.volume_mm3);
+    }
+}

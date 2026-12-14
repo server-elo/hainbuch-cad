@@ -1,0 +1,16 @@
+[package]
+name = "hainbuch-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hainbuch-web"
+path = "src/main.rs"
+
+[dependencies]
+hainbuch-core = { path = "../hainbuch-core" }
+hainbuch-kernel = { path = "../hainbuch-kernel" }
+hainbuch-sketch = { path = "../hainbuch-sketch" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,711 @@
+//! Safe Rust wrapper over the OpenCASCADE (OCCT) industrial B-Rep geometry kernel.
+
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thiserror::Error;
+
+#[cxx::bridge(namespace = "hainbuch")]
+mod ffi {
+    #[derive(Debug, Clone)]
+    struct FaceMeta {
+        id: u32,
+        area: f64,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        nx: f32,
+        ny: f32,
+        nz: f32,
+        is_planar: bool,
+        is_cylindrical: bool,
+        radius: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct EdgeMeta {
+        id: u32,
+        length: f64,
+        mx: f32,
+        my: f32,
+        mz: f32,
+        is_circular: bool,
+        radius: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct TessellationResult {
+        positions: Vec<f32>,
+        normals: Vec<f32>,
+        vert_face_ids: Vec<u32>,
+        indices: Vec<u32>,
+        edge_positions: Vec<f32>,
+        edge_segment_ids: Vec<u32>,
+        faces: Vec<FaceMeta>,
+        edges: Vec<EdgeMeta>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MassPropsResult {
+        volume_mm3: f64,
+        surface_area_mm2: f64,
+        com_x: f64,
+        com_y: f64,
+        com_z: f64,
+        bbox_min_x: f64,
+        bbox_min_y: f64,
+        bbox_min_z: f64,
+        bbox_max_x: f64,
+        bbox_max_y: f64,
+        bbox_max_z: f64,
+        num_faces: u32,
+        num_edges: u32,
+        num_solids: u32,
+    }
+
+    unsafe extern "C++" {
+        include!("occt_bridge.h");
+
+        type ShapeHandle;
+
+        fn make_box(
+            dx: f64,
+            dy: f64,
+            dz: f64,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_cylinder(
+            radius: f64,
+            height: f64,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ax: f64,
+            ay: f64,
+            az: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn extrude_polygon(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            pts_xy: &[f64],
+            depth: f64,
+            symmetric: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn extrude_circle(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            cx: f64,
+            cy: f64,
+            radius: f64,
+            depth: f64,
+            symmetric: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn extrude_wire_segments(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            seg_types: &[u8],
+            seg_coords: &[f64],
+            depth: f64,
+            symmetric: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn revolve_polygon(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            pts_xy: &[f64],
+            ax_ox: f64,
+            ax_oy: f64,
+            ax_oz: f64,
+            ax_dx: f64,
+            ax_dy: f64,
+            ax_dz: f64,
+            angle_deg: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn boolean_fuse(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+        fn boolean_cut(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+        fn boolean_common(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn apply_fillet(
+            shape: &ShapeHandle,
+            edge_ids: &[u32],
+            radius: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn apply_chamfer(
+            shape: &ShapeHandle,
+            edge_ids: &[u32],
+            distance: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn apply_shell(
+            shape: &ShapeHandle,
+            remove_face_ids: &[u32],
+            thickness: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_loft_circles(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            heights: &[f64],
+            radii: &[f64],
+            ruled: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn mirror_shape(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            fuse_with_original: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn tessellate_shape(
+            shape: &ShapeHandle,
+            linear_deflection: f64,
+            angular_deflection: f64,
+        ) -> TessellationResult;
+
+        fn compute_mass_props(shape: &ShapeHandle) -> MassPropsResult;
+
+        fn export_step_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+        fn import_step_file(path: &str) -> Result<UniquePtr<ShapeHandle>>;
+        fn export_stl_file(shape: &ShapeHandle, path: &str, deflection: f64) -> Result<()>;
+        fn export_iges_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+        fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("OpenCASCADE error: {0}")]
+    Occt(String),
+}
+
+impl From<cxx::Exception> for KernelError {
+    fn from(e: cxx::Exception) -> Self {
+        KernelError::Occt(e.what().to_string())
+    }
+}
+
+/// 3D orthonormal coordinate frame for a sketch plane.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PlaneFrame {
+    pub origin: [f64; 3],
+    pub u_axis: [f64; 3],
+    pub v_axis: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+impl PlaneFrame {
+    /// SolidWorks Front Plane (XY, normal +Z).
+    pub fn front() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+        }
+    }
+
+    /// SolidWorks Top Plane (XZ, normal +Y).
+    pub fn top() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, -1.0],
+            normal: [0.0, 1.0, 0.0],
+        }
+    }
+
+    /// SolidWorks Right Plane (YZ, normal +X).
+    pub fn right() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [0.0, 0.0, -1.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [1.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn offset(&self, distance: f64) -> Self {
+        Self {
+            origin: [
+                self.origin[0] + self.normal[0] * distance,
+                self.origin[1] + self.normal[1] * distance,
+                self.origin[2] + self.normal[2] * distance,
+            ],
+            ..*self
+        }
+    }
+
+    pub fn to_world(&self, u: f64, v: f64) -> DVec3 {
+        DVec3::from_array(self.origin)
+            + DVec3::from_array(self.u_axis) * u
+            + DVec3::from_array(self.v_axis) * v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceInfo {
+    pub id: u32,
+    pub area_mm2: f64,
+    pub centroid: [f32; 3],
+    pub normal: [f32; 3],
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeInfo {
+    pub id: u32,
+    pub length_mm: f64,
+    pub midpoint: [f32; 3],
+    pub is_circular: bool,
+    pub radius_mm: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub vert_face_ids: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub edge_positions: Vec<[f32; 3]>,
+    pub edge_segment_ids: Vec<u32>,
+    pub faces: Vec<FaceInfo>,
+    pub edges: Vec<EdgeInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MassProperties {
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub center_of_mass: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub num_faces: u32,
+    pub num_edges: u32,
+    pub num_solids: u32,
+}
+
+/// Owned B-Rep solid backed by OpenCASCADE `TopoDS_Shape`.
+pub struct BrepSolid {
+    inner: cxx::UniquePtr<ffi::ShapeHandle>,
+}
+
+// TopoDS_Shape handles are immutable once constructed and safe to transfer across threads.
+unsafe impl Send for BrepSolid {}
+
+impl BrepSolid {
+    pub fn make_box(size: [f64; 3], origin: [f64; 3]) -> Result<Self, KernelError> {
+        let inner = ffi::make_box(size[0], size[1], size[2], origin[0], origin[1], origin[2])?;
+        Ok(Self { inner })
+    }
+
+    pub fn make_cylinder(
+        radius: f64,
+        height: f64,
+        origin: [f64; 3],
+        axis: [f64; 3],
+    ) -> Result<Self, KernelError> {
+        let inner = ffi::make_cylinder(
+            radius, height, origin[0], origin[1], origin[2], axis[0], axis[1], axis[2],
+        )?;
+        Ok(Self { inner })
+    }
+
+    pub fn extrude_polygon(
+        plane: PlaneFrame,
+        points_2d: &[[f64; 2]],
+        depth: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(points_2d.len() * 2);
+        for p in points_2d {
+            flat.push(p[0]);
+            flat.push(p[1]);
+        }
+        let inner = ffi::extrude_polygon(
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            &flat,
+            depth,
+            symmetric,
+        )?;
+        Ok(Self { inner })
+    }
+
+    pub fn extrude_circle(
+        plane: PlaneFrame,
+        center_2d: [f64; 2],
+        radius: f64,
+        depth: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        let inner = ffi::extrude_circle(
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            center_2d[0],
+            center_2d[1],
+            radius,
+            depth,
+            symmetric,
+        )?;
+        Ok(Self { inner })
+    }
+
+    /// Extrudes a closed wire composed of analytical lines (`seg_types[i] == 0`) and
+    /// 3-point circular arcs (`seg_types[i] == 1`), with 6 coordinates per segment.
+    pub fn extrude_wire_segments(
+        plane: PlaneFrame,
+        seg_types: &[u8],
+        seg_coords: &[f64],
+        depth: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        let inner = ffi::extrude_wire_segments(
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            seg_types,
+            seg_coords,
+            depth,
+            symmetric,
+        )?;
+        Ok(Self { inner })
+    }
+
+    pub fn revolve_polygon(
+        plane: PlaneFrame,
+        points_2d: &[[f64; 2]],
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        angle_deg: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(points_2d.len() * 2);
+        for p in points_2d {
+            flat.push(p[0]);
+            flat.push(p[1]);
+        }
+        let inner = ffi::revolve_polygon(
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            &flat,
+            axis_origin[0],
+            axis_origin[1],
+            axis_origin[2],
+            axis_dir[0],
+            axis_dir[1],
+            axis_dir[2],
+            angle_deg,
+        )?;
+        Ok(Self { inner })
+    }
+
+    pub fn fuse(&self, other: &BrepSolid) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::boolean_fuse(&self.inner, &other.inner)?,
+        })
+    }
+
+    pub fn cut(&self, tool: &BrepSolid) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::boolean_cut(&self.inner, &tool.inner)?,
+        })
+    }
+
+    pub fn intersect(&self, other: &BrepSolid) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::boolean_common(&self.inner, &other.inner)?,
+        })
+    }
+
+    pub fn fillet(&self, edge_ids: &[u32], radius: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_fillet(&self.inner, edge_ids, radius)?,
+        })
+    }
+
+    pub fn chamfer(&self, edge_ids: &[u32], distance: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_chamfer(&self.inner, edge_ids, distance)?,
+        })
+    }
+
+    pub fn shell(&self, remove_face_ids: &[u32], thickness: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_shell(&self.inner, remove_face_ids, thickness)?,
+        })
+    }
+
+    pub fn loft_circles(
+        plane: PlaneFrame,
+        heights: &[f64],
+        radii: &[f64],
+        ruled: bool,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::make_loft_circles(
+                plane.origin[0],
+                plane.origin[1],
+                plane.origin[2],
+                plane.u_axis[0],
+                plane.u_axis[1],
+                plane.u_axis[2],
+                plane.normal[0],
+                plane.normal[1],
+                plane.normal[2],
+                heights,
+                radii,
+                ruled,
+            )?,
+        })
+    }
+
+    pub fn mirror(
+        &self,
+        plane: PlaneFrame,
+        fuse_with_original: bool,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::mirror_shape(
+                &self.inner,
+                plane.origin[0],
+                plane.origin[1],
+                plane.origin[2],
+                plane.normal[0],
+                plane.normal[1],
+                plane.normal[2],
+                fuse_with_original,
+            )?,
+        })
+    }
+
+    pub fn tessellate(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
+        let raw = ffi::tessellate_shape(&self.inner, linear_deflection, angular_deflection);
+        let positions = raw
+            .positions
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        let normals = raw
+            .normals
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        let edge_positions = raw
+            .edge_positions
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        let faces = raw
+            .faces
+            .into_iter()
+            .map(|f| FaceInfo {
+                id: f.id,
+                area_mm2: f.area,
+                centroid: [f.cx, f.cy, f.cz],
+                normal: [f.nx, f.ny, f.nz],
+                is_planar: f.is_planar,
+                is_cylindrical: f.is_cylindrical,
+                radius_mm: f.radius,
+            })
+            .collect();
+        let edges = raw
+            .edges
+            .into_iter()
+            .map(|e| EdgeInfo {
+                id: e.id,
+                length_mm: e.length,
+                midpoint: [e.mx, e.my, e.mz],
+                is_circular: e.is_circular,
+                radius_mm: e.radius,
+            })
+            .collect();
+
+        RenderMesh {
+            positions,
+            normals,
+            vert_face_ids: raw.vert_face_ids,
+            indices: raw.indices,
+            edge_positions,
+            edge_segment_ids: raw.edge_segment_ids,
+            faces,
+            edges,
+        }
+    }
+
+    pub fn mass_properties(&self) -> MassProperties {
+        let r = ffi::compute_mass_props(&self.inner);
+        MassProperties {
+            volume_mm3: r.volume_mm3,
+            surface_area_mm2: r.surface_area_mm2,
+            center_of_mass: [r.com_x, r.com_y, r.com_z],
+            bbox_min: [r.bbox_min_x, r.bbox_min_y, r.bbox_min_z],
+            bbox_max: [r.bbox_max_x, r.bbox_max_y, r.bbox_max_z],
+            num_faces: r.num_faces,
+            num_edges: r.num_edges,
+            num_solids: r.num_solids,
+        }
+    }
+
+    pub fn export_step(&self, path: &Path) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        ffi::export_step_file(&self.inner, &s)?;
+        Ok(())
+    }
+
+    pub fn import_step(path: &Path) -> Result<Self, KernelError> {
+        let s = path.to_string_lossy();
+        Ok(Self {
+            inner: ffi::import_step_file(&s)?,
+        })
+    }
+
+    pub fn export_stl(&self, path: &Path, deflection: f64) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        ffi::export_stl_file(&self.inner, &s, deflection)?;
+        Ok(())
+    }
+
+    pub fn export_iges(&self, path: &Path) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        ffi::export_iges_file(&self.inner, &s)?;
+        Ok(())
+    }
+
+    pub fn export_brep(&self, path: &Path) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        ffi::export_brep_file(&self.inner, &s)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brep_extrude_cut_fillet_and_step_roundtrip() {
+        let flange = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 50.0, 20.0, false)
+            .expect("flange");
+        let bore = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 20.0, 50.0, true)
+            .expect("bore");
+        let with_bore = flange.cut(&bore).expect("cut bore");
+        let filleted = with_bore.fillet(&[], 2.0).expect("fillet");
+
+        let props = filleted.mass_properties();
+        // pi * (50^2 - 20^2) * 20 ≈ 131,946 mm³ (slightly less after 2mm fillets)
+        assert!(props.volume_mm3 > 120_000.0 && props.volume_mm3 < 133_000.0);
+        assert!(props.num_faces >= 4);
+
+        let mesh = filleted.tessellate(0.15, 0.25);
+        assert!(!mesh.positions.is_empty());
+        assert!(!mesh.indices.is_empty());
+        assert!(!mesh.edge_positions.is_empty());
+
+        let tmp = std::env::temp_dir().join("hainbuch_cad_test_roundtrip.step");
+        filleted.export_step(&tmp).expect("export step");
+        let reimported = BrepSolid::import_step(&tmp).expect("import step");
+        let props2 = reimported.mass_properties();
+        assert!((props.volume_mm3 - props2.volume_mm3).abs() < 1.0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
