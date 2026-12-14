@@ -638,7 +638,50 @@ impl HainbuchCadApp {
                 // Feature Tree List
                 let mut need_rebuild = false;
                 let mut delete_id: Option<FeatureId> = None;
+                let mut move_op: Option<(FeatureId, usize)> = None;
 
+                // Configurations bar
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Konfig:").small());
+                    let active_label = self
+                        .doc
+                        .active_configuration
+                        .clone()
+                        .unwrap_or_else(|| "Standard".to_string());
+                    let cfg_names: Vec<String> = self
+                        .doc
+                        .configurations
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    let mut chosen: Option<String> = None;
+                    egui::ComboBox::from_id_salt("cfg_combo")
+                        .selected_text(&active_label)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for name in &cfg_names {
+                                let sel = self.doc.active_configuration.as_deref() == Some(name);
+                                if ui.selectable_label(sel, name).clicked() {
+                                    chosen = Some(name.clone());
+                                }
+                            }
+                        });
+                    if let Some(cname) = chosen {
+                        self.push_undo();
+                        if self.doc.activate_configuration(&cname) {
+                            need_rebuild = true;
+                        }
+                    }
+                    if ui.small_button("+ Konfig").clicked() {
+                        self.push_undo();
+                        let next_n = self.doc.configurations.len() + 1;
+                        self.doc.save_configuration(format!("Konfig {next_n}"));
+                    }
+                });
+
+                ui.separator();
+
+                let feat_count = self.doc.features.len();
                 egui::ScrollArea::vertical()
                     .id_salt("feature_tree_scroll")
                     .max_height(260.0)
@@ -654,6 +697,7 @@ impl HainbuchCadApp {
                             let feat_id = self.doc.features[idx].id;
                             let icon = self.doc.features[idx].icon();
                             let name = self.doc.features[idx].name.clone();
+                            let folder = self.doc.features[idx].folder.clone();
                             let mut suppressed = self.doc.features[idx].suppressed;
                             let has_err =
                                 self.diagnostics.iter().any(|d| d.feature_id == feat_id);
@@ -664,6 +708,13 @@ impl HainbuchCadApp {
                                     self.push_undo();
                                     self.doc.features[idx].suppressed = suppressed;
                                     need_rebuild = true;
+                                }
+                                if let Some(fld) = &folder {
+                                    ui.label(
+                                        RichText::new(format!("[{fld}]"))
+                                            .small()
+                                            .color(Color32::from_gray(120)),
+                                    );
                                 }
                                 let mut text = RichText::new(format!("{icon} {name}"));
                                 if suppressed || rolled_back {
@@ -680,6 +731,18 @@ impl HainbuchCadApp {
                                         if ui.small_button("x").clicked() {
                                             delete_id = Some(feat_id);
                                         }
+                                        if ui
+                                            .add_enabled(idx + 1 < feat_count, egui::Button::new("↓").small())
+                                            .clicked()
+                                        {
+                                            move_op = Some((feat_id, idx + 1));
+                                        }
+                                        if ui
+                                            .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                            .clicked()
+                                        {
+                                            move_op = Some((feat_id, idx - 1));
+                                        }
                                     },
                                 );
                             });
@@ -691,6 +754,13 @@ impl HainbuchCadApp {
                             );
                         }
                     });
+
+                if let Some((mid, target)) = move_op {
+                    self.push_undo();
+                    if self.doc.move_feature(mid, target) {
+                        need_rebuild = true;
+                    }
+                }
 
                 if let Some(did) = delete_id {
                     self.push_undo();
