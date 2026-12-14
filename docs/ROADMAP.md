@@ -46,15 +46,15 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Phase 2c – Referenzgeometrie *(Nächster Schritt)*
+## Phase 2c – Referenzgeometrie *(Umgesetzt)*
 
-- Benutzerdefinierte Bezugsebenen mit Abstand und Winkel (über Kante/Achse + Fläche).
-- Bezugsachsen und Bezugspunkte für komplexe Muster, Rotationen und Lofts.
-- Direktes Skizzieren auf jeder erstellten Bezugsebene im FeatureManager.
+- **Geneigte & versetzte Bezugsebenen (`PlaneRef.angle_deg`, `FeatureKind::RefPlane`):** Rotation um die lokale $u$-Achse nach Versatz entlang der Basisnormalen inklusive Validierung (`|Winkel| < 89,9°`).
+- **Bezugsachsen & Bezugspunkte (`FeatureKind::RefAxis`, `FeatureKind::RefPoint`):** Normierte Richtungsvektoren, Nullvektor-Prüfung, 3D-Visualisierung (`RefGeometry`, blaue Standarddarstellung / Hainbuch-Rot bei Selektion) und Achsenauswahl in `CircularBodyPattern`.
+- **Skizzieren auf Bezugsebenen:** Jede im FeatureManager erzeugte Bezugsebene lässt sich direkt im PropertyManager zum Skizzieren aktivieren und in der Web-UI mit Ebenen-Winkel bearbeiten.
 
 ---
 
-## Phase 3 – Benutzeroberfläche
+## Phase 3 – Benutzeroberfläche *(Nächster Schritt)*
 
 - Professioneller FeatureManager mit Drag-and-Drop-Reihenfolge, Ordnern und Konfigurationsvarianten.
 - Kontexabhängige PropertyManager-Dialoge für alle 18+ Features inkl. 3D-Pfeilen/Direktmanipulation im Viewport.
