@@ -664,6 +664,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                             req.sketch.trim_entity(req.entity_id);
                         }
                     }
+                    "auto_relations" => {
+                        let tol = if req.value > 0.0 { req.value } else { 1.0 };
+                        req.sketch.infer_relations(tol, 3.0);
+                    }
                     _ => {}
                 }
                 let report = req.sketch.solve();

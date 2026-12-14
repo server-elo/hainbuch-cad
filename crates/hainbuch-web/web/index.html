@@ -501,6 +501,10 @@
         <svg viewBox="0 0 24 24"><path d="M12 3v18" stroke-dasharray="2 2"/><path d="M4 7h5v10H4zM15 7h5v10h-5z"/></svg>
         <span>Spiegeln Y</span>
       </button>
+      <button class="tool-btn" id="sk-op-auto">
+        <svg viewBox="0 0 24 24"><path d="M5 18h14M12 18V5M6 7l4 4M14 11l4-4"/></svg>
+        <span>Auto-Bez.</span>
+      </button>
       <button class="tool-btn" id="sk-tool-orbit">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><ellipse cx="12" cy="12" rx="8" ry="3.2"/></svg>
         <span>3D Drehen</span>
@@ -831,7 +835,9 @@ let sketchDoc = null;
 let solveReport = null;
 let sketchDrag = null;
 let sketchStartUV = null;
+let sketchStartPid = null;
 let sketchCursorUV = null;
+let snapTarget = null;
 let polyDraftPts = [];
 let activePointerId = null;
 
@@ -933,6 +939,9 @@ async function runSketchOp(op, value = 0, entity_id = 0) {
 function updateSolveBadge() {
   const pill = document.getElementById('sk-solve-pill');
   const txt = document.getElementById('sk-solve-text');
+  pill.title = (solveReport?.redundant_constraints?.length)
+    ? `Redundant: #${solveReport.redundant_constraints.join(', #')}`
+    : '';
   if (!solveReport || !sketchDoc || !sketchDoc.entities.length) {
     pill.className = 'solve-badge solve-under'; txt.textContent = sketchPlane.label;
     return;
@@ -1098,6 +1107,15 @@ function drawSketchOverlay2D() {
       }
     }
   }
+
+  if (snapTarget) {
+    const sp = planeUVToScreen(snapTarget.u, snapTarget.v);
+    skCtx.strokeStyle = '#c8102e';
+    skCtx.lineWidth = 2;
+    skCtx.beginPath();
+    skCtx.arc(sp.x, sp.y, 7, 0, Math.PI * 2);
+    skCtx.stroke();
+  }
 }
 
 function drawCornerTriad(cx, cy) {
@@ -1157,7 +1175,7 @@ function enterSketchMode(planeRef) {
   sketchActive = true;
   sketchPlane = { ...planeRef };
   sketchDoc = emptySketchDoc();
-  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchCursorUV = null; polyDraftPts = [];
+  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = [];
   measureMode = false;
   document.getElementById('btn-measure').classList.remove('active');
   document.getElementById('btn-sketch-selected').classList.remove('visible');
@@ -1172,7 +1190,7 @@ function enterSketchMode(planeRef) {
 
 function exitSketchMode() {
   sketchActive = false; sketchDoc = null; solveReport = null;
-  sketchDrag = null; sketchStartUV = null; sketchCursorUV = null; polyDraftPts = []; activePointerId = null;
+  sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; activePointerId = null;
   camera.up.set(0, 1, 0); controls.enabled = true;
   skCanvas.classList.remove('drawing');
   document.getElementById('app').classList.remove('sketch-on');
@@ -1213,9 +1231,42 @@ function rayIntersectSketchPlane(clientX, clientY) {
   const threePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(f.n, planeOrigin(sketchPlane.base, sketchPlane.offset_mm));
   const hitPt = new THREE.Vector3();
   if (!raycaster.ray.intersectPlane(threePlane, hitPt)) return null;
-  let [u, v] = worldToPlaneUV(sketchPlane.base, sketchPlane.offset_mm, hitPt);
-  if (Math.hypot(u, v) < 4.0) return [0, 0];
-  u = Math.round(u); v = Math.round(v);
+  const [rawU, rawV] = worldToPlaneUV(sketchPlane.base, sketchPlane.offset_mm, hitPt);
+  let u = Math.round(rawU), v = Math.round(rawV);
+  snapTarget = null;
+  const o0 = planeUVToScreen(0, 0), o1 = planeUVToScreen(1, 0);
+  const pxPerMm = Math.hypot(o1.x - o0.x, o1.y - o0.y);
+  const snapRad = 10 / Math.max(pxPerMm, 1e-3);
+  if (sketchDoc?.entities?.length) {
+    const cands = [];
+    for (const ent of sketchDoc.entities) {
+      if (ent.Point) {
+        cands.push({ u: ent.Point.x, v: ent.Point.y, pid: ent.Point.id });
+      } else if (ent.Rectangle) {
+        const r = ent.Rectangle, hw = r.width * 0.5, hh = r.height * 0.5;
+        cands.push(
+          { u: r.cx, v: r.cy, pid: null },
+          { u: r.cx - hw, v: r.cy - hh, pid: null },
+          { u: r.cx + hw, v: r.cy - hh, pid: null },
+          { u: r.cx + hw, v: r.cy + hh, pid: null },
+          { u: r.cx - hw, v: r.cy + hh, pid: null },
+        );
+      } else if (ent.Slot) {
+        const s = ent.Slot;
+        cands.push({ u: s.x1, v: s.y1, pid: null }, { u: s.x2, v: s.y2, pid: null });
+      }
+    }
+    let best = null, bestD = snapRad;
+    for (const c of cands) {
+      const d = Math.hypot(rawU - c.u, rawV - c.v);
+      if (d <= bestD) { bestD = d; best = c; }
+    }
+    if (best) {
+      snapTarget = best;
+      return best.pid != null ? [best.u, best.v, best.pid] : [best.u, best.v];
+    }
+  }
+  if (Math.hypot(rawU, rawV) < 4.0) return [0, 0];
   if (sketchTool === 'poly' && polyDraftPts.length > 0) {
     const prev = polyDraftPts[polyDraftPts.length - 1];
     if (Math.abs(u - prev[0]) <= 3) u = prev[0];
@@ -1305,6 +1356,7 @@ skCanvas.addEventListener('pointerdown', async e => {
 
   if (sketchTool === 'circle' || sketchTool === 'rect' || sketchTool === 'slot') {
     sketchStartUV = uv;
+    sketchStartPid = uv[2] ?? null;
     sketchDrag = sketchTool === 'circle'
       ? { type: 'circle', cx: uv[0], cy: uv[1], r: 5 }
       : sketchTool === 'rect'
@@ -1359,12 +1411,18 @@ skCanvas.addEventListener('pointerup', async e => {
   if (sketchStartUV && sketchDrag) {
     const d = sketchDrag; sketchDrag = null; sketchStartUV = null;
     if (d.type === 'circle') {
-      const cid = sketchDoc.next_entity_id++;
-      sketchDoc.entities.push({ Point: { id: cid, x: d.cx, y: d.cy, fixed: false, construction: false } });
+      let cid = sketchStartPid;
+      if (cid == null) {
+        cid = sketchDoc.next_entity_id++;
+        sketchDoc.entities.push({ Point: { id: cid, x: d.cx, y: d.cy, fixed: false, construction: false } });
+      }
+      sketchStartPid = null;
       sketchDoc.entities.push({ Circle: { id: sketchDoc.next_entity_id++, center: cid, radius: d.r, construction: false } });
     } else if (d.type === 'rect') {
+      sketchStartPid = null;
       sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: d.cx, cy: d.cy, width: d.w, height: d.h, construction: false } });
     } else if (d.type === 'slot') {
+      sketchStartPid = null;
       sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2, width: d.width, construction: false } });
     }
     await solveSketchLive();
@@ -1372,7 +1430,8 @@ skCanvas.addEventListener('pointerup', async e => {
 });
 
 async function commitPolygonToSketchDoc(pts) {
-  const pids = pts.map(([x, y], idx) => {
+  const pids = pts.map(([x, y, existingPid], idx) => {
+    if (existingPid != null) return existingPid;
     const pid = sketchDoc.next_entity_id++;
     sketchDoc.entities.push({ Point: { id: pid, x, y, fixed: idx === 0, construction: false } });
     return pid;
@@ -1930,6 +1989,12 @@ document.getElementById('sk-op-offset').onclick = () => {
   });
 };
 document.getElementById('sk-op-mirror-y').onclick = () => runSketchOp('mirror_y', 0, 0);
+document.getElementById('sk-op-auto').onclick = async () => {
+  const before = sketchDoc?.constraints?.length || 0;
+  await runSketchOp('auto_relations', 1.0, 0);
+  const after = sketchDoc?.constraints?.length || 0;
+  document.getElementById('pick-hud').textContent = `${Math.max(0, after - before)} Beziehungen ergänzt`;
+};
 document.getElementById('sk-quick-add').onclick = () => {
   if (sketchTool === 'rect') {
     openInlineInput('Rechteck B × H (mm):', '80x50', async raw => {
