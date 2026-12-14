@@ -1,15 +1,50 @@
 use hainbuch_core::{
-    BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildOutput,
+    BasePlane, CoreError, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind,
+    PartDocument, PlaneRef, RebuildOutput,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh};
-use hainbuch_sketch::Sketch2D;
+use hainbuch_sketch::{Sketch2D, SolveReport};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 8192;
+const MAX_HEADERS: usize = 100;
+const MAX_ACTIVE_CONNS: usize = 64;
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct ConnGuard;
+
+impl ConnGuard {
+    fn try_enter() -> Option<Self> {
+        let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_ACTIVE_CONNS {
+            ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn lock_state(state: &Mutex<ServerState>) -> MutexGuard<'_, ServerState> {
+    state.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct SectionConfig {
@@ -34,6 +69,8 @@ struct ServerState {
     last_build: RebuildOutput,
     section: SectionConfig,
     section_mesh: Option<RenderMesh>,
+    request_seq: u64,
+    doc_revision: u64,
 }
 
 #[derive(Serialize)]
@@ -65,13 +102,8 @@ struct SketchSolveResponse {
 }
 
 #[derive(Serialize)]
-struct ApiDiag<'a> {
-    feature_id: u32,
-    message: &'a str,
-}
-
-#[derive(Serialize)]
 struct ApiState<'a> {
+    revision: u64,
     doc: &'a PartDocument,
     section: SectionConfig,
     material_color: [f32; 3],
@@ -79,7 +111,8 @@ struct ApiState<'a> {
     mass_grams: f64,
     mass_props: hainbuch_kernel::MassProperties,
     rebuild_ms: f64,
-    diagnostics: Vec<ApiDiag<'a>>,
+    diagnostics: &'a [FeatureDiagnostic],
+    sketch_reports: &'a HashMap<FeatureId, SolveReport>,
     mesh: ApiMesh<'a>,
 }
 
@@ -178,12 +211,18 @@ fn sample_hainbuch_bracket() -> PartDocument {
         );
     }
 
+    let sig = |x: f32| EdgeSignature {
+        midpoint: [x, 8.0, -40.0],
+        length_mm: 16.0,
+        is_circular: false,
+        radius_mm: 0.0,
+    };
     doc.push_feature(
-        "Verrundung1 (R2,0 mm)",
+        "Verrundung1 (R5,0 mm Plattenecken)",
         FeatureKind::Fillet {
             edge_ids: Vec::new(),
-            edge_signatures: Vec::new(),
-            radius_mm: 2.0,
+            edge_signatures: vec![sig(60.0), sig(-60.0)],
+            radius_mm: 5.0,
         },
     );
 
@@ -193,6 +232,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
 fn serialize_state(st: &ServerState) -> Vec<u8> {
     let active_mesh = st.section_mesh.as_ref().unwrap_or(&st.last_build.mesh);
     let payload = ApiState {
+        revision: st.doc_revision,
         doc: &st.doc,
         section: st.section,
         material_color: st.doc.material.base_color(),
@@ -200,15 +240,8 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         mass_grams: st.last_build.mass_grams,
         mass_props: st.last_build.mass_props,
         rebuild_ms: st.last_build.elapsed_ms,
-        diagnostics: st
-            .last_build
-            .diagnostics
-            .iter()
-            .map(|d| ApiDiag {
-                feature_id: d.feature_id,
-                message: &d.message,
-            })
-            .collect(),
+        diagnostics: &st.last_build.diagnostics,
+        sketch_reports: &st.last_build.sketch_reports,
         mesh: ApiMesh {
             positions: &active_mesh.positions,
             normals: &active_mesh.normals,
@@ -221,6 +254,225 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
         },
     };
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn json_error(stream: &mut TcpStream, status: &str, code: &str, msg: &str) {
+    let payload = serde_json::json!({
+        "error": msg,
+        "code": code,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(stream, status, "application/json", "", &bytes);
+}
+
+fn reserve_build_slot(state: &Mutex<ServerState>) -> (u64, SectionConfig) {
+    let mut guard = lock_state(state);
+    guard.request_seq += 1;
+    (guard.request_seq, guard.section)
+}
+
+fn apply_build(
+    stream: &mut TcpStream,
+    state: &Mutex<ServerState>,
+    seq: u64,
+    doc: PartDocument,
+    rebuilt: RebuildOutput,
+    sec_mesh: Option<RenderMesh>,
+    reset_section: Option<SectionConfig>,
+) {
+    let (json, stale) = {
+        let mut guard = lock_state(state);
+        let stale = seq <= guard.doc_revision;
+        if !stale {
+            if let Some(sec) = reset_section {
+                guard.section = sec;
+            }
+            guard.doc_revision = seq;
+            guard.doc = doc;
+            guard.last_build = rebuilt;
+            guard.section_mesh = sec_mesh;
+        }
+        (serialize_state(&guard), stale)
+    };
+    let extra = if stale {
+        "X-Hainbuch-Stale: 1\r\n"
+    } else {
+        ""
+    };
+    send_response(stream, "200 OK", "application/json", extra, &json);
+}
+
+fn preset_collet() -> PartDocument {
+    let mut doc = PartDocument::empty("Hainbuch_Spannkopf_SK65");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    doc.push_feature(
+        "Ausformung1 (Spannkonus SK65)",
+        FeatureKind::LoftConic {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            bottom_dia_mm: 78.0,
+            mid_dia_mm: 66.0,
+            top_dia_mm: 52.0,
+            height_mm: 58.0,
+            ruled: false,
+        },
+    );
+    doc.push_feature(
+        "Bohrung1 (Spannbohrung Ø30)",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            diameter_mm: 30.0,
+            depth_mm: 80.0,
+            through_all: true,
+            counterbore_dia_mm: 38.0,
+            counterbore_depth_mm: 12.0,
+        },
+    );
+    let mut sk_slot = Sketch2D::new();
+    sk_slot.add_rectangle(0.0, 22.0, 4.0, 44.0, false);
+    let s_slot = doc.push_feature(
+        "Skizze1 (Spannschlitz)",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 14.0),
+            sketch: sk_slot,
+        },
+    );
+    doc.push_feature(
+        "Schnitt1 (Spannschlitz)",
+        FeatureKind::ExtrudeCut {
+            sketch_id: s_slot,
+            depth_mm: 50.0,
+            through_all: false,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    doc
+}
+
+fn preset_manifold() -> PartDocument {
+    let mut doc = PartDocument::empty("Hainbuch_Kuehlblock_M3");
+    doc.material = MaterialKind::Aluminum6061;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 100.0, 66.0, false);
+    let s1 = doc.push_feature(
+        "Skizze1 (Gusskörper 100×66)",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Austragen1 (Körper 32 mm)",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s1,
+            depth_mm: 32.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    doc.push_feature(
+        "Formschräge1 (5° Entformung)",
+        FeatureKind::Draft {
+            neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
+            angle_deg: 5.0,
+        },
+    );
+    doc.push_feature(
+        "Rippe1 (Verstärkungsrippe)",
+        FeatureKind::Rib {
+            plane: PlaneRef::new(BasePlane::Top, 32.0),
+            x1_mm: -34.0,
+            y1_mm: 0.0,
+            x2_mm: 34.0,
+            y2_mm: 0.0,
+            thickness_mm: 8.0,
+            height_mm: 14.0,
+        },
+    );
+    doc.push_feature(
+        "Sweep1 (3D-Kühlkanal Ø12)",
+        FeatureKind::SweepPipe {
+            spine_points: vec![[-62.0, 15.0, -10.0], [0.0, 15.0, 14.0], [62.0, 15.0, -10.0]],
+            outer_dia_mm: 12.0,
+            wall_mm: 0.0,
+            cut: true,
+        },
+    );
+    doc
+}
+
+fn handle_export(stream: &mut TcpStream, state: &Mutex<ServerState>, kind: &str) {
+    let (solid_copy, safe_name) = {
+        let guard = lock_state(state);
+        let safe_name: String = guard
+            .doc
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let copy = guard
+            .last_build
+            .solid
+            .as_ref()
+            .map(|s| s.deep_copy());
+        (copy, safe_name)
+    };
+
+    let solid = match solid_copy {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            json_error(stream, "500 Internal Server Error", "export_copy_failed", &e.to_string());
+            return;
+        }
+        None => {
+            json_error(stream, "400 Bad Request", "no_solid", "Kein Volumenkörper für Export vorhanden");
+            return;
+        }
+    };
+
+    let (ext, mime) = match kind {
+        "step" => ("step", "application/step"),
+        "stl" => ("stl", "model/stl"),
+        "iges" => ("igs", "application/iges"),
+        "brep" => ("brep", "application/octet-stream"),
+        _ => {
+            json_error(stream, "404 Not Found", "unknown_export", "Unbekanntes Exportformat");
+            return;
+        }
+    };
+
+    let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir().join(format!("{safe_name}_{pid}_{seq}.{ext}"));
+
+    let res = match kind {
+        "step" => solid.export_step(&tmp),
+        "stl" => solid.export_stl(&tmp, 0.1),
+        "iges" => solid.export_iges(&tmp),
+        "brep" => solid.export_brep(&tmp),
+        _ => unreachable!(),
+    };
+
+    match res {
+        Ok(()) => {
+            let bytes = std::fs::read(&tmp).unwrap_or_default();
+            let _ = std::fs::remove_file(&tmp);
+            let disp = format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
+            send_response(stream, "200 OK", mime, &disp, &bytes);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            json_error(stream, "500 Internal Server Error", "export_failed", &e.to_string());
+        }
+    }
 }
 
 fn send_response(
@@ -245,41 +497,98 @@ fn send_response(
     let _ = stream.flush();
 }
 
-fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> Result<usize, &'static str> {
+    out.clear();
+    let n = reader
+        .by_ref()
+        .take(MAX_LINE_BYTES + 1)
+        .read_line(out)
+        .map_err(|_| "read_error")?;
+    if out.len() as u64 > MAX_LINE_BYTES {
+        return Err("line_too_long");
+    }
+    Ok(n)
+}
+
+fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_guard: ConnGuard) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
+    match read_bounded_line(&mut reader, &mut req_line) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err("line_too_long") => {
+            json_error(&mut stream, "431 Request Header Fields Too Large", "line_too_long", "Anfragezeile zu lang");
+            return;
+        }
+        Err(_) => return,
     }
+
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
     let path = raw_path.split('?').next().unwrap_or("/");
 
     let mut content_length: usize = 0;
+    let mut header_count: usize = 0;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match read_bounded_line(&mut reader, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err("line_too_long") => {
+                json_error(&mut stream, "431 Request Header Fields Too Large", "header_too_long", "HTTP-Headerzeile zu lang");
+                return;
+            }
+            Err(_) => return,
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            json_error(&mut stream, "431 Request Header Fields Too Large", "too_many_headers", "Zu viele HTTP-Header");
+            return;
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(len) => content_length = len,
+                    Err(_) => {
+                        json_error(&mut stream, "400 Bad Request", "invalid_content_length", "Ungültige Content-Length");
+                        return;
+                    }
+                }
             }
         }
     }
 
-    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
-    if content_length > 0 && content_length <= 4 * 1024 * 1024 {
-        let _ = reader.read_exact(&mut body);
+    if content_length > MAX_BODY_BYTES {
+        json_error(
+            &mut stream,
+            "413 Payload Too Large",
+            "payload_too_large",
+            "Anfragekörper überschreitet das 4-MiB-Limit",
+        );
+        return;
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        json_error(
+            &mut stream,
+            "400 Bad Request",
+            "incomplete_body",
+            "Anfragekörper konnte nicht vollständig gelesen werden",
+        );
+        return;
     }
 
     match (method.as_str(), path) {
@@ -302,8 +611,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             );
         }
         ("GET", "/api/state") => {
-            let guard = state.lock().unwrap();
-            let json = serialize_state(&guard);
+            let json = {
+                let guard = lock_state(&state);
+                serialize_state(&guard)
+            };
             send_response(&mut stream, "200 OK", "application/json", "", &json);
         }
         ("POST", "/api/sketch/solve") => match serde_json::from_slice::<Sketch2D>(&body) {
@@ -314,8 +625,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                 send_response(&mut stream, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                let msg = format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"));
-                send_response(&mut stream, "400 Bad Request", "application/json", "", msg.as_bytes());
+                json_error(&mut stream, "400 Bad Request", "invalid_sketch", &e.to_string());
             }
         },
         ("POST", "/api/sketch/op") => match serde_json::from_slice::<SketchOpRequest>(&body) {
@@ -347,319 +657,92 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                 send_response(&mut stream, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                let msg = format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"));
-                send_response(&mut stream, "400 Bad Request", "application/json", "", msg.as_bytes());
+                json_error(&mut stream, "400 Bad Request", "invalid_sketch_op", &e.to_string());
             }
         },
         ("POST", "/api/section") => match serde_json::from_slice::<SectionConfig>(&body) {
             Ok(sec) => {
-                let mut guard = state.lock().unwrap();
-                guard.section = sec;
-                guard.section_mesh = compute_section_mesh(guard.last_build.solid.as_ref(), sec);
-                let json = serialize_state(&guard);
+                let (rev, solid_copy) = {
+                    let mut guard = lock_state(&state);
+                    guard.section = sec;
+                    let copy = if sec.enabled {
+                        guard
+                            .last_build
+                            .solid
+                            .as_ref()
+                            .and_then(|s| s.deep_copy().ok())
+                    } else {
+                        None
+                    };
+                    (guard.doc_revision, copy)
+                };
+                let sec_mesh = compute_section_mesh(solid_copy.as_ref(), sec);
+                let json = {
+                    let mut guard = lock_state(&state);
+                    if guard.doc_revision == rev {
+                        guard.section_mesh = sec_mesh;
+                    }
+                    serialize_state(&guard)
+                };
                 send_response(&mut stream, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                let msg = format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"));
-                send_response(&mut stream, "400 Bad Request", "application/json", "", msg.as_bytes());
+                json_error(&mut stream, "400 Bad Request", "invalid_section", &e.to_string());
             }
         },
-        ("POST", "/api/doc") => match serde_json::from_slice::<PartDocument>(&body) {
+        ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
             Ok(new_doc) => {
+                let (seq, sec) = reserve_build_slot(&state);
                 let rebuilt = new_doc.rebuild(0.18);
-                let mut guard = state.lock().unwrap();
-                let sec = guard.section;
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-                guard.doc = new_doc;
-                guard.last_build = rebuilt;
-                guard.section_mesh = sec_mesh;
-                let json = serialize_state(&guard);
-                send_response(&mut stream, "200 OK", "application/json", "", &json);
+                apply_build(&mut stream, &state, seq, new_doc, rebuilt, sec_mesh, None);
+            }
+            Err(err @ CoreError::UnsupportedVersion { .. }) => {
+                json_error(&mut stream, "400 Bad Request", "unsupported_version", &err.to_string());
             }
             Err(e) => {
-                let msg = format!(r#"{{"error":"{}"}}"#, e.to_string().replace('"', "'"));
-                send_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    "",
-                    msg.as_bytes(),
-                );
+                json_error(&mut stream, "400 Bad Request", "invalid_document", &e.to_string());
             }
         },
         ("POST", "/api/preset/empty") => {
+            let (seq, mut sec) = reserve_build_slot(&state);
+            sec.enabled = false;
             let doc = PartDocument::empty("Neues_Bauteil");
             let rebuilt = doc.rebuild(0.18);
-            let mut guard = state.lock().unwrap();
-            guard.section.enabled = false;
-            guard.section_mesh = None;
-            guard.doc = doc;
-            guard.last_build = rebuilt;
-            let json = serialize_state(&guard);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, None, Some(sec));
         }
         ("POST", "/api/preset/flange") => {
+            let (seq, sec) = reserve_build_slot(&state);
             let doc = PartDocument::sample_hainbuch_flange();
             let rebuilt = doc.rebuild(0.18);
-            let mut guard = state.lock().unwrap();
-            let sec = guard.section;
-            guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            guard.doc = doc;
-            guard.last_build = rebuilt;
-            let json = serialize_state(&guard);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
         }
         ("POST", "/api/preset/collet") => {
-            let mut doc = PartDocument::empty("Hainbuch_Spannkopf_SK65");
-            doc.material = MaterialKind::AlloySteel42CrMo4;
-            // Tapered precision collet head via OpenCASCADE Loft (ThruSections)
-            doc.push_feature(
-                "Ausformung1 (Spannkonus SK65)",
-                FeatureKind::LoftConic {
-                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    bottom_dia_mm: 78.0,
-                    mid_dia_mm: 66.0,
-                    top_dia_mm: 52.0,
-                    height_mm: 58.0,
-                    ruled: false,
-                },
-            );
-            // Central precision clamping bore Ø30
-            doc.push_feature(
-                "Bohrung1 (Spannbohrung Ø30)",
-                FeatureKind::HoleWizard {
-                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    x_mm: 0.0,
-                    y_mm: 0.0,
-                    diameter_mm: 30.0,
-                    depth_mm: 80.0,
-                    through_all: true,
-                    counterbore_dia_mm: 38.0,
-                    counterbore_depth_mm: 12.0,
-                },
-            );
-            // 3 radial expansion slots (0°, 120°, 240°) — classic Hainbuch clamping head!
-            let mut sk_slot = Sketch2D::new();
-            sk_slot.add_rectangle(0.0, 22.0, 4.0, 44.0, false);
-            let s_slot = doc.push_feature(
-                "Skizze1 (Spannschlitz)",
-                FeatureKind::Sketch {
-                    plane: PlaneRef::new(BasePlane::Top, 14.0),
-                    sketch: sk_slot,
-                },
-            );
-            doc.push_feature(
-                "Schnitt1 (Spannschlitz)",
-                FeatureKind::ExtrudeCut {
-                    sketch_id: s_slot,
-                    depth_mm: 50.0,
-                    through_all: false,
-                    symmetric: false,
-                    reverse: false,
-                },
-            );
+            let (seq, sec) = reserve_build_slot(&state);
+            let doc = preset_collet();
             let rebuilt = doc.rebuild(0.18);
-            let mut guard = state.lock().unwrap();
-            let sec = guard.section;
-            guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            guard.doc = doc;
-            guard.last_build = rebuilt;
-            let json = serialize_state(&guard);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
         }
         ("POST", "/api/preset/manifold") => {
-            let mut doc = PartDocument::empty("Hainbuch_Kuehlblock_M3");
-            doc.material = MaterialKind::Aluminum6061;
-            let mut sk = Sketch2D::new();
-            sk.add_rectangle(0.0, 0.0, 100.0, 66.0, false);
-            let s1 = doc.push_feature(
-                "Skizze1 (Gusskörper 100×66)",
-                FeatureKind::Sketch {
-                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    sketch: sk,
-                },
-            );
-            doc.push_feature(
-                "Austragen1 (Körper 32 mm)",
-                FeatureKind::ExtrudeBoss {
-                    sketch_id: s1,
-                    depth_mm: 32.0,
-                    symmetric: false,
-                    reverse: false,
-                },
-            );
-            doc.push_feature(
-                "Formschräge1 (5° Entformung)",
-                FeatureKind::Draft {
-                    neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    angle_deg: 5.0,
-                },
-            );
-            doc.push_feature(
-                "Rippe1 (Verstärkungsrippe)",
-                FeatureKind::Rib {
-                    plane: PlaneRef::new(BasePlane::Top, 32.0),
-                    x1_mm: -34.0,
-                    y1_mm: 0.0,
-                    x2_mm: 34.0,
-                    y2_mm: 0.0,
-                    thickness_mm: 8.0,
-                    height_mm: 14.0,
-                },
-            );
-            doc.push_feature(
-                "Sweep1 (3D-Kühlkanal Ø12)",
-                FeatureKind::SweepPipe {
-                    spine_points: vec![[-62.0, 15.0, -10.0], [0.0, 15.0, 14.0], [62.0, 15.0, -10.0]],
-                    outer_dia_mm: 12.0,
-                    wall_mm: 0.0,
-                    cut: true,
-                },
-            );
+            let (seq, sec) = reserve_build_slot(&state);
+            let doc = preset_manifold();
             let rebuilt = doc.rebuild(0.18);
-            let mut guard = state.lock().unwrap();
-            let sec = guard.section;
-            guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            guard.doc = doc;
-            guard.last_build = rebuilt;
-            let json = serialize_state(&guard);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
         }
         ("POST", "/api/preset/bracket") => {
+            let (seq, sec) = reserve_build_slot(&state);
             let doc = sample_hainbuch_bracket();
             let rebuilt = doc.rebuild(0.18);
-            let mut guard = state.lock().unwrap();
-            let sec = guard.section;
-            guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            guard.doc = doc;
-            guard.last_build = rebuilt;
-            let json = serialize_state(&guard);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            apply_build(&mut stream, &state, seq, doc, rebuilt, sec_mesh, None);
         }
-        ("GET", "/api/export/step") => {
-            let guard = state.lock().unwrap();
-            if let Some(ref solid) = guard.last_build.solid {
-                let safe_name: String = guard
-                    .doc
-                    .name
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect();
-                let tmp = std::env::temp_dir().join(format!("{safe_name}_export.step"));
-                match solid.export_step(&tmp) {
-                    Ok(()) => {
-                        let bytes = std::fs::read(&tmp).unwrap_or_default();
-                        let _ = std::fs::remove_file(&tmp);
-                        let disp = format!(
-                            "Content-Disposition: attachment; filename=\"{safe_name}.step\"\r\n"
-                        );
-                        send_response(
-                            &mut stream,
-                            "200 OK",
-                            "application/step",
-                            &disp,
-                            &bytes,
-                        );
-                    }
-                    Err(e) => send_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain",
-                        "",
-                        e.to_string().as_bytes(),
-                    ),
-                }
-            } else {
-                send_response(&mut stream, "400 Bad Request", "text/plain", "", b"No solid");
-            }
-        }
-        ("GET", "/api/export/stl") => {
-            let guard = state.lock().unwrap();
-            if let Some(ref solid) = guard.last_build.solid {
-                let safe_name: String = guard
-                    .doc
-                    .name
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect();
-                let tmp = std::env::temp_dir().join(format!("{safe_name}_export.stl"));
-                match solid.export_stl(&tmp, 0.1) {
-                    Ok(()) => {
-                        let bytes = std::fs::read(&tmp).unwrap_or_default();
-                        let _ = std::fs::remove_file(&tmp);
-                        let disp = format!(
-                            "Content-Disposition: attachment; filename=\"{safe_name}.stl\"\r\n"
-                        );
-                        send_response(
-                            &mut stream,
-                            "200 OK",
-                            "model/stl",
-                            &disp,
-                            &bytes,
-                        );
-                    }
-                    Err(e) => send_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain",
-                        "",
-                        e.to_string().as_bytes(),
-                    ),
-                }
-            } else {
-                send_response(&mut stream, "400 Bad Request", "text/plain", "", b"No solid");
-            }
-        }
-        ("GET", "/api/export/iges") => {
-            let guard = state.lock().unwrap();
-            if let Some(ref solid) = guard.last_build.solid {
-                let safe_name: String = guard
-                    .doc
-                    .name
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect();
-                let tmp = std::env::temp_dir().join(format!("{safe_name}_export.igs"));
-                match solid.export_iges(&tmp) {
-                    Ok(()) => {
-                        let bytes = std::fs::read(&tmp).unwrap_or_default();
-                        let _ = std::fs::remove_file(&tmp);
-                        let disp = format!(
-                            "Content-Disposition: attachment; filename=\"{safe_name}.igs\"\r\n"
-                        );
-                        send_response(&mut stream, "200 OK", "application/iges", &disp, &bytes);
-                    }
-                    Err(e) => send_response(&mut stream, "500 Internal Server Error", "text/plain", "", e.to_string().as_bytes()),
-                }
-            } else {
-                send_response(&mut stream, "400 Bad Request", "text/plain", "", b"No solid");
-            }
-        }
-        ("GET", "/api/export/brep") => {
-            let guard = state.lock().unwrap();
-            if let Some(ref solid) = guard.last_build.solid {
-                let safe_name: String = guard
-                    .doc
-                    .name
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect();
-                let tmp = std::env::temp_dir().join(format!("{safe_name}_export.brep"));
-                match solid.export_brep(&tmp) {
-                    Ok(()) => {
-                        let bytes = std::fs::read(&tmp).unwrap_or_default();
-                        let _ = std::fs::remove_file(&tmp);
-                        let disp = format!(
-                            "Content-Disposition: attachment; filename=\"{safe_name}.brep\"\r\n"
-                        );
-                        send_response(&mut stream, "200 OK", "application/octet-stream", &disp, &bytes);
-                    }
-                    Err(e) => send_response(&mut stream, "500 Internal Server Error", "text/plain", "", e.to_string().as_bytes()),
-                }
-            } else {
-                send_response(&mut stream, "400 Bad Request", "text/plain", "", b"No solid");
-            }
-        }
+        ("GET", "/api/export/step") => handle_export(&mut stream, &state, "step"),
+        ("GET", "/api/export/stl") => handle_export(&mut stream, &state, "stl"),
+        ("GET", "/api/export/iges") => handle_export(&mut stream, &state, "iges"),
+        ("GET", "/api/export/brep") => handle_export(&mut stream, &state, "brep"),
         ("OPTIONS", _) => {
             send_response(
                 &mut stream,
@@ -670,7 +753,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             );
         }
         _ => {
-            send_response(&mut stream, "404 Not Found", "text/plain", "", b"Not Found");
+            json_error(&mut stream, "404 Not Found", "not_found", "Endpunkt nicht gefunden");
         }
     }
 }
@@ -696,11 +779,22 @@ fn main() {
         last_build,
         section: SectionConfig::default(),
         section_mesh: None,
+        request_seq: 0,
+        doc_revision: 0,
     }));
     let listener = TcpListener::bind(&addr).expect("bind web server port");
 
-    for conn in listener.incoming().flatten() {
+    for mut conn in listener.incoming().flatten() {
+        let Some(guard) = ConnGuard::try_enter() else {
+            json_error(
+                &mut conn,
+                "503 Service Unavailable",
+                "server_busy",
+                "Zu viele gleichzeitige Verbindungen",
+            );
+            continue;
+        };
         let st = Arc::clone(&state);
-        thread::spawn(move || handle_client(conn, st));
+        thread::spawn(move || handle_client(conn, st, guard));
     }
 }

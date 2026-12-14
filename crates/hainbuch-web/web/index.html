@@ -131,6 +131,8 @@
     .solve-full .solve-dot { background: #16a34a; }
     .solve-over { color: var(--red); border-color: #f1b0ba; background: var(--red-tint); }
     .solve-over .solve-dot { background: var(--red); }
+    .solve-warn { color: #b45309; border-color: #f3d19c; background: #fffbeb; }
+    .solve-warn .solve-dot { background: #d97706; }
 
     /* ===== 3. Workspace Layout ===== */
     #main { position: relative; flex: 1; display: flex; overflow: hidden; }
@@ -207,6 +209,8 @@
       padding: 1px 4px; border-radius: 3px; min-width: 24px; text-align: center;
     }
     .feat-row.selected .feat-code { color: var(--red); border-color: #e9a8b3; background: #fff; }
+    .feat-row.feat-error { color: var(--red); }
+    .feat-row.feat-error .feat-code { color: var(--red); border-color: #e9a8b3; }
     .feat-del {
       margin-left: auto; border: none; background: transparent; color: #9ca3af;
       font-size: 14px; line-height: 1; cursor: pointer; padding: 0 4px; border-radius: 3px;
@@ -348,6 +352,7 @@
       color: var(--red); font-size: 11.5px; font-weight: 600; padding: 6px 10px;
       background: var(--red-tint); border-top: 1px solid #f1b0ba; display: none;
     }
+    #diag.warn { color: #92400e; background: #fffbeb; border-top-color: #f3d19c; }
   </style>
   <script type="importmap">
     {
@@ -935,7 +940,11 @@ function updateSolveBadge() {
   if (solveReport.status === 'FullyDefined') {
     pill.className = 'solve-badge solve-full'; txt.textContent = 'Voll definiert';
   } else if (solveReport.status === 'OverDefined') {
-    pill.className = 'solve-badge solve-over'; txt.textContent = 'Überdefiniert';
+    pill.className = 'solve-badge solve-warn'; txt.textContent = `Redundant (${solveReport.redundant_equations || 0} überzählig)`;
+  } else if (solveReport.status === 'Inconsistent') {
+    pill.className = 'solve-badge solve-over'; txt.textContent = 'Widersprüchlich';
+  } else if (solveReport.status === 'NotConverged') {
+    pill.className = 'solve-badge solve-over'; txt.textContent = 'Nicht lösbar';
   } else {
     pill.className = 'solve-badge solve-under'; txt.textContent = `Unterdefiniert (${Math.max(0, solveReport.degrees_of_freedom)} DOF)`;
   }
@@ -944,7 +953,8 @@ function updateSolveBadge() {
 function entityStrokeColor(id) {
   const st = solveReport?.entity_status?.[id] || solveReport?.status || 'UnderDefined';
   if (st === 'FullyDefined') return '#111827';
-  if (st === 'OverDefined') return '#c8102e';
+  if (st === 'Inconsistent' || st === 'NotConverged') return '#c8102e';
+  if (st === 'OverDefined') return '#b45309';
   return '#155ec2';
 }
 
@@ -1384,6 +1394,10 @@ async function commitSketchAndFeature(mode) {
     return;
   }
   await solveSketchLive();
+  if (solveReport?.status === 'Inconsistent' || solveReport?.status === 'NotConverged') {
+    document.getElementById('pick-hud').textContent = 'Skizze widersprüchlich – bitte Maße korrigieren';
+    return;
+  }
   const depth = Math.max(1, parseFloat(document.getElementById('sk-depth').value) || 20);
   const symmetric = document.getElementById('sk-sym').checked;
   const through_all = document.getElementById('sk-through').checked;
@@ -1564,14 +1578,28 @@ function renderUI() {
   const total = doc.features.length, limit = doc.rollback_count ?? total;
   document.getElementById('rb-label').textContent = `${limit}/${total}`;
 
+  const diagsByFeature = new Map();
+  let hasDiagErrors = false;
+  for (const d of (currentState.diagnostics || [])) {
+    if (d.severity === 'Error') hasDiagErrors = true;
+    const list = diagsByFeature.get(d.feature_id) || [];
+    list.push(d);
+    diagsByFeature.set(d.feature_id, list);
+  }
+
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
   doc.features.forEach((f, idx) => {
     if (idx === limit) {
       const rb = document.createElement('div'); rb.className = 'rollback-bar'; rb.textContent = 'Rückstellung'; tree.appendChild(rb);
     }
+    const fDiags = diagsByFeature.get(f.id) || [];
+    const fErrors = fDiags.filter(d => d.severity === 'Error');
     const row = document.createElement('div');
-    row.className = 'feat-row' + (f.id === selectedFeatureId ? ' selected' : '') + ((f.suppressed || idx >= limit) ? ' suppressed' : '');
+    row.className = 'feat-row' + (f.id === selectedFeatureId ? ' selected' : '') + ((f.suppressed || idx >= limit) ? ' suppressed' : '') + (fErrors.length ? ' feat-error' : '');
+    if (fErrors.length) {
+      row.title = fErrors.map(d => d.message).join(' · ');
+    }
     const cb = document.createElement('input');
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
     cb.onclick = (e) => { e.stopPropagation(); f.suppressed = !cb.checked; pushDocNow(); };
@@ -1588,10 +1616,16 @@ function renderUI() {
   }
 
   const diagEl = document.getElementById('diag');
-  if (currentState.diagnostics.length) {
+  if (currentState.diagnostics && currentState.diagnostics.length) {
     diagEl.style.display = 'block';
-    diagEl.textContent = currentState.diagnostics.map(d => `Feature #${d.feature_id}: ${d.message}`).join(' · ');
-  } else diagEl.style.display = 'none';
+    diagEl.classList.toggle('warn', !hasDiagErrors);
+    diagEl.textContent = currentState.diagnostics
+      .map(d => `${d.severity === 'Error' ? 'Fehler' : 'Warnung'} Feature #${d.feature_id}: ${d.message}`)
+      .join(' · ');
+  } else {
+    diagEl.style.display = 'none';
+    diagEl.classList.remove('warn');
+  }
 
   const mp = currentState.mass_props;
   const volCm3 = fmtDe(mp.volume_mm3 / 1000, 1);
