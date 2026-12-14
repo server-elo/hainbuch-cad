@@ -1186,6 +1186,31 @@ impl HainbuchCadApp {
                     FeatureKind::ImportedStep { path } => {
                         ui.label(format!("Source: {}", path.display()));
                     }
+                    FeatureKind::RefPlane { plane } => {
+                        changed |= draw_plane_editor(ui, plane);
+                    }
+                    FeatureKind::RefAxis { origin, direction } => {
+                        ui.label("Ursprung (mm):");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut origin[0]).prefix("X ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut origin[1]).prefix("Y ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut origin[2]).prefix("Z ").speed(0.5)).changed();
+                        });
+                        ui.label("Richtung:");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut direction[0]).prefix("X ").speed(0.05)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut direction[1]).prefix("Y ").speed(0.05)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut direction[2]).prefix("Z ").speed(0.05)).changed();
+                        });
+                    }
+                    FeatureKind::RefPoint { position } => {
+                        ui.label("Position (mm):");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut position[0]).prefix("X ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut position[1]).prefix("Y ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut position[2]).prefix("Z ").speed(0.5)).changed();
+                        });
+                    }
                 }
             });
 
@@ -1603,6 +1628,15 @@ fn draw_plane_editor(ui: &mut egui::Ui, plane: &mut PlaneRef) -> bool {
                 egui::DragValue::new(&mut plane.offset_mm)
                     .speed(0.5)
                     .suffix(" mm"),
+            )
+            .changed();
+        ui.label("Winkel:");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut plane.angle_deg)
+                    .speed(0.5)
+                    .range(-89.0..=89.0)
+                    .suffix("°"),
             )
             .changed();
     });
