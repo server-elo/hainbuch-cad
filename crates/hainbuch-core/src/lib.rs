@@ -65,15 +65,46 @@ impl BasePlane {
 pub struct PlaneRef {
     pub base: BasePlane,
     pub offset_mm: f64,
+    #[serde(default)]
+    pub angle_deg: f64,
 }
 
 impl PlaneRef {
     pub fn new(base: BasePlane, offset_mm: f64) -> Self {
-        Self { base, offset_mm }
+        Self {
+            base,
+            offset_mm,
+            angle_deg: 0.0,
+        }
+    }
+
+    pub fn with_angle(base: BasePlane, offset_mm: f64, angle_deg: f64) -> Self {
+        Self {
+            base,
+            offset_mm,
+            angle_deg,
+        }
     }
 
     pub fn to_frame(self) -> PlaneFrame {
-        self.base.frame().offset(self.offset_mm)
+        let mut f = self.base.frame().offset(self.offset_mm);
+        if self.angle_deg.abs() > 1e-9 {
+            let rad = self.angle_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let v = f.v_axis;
+            let n = f.normal;
+            f.v_axis = [
+                v[0] * c + n[0] * s,
+                v[1] * c + n[1] * s,
+                v[2] * c + n[2] * s,
+            ];
+            f.normal = [
+                n[0] * c - v[0] * s,
+                n[1] * c - v[1] * s,
+                n[2] * c - v[2] * s,
+            ];
+        }
+        f
     }
 }
 
@@ -297,8 +328,20 @@ pub enum FeatureKind {
     },
     CircularBodyPattern {
         axis_plane: PlaneRef,
+        #[serde(default)]
+        axis_ref: Option<FeatureId>,
         count: u32,
         total_angle_deg: f64,
+    },
+    RefPlane {
+        plane: PlaneRef,
+    },
+    RefAxis {
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
+    RefPoint {
+        position: [f64; 3],
     },
     Rib {
         plane: PlaneRef,
@@ -344,6 +387,9 @@ impl FeatureNode {
             FeatureKind::Draft { .. } => "[∠]",
             FeatureKind::LinearPattern { .. } => "[▦]",
             FeatureKind::CircularBodyPattern { .. } => "[◎]",
+            FeatureKind::RefPlane { .. } => "[P]",
+            FeatureKind::RefAxis { .. } => "[|]",
+            FeatureKind::RefPoint { .. } => "[·]",
             FeatureKind::Rib { .. } => "[⊥]",
             FeatureKind::MultiSketchLoft { .. } => "[⟐]",
             FeatureKind::ImportedStep { .. } => "[I]",
@@ -427,6 +473,27 @@ impl FeatureDiagnostic {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RefGeometry {
+    Plane {
+        id: FeatureId,
+        name: String,
+        frame: PlaneFrame,
+        angle_deg: f64,
+    },
+    Axis {
+        id: FeatureId,
+        name: String,
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
+    Point {
+        id: FeatureId,
+        name: String,
+        position: [f64; 3],
+    },
+}
+
 pub struct RebuildOutput {
     pub solid: Option<BrepSolid>,
     pub mesh: RenderMesh,
@@ -434,6 +501,7 @@ pub struct RebuildOutput {
     pub mass_grams: f64,
     pub diagnostics: Vec<FeatureDiagnostic>,
     pub sketch_reports: HashMap<FeatureId, SolveReport>,
+    pub reference_geometry: Vec<RefGeometry>,
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
@@ -470,6 +538,8 @@ struct EvalState {
     sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)>,
     failed_sketches: HashSet<FeatureId>,
     sketch_reports: HashMap<FeatureId, SolveReport>,
+    ref_axes: HashMap<FeatureId, ([f64; 3], [f64; 3])>,
+    ref_geometry: Vec<RefGeometry>,
     current_solid: Option<BrepSolid>,
     diagnostics: Vec<FeatureDiagnostic>,
     last_evaluated_id: Option<FeatureId>,
@@ -481,6 +551,8 @@ impl EvalState {
             sketches: HashMap::new(),
             failed_sketches: HashSet::new(),
             sketch_reports: HashMap::new(),
+            ref_axes: HashMap::new(),
+            ref_geometry: Vec::new(),
             current_solid: None,
             diagnostics: Vec::new(),
             last_evaluated_id: None,
@@ -496,6 +568,8 @@ impl EvalState {
             sketches: self.sketches.clone(),
             failed_sketches: self.failed_sketches.clone(),
             sketch_reports: self.sketch_reports.clone(),
+            ref_axes: self.ref_axes.clone(),
+            ref_geometry: self.ref_geometry.clone(),
             current_solid,
             diagnostics: self.diagnostics.clone(),
             last_evaluated_id: self.last_evaluated_id,
@@ -856,6 +930,7 @@ impl PartDocument {
             mass_grams,
             diagnostics: state.diagnostics,
             sketch_reports: state.sketch_reports,
+            reference_geometry: state.ref_geometry,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
@@ -1560,6 +1635,7 @@ impl EvalState {
             }
             FeatureKind::CircularBodyPattern {
                 axis_plane,
+                axis_ref,
                 count,
                 total_angle_deg,
             } => {
@@ -1569,13 +1645,30 @@ impl EvalState {
                         DiagCode::InvalidParameter,
                         "Kreismuster-Anzahl muss mindestens 1 sein",
                     ));
-                } else if let Some(base) = self.current_solid.take() {
-                    let f = axis_plane.to_frame();
-                    match base.circular_pattern(f.origin, f.normal, *count, *total_angle_deg) {
-                        Ok(res) => self.current_solid = Some(res),
-                        Err(e) => {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
-                            self.current_solid = Some(base);
+                } else if self.current_solid.is_some() {
+                    let axis_resolved = if let Some(aid) = axis_ref {
+                        if let Some(&(origin, dir)) = self.ref_axes.get(aid) {
+                            Some((origin, dir))
+                        } else {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte Bezugsachse #{aid} nicht gefunden"),
+                            ));
+                            None
+                        }
+                    } else {
+                        let f = axis_plane.to_frame();
+                        Some((f.origin, f.normal))
+                    };
+                    if let Some((origin, dir)) = axis_resolved {
+                        let base = self.current_solid.take().unwrap();
+                        match base.circular_pattern(origin, dir, *count, *total_angle_deg) {
+                            Ok(res) => self.current_solid = Some(res),
+                            Err(e) => {
+                                self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                self.current_solid = Some(base);
+                            }
                         }
                     }
                 } else {
@@ -1585,6 +1678,58 @@ impl EvalState {
                         "Kein Grundkörper vorhanden",
                     ));
                 }
+            }
+            FeatureKind::RefPlane { plane } => {
+                if plane.angle_deg.abs() >= 89.9 || !plane.angle_deg.is_finite() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!(
+                            "Bezugsebenen-Winkel {:.1}° außerhalb des gültigen Bereichs (-89,9°..89,9°)",
+                            plane.angle_deg
+                        ),
+                    ));
+                } else {
+                    self.ref_geometry.push(RefGeometry::Plane {
+                        id: feat.id,
+                        name: feat.name.clone(),
+                        frame: plane.to_frame(),
+                        angle_deg: plane.angle_deg,
+                    });
+                }
+            }
+            FeatureKind::RefAxis { origin, direction } => {
+                let norm = (direction[0] * direction[0]
+                    + direction[1] * direction[1]
+                    + direction[2] * direction[2])
+                    .sqrt();
+                if !norm.is_finite() || norm < 1e-9 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Bezugsachse-Richtungsvektor darf nicht null sein",
+                    ));
+                } else {
+                    let dir = [
+                        direction[0] / norm,
+                        direction[1] / norm,
+                        direction[2] / norm,
+                    ];
+                    self.ref_axes.insert(feat.id, (*origin, dir));
+                    self.ref_geometry.push(RefGeometry::Axis {
+                        id: feat.id,
+                        name: feat.name.clone(),
+                        origin: *origin,
+                        direction: dir,
+                    });
+                }
+            }
+            FeatureKind::RefPoint { position } => {
+                self.ref_geometry.push(RefGeometry::Point {
+                    id: feat.id,
+                    name: feat.name.clone(),
+                    position: *position,
+                });
             }
             FeatureKind::Rib {
                 plane,
@@ -2559,5 +2704,116 @@ mod tests {
         doc.features[j].suppressed = true;
         let out = doc.rebuild_incremental(&mut cache, 0.18);
         assert_eq!(out.reused_features, j);
+    }
+
+    #[test]
+    fn plane_ref_angle_rotates_frame() {
+        let p = PlaneRef::with_angle(BasePlane::Top, 10.0, 30.0);
+        let f = p.to_frame();
+        let rad = 30.0_f64.to_radians();
+        assert!((f.origin[1] - 10.0).abs() < 1e-9);
+        assert!((f.u_axis[0] - 1.0).abs() < 1e-9);
+        assert!((f.normal[1] - rad.cos()).abs() < 1e-9);
+        assert!((f.normal[2] - rad.sin()).abs() < 1e-9);
+        // Orthonormality check
+        let len_n = (f.normal[0] * f.normal[0] + f.normal[1] * f.normal[1] + f.normal[2] * f.normal[2]).sqrt();
+        let dot_un = f.u_axis[0] * f.normal[0] + f.u_axis[1] * f.normal[1] + f.u_axis[2] * f.normal[2];
+        let dot_vn = f.v_axis[0] * f.normal[0] + f.v_axis[1] * f.normal[1] + f.v_axis[2] * f.normal[2];
+        assert!((len_n - 1.0).abs() < 1e-9);
+        assert!(dot_un.abs() < 1e-9);
+        assert!(dot_vn.abs() < 1e-9);
+    }
+
+    #[test]
+    fn sketch_on_angled_ref_plane_extrudes() {
+        let mut doc = PartDocument::empty("AngledPlaneTest");
+        let plane = PlaneRef::with_angle(BasePlane::Top, 0.0, 30.0);
+        doc.push_feature("Bezugsebene1", FeatureKind::RefPlane { plane });
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 10.0, false);
+        let sid = doc.push_feature("Skizze1", FeatureKind::Sketch { plane, sketch: sk });
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(!out.has_errors(), "diagnostics: {:?}", out.diagnostics);
+        assert_eq!(out.reference_geometry.len(), 1);
+        let expected_vol = std::f64::consts::PI * 100.0 * 20.0;
+        let rel = (out.mass_props.volume_mm3 - expected_vol).abs() / expected_vol;
+        assert!(
+            rel < 0.01,
+            "expected vol ~{expected_vol}, got {}",
+            out.mass_props.volume_mm3
+        );
+    }
+
+    #[test]
+    fn circular_pattern_uses_ref_axis() {
+        let mut doc = PartDocument::empty("PatternRefAxis");
+        let ax_id = doc.push_feature(
+            "Bezugsachse1",
+            FeatureKind::RefAxis {
+                origin: [0.0, 0.0, 0.0],
+                direction: [0.0, 2.0, 0.0], // non-unit direction gets normalized
+            },
+        );
+        let mut sk = Sketch2D::new();
+        sk.add_circle(25.0, 0.0, 5.0, false);
+        let sid = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Zapfen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "Kreismuster1",
+            FeatureKind::CircularBodyPattern {
+                axis_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                axis_ref: Some(ax_id),
+                count: 4,
+                total_angle_deg: 360.0,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(!out.has_errors(), "diagnostics: {:?}", out.diagnostics);
+        let single_vol = std::f64::consts::PI * 25.0 * 10.0;
+        let expected_vol = 4.0 * single_vol;
+        let rel = (out.mass_props.volume_mm3 - expected_vol).abs() / expected_vol;
+        assert!(
+            rel < 0.02,
+            "expected 4x vol ~{expected_vol}, got {}",
+            out.mass_props.volume_mm3
+        );
+    }
+
+    #[test]
+    fn ref_axis_zero_direction_is_invalid() {
+        let mut doc = PartDocument::empty("ZeroAxis");
+        doc.push_feature(
+            "AchseNull",
+            FeatureKind::RefAxis {
+                origin: [0.0, 0.0, 0.0],
+                direction: [0.0, 0.0, 0.0],
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(out.has_errors());
+        assert_eq!(out.diagnostics[0].code, DiagCode::InvalidParameter);
     }
 }
