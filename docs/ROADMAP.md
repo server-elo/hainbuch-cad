@@ -27,11 +27,19 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Phase 2 – CAD-Kern *(Nächster Schritt)*
+## Phase 2a – CAD-Kern: Inkrementeller Rebuild & Topological Naming *(Umgesetzt)*
 
-- **Inkrementeller Rebuild:** Feature-Eingabe-Hashes, Abhängigkeitsgraph und Zwischenergebnis-Cache, damit Änderungen an nachgelagerten Features (z. B. Bohrung 2 oder Verrundung) nicht den gesamten Baum neu berechnen.
-- **Erweitertes Topological Naming:** Erweiterung von `EdgeSignature` und `FaceSignature` um Kurven-/Flächentyp, Bounding Box, Tangentenrichtung, Nachbarschaftsbeziehungen zu angrenzenden Flächen sowie explizite Mehrdeutigkeits-Diagnosen statt stillem Raten.
-- **Analytischer & dünnbesetzter Constraint-Solver:** Analytische Ableitungen pro Constraint-Typ plus Sparse-Jacobi-Struktur für große Skizzen, Redundanz- und Konfliktlokalisierung und automatische Fangpunkte/Beziehungen.
+- **Inkrementeller Rebuild (`RebuildCache` & `rebuild_incremental`):** Ketten-Hashing über `(id, suppressed, kind)`, automatische Erkennung des längsten unveränderten Feature-Präfix, `EvalState`-Snapshots per `deep_copy()` (bis zu 512 Einträge) und Rückfall auf sauberen Neuaufbau bei Cache-Bruch.
+- **Erweitertes Topological Naming:**
+  - OpenCASCADE-Tessellierung liefert zusätzlich Kurven- (`CurveKind`) und Flächentyp (`SurfaceKind`), Tangentenvektoren, Element-Bounding-Boxes und angrenzende Flächennormalen/-typen.
+  - Gewichtete Ähnlichkeitsbewertung in `resolve_edges` und `resolve_faces` ohne stilles Raten.
+  - Explizite Diagnosen bei Mehrdeutigkeit (`AmbiguousReference`), fehlender Referenz (`MissingReference`) und starker geometrischer Verschiebung (`ReferenceUncertain`).
+
+---
+
+## Phase 2b – CAD-Kern: Analytischer Solver & Referenzgeometrie *(Nächster Schritt)*
+
+- **Analytischer & dünnbesetzter Constraint-Solver:** Analytische Ableitungen pro Constraint-Typ plus Sparse-Jacobi-Struktur für große Skizzen, Konfliktlokalisierung und automatische Beziehungen/Fangpunkte.
 - **Referenzgeometrie:** Benutzerdefinierte Bezugsebenen (Winkel, Abstand, Achse + Punkt), Bezugsachsen und Bezugspunkte.
 
 ---
