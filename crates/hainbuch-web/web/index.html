@@ -216,6 +216,75 @@
       font-size: 14px; line-height: 1; cursor: pointer; padding: 0 4px; border-radius: 3px;
     }
     .feat-del:hover { color: var(--red); background: rgba(200,16,46,0.08); }
+    .drag-grip {
+      color: #b0b7c3; font-size: 11px; letter-spacing: -1px; cursor: grab;
+      user-select: none; line-height: 1; padding: 0 2px; flex-shrink: 0;
+    }
+    .feat-row.dragging { opacity: 0.42; }
+    .feat-row.drop-above { border-top: 2px solid var(--red); }
+    .feat-row.drop-below { border-bottom: 2px solid var(--red); }
+    .feat-row.in-folder { padding-left: 18px; border-left: 2px solid var(--border); margin-left: 4px; }
+    .feat-row.multi-selected { background: #faeaed; outline: 1px solid #e9a8b3; }
+    .folder-hdr {
+      display: flex; align-items: center; gap: 6px; padding: 4px 7px;
+      border-radius: 4px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+      color: var(--text-2); background: var(--surface-alt); margin: 2px 0;
+      border: 1px solid var(--border);
+    }
+    .folder-hdr:hover { border-color: var(--border-strong); color: var(--text); }
+    .folder-chevron { width: 12px; height: 12px; transition: transform .12s; flex-shrink: 0; }
+    .folder-hdr.collapsed .folder-chevron { transform: rotate(-90deg); }
+    .folder-count {
+      margin-left: auto; font-family: var(--mono); font-size: 10px;
+      color: var(--text-3); background: #fff; border: 1px solid var(--border);
+      padding: 0 5px; border-radius: 10px;
+    }
+    #config-bar {
+      display: flex; align-items: center; gap: 4px; margin-top: 7px; padding-top: 7px;
+      border-top: 1px solid var(--border);
+    }
+    .top-btn:disabled, .mini-btn:disabled { opacity: 0.38; cursor: default; pointer-events: none; }
+
+    #ctx-menu {
+      position: fixed; z-index: 60; display: none; min-width: 210px; max-width: 270px;
+      background: var(--surface); border: 1px solid var(--border-strong);
+      border-top: 2px solid var(--red); border-radius: 6px;
+      box-shadow: 0 10px 28px rgba(15,23,42,0.18); padding: 4px 0;
+    }
+    .ctx-title {
+      padding: 5px 12px 4px; font-size: 10px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-3);
+      border-bottom: 1px solid var(--border); margin-bottom: 3px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ctx-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 6px 12px; font-size: 12px; font-weight: 500; color: var(--text);
+      cursor: pointer; background: transparent; border: none; width: 100%; text-align: left;
+    }
+    .ctx-item:hover:not(.disabled) { background: var(--red-tint); color: var(--red); }
+    .ctx-item.disabled { opacity: 0.42; cursor: default; }
+    .ctx-key { font-family: var(--mono); font-size: 10px; color: var(--text-3); }
+    .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
+
+    #shortcuts-modal {
+      position: fixed; inset: 0; z-index: 70; display: none;
+      align-items: center; justify-content: center;
+      background: rgba(15, 23, 42, 0.48); backdrop-filter: blur(2px); padding: 16px;
+    }
+    #shortcuts-modal.visible { display: flex; }
+    #shortcuts-card {
+      width: 460px; max-width: 100%; background: var(--surface);
+      border: 1px solid var(--border-strong); border-top: 3px solid var(--red);
+      border-radius: 7px; box-shadow: 0 18px 44px rgba(15,23,42,0.28); padding: 14px 16px;
+    }
+    .sc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin-top: 10px; }
+    .sc-row { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-2); padding: 3px 0; border-bottom: 1px dashed var(--border); }
+    #shortcuts-card kbd {
+      font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+      padding: 2px 6px; border-radius: 4px; background: var(--surface-alt);
+      border: 1px solid var(--border-strong); color: var(--text);
+    }
     .rollback-bar {
       display: flex; align-items: center; gap: 6px; margin: 5px 4px;
       color: var(--red); font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;
@@ -389,6 +458,13 @@
     </nav>
 
     <div class="top-right">
+      <button class="top-btn" id="btn-undo" title="Rückgängig (Strg+Z)" disabled style="padding:5px 7px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+      </button>
+      <button class="top-btn" id="btn-redo" title="Wiederholen (Strg+Y)" disabled style="padding:5px 7px">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+      </button>
+      <button class="top-btn" id="btn-shortcuts" title="Tastaturkürzel (?)" style="padding:5px 8px">?</button>
       <button class="top-btn accent" id="btn-top-sketch">Skizze</button>
       <a class="top-btn" href="/api/export/step">STEP</a>
     </div>
@@ -626,7 +702,10 @@
     <aside id="sidebar">
       <div class="sec-hdr">
         <span>FeatureManager</span>
-        <span class="tnum" id="rb-label" style="color:var(--red)"></span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button class="mini-btn" id="btn-group-folder" title="Ausgewählte Features in Ordner gruppieren">+ Ordner</button>
+          <span class="tnum" id="rb-label" style="color:var(--red)"></span>
+        </div>
       </div>
 
       <div class="pane-block">
@@ -650,6 +729,13 @@
           <button class="mini-btn" id="btn-rb-up">Zurück</button>
           <button class="mini-btn" id="btn-rb-down">Vor</button>
           <button class="mini-btn" id="btn-rb-end">Ende</button>
+        </div>
+        <div id="config-bar">
+          <span style="font-size:11px;font-weight:700;color:var(--text-3)">Konfig</span>
+          <select id="cfg-select" class="cad-select" style="flex:1;padding:3px 6px;font-size:11px"></select>
+          <button class="mini-btn" id="btn-cfg-add" title="Neue Konfiguration speichern">+</button>
+          <button class="mini-btn" id="btn-cfg-save" title="Aktive Konfiguration aktualisieren">Sichern</button>
+          <button class="mini-btn" id="btn-cfg-del" title="Aktive Konfiguration löschen">×</button>
         </div>
       </div>
 
@@ -731,6 +817,33 @@
     <span id="st-left">HAINBUCH CAD · OpenCASCADE 7.9.3</span>
     <span id="st-right" class="tnum">MMGS · Bereit</span>
   </footer>
+
+  <!-- Context Menu & Keyboard Shortcuts Modal -->
+  <div id="ctx-menu" role="menu"></div>
+  <div id="shortcuts-modal" role="dialog" aria-modal="true">
+    <div id="shortcuts-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+        <span style="font-size:13px;font-weight:700;color:var(--text)">Tastaturkürzel — Hainbuch CAD</span>
+        <button class="mini-btn" id="btn-shortcuts-close">×</button>
+      </div>
+      <div class="sc-grid">
+        <div class="sc-row"><span>Einpassen (Fit)</span><kbd>F</kbd></div>
+        <div class="sc-row"><span>Isometrisch</span><kbd>7</kbd></div>
+        <div class="sc-row"><span>Ansicht Vorne</span><kbd>1</kbd></div>
+        <div class="sc-row"><span>Ansicht Oben</span><kbd>2</kbd></div>
+        <div class="sc-row"><span>Ansicht Rechts</span><kbd>3</kbd></div>
+        <div class="sc-row"><span>Kanten ein/aus</span><kbd>E</kbd></div>
+        <div class="sc-row"><span>Ebenen ein/aus</span><kbd>P</kbd></div>
+        <div class="sc-row"><span>Drahtmodell</span><kbd>W</kbd></div>
+        <div class="sc-row"><span>Volumenschnitt</span><kbd>X</kbd></div>
+        <div class="sc-row"><span>Skizze starten</span><kbd>S</kbd></div>
+        <div class="sc-row"><span>Rückgängig</span><kbd>Strg+Z</kbd></div>
+        <div class="sc-row"><span>Wiederholen</span><kbd>Strg+Y</kbd></div>
+        <div class="sc-row"><span>Feature löschen</span><kbd>Entf</kbd></div>
+        <div class="sc-row"><span>Abbrechen / Auswahl leeren</span><kbd>Esc</kbd></div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script type="module">
@@ -916,7 +1029,19 @@ function updateRefGeometry(items) {
 }
 
 let highlightEdgeLine = null;
-let selectedEdgeId = 0;
+let highlightFaceMesh = null;
+let hoverEdgeLine = null;
+let hoverFaceMesh = null;
+let lastHoverTs = 0;
+let pointerDownActive = false;
+const selectedEdgeIds = new Set();
+const selectedFaceIds = new Set();
+
+const manipGroup = new THREE.Group();
+scene.add(manipGroup);
+let manipPickMeshes = [];
+let activeManipDrag = null;
+let suppressNextPickUp = false;
 
 let sectionConfig = { enabled: false, axis: 'Z', offset_mm: 0 };
 let sectionTimer = null;
@@ -930,7 +1055,16 @@ let solidMesh = null;
 let edgeLines = null;
 let currentState = null;
 let selectedFeatureId = null;
+const selectedFeatureIds = new Set();
+let lastClickedFeatureIdx = null;
+const collapsedFolders = new Set();
+let dragFeatureId = null;
 let rebuildTimer = null;
+
+const docUndoStack = [];
+const docRedoStack = [];
+const MAX_UNDO = 40;
+let sliderUndoCaptured = false;
 
 let selectedWorkPlane = { base: 'Top', offset_mm: 0, angle_deg: 0, label: 'Ebene Oben (XZ)' };
 
@@ -1568,6 +1702,7 @@ async function commitSketchAndFeature(mode) {
     document.getElementById('pick-hud').textContent = 'Skizze widersprüchlich – bitte Maße korrigieren';
     return;
   }
+  pushUndoSnapshot();
   const depth = Math.max(1, parseFloat(document.getElementById('sk-depth').value) || 20);
   const symmetric = document.getElementById('sk-sym').checked;
   const through_all = document.getElementById('sk-through').checked;
@@ -1591,6 +1726,8 @@ async function commitSketchAndFeature(mode) {
   }
 
   selectedFeatureId = featId;
+  selectedFeatureIds.clear();
+  selectedFeatureIds.add(featId);
   exitSketchMode();
   await pushDocNow();
   setView(1, 0.78, 1); fitCamera();
@@ -1615,17 +1752,158 @@ function pick3DEdge(clientX, clientY, maxPx = 11) {
   return bestId;
 }
 
-function updateHighlightedEdgeMesh(edgeIds) {
-  if (highlightEdgeLine) { scene.remove(highlightEdgeLine); highlightEdgeLine.geometry.dispose(); highlightEdgeLine.material.dispose(); highlightEdgeLine = null; }
-  if (!currentState?.mesh?.edge_positions?.length || !edgeIds.length) return;
+function buildEdgeOverlayLine(edgeIds, color) {
+  if (!currentState?.mesh?.edge_positions?.length || !edgeIds.length) return null;
   const set = new Set(edgeIds), epos = currentState.mesh.edge_positions, eids = currentState.mesh.edge_segment_ids || [];
   const pts = [];
   for (let s = 0; s < Math.floor(epos.length / 2); s++) if (set.has(eids[2 * s])) pts.push(...epos[2 * s], ...epos[2 * s + 1]);
-  if (!pts.length) return;
+  if (!pts.length) return null;
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  highlightEdgeLine = new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color: 0xc8102e }));
-  scene.add(highlightEdgeLine);
+  return new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.95 }));
+}
+
+function buildFaceOverlayMesh(faceIds, color, opacity) {
+  const m = currentState?.mesh;
+  if (!m?.positions?.length || !m?.indices?.length || !faceIds.length) return null;
+  const set = new Set(faceIds);
+  const pts = [];
+  const idxs = m.indices, vfid = m.vert_face_ids, pos = m.positions;
+  for (let t = 0; t + 2 < idxs.length; t += 3) {
+    const i0 = idxs[t], i1 = idxs[t + 1], i2 = idxs[t + 2];
+    if (set.has(vfid[i0])) {
+      pts.push(...pos[i0], ...pos[i1], ...pos[i2]);
+    }
+  }
+  if (!pts.length) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  geom.computeVertexNormals();
+  return new THREE.Mesh(geom, new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity, side: THREE.DoubleSide,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  }));
+}
+
+function updateHighlightedEdgeMesh(edgeIds) {
+  if (highlightEdgeLine) { scene.remove(highlightEdgeLine); highlightEdgeLine.geometry.dispose(); highlightEdgeLine.material.dispose(); highlightEdgeLine = null; }
+  highlightEdgeLine = buildEdgeOverlayLine(edgeIds, 0xc8102e);
+  if (highlightEdgeLine) scene.add(highlightEdgeLine);
+}
+
+function updateHighlightedFaceMesh(faceIds) {
+  if (highlightFaceMesh) { scene.remove(highlightFaceMesh); highlightFaceMesh.geometry.dispose(); highlightFaceMesh.material.dispose(); highlightFaceMesh = null; }
+  highlightFaceMesh = buildFaceOverlayMesh(faceIds, 0xc8102e, 0.28);
+  if (highlightFaceMesh) scene.add(highlightFaceMesh);
+}
+
+function updateHoverHighlight(edgeId, faceId) {
+  if (hoverEdgeLine) { scene.remove(hoverEdgeLine); hoverEdgeLine.geometry.dispose(); hoverEdgeLine.material.dispose(); hoverEdgeLine = null; }
+  if (hoverFaceMesh) { scene.remove(hoverFaceMesh); hoverFaceMesh.geometry.dispose(); hoverFaceMesh.material.dispose(); hoverFaceMesh = null; }
+  if (edgeId && !selectedEdgeIds.has(edgeId)) {
+    hoverEdgeLine = buildEdgeOverlayLine([edgeId], 0x155ec2);
+    if (hoverEdgeLine) scene.add(hoverEdgeLine);
+  } else if (faceId && !selectedFaceIds.has(faceId)) {
+    hoverFaceMesh = buildFaceOverlayMesh([faceId], 0x155ec2, 0.15);
+    if (hoverFaceMesh) scene.add(hoverFaceMesh);
+  }
+}
+
+function clearGeometrySelection() {
+  selectedEdgeIds.clear();
+  selectedFaceIds.clear();
+  updateHighlightedEdgeMesh([]);
+  updateHighlightedFaceMesh([]);
+  updateHoverHighlight(null, null);
+}
+
+function manipSpecForFeature(f) {
+  if (!f || !currentState?.doc || f.suppressed) return null;
+  const kKey = Object.keys(f.kind)[0], k = f.kind[kKey];
+  if (kKey === 'ExtrudeBoss' || kKey === 'ExtrudeCut') {
+    const skNode = currentState.doc.features.find(x => x.id === k.sketch_id && x.kind.Sketch);
+    if (!skNode) return null;
+    const pl = skNode.kind.Sketch.plane;
+    const fr = frameOf(pl);
+    const dir = k.reverse ? fr.n.clone().negate() : fr.n.clone();
+    return {
+      axisOrigin: planeOrigin(pl),
+      axisDir: dir.normalize(),
+      startVal: k.depth_mm,
+      label: kKey === 'ExtrudeBoss' ? 'Austragungstiefe' : 'Schnitttiefe',
+      apply: v => { k.depth_mm = Math.max(1, Math.min(300, v)); },
+    };
+  }
+  if (kKey === 'RefPlane') {
+    const baseN = (PLANE_FRAMES[k.plane.base] || PLANE_FRAMES.Top).n.clone().normalize();
+    return {
+      axisOrigin: new THREE.Vector3(0, 0, 0),
+      axisDir: baseN,
+      startVal: k.plane.offset_mm || 0,
+      label: 'Ebenen-Versatz',
+      apply: v => { k.plane.offset_mm = Math.max(-150, Math.min(150, v)); },
+    };
+  }
+  if (kKey === 'LoftConic') {
+    const fr = frameOf(k.plane);
+    return {
+      axisOrigin: planeOrigin(k.plane),
+      axisDir: fr.n.clone().normalize(),
+      startVal: k.height_mm,
+      label: 'Ausformungs-Höhe',
+      apply: v => { k.height_mm = Math.max(5, Math.min(250, v)); },
+    };
+  }
+  if (kKey === 'HoleWizard' && !k.through_all) {
+    const fr = frameOf(k.plane);
+    return {
+      axisOrigin: planeToWorld(k.plane, k.x_mm, k.y_mm),
+      axisDir: fr.n.clone().negate().normalize(),
+      startVal: k.depth_mm,
+      label: 'Bohrungstiefe',
+      apply: v => { k.depth_mm = Math.max(1, Math.min(200, v)); },
+    };
+  }
+  return null;
+}
+
+function updateManipHandle() {
+  disposeObject3D(manipGroup);
+  manipPickMeshes = [];
+  if (sketchActive || !currentState) return;
+  const spec = manipSpecForFeature(activeFeatureNode());
+  if (!spec) return;
+  const tipPos = spec.axisOrigin.clone().addScaledVector(spec.axisDir, spec.startVal);
+  const grp = new THREE.Group();
+  grp.position.copy(tipPos);
+  grp.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), spec.axisDir);
+
+  const mat = new THREE.MeshBasicMaterial({ color: 0xc8102e, depthTest: false, transparent: true, opacity: 0.92 });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.1, 18, 12), mat);
+  shaft.position.y = 9;
+  shaft.renderOrder = 20;
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(3.4, 9.5, 16), mat.clone());
+  cone.position.y = 22.5;
+  cone.renderOrder = 20;
+  const pickCyl = new THREE.Mesh(new THREE.CylinderGeometry(6.5, 6.5, 34, 8), new THREE.MeshBasicMaterial({ visible: false }));
+  pickCyl.position.y = 14;
+  pickCyl.userData = { manipSpec: spec };
+  grp.add(shaft, cone, pickCyl);
+  manipGroup.add(grp);
+  manipPickMeshes.push(pickCyl);
+}
+
+function rayAxisParam(clientX, clientY, ao, ad) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+  camera.updateMatrixWorld(true);
+  raycaster.setFromCamera(ndc, camera);
+  const ro = raycaster.ray.origin, rd = raycaster.ray.direction;
+  const w0 = ro.clone().sub(ao);
+  const b = rd.dot(ad), d = rd.dot(w0), e = ad.dot(w0);
+  const denom = 1 - b * b;
+  if (Math.abs(denom) < 1e-5) return e;
+  return (e - b * d) / denom;
 }
 
 function updateScene(state, fit = false) {
@@ -1699,9 +1977,12 @@ function updateScene(state, fit = false) {
     scene.add(edgeLines);
   }
 
-  updateHighlightedEdgeMesh(selectedEdgeId ? [selectedEdgeId] : []);
+  updateHoverHighlight(null, null);
+  updateHighlightedEdgeMesh([...selectedEdgeIds]);
+  updateHighlightedFaceMesh([...selectedFaceIds]);
   if (fit) fitCamera();
   renderUI();
+  updateManipHandle();
 }
 
 function fitCamera() {
@@ -1726,6 +2007,36 @@ function setView(x, y, z) {
   controls.update();
 }
 
+function updateUndoButtons() {
+  document.getElementById('btn-undo').disabled = docUndoStack.length === 0;
+  document.getElementById('btn-redo').disabled = docRedoStack.length === 0;
+}
+function pushUndoSnapshot() {
+  if (!currentState?.doc) return;
+  const snap = JSON.stringify(currentState.doc);
+  if (docUndoStack.length && docUndoStack[docUndoStack.length - 1] === snap) return;
+  docUndoStack.push(snap);
+  if (docUndoStack.length > MAX_UNDO) docUndoStack.shift();
+  docRedoStack.length = 0;
+  updateUndoButtons();
+}
+function undoDoc() {
+  if (!docUndoStack.length || !currentState?.doc) return;
+  docRedoStack.push(JSON.stringify(currentState.doc));
+  currentState.doc = JSON.parse(docUndoStack.pop());
+  if (selectedFeatureId && !currentState.doc.features.some(f => f.id === selectedFeatureId)) selectedFeatureId = null;
+  updateUndoButtons();
+  pushDocNow();
+}
+function redoDoc() {
+  if (!docRedoStack.length || !currentState?.doc) return;
+  docUndoStack.push(JSON.stringify(currentState.doc));
+  currentState.doc = JSON.parse(docRedoStack.pop());
+  if (selectedFeatureId && !currentState.doc.features.some(f => f.id === selectedFeatureId)) selectedFeatureId = null;
+  updateUndoButtons();
+  pushDocNow();
+}
+
 async function fetchState(fit = false) { updateScene(await (await fetch('/api/state')).json(), fit); }
 function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(pushDocNow, 110); }
 async function pushDocNow() {
@@ -1748,6 +2059,24 @@ function renderUI() {
   const total = doc.features.length, limit = doc.rollback_count ?? total;
   document.getElementById('rb-label').textContent = `${limit}/${total}`;
 
+  // Sync selected feature sets with current document
+  const validIds = new Set(doc.features.map(x => x.id));
+  for (const sid of [...selectedFeatureIds]) if (!validIds.has(sid)) selectedFeatureIds.delete(sid);
+  if (selectedFeatureId && !validIds.has(selectedFeatureId)) selectedFeatureId = null;
+  if (selectedFeatureId && !selectedFeatureIds.has(selectedFeatureId)) selectedFeatureIds.add(selectedFeatureId);
+
+  // Configurations selector sync
+  const cfgSel = document.getElementById('cfg-select');
+  cfgSel.innerHTML = '';
+  const stdOpt = document.createElement('option'); stdOpt.value = ''; stdOpt.textContent = 'Standard';
+  cfgSel.appendChild(stdOpt);
+  for (const c of (doc.configurations || [])) {
+    const opt = document.createElement('option'); opt.value = c.name; opt.textContent = c.name;
+    cfgSel.appendChild(opt);
+  }
+  cfgSel.value = doc.active_configuration || '';
+  document.getElementById('btn-cfg-del').disabled = !doc.active_configuration;
+
   const diagsByFeature = new Map();
   let hasDiagErrors = false;
   for (const d of (currentState.diagnostics || [])) {
@@ -1759,28 +2088,166 @@ function renderUI() {
 
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
-  doc.features.forEach((f, idx) => {
+  let activeRunFolder = null;
+
+  for (let idx = 0; idx < doc.features.length; idx++) {
+    const f = doc.features[idx];
     if (idx === limit) {
       const rb = document.createElement('div'); rb.className = 'rollback-bar'; rb.textContent = 'Rückstellung'; tree.appendChild(rb);
     }
+    const fld = f.folder || null;
+    if (fld && fld !== activeRunFolder) {
+      // Collect contiguous member indices in this folder run
+      const runMembers = [];
+      for (let j = idx; j < doc.features.length && (doc.features[j].folder || null) === fld; j++) {
+        runMembers.push(doc.features[j]);
+      }
+      const isCol = collapsedFolders.has(fld);
+      const fh = document.createElement('div');
+      fh.className = 'folder-hdr' + (isCol ? ' collapsed' : '');
+      const fcb = document.createElement('input');
+      fcb.type = 'checkbox'; fcb.style.accentColor = '#c8102e';
+      fcb.checked = runMembers.some(m => !m.suppressed);
+      fcb.onclick = (e) => {
+        e.stopPropagation();
+        pushUndoSnapshot();
+        const nextSup = !fcb.checked;
+        runMembers.forEach(m => { m.suppressed = nextSup; });
+        pushDocNow();
+      };
+      const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      chev.setAttribute('viewBox', '0 0 24 24'); chev.setAttribute('class', 'folder-chevron');
+      chev.innerHTML = '<path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2"/>';
+      const fico = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      fico.setAttribute('viewBox', '0 0 24 24'); fico.style.cssText = 'width:14px;height:14px;flex-shrink:0';
+      fico.innerHTML = '<path d="M3 6h6l2 2h10v11H3z" fill="none" stroke="currentColor" stroke-width="1.8"/>';
+      const fnm = document.createElement('span'); fnm.textContent = fld; fnm.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      const fcnt = document.createElement('span'); fcnt.className = 'folder-count'; fcnt.textContent = String(runMembers.length);
+      fh.append(fcb, chev, fico, fnm, fcnt);
+      fh.onclick = () => {
+        if (collapsedFolders.has(fld)) collapsedFolders.delete(fld);
+        else collapsedFolders.add(fld);
+        renderUI();
+      };
+      tree.appendChild(fh);
+    }
+    activeRunFolder = fld;
+    if (fld && collapsedFolders.has(fld)) continue;
+
     const fDiags = diagsByFeature.get(f.id) || [];
     const fErrors = fDiags.filter(d => d.severity === 'Error');
+    const isPrimSel = f.id === selectedFeatureId;
+    const isMultiSel = !isPrimSel && selectedFeatureIds.has(f.id);
     const row = document.createElement('div');
-    row.className = 'feat-row' + (f.id === selectedFeatureId ? ' selected' : '') + ((f.suppressed || idx >= limit) ? ' suppressed' : '') + (fErrors.length ? ' feat-error' : '');
-    if (fErrors.length) {
-      row.title = fErrors.map(d => d.message).join(' · ');
-    }
+    row.className = 'feat-row'
+      + (isPrimSel ? ' selected' : '')
+      + (isMultiSel ? ' multi-selected' : '')
+      + (fld ? ' in-folder' : '')
+      + ((f.suppressed || idx >= limit) ? ' suppressed' : '')
+      + (fErrors.length ? ' feat-error' : '');
+    row.draggable = true;
+    if (fErrors.length) row.title = fErrors.map(d => d.message).join(' · ');
+
+    const grip = document.createElement('span'); grip.className = 'drag-grip'; grip.textContent = '⋮⋮'; grip.title = 'Ziehen zum Umordnen';
     const cb = document.createElement('input');
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
-    cb.onclick = (e) => { e.stopPropagation(); f.suppressed = !cb.checked; pushDocNow(); };
+    cb.onclick = (e) => { e.stopPropagation(); pushUndoSnapshot(); f.suppressed = !cb.checked; pushDocNow(); };
     const code = document.createElement('span'); code.className = 'feat-code'; code.textContent = featureCode(f.kind);
-    const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.overflow = 'hidden'; lbl.style.textOverflow = 'ellipsis'; lbl.style.whiteSpace = 'nowrap';
+    const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    lbl.ondblclick = (e) => {
+      e.stopPropagation();
+      openInlineInput('Feature umbenennen:', f.name, raw => {
+        const nm = raw.trim();
+        if (nm && nm !== f.name) { pushUndoSnapshot(); f.name = nm; pushDocNow(); }
+      });
+    };
     const del = document.createElement('button'); del.className = 'feat-del'; del.textContent = '×';
-    del.onclick = (e) => { e.stopPropagation(); doc.features = doc.features.filter(x => x.id !== f.id); if (selectedFeatureId === f.id) selectedFeatureId = null; pushDocNow(); };
-    row.append(cb, code, lbl, del);
-    row.onclick = () => { selectedFeatureId = f.id; renderUI(); };
+    del.onclick = (e) => {
+      e.stopPropagation();
+      pushUndoSnapshot();
+      doc.features = doc.features.filter(x => x.id !== f.id);
+      selectedFeatureIds.delete(f.id);
+      if (selectedFeatureId === f.id) selectedFeatureId = null;
+      pushDocNow();
+    };
+    row.append(grip, cb, code, lbl, del);
+
+    row.onclick = (e) => {
+      hideContextMenu();
+      if (e.shiftKey && lastClickedFeatureIdx !== null) {
+        const lo = Math.min(lastClickedFeatureIdx, idx), hi = Math.max(lastClickedFeatureIdx, idx);
+        if (!e.ctrlKey && !e.metaKey) selectedFeatureIds.clear();
+        for (let j = lo; j <= hi; j++) selectedFeatureIds.add(doc.features[j].id);
+        selectedFeatureId = f.id;
+      } else if (e.ctrlKey || e.metaKey) {
+        if (selectedFeatureIds.has(f.id)) {
+          selectedFeatureIds.delete(f.id);
+          if (selectedFeatureId === f.id) selectedFeatureId = [...selectedFeatureIds][0] || null;
+        } else {
+          selectedFeatureIds.add(f.id);
+          selectedFeatureId = f.id;
+        }
+        lastClickedFeatureIdx = idx;
+      } else {
+        selectedFeatureIds.clear();
+        selectedFeatureIds.add(f.id);
+        selectedFeatureId = f.id;
+        lastClickedFeatureIdx = idx;
+      }
+      renderUI();
+      updateManipHandle();
+    };
+    row.oncontextmenu = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (!selectedFeatureIds.has(f.id)) {
+        selectedFeatureIds.clear(); selectedFeatureIds.add(f.id);
+      }
+      selectedFeatureId = f.id;
+      lastClickedFeatureIdx = idx;
+      renderUI();
+      updateManipHandle();
+      openFeatureContextMenu(e.clientX, e.clientY, f, idx);
+    };
+    row.ondragstart = (e) => {
+      dragFeatureId = f.id;
+      row.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(f.id));
+    };
+    row.ondragend = () => {
+      dragFeatureId = null;
+      tree.querySelectorAll('.feat-row').forEach(r => r.classList.remove('dragging', 'drop-above', 'drop-below'));
+    };
+    row.ondragover = (e) => {
+      if (dragFeatureId === null || dragFeatureId === f.id) return;
+      e.preventDefault();
+      const rect = row.getBoundingClientRect();
+      const above = (e.clientY - rect.top) < rect.height * 0.5;
+      row.classList.toggle('drop-above', above);
+      row.classList.toggle('drop-below', !above);
+    };
+    row.ondragleave = () => row.classList.remove('drop-above', 'drop-below');
+    row.ondrop = (e) => {
+      e.preventDefault();
+      row.classList.remove('drop-above', 'drop-below');
+      if (dragFeatureId === null || dragFeatureId === f.id) return;
+      const fromIdx = doc.features.findIndex(x => x.id === dragFeatureId);
+      const toIdxRaw = doc.features.findIndex(x => x.id === f.id);
+      if (fromIdx < 0 || toIdxRaw < 0) return;
+      const rect = row.getBoundingClientRect();
+      const after = (e.clientY - rect.top) >= rect.height * 0.5;
+      pushUndoSnapshot();
+      const [moved] = doc.features.splice(fromIdx, 1);
+      const targetIdx = doc.features.findIndex(x => x.id === f.id) + (after ? 1 : 0);
+      moved.folder = f.folder || null;
+      doc.features.splice(targetIdx, 0, moved);
+      selectedFeatureId = moved.id;
+      dragFeatureId = null;
+      pushDocNow();
+    };
+
     tree.appendChild(row);
-  });
+  }
   if (limit === total) {
     const rb = document.createElement('div'); rb.className = 'rollback-bar'; rb.textContent = 'Rückstellung'; tree.appendChild(rb);
   }
@@ -1825,8 +2292,15 @@ function addParamControl(container, label, val, min, max, step, unit, onChange) 
 
   const rng = document.createElement('input');
   rng.type = 'range'; rng.min = min; rng.max = max; rng.step = step; rng.value = val;
-  rng.oninput = () => { const v = parseFloat(rng.value); num.value = v.toFixed(step < 1 ? 1 : 0); onChange(v); schedulePushDoc(); };
-  num.onchange = () => { const v = parseFloat(num.value); if (!isNaN(v)) { rng.value = v; onChange(v); pushDocNow(); } };
+  rng.onpointerdown = () => { sliderUndoCaptured = false; };
+  rng.oninput = () => {
+    if (!sliderUndoCaptured) { pushUndoSnapshot(); sliderUndoCaptured = true; }
+    const v = parseFloat(rng.value); num.value = v.toFixed(step < 1 ? 1 : 0); onChange(v); schedulePushDoc();
+  };
+  num.onchange = () => {
+    const v = parseFloat(num.value);
+    if (!isNaN(v)) { pushUndoSnapshot(); rng.value = v; onChange(v); pushDocNow(); }
+  };
 
   div.append(hdr, rng); container.appendChild(div);
 }
@@ -1910,6 +2384,18 @@ function renderProps() {
     info.style.cssText = 'font-size:11px;color:var(--text-3);margin-bottom:6px';
     info.textContent = k.remove_face_ids.length ? `${k.remove_face_ids.length} Fläche(n) geöffnet.` : 'Standard: Oberseite offen — 3D-Fläche antippen zum Umschalten.';
     box.appendChild(info);
+    if (k.remove_face_ids.length) {
+      const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
+      k.remove_face_ids.forEach((fid, idx) => {
+        const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Fläche #${fid} ×`;
+        sp.onclick = () => { pushUndoSnapshot(); k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); pushDocNow(); };
+        chips.appendChild(sp);
+      });
+      box.appendChild(chips);
+      const clr = document.createElement('button'); clr.className = 'mini-btn'; clr.textContent = 'Alle Flächen entfernen';
+      clr.onclick = () => { pushUndoSnapshot(); k.remove_face_ids = []; k.face_signatures = []; pushDocNow(); };
+      box.appendChild(clr);
+    }
   } else if (kindKey === 'LoftConic') {
     addParamControl(box, 'Unten Ø', k.bottom_dia_mm, 10, 200, 1, 'mm', v => k.bottom_dia_mm = v);
     addParamControl(box, 'Mitte Ø', k.mid_dia_mm, 10, 200, 1, 'mm', v => k.mid_dia_mm = v);
@@ -1948,7 +2434,8 @@ function renderProps() {
     const selWrap = document.createElement('div'); selWrap.className = 'prop-field';
     const selLbl = document.createElement('div'); selLbl.className = 'prop-hdr'; selLbl.textContent = 'Rotationsachse';
     const sel = document.createElement('select');
-    sel.style.cssText = 'width:100%;height:26px;border:1px solid var(--border);border-radius:3px;font-size:12px;padding:0 6px;background:var(--bg-0);color:var(--text-1)';
+    sel.className = 'cad-select';
+    sel.style.cssText = 'height:28px;font-size:12px;padding:0 6px';
     const defOpt = document.createElement('option'); defOpt.value = ''; defOpt.textContent = 'Standard (Ebenen-Normale)';
     sel.appendChild(defOpt);
     axes.forEach(ax => {
@@ -2028,28 +2515,199 @@ function faceSig(fm) {
   };
 }
 
-// 3D Part, Edge & Face Picking
+// Context Menu Controller
+const ctxMenu = document.getElementById('ctx-menu');
+function hideContextMenu() { ctxMenu.style.display = 'none'; ctxMenu.innerHTML = ''; }
+function showContextMenu(x, y, title, items) {
+  ctxMenu.innerHTML = '';
+  if (title) {
+    const hdr = document.createElement('div'); hdr.className = 'ctx-title'; hdr.textContent = title;
+    ctxMenu.appendChild(hdr);
+  }
+  for (const it of items) {
+    if (it.sep) {
+      const sp = document.createElement('div'); sp.className = 'ctx-sep'; ctxMenu.appendChild(sp); continue;
+    }
+    const btn = document.createElement('button');
+    btn.className = 'ctx-item' + (it.disabled ? ' disabled' : '');
+    const lSpan = document.createElement('span'); lSpan.textContent = it.label;
+    btn.appendChild(lSpan);
+    if (it.key) {
+      const kSpan = document.createElement('span'); kSpan.className = 'ctx-key'; kSpan.textContent = it.key;
+      btn.appendChild(kSpan);
+    }
+    if (!it.disabled && it.action) {
+      btn.onclick = (e) => { e.stopPropagation(); hideContextMenu(); it.action(); };
+    }
+    ctxMenu.appendChild(btn);
+  }
+  ctxMenu.style.display = 'block';
+  const mw = ctxMenu.offsetWidth || 215, mh = ctxMenu.offsetHeight || 220;
+  ctxMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - mw - 8))}px`;
+  ctxMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - mh - 8))}px`;
+}
+document.addEventListener('click', e => { if (!ctxMenu.contains(e.target)) hideContextMenu(); });
+
+function openFeatureContextMenu(x, y, f, idx) {
+  const doc = currentState.doc;
+  const targets = selectedFeatureIds.size > 1 && selectedFeatureIds.has(f.id)
+    ? doc.features.filter(n => selectedFeatureIds.has(n.id))
+    : [f];
+  const title = targets.length > 1 ? `${targets.length} Features ausgewählt` : f.name;
+  const anyActive = targets.some(n => !n.suppressed);
+  const items = [
+    {
+      label: 'Umbenennen…',
+      disabled: targets.length > 1,
+      action: () => openInlineInput('Feature umbenennen:', f.name, raw => {
+        const nm = raw.trim();
+        if (nm && nm !== f.name) { pushUndoSnapshot(); f.name = nm; pushDocNow(); }
+      }),
+    },
+    {
+      label: anyActive ? 'Unterdrücken' : 'Aktivieren',
+      action: () => { pushUndoSnapshot(); targets.forEach(n => { n.suppressed = anyActive; }); pushDocNow(); },
+    },
+    {
+      label: 'Hier zurückstellen',
+      disabled: targets.length > 1,
+      action: () => { doc.rollback_count = (idx + 1 >= doc.features.length) ? null : (idx + 1); pushDocNow(); },
+    },
+    { sep: true },
+    {
+      label: 'Nach oben',
+      disabled: targets.length > 1 || idx === 0,
+      action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx - 1, 0, m); pushDocNow(); },
+    },
+    {
+      label: 'Nach unten',
+      disabled: targets.length > 1 || idx >= doc.features.length - 1,
+      action: () => { pushUndoSnapshot(); const [m] = doc.features.splice(idx, 1); doc.features.splice(idx + 1, 0, m); pushDocNow(); },
+    },
+    {
+      label: 'In Ordner verschieben…',
+      action: () => openInlineInput('Ordnername:', f.folder || 'Konstruktion', raw => {
+        const nm = raw.trim();
+        if (!nm) return;
+        pushUndoSnapshot();
+        targets.forEach(n => { n.folder = nm; });
+        pushDocNow();
+      }),
+    },
+  ];
+  if (targets.some(n => n.folder)) {
+    items.push({
+      label: 'Aus Ordner lösen',
+      action: () => { pushUndoSnapshot(); targets.forEach(n => { n.folder = null; }); pushDocNow(); },
+    });
+  }
+  items.push({ sep: true }, {
+    label: targets.length > 1 ? `${targets.length} Features löschen` : 'Löschen',
+    key: 'Entf',
+    action: () => {
+      pushUndoSnapshot();
+      const delSet = new Set(targets.map(n => n.id));
+      doc.features = doc.features.filter(n => !delSet.has(n.id));
+      for (const did of delSet) selectedFeatureIds.delete(did);
+      if (delSet.has(selectedFeatureId)) selectedFeatureId = null;
+      pushDocNow();
+    },
+  });
+  showContextMenu(x, y, title, items);
+}
+
+// 3D Part, Edge, Face & Direct Manipulation Picking
 let downPos = null;
-renderer.domElement.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
+renderer.domElement.addEventListener('pointerdown', e => {
+  hideContextMenu();
+  if (e.button !== 0) return;
+  pointerDownActive = true;
+  downPos = { x: e.clientX, y: e.clientY };
+  if (sketchActive || !currentState || !manipPickMeshes.length) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects(manipPickMeshes, false);
+  if (hits.length) {
+    const spec = hits[0].object.userData.manipSpec;
+    if (spec) {
+      pushUndoSnapshot();
+      controls.enabled = false;
+      activeManipDrag = {
+        spec,
+        startT: rayAxisParam(e.clientX, e.clientY, spec.axisOrigin, spec.axisDir),
+        startParam: spec.startVal,
+      };
+    }
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', e => {
+  if (activeManipDrag) {
+    const s = activeManipDrag.spec;
+    const tNow = rayAxisParam(e.clientX, e.clientY, s.axisOrigin, s.axisDir);
+    const val = Math.round((activeManipDrag.startParam + (tNow - activeManipDrag.startT)) * 2) * 0.5;
+    s.apply(val);
+    const actual = manipSpecForFeature(activeFeatureNode())?.startVal ?? val;
+    if (manipGroup.children.length) {
+      manipGroup.children[0].position.copy(s.axisOrigin).addScaledVector(s.axisDir, actual);
+    }
+    document.getElementById('pick-hud').textContent = `${s.label}: ${fmtDe(actual, 1)} mm`;
+    schedulePushDoc();
+    return;
+  }
+  if (sketchActive || pointerDownActive || !currentState || measureMode) return;
+  const now = performance.now();
+  if (now - lastHoverTs < 45) return;
+  lastHoverTs = now;
+  const hEdge = pick3DEdge(e.clientX, e.clientY, 8);
+  let hFace = null;
+  if (!hEdge && solidMesh && solidMesh.visible) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObject(solidMesh);
+    if (hits.length) hFace = currentState.mesh.vert_face_ids[hits[0].face.a];
+  }
+  updateHoverHighlight(hEdge, hFace);
+});
+
 renderer.domElement.addEventListener('pointerup', e => {
+  pointerDownActive = false;
+  if (activeManipDrag) {
+    controls.enabled = true;
+    activeManipDrag = null;
+    suppressNextPickUp = true;
+    pushDocNow();
+    return;
+  }
+  if (e.button !== 0 || suppressNextPickUp) { suppressNextPickUp = false; return; }
   if (sketchActive || !downPos || !currentState) return;
   if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 7) return;
 
   const hud = document.getElementById('pick-hud');
+  const multi = e.ctrlKey || e.metaKey || e.shiftKey;
   const activeFeat = activeFeatureNode(), activeKey = activeFeat ? Object.keys(activeFeat.kind)[0] : null;
 
   const pickedEdge = pick3DEdge(e.clientX, e.clientY, (activeKey === 'Fillet' || activeKey === 'Chamfer') ? 14 : 7);
   if (pickedEdge && !measureMode) {
-    selectedEdgeId = pickedEdge;
-    updateHighlightedEdgeMesh([pickedEdge]);
+    if (!multi) { selectedEdgeIds.clear(); selectedFaceIds.clear(); }
+    if (multi && selectedEdgeIds.has(pickedEdge)) selectedEdgeIds.delete(pickedEdge);
+    else selectedEdgeIds.add(pickedEdge);
+    updateHighlightedEdgeMesh([...selectedEdgeIds]);
+    updateHighlightedFaceMesh([...selectedFaceIds]);
     const em = currentState.mesh.edges.find(ed => ed.id === pickedEdge);
     if (activeKey === 'Fillet' || activeKey === 'Chamfer') {
+      pushUndoSnapshot();
       const k = activeFeat.kind[activeKey]; k.edge_signatures = k.edge_signatures || [];
       const idx = k.edge_ids.indexOf(pickedEdge);
       if (idx >= 0) { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); }
       else { k.edge_ids.push(pickedEdge); if (em) k.edge_signatures.push(edgeSig(em)); }
       hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
       pushDocNow();
+      return;
+    } else if (selectedEdgeIds.size > 1) {
+      hud.textContent = `${selectedEdgeIds.size} Kanten ausgewählt`;
       return;
     } else if (em) {
       hud.textContent = em.is_circular
@@ -2080,12 +2738,23 @@ renderer.domElement.addEventListener('pointerup', e => {
         }
         return;
       }
+      if (!multi) { selectedEdgeIds.clear(); selectedFaceIds.clear(); }
+      if (multi && selectedFaceIds.has(fid)) selectedFaceIds.delete(fid);
+      else selectedFaceIds.add(fid);
+      updateHighlightedEdgeMesh([...selectedEdgeIds]);
+      updateHighlightedFaceMesh([...selectedFaceIds]);
+
       if (activeKey === 'Shell' && fmeta) {
+        pushUndoSnapshot();
         const k = activeFeat.kind.Shell; k.face_signatures = k.face_signatures || [];
         const idx = k.remove_face_ids.indexOf(fid);
         if (idx >= 0) { k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); }
         else { k.remove_face_ids.push(fid); k.face_signatures.push(faceSig(fmeta)); }
         pushDocNow();
+        return;
+      }
+      if (selectedFaceIds.size > 1) {
+        hud.textContent = `${selectedFaceIds.size} Flächen ausgewählt`;
         return;
       }
       if (fmeta) {
@@ -2109,8 +2778,89 @@ renderer.domElement.addEventListener('pointerup', e => {
 
   if (showPlanes) {
     const pHits = raycaster.intersectObjects(Object.values(planeMeshes).map(p => p.mesh));
-    if (pHits.length) selectWorkPlane(pHits[0].object.userData.refPlane, 0);
+    if (pHits.length) {
+      clearGeometrySelection();
+      selectWorkPlane(pHits[0].object.userData.refPlane, 0);
+      return;
+    }
   }
+  if (!multi) {
+    clearGeometrySelection();
+    hud.textContent = 'Ebene oder Bauteilfläche wählen · Rechtsklick: Kontextmenü · ? Kürzel';
+  }
+});
+
+renderer.domElement.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  if (sketchActive || !currentState) return;
+  const edgeId = pick3DEdge(e.clientX, e.clientY, 11);
+  if (edgeId) {
+    if (!selectedEdgeIds.has(edgeId)) {
+      selectedEdgeIds.clear(); selectedFaceIds.clear(); selectedEdgeIds.add(edgeId);
+      updateHighlightedEdgeMesh([...selectedEdgeIds]); updateHighlightedFaceMesh([]);
+    }
+    showContextMenu(e.clientX, e.clientY, `Kante #${edgeId} (${selectedEdgeIds.size} aktiv)`, [
+      { label: 'Verrundung (R1,0)', action: () => document.getElementById('btn-add-fillet').click() },
+      { label: 'Fase (1,0 mm)', action: () => document.getElementById('btn-add-chamfer').click() },
+      { sep: true },
+      { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
+    ]);
+    return;
+  }
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  if (solidMesh && solidMesh.visible) {
+    const hits = raycaster.intersectObject(solidMesh);
+    if (hits.length) {
+      const fid = currentState.mesh.vert_face_ids[hits[0].face.a];
+      const fmeta = currentState.mesh.faces.find(f => f.id === fid);
+      if (!selectedFaceIds.has(fid)) {
+        selectedFaceIds.clear(); selectedEdgeIds.clear(); selectedFaceIds.add(fid);
+        updateHighlightedFaceMesh([...selectedFaceIds]); updateHighlightedEdgeMesh([]);
+      }
+      if (fmeta?.is_planar) {
+        const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
+        let base = 'Top', off = cy;
+        if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) { base = 'Top'; off = cy; }
+        else if (Math.abs(nz) >= Math.abs(nx)) { base = 'Front'; off = cz; }
+        else { base = 'Right'; off = cx; }
+        const roff = Math.round(off * 10) / 10;
+        const lbl = `Fläche #${fid} (${fmtDe(roff, 1)} mm)`;
+        showContextMenu(e.clientX, e.clientY, `Ebene Fläche #${fid}`, [
+          { label: 'Auf Fläche skizzieren', key: 'S', action: () => { selectWorkPlane(base, roff, lbl); enterSketchMode(selectedWorkPlane); } },
+          { label: 'Bezugsebene auf Fläche', action: () => addFeature(`Bezugsebene #${fid}`, { RefPlane: { plane: { base, offset_mm: roff, angle_deg: 0 } } }) },
+          { label: 'Senkrecht auf Fläche blicken', action: () => { selectWorkPlane(base, roff, lbl); snapCameraNormalTo(selectedWorkPlane); } },
+          { sep: true },
+          { label: `Wandung (${selectedFaceIds.size} Fläche${selectedFaceIds.size > 1 ? 'n' : ''} öffnen)`, action: () => document.getElementById('btn-add-shell').click() },
+          { label: 'ISO-Bohrung auf Fläche', action: () => addFeature('Bohrung M10', { HoleWizard: { plane: { base, offset_mm: roff, angle_deg: 0 }, x_mm: 0, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } }) },
+          { sep: true },
+          { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
+        ]);
+      } else if (fmeta?.is_cylindrical) {
+        showContextMenu(e.clientX, e.clientY, `Zylinderfläche #${fid} · Ø${fmtDe(fmeta.radius_mm * 2, 1)} mm`, [
+          { label: 'Bezugsachse aus Zylinder', action: () => addFeature(`Achse Ø${fmtDe(fmeta.radius_mm * 2, 1)}`, { RefAxis: { origin: [...fmeta.centroid], direction: [...fmeta.normal] } }) },
+          { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
+        ]);
+      } else {
+        showContextMenu(e.clientX, e.clientY, `Fläche #${fid}`, [
+          { label: 'Wandung (Fläche öffnen)', action: () => document.getElementById('btn-add-shell').click() },
+          { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
+        ]);
+      }
+      return;
+    }
+  }
+
+  showContextMenu(e.clientX, e.clientY, 'Viewport', [
+    { label: 'Einpassen (Fit)', key: 'F', action: fitCamera },
+    { label: 'Isometrisch', key: '7', action: () => setView(1, 0.78, 1) },
+    { label: showPlanes ? 'Ebenen ausblenden' : 'Ebenen einblenden', key: 'P', action: () => document.getElementById('v-planes').click() },
+    { label: sectionConfig.enabled ? 'Volumenschnitt aus' : 'Volumenschnitt ein', key: 'X', action: toggleSection },
+    { sep: true },
+    { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
+  ]);
 });
 
 // UI Wiring
@@ -2197,12 +2947,97 @@ document.getElementById('btn-rb-down').onclick = () => { const n = currentState.
 document.getElementById('btn-rb-end').onclick = () => { currentState.doc.rollback_count = null; pushDocNow(); };
 
 function addFeature(name, kind) {
+  pushUndoSnapshot();
   const id = currentState.doc.next_id++;
   currentState.doc.features.push({ id, name, suppressed: false, kind });
   selectedFeatureId = id;
+  selectedFeatureIds.clear();
+  selectedFeatureIds.add(id);
   sidebar.classList.remove('collapsed');
   pushDocNow();
 }
+
+document.getElementById('btn-undo').onclick = undoDoc;
+document.getElementById('btn-redo').onclick = redoDoc;
+const scModal = document.getElementById('shortcuts-modal');
+document.getElementById('btn-shortcuts').onclick = () => scModal.classList.toggle('visible');
+document.getElementById('btn-shortcuts-close').onclick = () => scModal.classList.remove('visible');
+scModal.onclick = e => { if (e.target === scModal) scModal.classList.remove('visible'); };
+
+document.getElementById('btn-group-folder').onclick = () => {
+  if (!currentState?.doc) return;
+  const targets = selectedFeatureIds.size
+    ? currentState.doc.features.filter(x => selectedFeatureIds.has(x.id))
+    : (activeFeatureNode() ? [activeFeatureNode()] : []);
+  if (!targets.length) {
+    document.getElementById('pick-hud').textContent = 'Zuerst ein oder mehrere Features im Modellbaum wählen';
+    return;
+  }
+  openInlineInput('Ordnername (leer zum Auflösen):', targets[0].folder || 'Bohrungen', raw => {
+    const clean = raw.trim() || null;
+    pushUndoSnapshot();
+    targets.forEach(t => { t.folder = clean; });
+    pushDocNow();
+  });
+};
+
+document.getElementById('cfg-select').onchange = (e) => {
+  const name = e.target.value;
+  if (!currentState?.doc) return;
+  pushUndoSnapshot();
+  const doc = currentState.doc;
+  if (!name) {
+    doc.active_configuration = null;
+  } else {
+    const cfg = (doc.configurations || []).find(c => c.name === name);
+    if (cfg) {
+      const supSet = new Set(cfg.suppressed_features || []);
+      doc.features.forEach(f => { f.suppressed = supSet.has(f.id); });
+      doc.active_configuration = cfg.name;
+    }
+  }
+  pushDocNow();
+};
+document.getElementById('btn-cfg-add').onclick = () => {
+  if (!currentState?.doc) return;
+  const nextN = (currentState.doc.configurations || []).length + 1;
+  openInlineInput('Name der Konfiguration:', `Konfig ${nextN}`, raw => {
+    const nm = raw.trim();
+    if (!nm) return;
+    pushUndoSnapshot();
+    const doc = currentState.doc;
+    doc.configurations = doc.configurations || [];
+    const sup = doc.features.filter(f => f.suppressed).map(f => f.id);
+    const ex = doc.configurations.find(c => c.name === nm);
+    if (ex) ex.suppressed_features = sup;
+    else doc.configurations.push({ name: nm, suppressed_features: sup });
+    doc.active_configuration = nm;
+    pushDocNow();
+  });
+};
+document.getElementById('btn-cfg-save').onclick = () => {
+  if (!currentState?.doc) return;
+  const doc = currentState.doc;
+  if (!doc.active_configuration) {
+    document.getElementById('btn-cfg-add').click();
+    return;
+  }
+  const cfg = (doc.configurations || []).find(c => c.name === doc.active_configuration);
+  if (cfg) {
+    pushUndoSnapshot();
+    cfg.suppressed_features = doc.features.filter(f => f.suppressed).map(f => f.id);
+    document.getElementById('pick-hud').textContent = `Konfiguration „${cfg.name}“ gespeichert`;
+    pushDocNow();
+  }
+};
+document.getElementById('btn-cfg-del').onclick = () => {
+  const doc = currentState?.doc;
+  if (!doc || !doc.active_configuration) return;
+  pushUndoSnapshot();
+  doc.configurations = (doc.configurations || []).filter(c => c.name !== doc.active_configuration);
+  doc.active_configuration = null;
+  pushDocNow();
+};
 
 document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', { SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false } });
 document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', { Draft: { neutral_plane: { base: 'Top', offset_mm: 0, angle_deg: 0 }, angle_deg: 5.0 } });
@@ -2210,7 +3045,11 @@ document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungs
 document.getElementById('btn-add-linpat').onclick = () => addFeature('Lineares Muster (2×1)', { LinearPattern: { count_x: 2, spacing_x_mm: 120, count_z: 1, spacing_z_mm: 120 } });
 document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', { CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0, angle_deg: 0 }, axis_ref: null, count: 4, total_angle_deg: 360 } });
 document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', { LoftConic: { plane: curPlaneRef(), bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false } });
-document.getElementById('btn-add-shell').onclick = () => addFeature('Wandung (3,0 mm)', { Shell: { remove_face_ids: [], face_signatures: [], thickness_mm: 3.0 } });
+document.getElementById('btn-add-shell').onclick = () => {
+  const fids = [...selectedFaceIds];
+  const sigs = fids.map(fid => currentState.mesh.faces.find(f => f.id === fid)).filter(Boolean).map(faceSig);
+  addFeature('Wandung (3,0 mm)', { Shell: { remove_face_ids: fids, face_signatures: sigs, thickness_mm: 3.0 } });
+};
 document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', { MirrorBody: { plane: curPlaneRef(), fuse: true } });
 document.getElementById('btn-add-hole').onclick = () => addFeature('Bohrung M10', { HoleWizard: { plane: curPlaneRef(), x_mm: 24, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } });
 document.getElementById('btn-add-bolt').onclick = () => addFeature('Lochkreis (8× M6)', { CircularHolePattern: { plane: curPlaneRef(), bolt_circle_dia_mm: 76, hole_dia_mm: 6.6, count: 8, start_angle_deg: 22.5, depth_mm: 30, through_all: true } });
@@ -2218,20 +3057,21 @@ document.getElementById('btn-add-refplane').onclick = () => addFeature('Bezugseb
 document.getElementById('btn-add-refaxis').onclick = () => addFeature('Bezugsachse', { RefAxis: { origin: [0, 0, 0], direction: [0, 1, 0] } });
 document.getElementById('btn-add-refpoint').onclick = () => addFeature('Bezugspunkt', { RefPoint: { position: [0, 0, 0] } });
 document.getElementById('btn-add-fillet').onclick = () => {
-  const eids = selectedEdgeId ? [selectedEdgeId] : [];
-  const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
-  const sigs = em ? [edgeSig(em)] : [];
+  const eids = [...selectedEdgeIds];
+  const sigs = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
   addFeature('Verrundung (R1,0)', { Fillet: { edge_ids: eids, edge_signatures: sigs, radius_mm: 1.0 } });
 };
 document.getElementById('btn-add-chamfer').onclick = () => {
-  const eids = selectedEdgeId ? [selectedEdgeId] : [];
-  const em = selectedEdgeId ? currentState.mesh.edges.find(ed => ed.id === selectedEdgeId) : null;
-  const sigs = em ? [edgeSig(em)] : [];
+  const eids = [...selectedEdgeIds];
+  const sigs = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
   addFeature('Fase (1,0 mm)', { Chamfer: { edge_ids: eids, edge_signatures: sigs, distance_mm: 1.0 } });
 };
 
 async function loadPreset(ep) {
-  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
+  exitSketchMode(); hideContextMenu();
+  selectedFeatureId = null; selectedFeatureIds.clear();
+  clearGeometrySelection();
+  docUndoStack.length = 0; docRedoStack.length = 0; updateUndoButtons();
   updateScene(await (await fetch(ep, { method: 'POST' })).json(), true);
   setActiveRibbonTab('features');
 }
@@ -2284,6 +3124,49 @@ document.getElementById('sec-slider').oninput = (e) => {
   sectionConfig.offset_mm = v;
   if (sectionConfig.enabled) schedulePushSection();
 };
+
+window.addEventListener('keydown', e => {
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || inlineBox.classList.contains('visible')) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redoDoc(); else undoDoc();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redoDoc(); return; }
+  if (e.key === 'Escape') {
+    if (scModal.classList.contains('visible')) { scModal.classList.remove('visible'); return; }
+    if (ctxMenu.style.display === 'block') { hideContextMenu(); return; }
+    if (measureMode) { document.getElementById('btn-measure').click(); return; }
+    clearGeometrySelection();
+    return;
+  }
+  if (e.key === '?' || e.key.toLowerCase() === 'h') { scModal.classList.toggle('visible'); return; }
+  if (mod || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'f') fitCamera();
+  else if (k === '1') setView(0, 0, 1);
+  else if (k === '2') setView(0, 1, 0.001);
+  else if (k === '3') setView(1, 0, 0);
+  else if (k === '7') setView(1, 0.78, 1);
+  else if (k === 'e') document.getElementById('v-edges').click();
+  else if (k === 'p') document.getElementById('v-planes').click();
+  else if (k === 'w') document.getElementById('v-wire').click();
+  else if (k === 'x') toggleSection();
+  else if (k === 's' && !sketchActive) enterSketchMode(selectedWorkPlane);
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && !sketchActive && currentState?.doc) {
+    const delIds = selectedFeatureIds.size ? [...selectedFeatureIds] : (selectedFeatureId ? [selectedFeatureId] : []);
+    if (!delIds.length) return;
+    e.preventDefault();
+    pushUndoSnapshot();
+    const delSet = new Set(delIds);
+    currentState.doc.features = currentState.doc.features.filter(x => !delSet.has(x.id));
+    selectedFeatureIds.clear();
+    selectedFeatureId = null;
+    pushDocNow();
+  }
+});
 
 fetchState(true);
 </script>
