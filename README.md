@@ -37,3 +37,6 @@ cargo run --release -p hainbuch-app
 - **F:** Zoom to Fit
 - **Space:** View Orientation popup
 - **Ctrl/Cmd + B:** Rebuild model
+
+## Roadmap
+- **[Entwicklungs-Roadmap (SolidWorks-Niveau)](docs/ROADMAP.md)** — Phasenplan für Kernel-Stabilität, inkrementellen Rebuild, Topological Naming, Baugruppen, technische Zeichnungen und CAM.

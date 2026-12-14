@@ -1,0 +1,59 @@
+# Hainbuch CAD – Entwicklungs-Roadmap (SolidWorks-Niveau)
+
+Dieses Dokument beschreibt den strukturierten Ausbauplan von **Hainbuch CAD** hin zu einem vollwertigen, industrietauglichen mechanischen 3D-CAD-System auf SolidWorks-Niveau – konsequent aufbauend auf dem bestehenden Rust-, OpenCASCADE-7.9.3-, `hainbuch-sketch`- und Web/Desktop-Kern.
+
+---
+
+## Phase 1 – Stabilität *(Umgesetzt)*
+
+Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sicheren Serverbetrieb:
+
+- **OpenCASCADE B-Rep-Validierung & Fehlercodes (`hainbuch-kernel`):**
+  - Automatische B-Rep-Prüfung über `BRepCheck_Analyzer` mit automatischem Heilungsversuch (`ShapeFix_Shape`) nach jeder Volumenoperation.
+  - Prüfung auf leere Ergebnisse (`E_NULL_SHAPE`), ungültige Topologie (`E_INVALID_SHAPE`), fehlende Volumenkörper (`E_NO_SOLID`) und Nullvolumen (`E_ZERO_VOLUME`).
+  - Strukturierte Fehlercodes (`KernelErrorCode`) bis in die Rust-Diagnosen und Thread-sicheres tiefes Kopieren (`BRepBuilderAPI_Copy` via `deep_copy()`).
+- **2D-Constraint-Solver mit Rang-Analyse (`hainbuch-sketch`):**
+  - Echte Freiheitsgradberechnung über den numerischen **Rang der Jacobi-Matrix** ($\text{DOF} = n - \text{Rang}(J)$, Gauß-Elimination mit Spaltenpivotisierung, zentrale Differenzen).
+  - Saubere Trennung zwischen `UnderDefined` (Blau), `FullyDefined` (Schwarz), `OverDefined` (konsistent, aber redundant), `Inconsistent` (widersprüchliche Bedingungen) und `NotConverged` (numerisch nicht konvergiert).
+  - Automatische Wiederherstellung der Ausgangsgeometrie bei steigenden Restkosten.
+- **Parametrischer Kern & Schema v2 (`hainbuch-core`):**
+  - Strukturierte Diagnosen (`Severity::Error | Warning`, `DiagCode`, optional `KernelErrorCode`) inklusive `SolveReport`-Durchreichung an den Nutzer.
+  - Keine stillen Fehlschläge mehr: fehlgeschlagene Skizzen blockieren abhängige Extrusionen/Schnitte/Rotationen/Lofts, `ExtrudeCut` verliert keinen Grundkörper bei fehlender Skizze, Counterbore-/Fuse-Fehler und getrennte Solids (`MultipleSolids`) werden sauber gemeldet.
+  - Versioniertes `.hcad`-JSON-Schema (`schema_version = 2`) mit automatischer Migration von v1-Dokumenten, Prüfung auf doppelte Feature-IDs und sauberer Ablehnung neuerer Versionen (`UnsupportedVersion`).
+- **Abgesicherter Webserver & UI (`hainbuch-web`):**
+  - Sperrfreie Rebuilds und OpenCASCADE-Exporte außerhalb des `Mutex` über Revisionsnummern (`request_seq` / `doc_revision` inkl. `X-Hainbuch-Stale`).
+  - Verbindungs- und Anfragegrenzen (max. 64 parallele Verbindungen, 4 MiB Body-Limit, 8 KiB Zeilenlimit, max. 100 Header, Lese-/Schreib-Timeouts) sowie konsistente JSON-Fehlerantworten.
+  - Farbige Solver-Statusanzeige (inkl. Warnung bei Redundanz und Sperre bei Widersprüchen) sowie Fehler-/Warnung-Markierung direkt im FeatureManager.
+
+---
+
+## Phase 2 – CAD-Kern *(Nächster Schritt)*
+
+- **Inkrementeller Rebuild:** Feature-Eingabe-Hashes, Abhängigkeitsgraph und Zwischenergebnis-Cache, damit Änderungen an nachgelagerten Features (z. B. Bohrung 2 oder Verrundung) nicht den gesamten Baum neu berechnen.
+- **Erweitertes Topological Naming:** Erweiterung von `EdgeSignature` und `FaceSignature` um Kurven-/Flächentyp, Bounding Box, Tangentenrichtung, Nachbarschaftsbeziehungen zu angrenzenden Flächen sowie explizite Mehrdeutigkeits-Diagnosen statt stillem Raten.
+- **Analytischer & dünnbesetzter Constraint-Solver:** Analytische Ableitungen pro Constraint-Typ plus Sparse-Jacobi-Struktur für große Skizzen, Redundanz- und Konfliktlokalisierung und automatische Fangpunkte/Beziehungen.
+- **Referenzgeometrie:** Benutzerdefinierte Bezugsebenen (Winkel, Abstand, Achse + Punkt), Bezugsachsen und Bezugspunkte.
+
+---
+
+## Phase 3 – Benutzeroberfläche
+
+- Professioneller FeatureManager mit Drag-and-Drop-Reihenfolge, Ordnern und Konfigurationsvarianten.
+- Kontexabhängige PropertyManager-Dialoge für alle 18+ Features inkl. 3D-Pfeilen/Direktmanipulation im Viewport.
+- Kontextmenüs an Flächen/Kanten, konfigurierbare Tastaturkürzel, Multi-Selektion und detaillierte Auswahl-Hervorhebung.
+
+---
+
+## Phase 4 – Baugruppen (Assembly)
+
+- Eigenes Baugruppen-Dokumentformat (`.hcasm`) mit Referenzierung mehrerer `.hcad`-Bauteile und STEP-Komponenten.
+- Verknüpfungen (Mates: Konzentrisch, Deckungsgleich, Abstand, Parallel, Winkel) inklusive starrer, Dreh- und Schiebegelenke.
+- Echtzeit-Kollisionsprüfung (`BRepExtrema_DistShapeShape`), Explosionsdarstellungen und automatische Stückliste (BOM).
+
+---
+
+## Phase 5 – Engineering & Fertigung
+
+- **2D-Zeichnungsableitung (`.hcdrw`):** OpenCASCADE HLR (`HLRBRep_Algo`) für Vorder-, Seiten-, Drauf- und Schnittansichten, ISO-Bemaßungen, Form- und Lagetoleranzen (GD&T) sowie Vektor-PDF-, DXF- und DWG-Export.
+- **Simulation (FEM):** Vernetzung, Lager- und Lastdefinition, Spannungs-, Verformungs- und Sicherheitsfaktor-Analyse.
+- **CAM & Fertigungsübergabe:** 2,5D-, 3-Achs- und 5-Achs-Werkzeugwege, Werkzeugbibliothek, Materialabtragssimulation, G-Code-Ausgabe und STEP-basierte Fertigungsübergabe.
