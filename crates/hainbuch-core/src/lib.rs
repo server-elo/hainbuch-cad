@@ -888,6 +888,7 @@ impl EvalState {
                 let redundant = report.redundant_equations;
                 let max_res = report.max_residual;
                 let conflicts = report.conflicting_constraints.clone();
+                let red_ids = report.redundant_constraints.clone();
                 self.sketch_reports.insert(feat.id, report);
 
                 match status {
@@ -920,12 +921,18 @@ impl EvalState {
                         self.failed_sketches.insert(feat.id);
                     }
                     SolveStatus::OverDefined => {
+                        let red_suffix = if red_ids.is_empty() {
+                            String::new()
+                        } else {
+                            let list: Vec<String> =
+                                red_ids.iter().map(|id| format!("#{id}")).collect();
+                            format!(" ({})", list.join(", "))
+                        };
                         self.diagnostics.push(FeatureDiagnostic::warning(
                             feat.id,
                             DiagCode::SketchRedundant,
                             format!(
-                                "Skizze enthält {} redundante Bedingung(en)",
-                                redundant
+                                "Skizze enthält {redundant} redundante Bedingung(en){red_suffix}"
                             ),
                         ));
                         let profiles = sk.extract_profiles();
