@@ -20,6 +20,13 @@ mod ffi {
         is_planar: bool,
         is_cylindrical: bool,
         radius: f64,
+        surface_type: u8,
+        bmin_x: f32,
+        bmin_y: f32,
+        bmin_z: f32,
+        bmax_x: f32,
+        bmax_y: f32,
+        bmax_z: f32,
     }
 
     #[derive(Debug, Clone)]
@@ -31,6 +38,18 @@ mod ffi {
         mz: f32,
         is_circular: bool,
         radius: f64,
+        curve_type: u8,
+        tx: f32,
+        ty: f32,
+        tz: f32,
+        bmin_x: f32,
+        bmin_y: f32,
+        bmin_z: f32,
+        bmax_x: f32,
+        bmax_y: f32,
+        bmax_z: f32,
+        face_a: u32,
+        face_b: u32,
     }
 
     #[derive(Debug, Clone)]
@@ -389,6 +408,54 @@ impl PlaneFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CurveKind {
+    Line,
+    Circle,
+    Ellipse,
+    BSpline,
+    #[default]
+    Other,
+}
+
+impl CurveKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => CurveKind::Line,
+            1 => CurveKind::Circle,
+            2 => CurveKind::Ellipse,
+            3 => CurveKind::BSpline,
+            _ => CurveKind::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SurfaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    BSpline,
+    #[default]
+    Other,
+}
+
+impl SurfaceKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => SurfaceKind::Plane,
+            1 => SurfaceKind::Cylinder,
+            2 => SurfaceKind::Cone,
+            3 => SurfaceKind::Sphere,
+            4 => SurfaceKind::Torus,
+            5 => SurfaceKind::BSpline,
+            _ => SurfaceKind::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FaceInfo {
     pub id: u32,
@@ -398,6 +465,12 @@ pub struct FaceInfo {
     pub is_planar: bool,
     pub is_cylindrical: bool,
     pub radius_mm: f64,
+    #[serde(default)]
+    pub surface_type: SurfaceKind,
+    #[serde(default)]
+    pub bbox_min: [f32; 3],
+    #[serde(default)]
+    pub bbox_max: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +480,20 @@ pub struct EdgeInfo {
     pub midpoint: [f32; 3],
     pub is_circular: bool,
     pub radius_mm: f64,
+    #[serde(default)]
+    pub curve_type: CurveKind,
+    #[serde(default)]
+    pub tangent: [f32; 3],
+    #[serde(default)]
+    pub bbox_min: [f32; 3],
+    #[serde(default)]
+    pub bbox_max: [f32; 3],
+    #[serde(default)]
+    pub face_ids: Vec<u32>,
+    #[serde(default)]
+    pub adjacent_normals: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub adjacent_surface_types: Vec<SurfaceKind>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -756,7 +843,7 @@ impl BrepSolid {
             .chunks_exact(3)
             .map(|c| [c[0], c[1], c[2]])
             .collect();
-        let faces = raw
+        let faces: Vec<FaceInfo> = raw
             .faces
             .into_iter()
             .map(|f| FaceInfo {
@@ -767,17 +854,41 @@ impl BrepSolid {
                 is_planar: f.is_planar,
                 is_cylindrical: f.is_cylindrical,
                 radius_mm: f.radius,
+                surface_type: SurfaceKind::from_u8(f.surface_type),
+                bbox_min: [f.bmin_x, f.bmin_y, f.bmin_z],
+                bbox_max: [f.bmax_x, f.bmax_y, f.bmax_z],
             })
             .collect();
         let edges = raw
             .edges
             .into_iter()
-            .map(|e| EdgeInfo {
-                id: e.id,
-                length_mm: e.length,
-                midpoint: [e.mx, e.my, e.mz],
-                is_circular: e.is_circular,
-                radius_mm: e.radius,
+            .map(|e| {
+                let mut face_ids = Vec::with_capacity(2);
+                let mut adjacent_normals = Vec::with_capacity(2);
+                let mut adjacent_surface_types = Vec::with_capacity(2);
+                for fid in [e.face_a, e.face_b] {
+                    if fid >= 1 {
+                        if let Some(face) = faces.get((fid - 1) as usize) {
+                            face_ids.push(fid);
+                            adjacent_normals.push(face.normal);
+                            adjacent_surface_types.push(face.surface_type);
+                        }
+                    }
+                }
+                EdgeInfo {
+                    id: e.id,
+                    length_mm: e.length,
+                    midpoint: [e.mx, e.my, e.mz],
+                    is_circular: e.is_circular,
+                    radius_mm: e.radius,
+                    curve_type: CurveKind::from_u8(e.curve_type),
+                    tangent: [e.tx, e.ty, e.tz],
+                    bbox_min: [e.bmin_x, e.bmin_y, e.bmin_z],
+                    bbox_max: [e.bmax_x, e.bmax_y, e.bmax_z],
+                    face_ids,
+                    adjacent_normals,
+                    adjacent_surface_types,
+                }
             })
             .collect();
 
@@ -913,5 +1024,25 @@ mod tests {
         let e2 = parse_kernel_message("plain");
         assert_eq!(e2.code, KernelErrorCode::OperationFailed);
         assert_eq!(e2.message, "plain");
+    }
+
+    #[test]
+    fn tessellation_reports_curve_and_surface_types() {
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+        let bmesh = bx.tessellate(0.2, 0.25);
+        assert_eq!(bmesh.faces.len(), 6);
+        assert!(bmesh.faces.iter().all(|f| f.surface_type == SurfaceKind::Plane));
+        assert!(!bmesh.edges.is_empty());
+        assert!(bmesh.edges.iter().all(|e| e.curve_type == CurveKind::Line));
+        assert!(bmesh.edges.iter().all(|e| e.face_ids.len() == 2));
+
+        let cyl = BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cyl");
+        let cmesh = cyl.tessellate(0.2, 0.25);
+        assert!(cmesh.faces.iter().any(|f| f.surface_type == SurfaceKind::Cylinder));
+        assert!(cmesh
+            .edges
+            .iter()
+            .any(|e| e.curve_type == CurveKind::Circle && e.face_ids.len() == 2));
     }
 }

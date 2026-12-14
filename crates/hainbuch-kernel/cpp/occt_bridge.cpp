@@ -869,8 +869,31 @@ TessellationResult tessellate_shape(
         fmeta.is_planar = false;
         fmeta.is_cylindrical = false;
         fmeta.radius = 0.0;
+        fmeta.surface_type = 6;
+        Bnd_Box fbox;
+        BRepBndLib::Add(face, fbox, false);
+        if (!fbox.IsVoid()) {
+            double x0, y0, z0, x1, y1, z1;
+            fbox.Get(x0, y0, z0, x1, y1, z1);
+            fmeta.bmin_x = static_cast<float>(x0);
+            fmeta.bmin_y = static_cast<float>(y0);
+            fmeta.bmin_z = static_cast<float>(z0);
+            fmeta.bmax_x = static_cast<float>(x1);
+            fmeta.bmax_y = static_cast<float>(y1);
+            fmeta.bmax_z = static_cast<float>(z1);
+        }
 
         BRepAdaptor_Surface surf(face, true);
+        switch (surf.GetType()) {
+            case GeomAbs_Plane: fmeta.surface_type = 0; break;
+            case GeomAbs_Cylinder: fmeta.surface_type = 1; break;
+            case GeomAbs_Cone: fmeta.surface_type = 2; break;
+            case GeomAbs_Sphere: fmeta.surface_type = 3; break;
+            case GeomAbs_Torus: fmeta.surface_type = 4; break;
+            case GeomAbs_BSplineSurface:
+            case GeomAbs_BezierSurface: fmeta.surface_type = 5; break;
+            default: fmeta.surface_type = 6; break;
+        }
         if (surf.GetType() == GeomAbs_Plane) {
             fmeta.is_planar = true;
             gp_Dir dir = surf.Plane().Axis().Direction();
@@ -970,12 +993,55 @@ TessellationResult tessellate_shape(
         GProp_GProps lprops;
         BRepGProp::LinearProperties(edge, lprops);
         emeta.length = lprops.Mass();
-        gp_Pnt mid = curve.Value(0.5 * (first + last));
+        gp_Pnt mid;
+        gp_Vec tang;
+        curve.D1(0.5 * (first + last), mid, tang);
         emeta.mx = static_cast<float>(mid.X());
         emeta.my = static_cast<float>(mid.Y());
         emeta.mz = static_cast<float>(mid.Z());
+        double tmag = tang.Magnitude();
+        if (tmag > 1e-12) {
+            tang /= tmag;
+            emeta.tx = static_cast<float>(tang.X());
+            emeta.ty = static_cast<float>(tang.Y());
+            emeta.tz = static_cast<float>(tang.Z());
+        }
+        switch (curve.GetType()) {
+            case GeomAbs_Line: emeta.curve_type = 0; break;
+            case GeomAbs_Circle: emeta.curve_type = 1; break;
+            case GeomAbs_Ellipse: emeta.curve_type = 2; break;
+            case GeomAbs_BSplineCurve:
+            case GeomAbs_BezierCurve: emeta.curve_type = 3; break;
+            default: emeta.curve_type = 4; break;
+        }
         emeta.is_circular = (curve.GetType() == GeomAbs_Circle);
         emeta.radius = emeta.is_circular ? curve.Circle().Radius() : 0.0;
+        Bnd_Box ebox;
+        BRepBndLib::Add(edge, ebox, false);
+        if (!ebox.IsVoid()) {
+            double x0, y0, z0, x1, y1, z1;
+            ebox.Get(x0, y0, z0, x1, y1, z1);
+            emeta.bmin_x = static_cast<float>(x0);
+            emeta.bmin_y = static_cast<float>(y0);
+            emeta.bmin_z = static_cast<float>(z0);
+            emeta.bmax_x = static_cast<float>(x1);
+            emeta.bmax_y = static_cast<float>(y1);
+            emeta.bmax_z = static_cast<float>(z1);
+        }
+        if (edge_faces_map.Contains(edge)) {
+            const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
+            for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                int fidx = face_map.FindIndex(it.Value());
+                if (fidx <= 0) continue;
+                uint32_t uid = static_cast<uint32_t>(fidx);
+                if (emeta.face_a == 0) {
+                    emeta.face_a = uid;
+                } else if (emeta.face_b == 0 && uid != emeta.face_a) {
+                    emeta.face_b = uid;
+                    break;
+                }
+            }
+        }
         out.edges.push_back(emeta);
 
         GCPnts_UniformDeflection disc(curve, linear_deflection * 0.5, true);
