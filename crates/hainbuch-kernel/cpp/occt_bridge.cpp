@@ -15,10 +15,13 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <BRepGProp_Face.hxx>
+#include <BRepLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
@@ -29,7 +32,12 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <HLRAlgo_Projector.hxx>
+#include <HLRBRep_Algo.hxx>
+#include <HLRBRep_HLRToShape.hxx>
+#include <TopoDS_Compound.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <GProp_GProps.hxx>
@@ -1167,6 +1175,206 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
     if (!BRepTools::Write(shape.shape, p.c_str())) {
         throw std::runtime_error("E_IO|OCCT BREP write failed: " + p);
     }
+}
+
+std::unique_ptr<ShapeHandle> transform_shape(
+    const ShapeHandle& shape,
+    double tx, double ty, double tz,
+    double rx_deg, double ry_deg, double rz_deg) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Cannot transform empty shape");
+    }
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    gp_Trsf rot_x, rot_y, rot_z, tr;
+    if (std::abs(rx_deg) > 1e-9) {
+        rot_x.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0)), rx_deg * kDeg2Rad);
+    }
+    if (std::abs(ry_deg) > 1e-9) {
+        rot_y.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 1, 0)), ry_deg * kDeg2Rad);
+    }
+    if (std::abs(rz_deg) > 1e-9) {
+        rot_z.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), rz_deg * kDeg2Rad);
+    }
+    tr.SetTranslation(gp_Vec(tx, ty, tz));
+    gp_Trsf full = tr * rot_z * rot_y * rot_x;
+    BRepBuilderAPI_Transform xform(shape.shape, full, true);
+    if (!xform.IsDone() || xform.Shape().IsNull()) {
+        throw std::runtime_error("E_OPERATION_FAILED|Shape transformation failed");
+    }
+    return std::make_unique<ShapeHandle>(xform.Shape());
+}
+
+std::unique_ptr<ShapeHandle> combine_compound(
+    const ShapeHandle& a,
+    const ShapeHandle& b) {
+    BRep_Builder builder;
+    TopoDS_Compound comp;
+    builder.MakeCompound(comp);
+    if (!a.shape.IsNull()) {
+        builder.Add(comp, a.shape);
+    }
+    if (!b.shape.IsNull()) {
+        builder.Add(comp, b.shape);
+    }
+    return std::make_unique<ShapeHandle>(comp);
+}
+
+CollisionResult check_collision(
+    const ShapeHandle& a,
+    const ShapeHandle& b) {
+    CollisionResult res{};
+    res.min_distance_mm = 1e9;
+    res.interferes = false;
+    res.interference_volume_mm3 = 0.0;
+    if (a.shape.IsNull() || b.shape.IsNull()) {
+        return res;
+    }
+    try {
+        BRepExtrema_DistShapeShape dist(a.shape, b.shape);
+        if (dist.IsDone() && dist.NbSolution() > 0) {
+            res.min_distance_mm = dist.Value();
+            gp_Pnt pa = dist.PointOnShape1(1);
+            gp_Pnt pb = dist.PointOnShape2(1);
+            res.pa_x = pa.X(); res.pa_y = pa.Y(); res.pa_z = pa.Z();
+            res.pb_x = pb.X(); res.pb_y = pb.Y(); res.pb_z = pb.Z();
+        }
+        if (res.min_distance_mm < 1e-2) {
+            BRepAlgoAPI_Common common(a.shape, b.shape);
+            if (common.IsDone() && !common.Shape().IsNull()) {
+                GProp_GProps vprops;
+                BRepGProp::VolumeProperties(common.Shape(), vprops);
+                double vol = vprops.Mass();
+                if (vol > 1e-2) {
+                    res.interferes = true;
+                    res.interference_volume_mm3 = vol;
+                    res.min_distance_mm = 0.0;
+                    gp_Pnt com = vprops.CentreOfMass();
+                    res.pa_x = com.X(); res.pa_y = com.Y(); res.pa_z = com.Z();
+                    res.pb_x = com.X(); res.pb_y = com.Y(); res.pb_z = com.Z();
+                }
+            }
+        }
+    } catch (const Standard_Failure&) {
+        // Keep conservative distance result
+    }
+    return res;
+}
+
+static void collect_hlr_segments(
+    const TopoDS_Shape& compound,
+    double deflection,
+    rust::Vec<float>& out_xy,
+    double& min_x, double& min_y,
+    double& max_x, double& max_y,
+    bool& any_pt) {
+    if (compound.IsNull()) {
+        return;
+    }
+    BRepLib::BuildCurves3d(compound);
+    for (TopExp_Explorer exp(compound, TopAbs_EDGE); exp.More(); exp.Next()) {
+        TopoDS_Edge edge = TopoDS::Edge(exp.Current());
+        if (BRep_Tool::Degenerated(edge)) {
+            continue;
+        }
+        BRepAdaptor_Curve curve(edge);
+        if (!curve.Is3DCurve()) {
+            continue;
+        }
+        GCPnts_UniformDeflection disc(curve, std::max(0.05, deflection), true);
+        if (!disc.IsDone() || disc.NbPoints() < 2) {
+            continue;
+        }
+        int np = disc.NbPoints();
+        for (int k = 1; k < np; ++k) {
+            gp_Pnt p0 = disc.Value(k);
+            gp_Pnt p1 = disc.Value(k + 1);
+            double x0 = p0.X(), y0 = p0.Y();
+            double x1 = p1.X(), y1 = p1.Y();
+            if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+                continue;
+            }
+            out_xy.push_back(static_cast<float>(x0));
+            out_xy.push_back(static_cast<float>(y0));
+            out_xy.push_back(static_cast<float>(x1));
+            out_xy.push_back(static_cast<float>(y1));
+            if (!any_pt) {
+                min_x = max_x = x0;
+                min_y = max_y = y0;
+                any_pt = true;
+            }
+            min_x = std::min({min_x, x0, x1});
+            max_x = std::max({max_x, x0, x1});
+            min_y = std::min({min_y, y0, y1});
+            max_y = std::max({max_y, y0, y1});
+        }
+    }
+}
+
+HlrProjectionResult project_hlr_view(
+    const ShapeHandle& shape,
+    double dir_x, double dir_y, double dir_z,
+    double up_x, double up_y, double up_z,
+    double deflection) {
+    HlrProjectionResult out{};
+    if (shape.shape.IsNull()) {
+        return out;
+    }
+    gp_Vec vdir(dir_x, dir_y, dir_z);
+    if (vdir.Magnitude() < 1e-9) {
+        vdir = gp_Vec(0, 0, 1);
+    }
+    gp_Dir zdir(vdir);
+    gp_Vec upv(up_x, up_y, up_z);
+    gp_Vec xvec = upv.Crossed(gp_Vec(zdir));
+    if (xvec.Magnitude() < 1e-9) {
+        gp_Vec alt = std::abs(zdir.Y()) < 0.9 ? gp_Vec(0, 1, 0) : gp_Vec(1, 0, 0);
+        xvec = alt.Crossed(gp_Vec(zdir));
+    }
+    gp_Dir xdir(xvec);
+    gp_Ax2 ax2(gp_Pnt(0, 0, 0), zdir, xdir);
+    HLRAlgo_Projector proj(ax2);
+
+    Handle(HLRBRep_Algo) hlr = new HLRBRep_Algo();
+    hlr->Add(shape.shape);
+    hlr->Projector(proj);
+    hlr->Update();
+    hlr->Hide();
+
+    HLRBRep_HLRToShape hlr_shapes(hlr);
+    double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
+    bool any_pt = false;
+    collect_hlr_segments(hlr_shapes.VCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
+    collect_hlr_segments(hlr_shapes.OutLineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
+    collect_hlr_segments(hlr_shapes.Rg1LineVCompound(), deflection, out.visible_xy, min_x, min_y, max_x, max_y, any_pt);
+
+    collect_hlr_segments(hlr_shapes.HCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt);
+    collect_hlr_segments(hlr_shapes.OutLineHCompound(), deflection, out.hidden_xy, min_x, min_y, max_x, max_y, any_pt);
+
+    out.min_x = min_x;
+    out.min_y = min_y;
+    out.max_x = max_x;
+    out.max_y = max_y;
+    return out;
+}
+
+rust::Vec<uint8_t> classify_points_in_solid(
+    const ShapeHandle& shape,
+    rust::Slice<const double> pts_xyz) {
+    rust::Vec<uint8_t> out;
+    size_t n = pts_xyz.size() / 3;
+    out.reserve(n);
+    if (shape.shape.IsNull()) {
+        for (size_t i = 0; i < n; ++i) out.push_back(0);
+        return out;
+    }
+    BRepClass3d_SolidClassifier classifier(shape.shape);
+    for (size_t i = 0; i < n; ++i) {
+        gp_Pnt p(pts_xyz[3 * i], pts_xyz[3 * i + 1], pts_xyz[3 * i + 2]);
+        classifier.Perform(p, 1e-4);
+        TopAbs_State st = classifier.State();
+        out.push_back((st == TopAbs_IN || st == TopAbs_ON) ? 1 : 0);
+    }
+    return out;
 }
 
 } // namespace hainbuch

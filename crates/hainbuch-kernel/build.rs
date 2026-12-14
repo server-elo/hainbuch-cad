@@ -126,6 +126,7 @@ fn main() {
         "TKShHealing",
         "TKXSBase",
         "TKOffset",
+        "TKHLR",
     ];
     for lib in core_libs {
         println!("cargo:rustc-link-lib={lib}");

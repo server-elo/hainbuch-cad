@@ -82,6 +82,29 @@ mod ffi {
         num_solids: u32,
     }
 
+    #[derive(Debug, Clone)]
+    struct CollisionResult {
+        min_distance_mm: f64,
+        interferes: bool,
+        interference_volume_mm3: f64,
+        pa_x: f64,
+        pa_y: f64,
+        pa_z: f64,
+        pb_x: f64,
+        pb_y: f64,
+        pb_z: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct HlrProjectionResult {
+        visible_xy: Vec<f32>,
+        hidden_xy: Vec<f32>,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -284,6 +307,35 @@ mod ffi {
         ) -> Result<UniquePtr<ShapeHandle>>;
 
         fn copy_shape(shape: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn transform_shape(
+            shape: &ShapeHandle,
+            tx: f64,
+            ty: f64,
+            tz: f64,
+            rx_deg: f64,
+            ry_deg: f64,
+            rz_deg: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn combine_compound(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn check_collision(a: &ShapeHandle, b: &ShapeHandle) -> CollisionResult;
+
+        #[allow(clippy::too_many_arguments)]
+        fn project_hlr_view(
+            shape: &ShapeHandle,
+            dir_x: f64,
+            dir_y: f64,
+            dir_z: f64,
+            up_x: f64,
+            up_y: f64,
+            up_z: f64,
+            deflection: f64,
+        ) -> HlrProjectionResult;
+
+        fn classify_points_in_solid(shape: &ShapeHandle, pts_xyz: &[f64]) -> Vec<u8>;
 
         fn tessellate_shape(
             shape: &ShapeHandle,
@@ -496,7 +548,7 @@ pub struct EdgeInfo {
     pub adjacent_surface_types: Vec<SurfaceKind>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RenderMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -954,6 +1006,102 @@ impl BrepSolid {
             inner: ffi::copy_shape(&self.inner)?,
         })
     }
+
+    pub fn transformed(
+        &self,
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::transform_shape(
+                &self.inner,
+                translation_mm[0],
+                translation_mm[1],
+                translation_mm[2],
+                rotation_deg[0],
+                rotation_deg[1],
+                rotation_deg[2],
+            )?,
+        })
+    }
+
+    pub fn combine_compound(&self, other: &Self) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::combine_compound(&self.inner, &other.inner)?,
+        })
+    }
+
+    pub fn check_collision(&self, other: &Self) -> CollisionReport {
+        let r = ffi::check_collision(&self.inner, &other.inner);
+        CollisionReport {
+            min_distance_mm: r.min_distance_mm,
+            interferes: r.interferes,
+            interference_volume_mm3: r.interference_volume_mm3,
+            point_a: [r.pa_x, r.pa_y, r.pa_z],
+            point_b: [r.pb_x, r.pb_y, r.pb_z],
+        }
+    }
+
+    pub fn project_hlr(
+        &self,
+        view_dir: [f64; 3],
+        up_dir: [f64; 3],
+        deflection: f64,
+    ) -> HlrView2D {
+        let r = ffi::project_hlr_view(
+            &self.inner,
+            view_dir[0],
+            view_dir[1],
+            view_dir[2],
+            up_dir[0],
+            up_dir[1],
+            up_dir[2],
+            deflection,
+        );
+        let to_segs = |raw: &[f32]| -> Vec<[f32; 4]> {
+            raw.chunks_exact(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect()
+        };
+        HlrView2D {
+            visible: to_segs(&r.visible_xy),
+            hidden: to_segs(&r.hidden_xy),
+            min_x: r.min_x,
+            min_y: r.min_y,
+            max_x: r.max_x,
+            max_y: r.max_y,
+        }
+    }
+
+    pub fn classify_points_in_solid(&self, pts: &[[f64; 3]]) -> Vec<bool> {
+        let mut flat = Vec::with_capacity(pts.len() * 3);
+        for p in pts {
+            flat.extend_from_slice(p);
+        }
+        ffi::classify_points_in_solid(&self.inner, &flat)
+            .into_iter()
+            .map(|v| v != 0)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CollisionReport {
+    pub min_distance_mm: f64,
+    pub interferes: bool,
+    pub interference_volume_mm3: f64,
+    pub point_a: [f64; 3],
+    pub point_b: [f64; 3],
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HlrView2D {
+    pub visible: Vec<[f32; 4]>,
+    pub hidden: Vec<[f32; 4]>,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
 }
 
 #[cfg(test)]
@@ -1044,5 +1192,41 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.curve_type == CurveKind::Circle && e.face_ids.len() == 2));
+    }
+
+    #[test]
+    fn transform_and_collision_detects_separation_and_interference() {
+        let a = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("a");
+        let b_sep = a.transformed([30.0, 0.0, 0.0], [0.0, 0.0, 0.0]).expect("b_sep");
+        let rep_sep = a.check_collision(&b_sep);
+        assert!(!rep_sep.interferes);
+        assert!((rep_sep.min_distance_mm - 10.0).abs() < 1e-3);
+
+        let b_hit = a.transformed([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]).expect("b_hit");
+        let rep_hit = a.check_collision(&b_hit);
+        assert!(rep_hit.interferes);
+        assert!((rep_hit.interference_volume_mm3 - 4000.0).abs() < 5.0);
+    }
+
+    #[test]
+    fn hlr_projects_visible_and_hidden_edges() {
+        let outer = BrepSolid::make_cylinder(30.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner = BrepSolid::make_cylinder(12.0, 60.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let tube = outer.cut(&inner).unwrap();
+        let hlr = tube.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25);
+        assert!(!hlr.visible.is_empty(), "expected visible HLR edges");
+        assert!(!hlr.hidden.is_empty(), "expected hidden bore edges in side view");
+        assert!(hlr.max_x - hlr.min_x > 55.0);
+    }
+
+    #[test]
+    fn classify_points_in_solid_distinguishes_inside_and_outside() {
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let flags = bx.classify_points_in_solid(&[
+            [10.0, 10.0, 10.0],
+            [50.0, 10.0, 10.0],
+            [-5.0, 5.0, 5.0],
+        ]);
+        assert_eq!(flags, vec![true, false, false]);
     }
 }

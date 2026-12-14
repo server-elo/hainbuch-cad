@@ -14,6 +14,8 @@ struct FaceMeta;
 struct EdgeMeta;
 struct TessellationResult;
 struct MassPropsResult;
+struct CollisionResult;
+struct HlrProjectionResult;
 
 struct ShapeHandle {
     TopoDS_Shape shape;
@@ -133,6 +135,29 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
     bool ruled);
 
 std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape);
+
+std::unique_ptr<ShapeHandle> transform_shape(
+    const ShapeHandle& shape,
+    double tx, double ty, double tz,
+    double rx_deg, double ry_deg, double rz_deg);
+
+std::unique_ptr<ShapeHandle> combine_compound(
+    const ShapeHandle& a,
+    const ShapeHandle& b);
+
+CollisionResult check_collision(
+    const ShapeHandle& a,
+    const ShapeHandle& b);
+
+HlrProjectionResult project_hlr_view(
+    const ShapeHandle& shape,
+    double dir_x, double dir_y, double dir_z,
+    double up_x, double up_y, double up_z,
+    double deflection);
+
+rust::Vec<uint8_t> classify_points_in_solid(
+    const ShapeHandle& shape,
+    rust::Slice<const double> pts_xyz);
 
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,
