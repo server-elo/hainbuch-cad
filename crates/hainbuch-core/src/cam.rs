@@ -1,0 +1,554 @@
+use crate::{MaterialKind, PartDocument};
+use hainbuch_kernel::{MassProperties, RenderMesh};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolType {
+    FaceMill,
+    EndMill,
+    BallMill,
+    Drill,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CamTool {
+    pub number: u32,
+    pub name: String,
+    pub tool_type: ToolType,
+    pub diameter_mm: f64,
+    pub flutes: u32,
+    pub cutting_speed_m_min: f64,
+    pub feed_per_tooth_mm: f64,
+    pub rpm: u32,
+    pub feed_mm_min: f64,
+}
+
+impl CamTool {
+    pub fn with_material(
+        number: u32,
+        name: impl Into<String>,
+        tool_type: ToolType,
+        diameter_mm: f64,
+        flutes: u32,
+        base_vc: f64,
+        fz: f64,
+        mat: MaterialKind,
+    ) -> Self {
+        let factor = match mat {
+            MaterialKind::Aluminum6061 => 2.2,
+            MaterialKind::BrassCuZn39Pb3 => 1.8,
+            MaterialKind::PomDelrin => 2.6,
+            MaterialKind::AlloySteel42CrMo4 => 1.0,
+            MaterialKind::Stainless304 => 0.72,
+            MaterialKind::TitaniumTi6Al4V => 0.45,
+        };
+        let vc = base_vc * factor;
+        let rpm_f = (1000.0 * vc) / (std::f64::consts::PI * diameter_mm.max(0.5));
+        let rpm = rpm_f.round().clamp(400.0, 18000.0) as u32;
+        let feed = (rpm as f64 * flutes as f64 * fz).clamp(60.0, 6000.0);
+        Self {
+            number,
+            name: name.into(),
+            tool_type,
+            diameter_mm,
+            flutes,
+            cutting_speed_m_min: vc,
+            feed_per_tooth_mm: fz,
+            rpm,
+            feed_mm_min: feed,
+        }
+    }
+}
+
+pub fn default_tool_library(mat: MaterialKind) -> Vec<CamTool> {
+    vec![
+        CamTool::with_material(1, "Planfräser Ø50 Z5", ToolType::FaceMill, 50.0, 5, 180.0, 0.12, mat),
+        CamTool::with_material(2, "Schaftfräser Ø10 Z4", ToolType::EndMill, 10.0, 4, 140.0, 0.06, mat),
+        CamTool::with_material(3, "Kugelfräser Ø6 Z2", ToolType::BallMill, 6.0, 2, 160.0, 0.05, mat),
+        CamTool::with_material(4, "VHM-Spiralbohrer Ø6,6", ToolType::Drill, 6.6, 2, 95.0, 0.08, mat),
+        CamTool::with_material(5, "5-Achs Schaftfräser Ø8 Z4", ToolType::EndMill, 8.0, 4, 150.0, 0.05, mat),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CamConfig {
+    #[serde(default = "default_stock_allow")]
+    pub stock_allowance_mm: f64,
+    #[serde(default = "default_stepdown")]
+    pub stepdown_mm: f64,
+    #[serde(default = "default_stepover")]
+    pub stepover_ratio: f64,
+    #[serde(default = "default_safe_z")]
+    pub safe_z_mm: f64,
+    #[serde(default = "default_true")]
+    pub enable_facing: bool,
+    #[serde(default = "default_true")]
+    pub enable_contour_25d: bool,
+    #[serde(default = "default_true")]
+    pub enable_drilling: bool,
+    #[serde(default = "default_true")]
+    pub enable_3axis_surface: bool,
+    #[serde(default = "default_true")]
+    pub enable_5axis_indexed: bool,
+}
+
+fn default_stock_allow() -> f64 {
+    2.0
+}
+fn default_stepdown() -> f64 {
+    6.0
+}
+fn default_stepover() -> f64 {
+    0.55
+}
+fn default_safe_z() -> f64 {
+    15.0
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CamConfig {
+    fn default() -> Self {
+        Self {
+            stock_allowance_mm: default_stock_allow(),
+            stepdown_mm: default_stepdown(),
+            stepover_ratio: default_stepover(),
+            safe_z_mm: default_safe_z(),
+            enable_facing: true,
+            enable_contour_25d: true,
+            enable_drilling: true,
+            enable_3axis_surface: true,
+            enable_5axis_indexed: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolpathSegment {
+    pub from_cad: [f32; 3],
+    pub to_cad: [f32; 3],
+    pub rapid: bool,
+    pub op_index: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedHole {
+    pub cx: f64,
+    pub cz: f64,
+    pub diameter_mm: f64,
+    pub top_y: f64,
+    pub depth_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CamResult {
+    pub tools: Vec<CamTool>,
+    pub segments: Vec<ToolpathSegment>,
+    pub gcode: String,
+    pub estimated_time_min: f64,
+    pub total_cut_length_mm: f64,
+    pub total_rapid_length_mm: f64,
+    pub detected_holes: Vec<DetectedHole>,
+    pub detected_tilted_faces: usize,
+    pub stock_min: [f64; 3],
+    pub stock_max: [f64; 3],
+}
+
+/// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz).
+fn raycast_top_y(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Option<f64> {
+    let mut best_y: Option<f64> = None;
+    let pos = &mesh.positions;
+    let idxs = &mesh.indices;
+    for tri in idxs.chunks_exact(3) {
+        let a = pos[tri[0] as usize];
+        let b = pos[tri[1] as usize];
+        let c = pos[tri[2] as usize];
+        // Quick 2D XZ bounding rejection
+        let min_x = a[0].min(b[0]).min(c[0]) as f64;
+        let max_x = a[0].max(b[0]).max(c[0]) as f64;
+        if rx < min_x - 1e-6 || rx > max_x + 1e-6 {
+            continue;
+        }
+        let min_z = a[2].min(b[2]).min(c[2]) as f64;
+        let max_z = a[2].max(b[2]).max(c[2]) as f64;
+        if rz < min_z - 1e-6 || rz > max_z + 1e-6 {
+            continue;
+        }
+        // Barycentric coordinates in XZ plane
+        let x0 = a[0] as f64;
+        let z0 = a[2] as f64;
+        let x1 = b[0] as f64;
+        let z1 = b[2] as f64;
+        let x2 = c[0] as f64;
+        let z2 = c[2] as f64;
+        let det = (x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0);
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let u = ((rx - x0) * (z2 - z0) - (x2 - x0) * (rz - z0)) * inv;
+        let v = ((x1 - x0) * (rz - z0) - (rx - x0) * (z1 - z0)) * inv;
+        let w = 1.0 - u - v;
+        if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+            let y = w * a[1] as f64 + u * b[1] as f64 + v * c[1] as f64;
+            if y <= y_start + 1e-3 && best_y.map_or(true, |by| y > by) {
+                best_y = Some(y);
+            }
+        }
+    }
+    best_y
+}
+
+fn detect_vertical_holes(mesh: &RenderMesh, mp: &MassProperties) -> Vec<DetectedHole> {
+    let max_half = 0.48
+        * (mp.bbox_max[0] - mp.bbox_min[0])
+            .abs()
+            .max((mp.bbox_max[2] - mp.bbox_min[2]).abs());
+    let mut raw: Vec<DetectedHole> = Vec::new();
+    for f in &mesh.faces {
+        if !f.is_cylindrical {
+            continue;
+        }
+        if f.normal[1].abs() < 0.92 {
+            continue;
+        }
+        if f.radius_mm < 1.0 || f.radius_mm >= max_half {
+            continue;
+        }
+        let cx = 0.5 * (f.bbox_min[0] + f.bbox_max[0]) as f64;
+        let cz = 0.5 * (f.bbox_min[2] + f.bbox_max[2]) as f64;
+        let top_y = f.bbox_max[1] as f64;
+        let bot_y = f.bbox_min[1] as f64;
+        let depth = (top_y - bot_y).max(2.0);
+        if let Some(ex) = raw
+            .iter_mut()
+            .find(|h| ((h.cx - cx).hypot(h.cz - cz)) < 1.5 && (h.diameter_mm - f.radius_mm * 2.0).abs() < 1.0)
+        {
+            ex.top_y = ex.top_y.max(top_y);
+            ex.depth_mm = ex.depth_mm.max(depth);
+        } else {
+            raw.push(DetectedHole {
+                cx,
+                cz,
+                diameter_mm: f.radius_mm * 2.0,
+                top_y,
+                depth_mm: depth,
+            });
+        }
+    }
+    raw
+}
+
+pub fn generate_cam_program(
+    part_doc: &PartDocument,
+    mesh: &RenderMesh,
+    mp: &MassProperties,
+    config: &CamConfig,
+) -> CamResult {
+    let tools = default_tool_library(part_doc.material);
+    let allow = config.stock_allowance_mm.clamp(0.0, 15.0);
+    let stock_min = [mp.bbox_min[0] - allow, mp.bbox_min[1], mp.bbox_min[2] - allow];
+    let stock_max = [mp.bbox_max[0] + allow, mp.bbox_max[1] + allow, mp.bbox_max[2] + allow];
+    let safe_y = stock_max[1] + config.safe_z_mm.max(5.0);
+
+    struct CamEmitter {
+        gcode: String,
+        segments: Vec<ToolpathSegment>,
+        cur_cad: [f64; 3],
+        cut_len: f64,
+        rapid_len: f64,
+        cut_time_min: f64,
+    }
+    impl CamEmitter {
+        fn move_to(&mut self, to_cad: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
+            let d = ((to_cad[0] - self.cur_cad[0]).powi(2)
+                + (to_cad[1] - self.cur_cad[1]).powi(2)
+                + (to_cad[2] - self.cur_cad[2]).powi(2))
+            .sqrt();
+            if d > 1e-4 {
+                self.segments.push(ToolpathSegment {
+                    from_cad: [
+                        self.cur_cad[0] as f32,
+                        self.cur_cad[1] as f32,
+                        self.cur_cad[2] as f32,
+                    ],
+                    to_cad: [to_cad[0] as f32, to_cad[1] as f32, to_cad[2] as f32],
+                    rapid,
+                    op_index: op_idx,
+                });
+                if rapid {
+                    self.rapid_len += d;
+                    self.cut_time_min += d / 12_000.0;
+                    let _ = writeln!(
+                        self.gcode,
+                        "G00 X{:.3} Y{:.3} Z{:.3}",
+                        to_cad[0], -to_cad[2], to_cad[1]
+                    );
+                } else {
+                    self.cut_len += d;
+                    self.cut_time_min += d / feed.max(50.0);
+                    let _ = writeln!(
+                        self.gcode,
+                        "G01 X{:.3} Y{:.3} Z{:.3} F{:.0}",
+                        to_cad[0], -to_cad[2], to_cad[1], feed
+                    );
+                }
+                self.cur_cad = to_cad;
+            }
+        }
+        fn retract(&mut self, safe_y: f64, feed: f64, op_idx: u8) {
+            let to = [self.cur_cad[0], safe_y, self.cur_cad[2]];
+            self.move_to(to, true, feed, op_idx);
+        }
+    }
+
+    let mut em = CamEmitter {
+        gcode: String::with_capacity(16 * 1024),
+        segments: Vec::new(),
+        cur_cad: [stock_min[0], safe_y, stock_min[2]],
+        cut_len: 0.0,
+        rapid_len: 0.0,
+        cut_time_min: 0.0,
+    };
+
+    let _ = writeln!(em.gcode, "%");
+    let _ = writeln!(em.gcode, "O1001 ({} - HAINBUCH CAM)", part_doc.name.to_uppercase());
+    let _ = writeln!(em.gcode, "(WERKSTOFF: {})", part_doc.material.name());
+    let _ = writeln!(
+        em.gcode,
+        "(ROHTEIL: {:.1} x {:.1} x {:.1} MM)",
+        stock_max[0] - stock_min[0],
+        stock_max[2] - stock_min[2],
+        stock_max[1] - stock_min[1]
+    );
+    let _ = writeln!(em.gcode, "G90 G17 G40 G49 G80 G21 G54");
+
+    // OP 1: 2.5D Planfräsen (Facing)
+    if config.enable_facing && mp.volume_mm3 > 1.0 {
+        let t1 = &tools[0];
+        let _ = writeln!(em.gcode, "\n(OP1: 2.5D PLANFRAESEN - {})", t1.name);
+        let _ = writeln!(em.gcode, "T{:02} M06", t1.number);
+        let _ = writeln!(em.gcode, "S{} M03", t1.rpm);
+        let _ = writeln!(em.gcode, "M08");
+
+        let step = (t1.diameter_mm * config.stepover_ratio.clamp(0.2, 0.85)).max(8.0);
+        let over = t1.diameter_mm * 0.55;
+        let z_y = mp.bbox_max[1];
+        let mut z = stock_min[2];
+        let mut dir = 1.0;
+        let x0 = stock_min[0] - over;
+        let x1 = stock_max[0] + over;
+        em.move_to([x0, safe_y, z], true, t1.feed_mm_min, 1);
+        em.move_to([x0, z_y, z], false, t1.feed_mm_min * 0.6, 1);
+        while z <= stock_max[2] + 0.1 {
+            let x_end = if dir > 0.0 { x1 } else { x0 };
+            em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
+            z += step;
+            if z <= stock_max[2] + 0.1 {
+                em.move_to([x_end, z_y, z], false, t1.feed_mm_min, 1);
+            }
+            dir = -dir;
+        }
+        em.retract(safe_y, t1.feed_mm_min, 1);
+    }
+
+    // OP 2: 2.5D Kontur-Schruppen
+    if config.enable_contour_25d && mp.volume_mm3 > 1.0 {
+        let t2 = &tools[1];
+        let _ = writeln!(em.gcode, "\n(OP2: 2.5D KONTUR-SCHRUPPEN - {})", t2.name);
+        let _ = writeln!(em.gcode, "T{:02} M06", t2.number);
+        let _ = writeln!(em.gcode, "S{} M03", t2.rpm);
+
+        let r = t2.diameter_mm * 0.5 + 0.4;
+        let x_lo = mp.bbox_min[0] - r;
+        let x_hi = mp.bbox_max[0] + r;
+        let z_lo = mp.bbox_min[2] - r;
+        let z_hi = mp.bbox_max[2] + r;
+        let stepdown = config.stepdown_mm.clamp(1.0, 25.0);
+        let mut y = mp.bbox_max[1] - stepdown;
+        if y < mp.bbox_min[1] {
+            y = mp.bbox_min[1];
+        }
+        loop {
+            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y, z_lo], false, t2.feed_mm_min * 0.5, 2);
+            em.move_to([x_hi, y, z_lo], false, t2.feed_mm_min, 2);
+            em.move_to([x_hi, y, z_hi], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y, z_hi], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, y, z_lo], false, t2.feed_mm_min, 2);
+            em.move_to([x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2);
+            if y <= mp.bbox_min[1] + 0.05 {
+                break;
+            }
+            y = (y - stepdown).max(mp.bbox_min[1]);
+        }
+    }
+
+    // OP 3: Bohrzyklus (G83) for automatically detected vertical holes
+    let detected_holes = detect_vertical_holes(mesh, mp);
+    if config.enable_drilling && !detected_holes.is_empty() {
+        let t4 = &tools[3];
+        let _ = writeln!(em.gcode, "\n(OP3: BOHRZYKLUS G83 - {} BOHRUNGEN ERKANNT)", detected_holes.len());
+        let _ = writeln!(em.gcode, "T{:02} M06", t4.number);
+        let _ = writeln!(em.gcode, "S{} M03", t4.rpm);
+        for (i, h) in detected_holes.iter().enumerate() {
+            let y_bot = h.top_y - h.depth_mm;
+            em.move_to([h.cx, safe_y, h.cz], true, t4.feed_mm_min, 3);
+            let _ = writeln!(
+                em.gcode,
+                "G83 X{:.3} Y{:.3} Z{:.3} R{:.3} Q4.0 F{:.0} (BOHRUNG {} D{:.1})",
+                h.cx,
+                -h.cz,
+                y_bot,
+                h.top_y + 2.0,
+                t4.feed_mm_min * 0.7,
+                i + 1,
+                h.diameter_mm
+            );
+            em.segments.push(ToolpathSegment {
+                from_cad: [h.cx as f32, (h.top_y + 2.0) as f32, h.cz as f32],
+                to_cad: [h.cx as f32, y_bot as f32, h.cz as f32],
+                rapid: false,
+                op_index: 3,
+            });
+            em.segments.push(ToolpathSegment {
+                from_cad: [h.cx as f32, y_bot as f32, h.cz as f32],
+                to_cad: [h.cx as f32, safe_y as f32, h.cz as f32],
+                rapid: true,
+                op_index: 3,
+            });
+            em.cut_len += h.depth_mm;
+            em.cut_time_min += h.depth_mm / (t4.feed_mm_min * 0.7).max(40.0);
+            em.cur_cad = [h.cx, safe_y, h.cz];
+        }
+        let _ = writeln!(em.gcode, "G80");
+    }
+
+    // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster over exact B-Rep mesh heights)
+    if config.enable_3axis_surface && !mesh.positions.is_empty() {
+        let t3 = &tools[2];
+        let _ = writeln!(em.gcode, "\n(OP4: 3-ACHS SCHLICHT-ABZEILEN - {})", t3.name);
+        let _ = writeln!(em.gcode, "T{:02} M06", t3.number);
+        let _ = writeln!(em.gcode, "S{} M03", t3.rpm);
+
+        let lines = 12usize;
+        let samples = 24usize;
+        let dx = (mp.bbox_max[0] - mp.bbox_min[0]).max(1.0);
+        let dz = (mp.bbox_max[2] - mp.bbox_min[2]).max(1.0);
+        let y_hi = mp.bbox_max[1] + 5.0;
+        let r_ball = t3.diameter_mm * 0.5;
+
+        for iz in 0..=lines {
+            let z = mp.bbox_min[2] + dz * (iz as f64) / (lines as f64);
+            let rev = iz % 2 == 1;
+            let mut engaged = false;
+            for step in 0..=samples {
+                let ix = if rev { samples - step } else { step };
+                let x = mp.bbox_min[0] + dx * (ix as f64) / (samples as f64);
+                if let Some(hy) = raycast_top_y(mesh, x, z, y_hi) {
+                    let pt = [x, hy + r_ball * 0.15, z];
+                    if !engaged {
+                        em.move_to([x, safe_y, z], true, t3.feed_mm_min, 4);
+                        em.move_to(pt, false, t3.feed_mm_min * 0.6, 4);
+                        engaged = true;
+                    } else {
+                        em.move_to(pt, false, t3.feed_mm_min, 4);
+                    }
+                } else if engaged {
+                    em.retract(safe_y, t3.feed_mm_min, 4);
+                    engaged = false;
+                }
+            }
+            if engaged {
+                em.retract(safe_y, t3.feed_mm_min, 4);
+            }
+        }
+    }
+
+    // OP 5: 5-Achs-Anstellung (3+2 Indexed Tilted Planar Faces)
+    let tilted_faces: Vec<_> = mesh
+        .faces
+        .iter()
+        .filter(|f| f.is_planar && f.normal[1].abs() > 0.08 && f.normal[1].abs() < 0.97 && f.area_mm2 > 20.0)
+        .take(4)
+        .collect();
+    if config.enable_5axis_indexed && !tilted_faces.is_empty() {
+        let t5 = &tools[4];
+        let _ = writeln!(
+            em.gcode,
+            "\n(OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN)",
+            tilted_faces.len()
+        );
+        let _ = writeln!(em.gcode, "T{:02} M06", t5.number);
+        let _ = writeln!(em.gcode, "S{} M03", t5.rpm);
+        for (idx, f) in tilted_faces.iter().enumerate() {
+            let nx = f.normal[0] as f64;
+            let ny = f.normal[1] as f64;
+            let nz = f.normal[2] as f64;
+            let a_deg = nz.atan2(ny).to_degrees();
+            let b_deg = (-nx).asin().to_degrees();
+            let cx = f.centroid[0] as f64;
+            let cy = f.centroid[1] as f64;
+            let cz = f.centroid[2] as f64;
+            let _ = writeln!(
+                em.gcode,
+                "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (FLAECHE #{})",
+                cx, -cz, cy, a_deg, b_deg, f.id
+            );
+            let _ = writeln!(em.gcode, "G00 A{:.2} B{:.2}", a_deg, b_deg);
+            let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
+            let approach = [cx + nx * 8.0, cy + ny * 8.0, cz + nz * 8.0];
+            let p1 = [cx - span * 0.5, cy, cz];
+            let p2 = [cx + span * 0.5, cy, cz];
+            em.move_to(approach, true, t5.feed_mm_min, 5);
+            em.move_to(p1, false, t5.feed_mm_min * 0.7, 5);
+            em.move_to(p2, false, t5.feed_mm_min, 5);
+            em.move_to(approach, true, t5.feed_mm_min, 5);
+            let _ = writeln!(em.gcode, "G69 (ENDE ANSTELLUNG {})", idx + 1);
+        }
+        let _ = writeln!(em.gcode, "G00 A0.0 B0.0");
+    }
+
+    let _ = writeln!(em.gcode, "\nM09");
+    let _ = writeln!(em.gcode, "M05");
+    let _ = writeln!(em.gcode, "G00 Z{:.3}", safe_y + 20.0);
+    let _ = writeln!(em.gcode, "G00 X0.000 Y0.000");
+    let _ = writeln!(em.gcode, "M30");
+    let _ = writeln!(em.gcode, "%");
+
+    CamResult {
+        tools,
+        segments: em.segments,
+        gcode: em.gcode,
+        estimated_time_min: em.cut_time_min + 0.5,
+        total_cut_length_mm: em.cut_len,
+        total_rapid_length_mm: em.rapid_len,
+        detected_holes,
+        detected_tilted_faces: tilted_faces.len(),
+        stock_min,
+        stock_max,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cam_generates_25d_drilling_and_3axis_gcode_for_flange() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        let cfg = CamConfig::default();
+        let cam = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg);
+
+        assert_eq!(cam.tools.len(), 5);
+        assert!(!cam.segments.is_empty());
+        assert!(cam.total_cut_length_mm > 200.0);
+        assert!(!cam.detected_holes.is_empty(), "expected bolt circle holes detected");
+        assert!(cam.gcode.contains("G90 G17"));
+        assert!(cam.gcode.contains("G83 "));
+        assert!(cam.gcode.contains("M30"));
+    }
+}

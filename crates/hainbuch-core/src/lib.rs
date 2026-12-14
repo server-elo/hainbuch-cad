@@ -1,5 +1,10 @@
 //! Parametric feature tree, rollback bar, material library, undo/redo, and .hcad persistence.
 
+pub mod assembly;
+pub mod cam;
+pub mod drawing;
+pub mod fem;
+
 use hainbuch_kernel::{
     BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh,
 };
@@ -160,6 +165,42 @@ impl MaterialKind {
             MaterialKind::TitaniumTi6Al4V => [0.58, 0.56, 0.54],
             MaterialKind::BrassCuZn39Pb3 => [0.82, 0.68, 0.34],
             MaterialKind::PomDelrin => [0.22, 0.24, 0.27],
+        }
+    }
+
+    /// Young's modulus E in MPa (N/mm²).
+    pub fn youngs_modulus_mpa(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 210_000.0,
+            MaterialKind::Aluminum6061 => 68_900.0,
+            MaterialKind::Stainless304 => 193_000.0,
+            MaterialKind::TitaniumTi6Al4V => 113_800.0,
+            MaterialKind::BrassCuZn39Pb3 => 97_000.0,
+            MaterialKind::PomDelrin => 3_100.0,
+        }
+    }
+
+    /// Poisson's ratio ν.
+    pub fn poissons_ratio(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 0.29,
+            MaterialKind::Aluminum6061 => 0.33,
+            MaterialKind::Stainless304 => 0.29,
+            MaterialKind::TitaniumTi6Al4V => 0.34,
+            MaterialKind::BrassCuZn39Pb3 => 0.34,
+            MaterialKind::PomDelrin => 0.35,
+        }
+    }
+
+    /// Yield strength Rp0.2 in MPa.
+    pub fn yield_strength_mpa(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 650.0,
+            MaterialKind::Aluminum6061 => 276.0,
+            MaterialKind::Stainless304 => 215.0,
+            MaterialKind::TitaniumTi6Al4V => 880.0,
+            MaterialKind::BrassCuZn39Pb3 => 250.0,
+            MaterialKind::PomDelrin => 68.0,
         }
     }
 }
