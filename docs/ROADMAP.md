@@ -62,16 +62,16 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Phase 4 – Baugruppen (Assembly) *(Nächster Schritt)*
+## Phase 4 – Baugruppen (Assembly) *(Umgesetzt)*
 
-- Eigenes Baugruppen-Dokumentformat (`.hcasm`) mit Referenzierung mehrerer `.hcad`-Bauteile und STEP-Komponenten.
-- Verknüpfungen (Mates: Konzentrisch, Deckungsgleich, Abstand, Parallel, Winkel) inklusive starrer, Dreh- und Schiebegelenke.
-- Echtzeit-Kollisionsprüfung (`BRepExtrema_DistShapeShape`), Explosionsdarstellungen und automatische Stückliste (BOM).
+- **Baugruppen-Dokumentformat (`.hcasm`, `crates/hainbuch-core/src/assembly.rs`):** Mehrkomponenten-Baugruppen mit eingebetteten `.hcad`-Teilen und STEP-Komponenten (`AssemblyDocument`, `AssemblyComponent`, `ComponentSource`).
+- **Verknüpfungs-Solver (Mates):** `Rigid`, `Coincident`, `Concentric`, `Distance`, `Revolute` (Drehgelenk) und `Slider` (Schiebegelenk) inklusive Hainbuch-Spannsystem-Vorlage (`TOPlus 65` mit Spannflansch, Spannkopf SK65, Werkstückwelle und Schutzring).
+- **Echtzeit-Kollisionsprüfung, Explosion & Stückliste:** OpenCASCADE `BRepExtrema_DistShapeShape` + `BRepAlgoAPI_Common` Schnittvolumen-Messung, Explosionsdarstellung (`exploded_factor`), Stücklisten-Generator (`BOM` inkl. CSV-Export) und Multi-Body-STEP-Export (`TopoDS_Compound`).
 
 ---
 
-## Phase 5 – Engineering & Fertigung
+## Phase 5 – Engineering & Fertigung *(Umgesetzt)*
 
-- **2D-Zeichnungsableitung (`.hcdrw`):** OpenCASCADE HLR (`HLRBRep_Algo`) für Vorder-, Seiten-, Drauf- und Schnittansichten, ISO-Bemaßungen, Form- und Lagetoleranzen (GD&T) sowie Vektor-PDF-, DXF- und DWG-Export.
-- **Simulation (FEM):** Vernetzung, Lager- und Lastdefinition, Spannungs-, Verformungs- und Sicherheitsfaktor-Analyse.
-- **CAM & Fertigungsübergabe:** 2,5D-, 3-Achs- und 5-Achs-Werkzeugwege, Werkzeugbibliothek, Materialabtragssimulation, G-Code-Ausgabe und STEP-basierte Fertigungsübergabe.
+- **2D-Zeichnungsableitung (`.hcdrw`, `crates/hainbuch-core/src/drawing.rs`):** OpenCASCADE HLR (`HLRBRep_Algo` + `HLRBRep_HLRToShape`) für Vorder-, Seiten-, Drauf- und Schnittansicht (`Schnitt A–A`) inkl. sichtbarer & verdeckter Kanten, automatischer ISO-Hauptbemaßung, GD&T-Toleranzrahmen (ISO 1101), Hainbuch-Schriftfeld sowie nativem **SVG-, Vektor-PDF-1.4- und AutoCAD-DXF-Export**.
+- **3D-Strukturmechanik / Simulation (FEM, `crates/hainbuch-core/src/fem.rs`):** Automatische 3D-Hexaeder-Vernetzung (`H8`-Elemente via `BRepClass3d_SolidClassifier`), lineare 3D-Elastizität mit flächengewichteten Lasten, Jacobi-vorkonditioniertem Conjugate-Gradient-Solver (PCG), Von-Mises-Vergleichsspannung, Verformungsfeld und Sicherheitsfaktor-Farbskala direkt im 3D-Viewport.
+- **CAM & Fertigungsübergabe (`crates/hainbuch-core/src/cam.rs`):** Werkzeugbibliothek (5 Werkzeuge mit werkstoffabhängigen Schnittdaten), 2,5D-Plan- und Konturfräsen, automatische Bohrungserkennung mit `G83`-Bohrzyklen, 3-Achs-Abzeilen auf dem B-Rep-Netz, 5-Achs-3+2-Anstellung (`G68.2` / `A`/`B`) für geneigte Flächen, animierte 3D-Werkzeugsimulation und DIN/ISO-**G-Code-Export (`.nc`)**.

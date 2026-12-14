@@ -4,10 +4,11 @@ Cross-platform parametric 3D mechanical CAD application built in **Rust** + **Op
 
 ## Architecture
 
-- **`crates/hainbuch-sketch`** — Pure-Rust 2D parametric sketch model, Levenberg-Marquardt constraint solver (`Horizontal`, `Vertical`, `Coincident`, `Distance`, `Radius`, `Parallel`, `Perpendicular`), and closed-profile extraction.
-- **`crates/hainbuch-kernel`** — C++17 `cxx` FFI bridge over industrial **OpenCASCADE (`OCCT`)** B-Rep solid modeling: analytical circle/polygon extrusions, revolves, boolean Fuse/Cut/Common, selective/full Fillets & Chamfers, exact tessellation with per-face & per-edge IDs, exact Mass Properties, and **`.STEP` (AP214)** / **`.STL`** import & export.
-- **`crates/hainbuch-core`** — SOLIDWORKS-style parametric `FeatureManager` tree, draggable Rollback Bar, ISO Metric Hole Wizard, Circular Bolt Patterns, engineering material library, undo/redo, and portable `.hcad` JSON project files.
-- **`crates/hainbuch-app`** — Native cross-platform GUI (`eframe` + `egui` + custom `wgpu` 3D CAD viewport with 3-point studio lighting, crisp B-Rep edge rendering, face/edge ray-picking, live Section View clipping plane, Measure Tool, and Heads-Up View Toolbar).
+- **`crates/hainbuch-sketch`** — Pure-Rust 2D parametric sketch model, exact Forward-Mode AD sparse Levenberg-Marquardt constraint solver (`Horizontal`, `Vertical`, `Coincident`, `Distance`, `Radius`, `Parallel`, `Perpendicular`, `Concentric`, etc.), rank-based DOF & redundancy localization, and automatic geometric relations (`infer_relations`).
+- **`crates/hainbuch-kernel`** — C++17 `cxx` FFI bridge over industrial **OpenCASCADE 7.9 (`OCCT`)** B-Rep solid modeling: analytical circle/polygon/wire extrusions, revolves, boolean Fuse/Cut/Common, selective/full Fillets & Chamfers, Shell, Loft, Sweep, Draft, Patterns, B-Rep validation & healing, rigid transforms, `BRepExtrema_DistShapeShape` collision detection, `HLRBRep_Algo` hidden-line removal, `BRepClass3d_SolidClassifier`, and **`.STEP` / `.IGES` / `.STL` / `.BREP`** import & export.
+- **`crates/hainbuch-core`** — SOLIDWORKS-style parametric `FeatureManager` tree with incremental rebuild cache, topological edge/face naming, reference geometry (`RefPlane`, `RefAxis`, `RefPoint`), folders & part configurations (`.hcad`), multi-part Assemblies (`.hcasm`, Mates, Collision, BOM), 2D Technical Drawings (`.hcdrw`, SVG/PDF/DXF), 3D H8 linear-elastic FEM solver, and 2.5D/3-Axis/5-Axis CAM + DIN/ISO G-Code generator.
+- **`crates/hainbuch-web`** — Lock-free Rust HTTP CAD server + Three.js industrial Web CAD client (`Features`, `Skizze`, `Baugruppe`, `Zeichnung`, `FEM`, `CAM`, `Auswerten`, `Vorlagen`, `Export`).
+- **`crates/hainbuch-app`** — Native cross-platform GUI (`eframe` + `egui` + custom `wgpu` 3D CAD viewport).
 
 ## Build Prerequisites
 
