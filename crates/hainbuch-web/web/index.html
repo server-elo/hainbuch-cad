@@ -549,7 +549,7 @@
     </div>
     <div class="tool-group ribbon-pane" data-pane="evaluate" style="display:none">
       <div class="ribbon-field" id="eval-mass-summary">
-        <span class="tnum" style="font-size:11.5px;font-weight:600;color:var(--text)">Masse &amp; Volumen werden berechnet…</span>
+        <span class="tnum" style="font-size:11.5px;font-weight:600;color:var(--text)">Volumen &amp; Oberfläche werden berechnet…</span>
       </div>
     </div>
 
@@ -607,15 +607,6 @@
       </div>
 
       <div class="pane-block">
-        <select class="cad-select" id="mat-select" style="margin-bottom:8px">
-          <option value="AlloySteel42CrMo4">Vergütungsstahl 42CrMo4 (7,85 g/cm³)</option>
-          <option value="Aluminum6061">Aluminium 6061-T6 (2,70 g/cm³)</option>
-          <option value="Stainless304">Edelstahl 1.4301 / V2A (8,00 g/cm³)</option>
-          <option value="TitaniumTi6Al4V">Titan Ti-6Al-4V (4,43 g/cm³)</option>
-          <option value="BrassCuZn39Pb3">Messing CuZn39Pb3 (8,47 g/cm³)</option>
-          <option value="PomDelrin">POM-C Delrin (1,41 g/cm³)</option>
-        </select>
-
         <div id="plane-list" style="margin-bottom:8px">
           <div class="plane-item" data-plane="Front">
             <span class="plane-left"><span class="plane-swatch" style="color:#c8102e"></span>Ebene Vorne (XY)</span>
@@ -1486,7 +1477,7 @@ function updateScene(state, fit = false) {
     const pos = new Float32Array(m.positions.length * 3);
     const norm = new Float32Array(m.normals.length * 3);
     const col = new Float32Array(m.positions.length * 3);
-    const [br, bg, bb] = state.material_color;
+    const br = 0.72, bg = 0.76, bb = 0.80;
     const cr = 0.78, cg = 0.14, cb = 0.20;
     for (let i = 0; i < m.positions.length; i++) {
       pos[3*i] = m.positions[i][0]; pos[3*i+1] = m.positions[i][1]; pos[3*i+2] = m.positions[i][2];
@@ -1499,11 +1490,10 @@ function updateScene(state, fit = false) {
     geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
     geom.setIndex(m.indices);
 
-    const isPlastic = state.doc.material === 'PomDelrin';
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      metalness: isPlastic ? 0.08 : 0.78,
-      roughness: isPlastic ? 0.48 : 0.28,
+      metalness: 0.58,
+      roughness: 0.34,
       envMapIntensity: 0.9,
       side: THREE.FrontSide,
       polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
@@ -1571,7 +1561,6 @@ function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.i
 
 function renderUI() {
   const doc = currentState.doc;
-  document.getElementById('mat-select').value = doc.material;
   const total = doc.features.length, limit = doc.rollback_count ?? total;
   document.getElementById('rb-label').textContent = `${limit}/${total}`;
 
@@ -1605,13 +1594,12 @@ function renderUI() {
   } else diagEl.style.display = 'none';
 
   const mp = currentState.mass_props;
-  const massKg = fmtDe(currentState.mass_grams / 1000, 3);
   const volCm3 = fmtDe(mp.volume_mm3 / 1000, 1);
   const areaCm2 = fmtDe(mp.surface_area_mm2 / 100, 1);
-  document.getElementById('st-left').textContent = `${doc.name} · ${currentState.material_name}`;
-  document.getElementById('st-right').textContent = `MMGS | ${massKg} kg | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | ${Math.round(currentState.rebuild_ms)} ms`;
+  document.getElementById('st-left').textContent = `${doc.name}`;
+  document.getElementById('st-right').textContent = `MMGS | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | ${Math.round(currentState.rebuild_ms)} ms`;
   document.getElementById('eval-mass-summary').innerHTML =
-    `<span class="tnum" style="font-size:11.5px;font-weight:600">Masse: <b>${massKg} kg</b> &nbsp;·&nbsp; Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
+    `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
 
   highlightSelectedPlane();
   renderProps();
@@ -1912,7 +1900,6 @@ document.getElementById('sk-finish-cut').onclick = () => commitSketchAndFeature(
 document.getElementById('sk-finish-revolve').onclick = () => commitSketchAndFeature('revolve');
 document.getElementById('sk-cancel').onclick = exitSketchMode;
 
-document.getElementById('mat-select').onchange = (e) => { currentState.doc.material = e.target.value; pushDocNow(); };
 document.getElementById('btn-rb-up').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur > 0) { currentState.doc.rollback_count = cur - 1; pushDocNow(); } };
 document.getElementById('btn-rb-down').onclick = () => { const n = currentState.doc.features.length, cur = currentState.doc.rollback_count ?? n; if (cur < n) { currentState.doc.rollback_count = (cur + 1 >= n) ? null : (cur + 1); pushDocNow(); } };
 document.getElementById('btn-rb-end').onclick = () => { currentState.doc.rollback_count = null; pushDocNow(); };
