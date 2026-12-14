@@ -264,6 +264,8 @@ mod ffi {
             ruled: bool,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn copy_shape(shape: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+
         fn tessellate_shape(
             shape: &ShapeHandle,
             linear_deflection: f64,
@@ -280,15 +282,52 @@ mod ffi {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum KernelError {
-    #[error("OpenCASCADE error: {0}")]
-    Occt(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KernelErrorCode {
+    NullShape,
+    InvalidShape,
+    NoSolid,
+    ZeroVolume,
+    InvalidInput,
+    OperationFailed,
+    Io,
+}
+
+#[derive(Debug, Clone, Error)]
+#[error("{message}")]
+pub struct KernelError {
+    pub code: KernelErrorCode,
+    pub message: String,
+}
+
+pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
+    if let Some((prefix, rest)) = raw.split_once('|') {
+        let code = match prefix {
+            "E_NULL_SHAPE" => Some(KernelErrorCode::NullShape),
+            "E_INVALID_SHAPE" => Some(KernelErrorCode::InvalidShape),
+            "E_NO_SOLID" => Some(KernelErrorCode::NoSolid),
+            "E_ZERO_VOLUME" => Some(KernelErrorCode::ZeroVolume),
+            "E_INVALID_INPUT" => Some(KernelErrorCode::InvalidInput),
+            "E_IO" => Some(KernelErrorCode::Io),
+            "E_OPERATION_FAILED" => Some(KernelErrorCode::OperationFailed),
+            _ => None,
+        };
+        if let Some(c) = code {
+            return KernelError {
+                code: c,
+                message: rest.to_string(),
+            };
+        }
+    }
+    KernelError {
+        code: KernelErrorCode::OperationFailed,
+        message: raw.to_string(),
+    }
 }
 
 impl From<cxx::Exception> for KernelError {
     fn from(e: cxx::Exception) -> Self {
-        KernelError::Occt(e.what().to_string())
+        parse_kernel_message(e.what())
     }
 }
 
@@ -798,6 +837,12 @@ impl BrepSolid {
         ffi::export_brep_file(&self.inner, &s)?;
         Ok(())
     }
+
+    pub fn deep_copy(&self) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::copy_shape(&self.inner)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -829,5 +874,44 @@ mod tests {
         let props2 = reimported.mass_properties();
         assert!((props.volume_mm3 - props2.volume_mm3).abs() < 1.0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cut_removing_all_material_reports_no_solid() {
+        let base = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("base");
+        let cutter =
+            BrepSolid::make_box([100.0, 100.0, 100.0], [-45.0, -45.0, -45.0]).expect("cutter");
+        let err = base.cut(&cutter).err().expect("cut removing all material must fail");
+        assert!(
+            matches!(
+                err.code,
+                KernelErrorCode::NoSolid | KernelErrorCode::ZeroVolume | KernelErrorCode::NullShape
+            ),
+            "unexpected error code: {:?} ({})",
+            err.code,
+            err.message
+        );
+    }
+
+    #[test]
+    fn deep_copy_preserves_volume() {
+        let cyl = BrepSolid::make_cylinder(18.0, 42.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cyl");
+        let cp = cyl.deep_copy().expect("deep_copy");
+        let v1 = cyl.mass_properties().volume_mm3;
+        let v2 = cp.mass_properties().volume_mm3;
+        assert!(v1 > 10_000.0);
+        assert!((v1 - v2).abs() / v1 < 1e-6);
+    }
+
+    #[test]
+    fn kernel_message_codes_parse() {
+        let e1 = parse_kernel_message("E_ZERO_VOLUME|x");
+        assert_eq!(e1.code, KernelErrorCode::ZeroVolume);
+        assert_eq!(e1.message, "x");
+
+        let e2 = parse_kernel_message("plain");
+        assert_eq!(e2.code, KernelErrorCode::OperationFailed);
+        assert_eq!(e2.message, "plain");
     }
 }

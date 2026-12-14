@@ -8,11 +8,13 @@
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
@@ -38,6 +40,7 @@
 #include <IGESControl_Writer.hxx>
 #include <TColgp_Array1OfPnt.hxx>
 #include <Poly_Triangulation.hxx>
+#include <ShapeFix_Shape.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
@@ -71,18 +74,55 @@ static std::string to_std_string(rust::Str s) {
     return std::string(s.data(), s.size());
 }
 
+static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const char* op) {
+    if (in.IsNull()) {
+        throw std::runtime_error(std::string("E_NULL_SHAPE|") + op + ": Ergebnis ist leer");
+    }
+    TopoDS_Shape s = in;
+    BRepCheck_Analyzer analyzer(s);
+    if (!analyzer.IsValid()) {
+        Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
+        fix->Perform();
+        s = fix->Shape();
+        if (s.IsNull()) {
+            throw std::runtime_error(
+                std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
+        }
+        BRepCheck_Analyzer recheck(s);
+        if (!recheck.IsValid()) {
+            throw std::runtime_error(
+                std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
+        }
+    }
+
+    int num_solids = 0;
+    for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
+        num_solids++;
+    }
+    if (num_solids == 0) {
+        throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": kein Volumenkörper");
+    }
+
+    GProp_GProps vprops;
+    BRepGProp::VolumeProperties(s, vprops);
+    if (std::abs(vprops.Mass()) < 1e-6) {
+        throw std::runtime_error(std::string("E_ZERO_VOLUME|") + op + ": Volumen ist null");
+    }
+    return std::make_unique<ShapeHandle>(s);
+}
+
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
     if (dx <= 1e-6 || dy <= 1e-6 || dz <= 1e-6) {
-        throw std::runtime_error("Box dimensions must be positive");
+        throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be positive");
     }
     BRepPrimAPI_MakeBox mk(gp_Pnt(ox, oy, oz), dx, dy, dz);
     mk.Build();
     if (!mk.IsDone()) {
-        throw std::runtime_error("OCCT MakeBox failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeBox failed");
     }
-    return std::make_unique<ShapeHandle>(mk.Shape());
+    return finalize_solid(mk.Shape(), "MakeBox");
 }
 
 std::unique_ptr<ShapeHandle> make_cylinder(
@@ -90,15 +130,15 @@ std::unique_ptr<ShapeHandle> make_cylinder(
     double ox, double oy, double oz,
     double ax, double ay, double az) {
     if (radius <= 1e-6 || height <= 1e-6) {
-        throw std::runtime_error("Cylinder radius and height must be positive");
+        throw std::runtime_error("E_INVALID_INPUT|Cylinder radius and height must be positive");
     }
     gp_Ax2 axis(gp_Pnt(ox, oy, oz), gp_Dir(ax, ay, az));
     BRepPrimAPI_MakeCylinder mk(axis, radius, height);
     mk.Build();
     if (!mk.IsDone()) {
-        throw std::runtime_error("OCCT MakeCylinder failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeCylinder failed");
     }
-    return std::make_unique<ShapeHandle>(mk.Shape());
+    return finalize_solid(mk.Shape(), "MakeCylinder");
 }
 
 std::unique_ptr<ShapeHandle> extrude_polygon(
@@ -110,10 +150,10 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     double depth,
     bool symmetric) {
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
-        throw std::runtime_error("Polygon requires at least 3 2D points");
+        throw std::runtime_error("E_INVALID_INPUT|Polygon requires at least 3 2D points");
     }
     if (std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("Extrude depth must be non-zero");
+        throw std::runtime_error("E_INVALID_INPUT|Extrude depth must be non-zero");
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -129,21 +169,21 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     }
     poly.Close();
     if (!poly.IsDone()) {
-        throw std::runtime_error("OCCT MakePolygon failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePolygon failed");
     }
 
     BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
     if (!mk_face.IsDone()) {
-        throw std::runtime_error("OCCT MakeFace from polygon failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from polygon failed");
     }
 
     gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
     BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
     prism.Build();
     if (!prism.IsDone()) {
-        throw std::runtime_error("OCCT MakePrism failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism failed");
     }
-    return std::make_unique<ShapeHandle>(prism.Shape());
+    return finalize_solid(prism.Shape(), "ExtrudePolygon");
 }
 
 std::unique_ptr<ShapeHandle> extrude_circle(
@@ -155,7 +195,7 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double depth,
     bool symmetric) {
     if (radius <= 1e-6 || std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("Circle radius and depth must be non-zero");
+        throw std::runtime_error("E_INVALID_INPUT|Circle radius and depth must be non-zero");
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -169,16 +209,16 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
     BRepBuilderAPI_MakeFace mk_face(wire, true);
     if (!mk_face.IsDone()) {
-        throw std::runtime_error("OCCT MakeFace from circle failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from circle failed");
     }
 
     gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
     BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
     prism.Build();
     if (!prism.IsDone()) {
-        throw std::runtime_error("OCCT MakePrism (circle) failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (circle) failed");
     }
-    return std::make_unique<ShapeHandle>(prism.Shape());
+    return finalize_solid(prism.Shape(), "ExtrudeCircle");
 }
 
 std::unique_ptr<ShapeHandle> extrude_wire_segments(
@@ -192,10 +232,10 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     bool symmetric) {
     size_t n_seg = seg_types.size();
     if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
-        throw std::runtime_error("Invalid wire segment array for analytical extrusion");
+        throw std::runtime_error("E_INVALID_INPUT|Invalid wire segment array for analytical extrusion");
     }
     if (std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("Extrude depth must be non-zero");
+        throw std::runtime_error("E_INVALID_INPUT|Extrude depth must be non-zero");
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -225,7 +265,7 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
             gp_Pnt pm = to_pnt(xm, ym);
             GC_MakeArcOfCircle arc(p0, pm, p1);
             if (!arc.IsDone()) {
-                throw std::runtime_error("OCCT GC_MakeArcOfCircle failed (collinear or degenerate arc)");
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT GC_MakeArcOfCircle failed (collinear or degenerate arc)");
             }
             TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(arc.Value());
             mk_wire.Add(edge);
@@ -236,19 +276,19 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     }
 
     if (!mk_wire.IsDone()) {
-        throw std::runtime_error("OCCT MakeWire (analytical segments) failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeWire (analytical segments) failed");
     }
     BRepBuilderAPI_MakeFace mk_face(mk_wire.Wire(), true);
     if (!mk_face.IsDone()) {
-        throw std::runtime_error("OCCT MakeFace from analytical wire failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from analytical wire failed");
     }
     gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
     BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
     prism.Build();
     if (!prism.IsDone()) {
-        throw std::runtime_error("OCCT MakePrism (analytical wire) failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (analytical wire) failed");
     }
-    return std::make_unique<ShapeHandle>(prism.Shape());
+    return finalize_solid(prism.Shape(), "ExtrudeWire");
 }
 
 std::unique_ptr<ShapeHandle> revolve_polygon(
@@ -260,7 +300,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     double ax_dx, double ax_dy, double ax_dz,
     double angle_deg) {
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
-        throw std::runtime_error("Revolve profile requires at least 3 2D points");
+        throw std::runtime_error("E_INVALID_INPUT|Revolve profile requires at least 3 2D points");
     }
     BRepBuilderAPI_MakePolygon poly;
     size_t n_pts = pts_xy.size() / 2;
@@ -275,7 +315,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     poly.Close();
     BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
     if (!mk_face.IsDone()) {
-        throw std::runtime_error("OCCT MakeFace for revolve failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace for revolve failed");
     }
 
     gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
@@ -283,39 +323,51 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, angle_rad, true);
     revol.Build();
     if (!revol.IsDone()) {
-        throw std::runtime_error("OCCT MakeRevol failed");
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeRevol failed");
     }
-    return std::make_unique<ShapeHandle>(revol.Shape());
+    return finalize_solid(revol.Shape(), "RevolvePolygon");
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
-    BRepAlgoAPI_Fuse op(a.shape, b.shape);
-    op.SetFuzzyValue(1e-5);
-    op.Build();
-    if (!op.IsDone()) {
-        throw std::runtime_error("OCCT Boolean Fuse failed");
+    try {
+        BRepAlgoAPI_Fuse op(a.shape, b.shape);
+        op.SetFuzzyValue(1e-5);
+        op.Build();
+        if (!op.IsDone() || op.HasErrors()) {
+            throw std::runtime_error("E_OPERATION_FAILED|Boolean Fuse failed");
+        }
+        return finalize_solid(op.Shape(), "BooleanFuse");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|Boolean Fuse: ") + ex.GetMessageString());
     }
-    return std::make_unique<ShapeHandle>(op.Shape());
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
-    BRepAlgoAPI_Cut op(a.shape, b.shape);
-    op.SetFuzzyValue(1e-5);
-    op.Build();
-    if (!op.IsDone()) {
-        throw std::runtime_error("OCCT Boolean Cut failed");
+    try {
+        BRepAlgoAPI_Cut op(a.shape, b.shape);
+        op.SetFuzzyValue(1e-5);
+        op.Build();
+        if (!op.IsDone() || op.HasErrors()) {
+            throw std::runtime_error("E_OPERATION_FAILED|Boolean Cut failed");
+        }
+        return finalize_solid(op.Shape(), "BooleanCut");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|Boolean Cut: ") + ex.GetMessageString());
     }
-    return std::make_unique<ShapeHandle>(op.Shape());
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
-    BRepAlgoAPI_Common op(a.shape, b.shape);
-    op.SetFuzzyValue(1e-5);
-    op.Build();
-    if (!op.IsDone()) {
-        throw std::runtime_error("OCCT Boolean Common failed");
+    try {
+        BRepAlgoAPI_Common op(a.shape, b.shape);
+        op.SetFuzzyValue(1e-5);
+        op.Build();
+        if (!op.IsDone() || op.HasErrors()) {
+            throw std::runtime_error("E_OPERATION_FAILED|Boolean Common failed");
+        }
+        return finalize_solid(op.Shape(), "BooleanCommon");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|Boolean Common: ") + ex.GetMessageString());
     }
-    return std::make_unique<ShapeHandle>(op.Shape());
 }
 
 std::unique_ptr<ShapeHandle> apply_fillet(
@@ -323,12 +375,12 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
     if (radius <= 1e-5) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Fillet");
     }
     TopTools_IndexedMapOfShape edge_map;
     TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
     if (edge_map.IsEmpty()) {
-        throw std::runtime_error("No edges available for fillet");
+        throw std::runtime_error("E_INVALID_INPUT|No edges available for fillet");
     }
     TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
     TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
@@ -367,16 +419,16 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     }
 
     if (added == 0) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Fillet");
     }
     try {
         mk.Build();
         if (!mk.IsDone()) {
-            throw std::runtime_error("OCCT Fillet could not be built (radius may be too large for selected edges)");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Fillet could not be built (radius may be too large for selected edges)");
         }
-        return std::make_unique<ShapeHandle>(mk.Shape());
+        return finalize_solid(mk.Shape(), "Fillet");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Fillet error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Fillet error: ") + ex.GetMessageString());
     }
 }
 
@@ -385,7 +437,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
     if (distance <= 1e-5) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Chamfer");
     }
     TopTools_IndexedMapOfShape edge_map;
     TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
@@ -418,16 +470,16 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     }
 
     if (added == 0) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Chamfer");
     }
     try {
         mk.Build();
         if (!mk.IsDone()) {
-            throw std::runtime_error("OCCT Chamfer could not be built (distance may be too large)");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Chamfer could not be built (distance may be too large)");
         }
-        return std::make_unique<ShapeHandle>(mk.Shape());
+        return finalize_solid(mk.Shape(), "Chamfer");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Chamfer error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Chamfer error: ") + ex.GetMessageString());
     }
 }
 
@@ -436,12 +488,12 @@ std::unique_ptr<ShapeHandle> apply_shell(
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
     if (std::abs(thickness) <= 1e-4) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Shell");
     }
     TopTools_IndexedMapOfShape face_map;
     TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
     if (face_map.IsEmpty()) {
-        throw std::runtime_error("No faces available for Shell");
+        throw std::runtime_error("E_INVALID_INPUT|No faces available for Shell");
     }
 
     TopTools_ListOfShape faces_to_remove;
@@ -475,11 +527,11 @@ std::unique_ptr<ShapeHandle> apply_shell(
         BRepOffsetAPI_MakeThickSolid mk;
         mk.MakeThickSolidByJoin(shape.shape, faces_to_remove, -std::abs(thickness), 1e-3);
         if (!mk.IsDone()) {
-            throw std::runtime_error("OCCT Shell (MakeThickSolid) failed — try smaller wall thickness");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Shell (MakeThickSolid) failed — try smaller wall thickness");
         }
-        return std::make_unique<ShapeHandle>(mk.Shape());
+        return finalize_solid(mk.Shape(), "Shell");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Shell error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Shell error: ") + ex.GetMessageString());
     }
 }
 
@@ -491,7 +543,7 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
     rust::Slice<const double> radii,
     bool ruled) {
     if (heights.size() < 2 || heights.size() != radii.size()) {
-        throw std::runtime_error("Loft requires at least 2 matching height/radius sections");
+        throw std::runtime_error("E_INVALID_INPUT|Loft requires at least 2 matching height/radius sections");
     }
     try {
         BRepOffsetAPI_ThruSections loft(true, ruled, 1e-5);
@@ -501,7 +553,7 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
             double h = heights[i];
             double r = radii[i];
             if (r <= 1e-4) {
-                throw std::runtime_error("Loft section radius must be positive");
+                throw std::runtime_error("E_INVALID_INPUT|Loft section radius must be positive");
             }
             gp_Pnt center(ox + nx * h, oy + ny * h, oz + nz * h);
             gp_Ax2 ax2(center, n_dir, u_dir);
@@ -512,11 +564,11 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
         }
         loft.Build();
         if (!loft.IsDone()) {
-            throw std::runtime_error("OCCT Loft (ThruSections) failed");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Loft (ThruSections) failed");
         }
-        return std::make_unique<ShapeHandle>(loft.Shape());
+        return finalize_solid(loft.Shape(), "LoftCircles");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Loft error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Loft error: ") + ex.GetMessageString());
     }
 }
 
@@ -525,24 +577,28 @@ std::unique_ptr<ShapeHandle> mirror_shape(
     double ox, double oy, double oz,
     double nx, double ny, double nz,
     bool fuse_with_original) {
-    gp_Trsf trsf;
-    gp_Ax2 mirror_plane(gp_Pnt(ox, oy, oz), gp_Dir(nx, ny, nz));
-    trsf.SetMirror(mirror_plane);
-    BRepBuilderAPI_Transform xform(shape.shape, trsf, true);
-    if (!xform.IsDone()) {
-        throw std::runtime_error("OCCT Mirror transform failed");
+    try {
+        gp_Trsf trsf;
+        gp_Ax2 mirror_plane(gp_Pnt(ox, oy, oz), gp_Dir(nx, ny, nz));
+        trsf.SetMirror(mirror_plane);
+        BRepBuilderAPI_Transform xform(shape.shape, trsf, true);
+        if (!xform.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Mirror transform failed");
+        }
+        TopoDS_Shape mirrored = xform.Shape();
+        if (!fuse_with_original) {
+            return finalize_solid(mirrored, "Mirror");
+        }
+        BRepAlgoAPI_Fuse fuse(shape.shape, mirrored);
+        fuse.SetFuzzyValue(1e-4);
+        fuse.Build();
+        if (!fuse.IsDone() || fuse.HasErrors()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Mirror + Fuse failed");
+        }
+        return finalize_solid(fuse.Shape(), "MirrorFuse");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Mirror error: ") + ex.GetMessageString());
     }
-    TopoDS_Shape mirrored = xform.Shape();
-    if (!fuse_with_original) {
-        return std::make_unique<ShapeHandle>(mirrored);
-    }
-    BRepAlgoAPI_Fuse fuse(shape.shape, mirrored);
-    fuse.SetFuzzyValue(1e-4);
-    fuse.Build();
-    if (!fuse.IsDone()) {
-        throw std::runtime_error("OCCT Mirror + Fuse failed");
-    }
-    return std::make_unique<ShapeHandle>(fuse.Shape());
 }
 
 std::unique_ptr<ShapeHandle> make_sweep_pipe(
@@ -551,10 +607,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
     double inner_radius) {
     size_t n_pts = spine_xyz.size() / 3;
     if (n_pts < 2 || (spine_xyz.size() % 3) != 0) {
-        throw std::runtime_error("Sweep spine requires at least 2 3D points");
+        throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
     }
     if (profile_radius <= 1e-4) {
-        throw std::runtime_error("Sweep profile radius must be positive");
+        throw std::runtime_error("E_INVALID_INPUT|Sweep profile radius must be positive");
     }
     try {
         TopoDS_Wire spine_wire;
@@ -575,7 +631,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
             }
             GeomAPI_PointsToBSpline bsp(arr, 2, 3, GeomAbs_C2, 1e-3);
             if (!bsp.IsDone()) {
-                throw std::runtime_error("OCCT BSpline spine fit failed");
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine fit failed");
             }
             Handle(Geom_BSplineCurve) curve = bsp.Curve();
             gp_Pnt d0;
@@ -592,13 +648,13 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
         TopoDS_Wire outer_wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(outer_circ));
         BRepBuilderAPI_MakeFace mk_face(outer_wire, true);
         if (!mk_face.IsDone()) {
-            throw std::runtime_error("OCCT Sweep profile face failed");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Sweep profile face failed");
         }
 
         BRepOffsetAPI_MakePipe pipe_outer(spine_wire, mk_face.Face());
         pipe_outer.Build();
         if (!pipe_outer.IsDone()) {
-            throw std::runtime_error("OCCT MakePipe failed (check bend radius vs pipe diameter)");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePipe failed (check bend radius vs pipe diameter)");
         }
         TopoDS_Shape result = pipe_outer.Shape();
 
@@ -613,15 +669,15 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
                     BRepAlgoAPI_Cut hollow(result, pipe_inner.Shape());
                     hollow.SetFuzzyValue(1e-4);
                     hollow.Build();
-                    if (hollow.IsDone()) {
+                    if (hollow.IsDone() && !hollow.HasErrors()) {
                         result = hollow.Shape();
                     }
                 }
             }
         }
-        return std::make_unique<ShapeHandle>(result);
+        return finalize_solid(result, "SweepPipe");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Sweep error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Sweep error: ") + ex.GetMessageString());
     }
 }
 
@@ -631,7 +687,7 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double dx, double dy, double dz,
     double angle_deg) {
     if (std::abs(angle_deg) < 0.05) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "Draft");
     }
     try {
         gp_Dir pull_dir(dx, dy, dz);
@@ -661,15 +717,15 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
         }
 
         if (added == 0) {
-            return std::make_unique<ShapeHandle>(shape.shape);
+            return finalize_solid(shape.shape, "Draft");
         }
         draft.Build();
         if (!draft.IsDone()) {
-            throw std::runtime_error("OCCT DraftAngle failed — try smaller draft angle");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT DraftAngle failed — try smaller draft angle");
         }
-        return std::make_unique<ShapeHandle>(draft.Shape());
+        return finalize_solid(draft.Shape(), "Draft");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Draft error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Draft error: ") + ex.GetMessageString());
     }
 }
 
@@ -682,7 +738,7 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
     uint32_t nx = std::max<uint32_t>(1, count_x);
     uint32_t nz = std::max<uint32_t>(1, count_z);
     if (nx == 1 && nz == 1) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "LinearPattern");
     }
     TopoDS_Shape acc = shape.shape;
     for (uint32_t ix = 0; ix < nx; ++ix) {
@@ -695,12 +751,12 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
             BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
             fuse.SetFuzzyValue(1e-4);
             fuse.Build();
-            if (fuse.IsDone()) {
+            if (fuse.IsDone() && !fuse.HasErrors()) {
                 acc = fuse.Shape();
             }
         }
     }
-    return std::make_unique<ShapeHandle>(acc);
+    return finalize_solid(acc, "LinearPattern");
 }
 
 std::unique_ptr<ShapeHandle> circular_pattern_shape(
@@ -710,7 +766,7 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
     uint32_t count,
     double total_angle_deg) {
     if (count <= 1) {
-        return std::make_unique<ShapeHandle>(shape.shape);
+        return finalize_solid(shape.shape, "CircularPattern");
     }
     gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
     double step_rad = (total_angle_deg * M_PI / 180.0) / static_cast<double>(count);
@@ -723,11 +779,11 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
         BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
         fuse.SetFuzzyValue(1e-4);
         fuse.Build();
-        if (fuse.IsDone()) {
+        if (fuse.IsDone() && !fuse.HasErrors()) {
             acc = fuse.Shape();
         }
     }
-    return std::make_unique<ShapeHandle>(acc);
+    return finalize_solid(acc, "CircularPattern");
 }
 
 std::unique_ptr<ShapeHandle> make_loft_polygons(
@@ -735,14 +791,14 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
     rust::Slice<const double> all_xyz,
     bool ruled) {
     if (section_point_counts.size() < 2) {
-        throw std::runtime_error("Multi-profile Loft requires at least 2 sections");
+        throw std::runtime_error("E_INVALID_INPUT|Multi-profile Loft requires at least 2 sections");
     }
     try {
         BRepOffsetAPI_ThruSections loft(true, ruled, 1e-5);
         size_t offset = 0;
         for (uint32_t cnt : section_point_counts) {
             if (cnt < 3 || (offset + cnt) * 3 > all_xyz.size()) {
-                throw std::runtime_error("Invalid section point count in Loft");
+                throw std::runtime_error("E_INVALID_INPUT|Invalid section point count in Loft");
             }
             BRepBuilderAPI_MakePolygon poly;
             for (uint32_t k = 0; k < cnt; ++k) {
@@ -751,19 +807,30 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
             }
             poly.Close();
             if (!poly.IsDone()) {
-                throw std::runtime_error("OCCT Loft section polygon failed");
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT Loft section polygon failed");
             }
             loft.AddWire(poly.Wire());
             offset += cnt;
         }
         loft.Build();
         if (!loft.IsDone()) {
-            throw std::runtime_error("OCCT Multi-profile Loft failed");
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Multi-profile Loft failed");
         }
-        return std::make_unique<ShapeHandle>(loft.Shape());
+        return finalize_solid(loft.Shape(), "LoftPolygons");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("OCCT Multi-Loft error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Multi-Loft error: ") + ex.GetMessageString());
     }
+}
+
+std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Copy: Quellgeometrie ist leer");
+    }
+    BRepBuilderAPI_Copy cp(shape.shape, true);
+    if (!cp.IsDone() || cp.Shape().IsNull()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT Copy failed");
+    }
+    return std::make_unique<ShapeHandle>(cp.Shape());
 }
 
 TessellationResult tessellate_shape(
@@ -971,16 +1038,16 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
 
 void export_step_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
-        throw std::runtime_error("Cannot export empty shape to STEP");
+        throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
     }
     STEPControl_Writer writer;
     IFSelect_ReturnStatus st = writer.Transfer(shape.shape, STEPControl_AsIs);
     if (st != IFSelect_RetDone) {
-        throw std::runtime_error("OCCT STEP transfer failed");
+        throw std::runtime_error("E_IO|OCCT STEP transfer failed");
     }
     std::string p = to_std_string(path);
     if (writer.Write(p.c_str()) != IFSelect_RetDone) {
-        throw std::runtime_error("OCCT STEP write failed: " + p);
+        throw std::runtime_error("E_IO|OCCT STEP write failed: " + p);
     }
 }
 
@@ -989,19 +1056,19 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
     std::string p = to_std_string(path);
     IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
     if (st != IFSelect_RetDone) {
-        throw std::runtime_error("OCCT STEP read failed: " + p);
+        throw std::runtime_error("E_IO|OCCT STEP read failed: " + p);
     }
     reader.TransferRoots();
     TopoDS_Shape s = reader.OneShape();
     if (s.IsNull()) {
-        throw std::runtime_error("Imported STEP file contained no valid geometry");
+        throw std::runtime_error("E_NULL_SHAPE|Imported STEP file contained no valid geometry");
     }
-    return std::make_unique<ShapeHandle>(s);
+    return finalize_solid(s, "ImportStep");
 }
 
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
     if (shape.shape.IsNull()) {
-        throw std::runtime_error("Cannot export empty shape to STL");
+        throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STL");
     }
     BRepMesh_IncrementalMesh mesher(shape.shape, deflection, false, 0.25, true);
     mesher.Perform();
@@ -1009,30 +1076,30 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
     writer.ASCIIMode() = false;
     std::string p = to_std_string(path);
     if (!writer.Write(shape.shape, p.c_str())) {
-        throw std::runtime_error("OCCT STL write failed: " + p);
+        throw std::runtime_error("E_IO|OCCT STL write failed: " + p);
     }
 }
 
 void export_iges_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
-        throw std::runtime_error("Cannot export empty shape to IGES");
+        throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to IGES");
     }
     IGESControl_Writer writer;
     writer.AddShape(shape.shape);
     writer.ComputeModel();
     std::string p = to_std_string(path);
     if (!writer.Write(p.c_str())) {
-        throw std::runtime_error("OCCT IGES write failed: " + p);
+        throw std::runtime_error("E_IO|OCCT IGES write failed: " + p);
     }
 }
 
 void export_brep_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
-        throw std::runtime_error("Cannot export empty shape to BREP");
+        throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to BREP");
     }
     std::string p = to_std_string(path);
     if (!BRepTools::Write(shape.shape, p.c_str())) {
-        throw std::runtime_error("OCCT BREP write failed: " + p);
+        throw std::runtime_error("E_IO|OCCT BREP write failed: " + p);
     }
 }
 

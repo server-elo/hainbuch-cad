@@ -132,6 +132,8 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
     rust::Slice<const double> all_xyz,
     bool ruled);
 
+std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape);
+
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,
     double linear_deflection,
