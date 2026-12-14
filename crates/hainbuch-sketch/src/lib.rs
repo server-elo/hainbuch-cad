@@ -15,8 +15,12 @@ pub enum SolveStatus {
     UnderDefined,
     /// Sketch is fully constrained (SolidWorks black).
     FullyDefined,
-    /// Conflicting or redundant constraints (SolidWorks red).
+    /// Sketch is consistent (max residual <= tol), but has redundant constraints (rank < m).
     OverDefined,
+    /// Constraints contradict each other (residual > tol with redundant equations).
+    Inconsistent,
+    /// Numerical solver did not converge despite non-redundant constraints.
+    NotConverged,
 }
 
 #[derive(Debug, Error)]
@@ -258,6 +262,16 @@ pub struct SolveReport {
     pub max_residual: f64,
     pub iterations: usize,
     pub entity_status: HashMap<EntityId, SolveStatus>,
+    #[serde(default)]
+    pub rank: usize,
+    #[serde(default)]
+    pub num_variables: usize,
+    #[serde(default)]
+    pub num_equations: usize,
+    #[serde(default)]
+    pub redundant_equations: usize,
+    #[serde(default)]
+    pub conflicting_constraints: Vec<ConstraintId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,7 +718,7 @@ impl Sketch2D {
             .collect();
 
         let n = x_vec.len();
-        let eval_residuals = |vars: &[f64]| -> Vec<f64> {
+        let eval_residuals = |vars: &[f64]| -> (Vec<f64>, Vec<ConstraintId>) {
             let get_pt = |pid: EntityId| -> Option<[f64; 2]> {
                 if let Some(&p) = fixed_pts.get(&pid) {
                     Some(p)
@@ -714,28 +728,34 @@ impl Sketch2D {
             };
 
             let mut res = Vec::new();
+            let mut owners = Vec::new();
+            let mut push_eq = |cid: ConstraintId, val: f64| {
+                res.push(val);
+                owners.push(cid);
+            };
             for c in &self.constraints {
+                let cid = c.id();
                 match *c {
                     SketchConstraint::Fixed { point, x, y, .. } => {
                         if let Some(p) = get_pt(point) {
-                            res.push(p[0] - x);
-                            res.push(p[1] - y);
+                            push_eq(cid, p[0] - x);
+                            push_eq(cid, p[1] - y);
                         }
                     }
                     SketchConstraint::Coincident { a, b, .. } => {
                         if let (Some(pa), Some(pb)) = (get_pt(a), get_pt(b)) {
-                            res.push(pa[0] - pb[0]);
-                            res.push(pa[1] - pb[1]);
+                            push_eq(cid, pa[0] - pb[0]);
+                            push_eq(cid, pa[1] - pb[1]);
                         }
                     }
                     SketchConstraint::Horizontal { a, b, .. } => {
                         if let (Some(pa), Some(pb)) = (get_pt(a), get_pt(b)) {
-                            res.push(pa[1] - pb[1]);
+                            push_eq(cid, pa[1] - pb[1]);
                         }
                     }
                     SketchConstraint::Vertical { a, b, .. } => {
                         if let (Some(pa), Some(pb)) = (get_pt(a), get_pt(b)) {
-                            res.push(pa[0] - pb[0]);
+                            push_eq(cid, pa[0] - pb[0]);
                         }
                     }
                     SketchConstraint::Distance { a, b, value, .. } => {
@@ -743,22 +763,22 @@ impl Sketch2D {
                             let dx = pb[0] - pa[0];
                             let dy = pb[1] - pa[1];
                             let d = (dx * dx + dy * dy).sqrt().max(1e-9);
-                            res.push(d - value);
+                            push_eq(cid, d - value);
                         }
                     }
                     SketchConstraint::HorizontalDistance { a, b, value, .. } => {
                         if let (Some(pa), Some(pb)) = (get_pt(a), get_pt(b)) {
-                            res.push((pb[0] - pa[0]) - value);
+                            push_eq(cid, (pb[0] - pa[0]) - value);
                         }
                     }
                     SketchConstraint::VerticalDistance { a, b, value, .. } => {
                         if let (Some(pa), Some(pb)) = (get_pt(a), get_pt(b)) {
-                            res.push((pb[1] - pa[1]) - value);
+                            push_eq(cid, (pb[1] - pa[1]) - value);
                         }
                     }
                     SketchConstraint::Radius { circle, value, .. } => {
                         if let Some(&i) = var_map_rad.get(&circle) {
-                            res.push(vars[i] - value);
+                            push_eq(cid, vars[i] - value);
                         }
                     }
                     SketchConstraint::Parallel { line_a, line_b, .. } => {
@@ -775,7 +795,7 @@ impl Sketch2D {
                                 let scale = ((ux * ux + uy * uy).sqrt()
                                     * (vx * vx + vy * vy).sqrt())
                                 .max(1e-6);
-                                res.push((ux * vy - uy * vx) / scale);
+                                push_eq(cid, (ux * vy - uy * vx) / scale);
                             }
                         }
                     }
@@ -793,7 +813,7 @@ impl Sketch2D {
                                 let scale = ((ux * ux + uy * uy).sqrt()
                                     * (vx * vx + vy * vy).sqrt())
                                 .max(1e-6);
-                                res.push((ux * vx + uy * vy) / scale);
+                                push_eq(cid, (ux * vx + uy * vy) / scale);
                             }
                         }
                     }
@@ -806,7 +826,7 @@ impl Sketch2D {
                             {
                                 let la = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
                                 let lb = ((q1[0] - q0[0]).powi(2) + (q1[1] - q0[1]).powi(2)).sqrt();
-                                res.push(la - lb);
+                                push_eq(cid, la - lb);
                             }
                         }
                     }
@@ -816,7 +836,7 @@ impl Sketch2D {
                         if let (Some(&ia), Some(&ib)) =
                             (var_map_rad.get(&circle_a), var_map_rad.get(&circle_b))
                         {
-                            res.push(vars[ia] - vars[ib]);
+                            push_eq(cid, vars[ia] - vars[ib]);
                         }
                     }
                     SketchConstraint::Concentric {
@@ -827,25 +847,26 @@ impl Sketch2D {
                             circle_center_map.get(&circle_b),
                         ) {
                             if let (Some(pa), Some(pb)) = (get_pt(ca), get_pt(cb)) {
-                                res.push(pa[0] - pb[0]);
-                                res.push(pa[1] - pb[1]);
+                                push_eq(cid, pa[0] - pb[0]);
+                                push_eq(cid, pa[1] - pb[1]);
                             }
                         }
                     }
                     SketchConstraint::TangentLineCircle { line, circle, .. } => {
-                        if let (Some(&(a0, a1)), Some(&cid), Some(&ri)) = (
+                        if let (Some(&(a0, a1)), Some(&cid_pt), Some(&ri)) = (
                             line_map.get(&line),
                             circle_center_map.get(&circle),
                             var_map_rad.get(&circle),
                         ) {
-                            if let (Some(p0), Some(p1), Some(c)) =
-                                (get_pt(a0), get_pt(a1), get_pt(cid))
+                            if let (Some(p0), Some(p1), Some(c_pt)) =
+                                (get_pt(a0), get_pt(a1), get_pt(cid_pt))
                             {
                                 let dx = p1[0] - p0[0];
                                 let dy = p1[1] - p0[1];
                                 let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-                                let dist = ((c[0] - p0[0]) * dy - (c[1] - p0[1]) * dx).abs() / len;
-                                res.push(dist - vars[ri]);
+                                let dist =
+                                    ((c_pt[0] - p0[0]) * dy - (c_pt[1] - p0[1]) * dx).abs() / len;
+                                push_eq(cid, dist - vars[ri]);
                             }
                         }
                     }
@@ -864,11 +885,11 @@ impl Sketch2D {
                                 // 1. Midpoint lies on axis line
                                 let mx = 0.5 * (pa[0] + pb[0]) - q0[0];
                                 let my = 0.5 * (pa[1] + pb[1]) - q0[1];
-                                res.push(mx * uy - my * ux);
+                                push_eq(cid, mx * uy - my * ux);
                                 // 2. Segment (b - a) is perpendicular to axis line
                                 let sx = pb[0] - pa[0];
                                 let sy = pb[1] - pa[1];
-                                res.push(sx * ux + sy * uy);
+                                push_eq(cid, sx * ux + sy * uy);
                             }
                         }
                     }
@@ -892,120 +913,121 @@ impl Sketch2D {
                                 let lv = (vx * vx + vy * vy).sqrt().max(1e-6);
                                 let cos_actual = (ux * vx + uy * vy) / (lu * lv);
                                 let cos_target = angle_deg.to_radians().cos();
-                                res.push(cos_actual - cos_target);
+                                push_eq(cid, cos_actual - cos_target);
                             }
                         }
                     }
                 }
             }
-            res
+            (res, owners)
         };
 
-        let r0 = eval_residuals(&x_vec);
+        let x_initial = x_vec.clone();
+        let (r0, _) = eval_residuals(&x_vec);
         let m = r0.len();
-        if n == 0 || m == 0 {
-            let dof = n as i32 - m as i32;
-            let status = if dof > 0 {
-                SolveStatus::UnderDefined
-            } else {
-                SolveStatus::FullyDefined
-            };
-            let entity_status = self
-                .entities
-                .iter()
-                .map(|e| (e.id(), status))
-                .collect();
-            return SolveReport {
-                status,
-                degrees_of_freedom: dof,
-                max_residual: r0.iter().map(|v| v.abs()).fold(0.0, f64::max),
-                iterations: 0,
-                entity_status,
-            };
-        }
-
-        let mut lambda = 1e-4_f64;
         let mut iterations = 0usize;
-        let eps = 1e-6;
 
-        for iter in 0..50 {
-            iterations = iter + 1;
-            let r = eval_residuals(&x_vec);
-            let max_res = r.iter().map(|v| v.abs()).fold(0.0, f64::max);
-            if max_res < 1e-7 {
-                break;
-            }
+        if n > 0 && m > 0 {
+            let initial_cost: f64 = r0.iter().map(|v| v * v).sum();
+            let mut lambda = 1e-4_f64;
 
-            let mut jac = vec![0.0_f64; m * n];
-            let mut x_pert = x_vec.clone();
-            for j in 0..n {
-                let h = eps * x_vec[j].abs().max(1.0);
-                x_pert[j] = x_vec[j] + h;
-                let rp = eval_residuals(&x_pert);
-                x_pert[j] = x_vec[j];
-                for i in 0..m {
-                    jac[i * n + j] = (rp[i] - r[i]) / h;
+            for iter in 0..100 {
+                iterations = iter + 1;
+                let (r, _) = eval_residuals(&x_vec);
+                let max_res = r.iter().map(|v| v.abs()).fold(0.0, f64::max);
+                if max_res < 1e-9 {
+                    break;
                 }
-            }
 
-            let mut a = vec![0.0_f64; n * n];
-            let mut b = vec![0.0_f64; n];
-            for j in 0..n {
-                for i in 0..m {
-                    let jij = jac[i * n + j];
-                    b[j] -= jij * r[i];
-                    for k in j..n {
-                        a[j * n + k] += jij * jac[i * n + k];
-                    }
-                }
-            }
-            for j in 0..n {
-                a[j * n + j] += lambda;
-                for k in 0..j {
-                    a[j * n + k] = a[k * n + j];
-                }
-            }
+                let jac = compute_jacobian(&x_vec, m, &eval_residuals);
 
-            if let Some(dx) = solve_linear_system(n, &mut a, &mut b) {
-                let mut x_try = x_vec.clone();
+                let mut a = vec![0.0_f64; n * n];
+                let mut b = vec![0.0_f64; n];
                 for j in 0..n {
-                    x_try[j] += dx[j];
+                    for i in 0..m {
+                        let jij = jac[i * n + j];
+                        b[j] -= jij * r[i];
+                        for k in j..n {
+                            a[j * n + k] += jij * jac[i * n + k];
+                        }
+                    }
                 }
-                let r_try = eval_residuals(&x_try);
-                let cost_old: f64 = r.iter().map(|v| v * v).sum();
-                let cost_new: f64 = r_try.iter().map(|v| v * v).sum();
-                if cost_new < cost_old {
-                    x_vec = x_try;
-                    lambda = (lambda * 0.3).max(1e-9);
+                for j in 0..n {
+                    a[j * n + j] += lambda;
+                    for k in 0..j {
+                        a[j * n + k] = a[k * n + j];
+                    }
+                }
+
+                if let Some(dx) = solve_linear_system(n, &mut a, &mut b) {
+                    let mut x_try = x_vec.clone();
+                    for j in 0..n {
+                        x_try[j] += dx[j];
+                    }
+                    let (r_try, _) = eval_residuals(&x_try);
+                    let cost_old: f64 = r.iter().map(|v| v * v).sum();
+                    let cost_new: f64 = r_try.iter().map(|v| v * v).sum();
+                    if cost_new.is_finite() && cost_new < cost_old {
+                        x_vec = x_try;
+                        lambda = (lambda * 0.3).max(1e-9);
+                    } else {
+                        lambda = (lambda * 5.0).min(1e6);
+                    }
                 } else {
-                    lambda = (lambda * 5.0).min(1e6);
+                    lambda = (lambda * 10.0).min(1e6);
                 }
-            } else {
-                lambda = (lambda * 10.0).min(1e6);
+            }
+
+            let (r_post, _) = eval_residuals(&x_vec);
+            let final_cost: f64 = r_post.iter().map(|v| v * v).sum();
+            if !final_cost.is_finite() || final_cost > initial_cost {
+                x_vec = x_initial;
+            }
+
+            for ent in &mut self.entities {
+                match ent {
+                    SketchEntity::Point { id, x, y, .. } => {
+                        if let Some(&idx) = var_map_pt.get(id) {
+                            *x = x_vec[idx];
+                            *y = x_vec[idx + 1];
+                        }
+                    }
+                    SketchEntity::Circle { id, radius, .. } => {
+                        if let Some(&idx) = var_map_rad.get(id) {
+                            *radius = x_vec[idx].max(0.05);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
-        for ent in &mut self.entities {
-            match ent {
-                SketchEntity::Point { id, x, y, .. } => {
-                    if let Some(&idx) = var_map_pt.get(id) {
-                        *x = x_vec[idx];
-                        *y = x_vec[idx + 1];
-                    }
-                }
-                SketchEntity::Circle { id, radius, .. } => {
-                    if let Some(&idx) = var_map_rad.get(id) {
-                        *radius = x_vec[idx].max(0.05);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let r_final = eval_residuals(&x_vec);
+        let (r_final, owners) = eval_residuals(&x_vec);
         let max_res = r_final.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        let dof = n as i32 - m as i32;
-        let status = if max_res > 1e-3 || dof < 0 {
+        let tol = 1e-6;
+
+        let rank = if n > 0 && m > 0 {
+            let jac_final = compute_jacobian(&x_vec, m, &eval_residuals);
+            matrix_rank(m, n, &jac_final)
+        } else {
+            0
+        };
+        let dof = (n as i32) - (rank as i32);
+        let redundant_equations = m.saturating_sub(rank);
+
+        let mut conflicting_constraints = Vec::new();
+        let status = if max_res > tol {
+            for (val, cid) in r_final.iter().zip(owners.iter()) {
+                if val.abs() > tol && !conflicting_constraints.contains(cid) {
+                    conflicting_constraints.push(*cid);
+                }
+            }
+            if redundant_equations > 0 {
+                SolveStatus::Inconsistent
+            } else {
+                SolveStatus::NotConverged
+            }
+        } else if redundant_equations > 0 {
             SolveStatus::OverDefined
         } else if dof == 0 {
             SolveStatus::FullyDefined
@@ -1013,25 +1035,62 @@ impl Sketch2D {
             SolveStatus::UnderDefined
         };
 
-        // Per-entity SolidWorks Blue/Black/Red status
+        // Per-entity SolidWorks Blue/Black/Amber/Red status
         let mut constrained_entities: HashSet<EntityId> = HashSet::new();
         for c in &self.constraints {
             collect_constraint_entities(c, &mut constrained_entities);
         }
+        let mut conflicting_entities: HashSet<EntityId> = HashSet::new();
+        if !conflicting_constraints.is_empty() {
+            for c in &self.constraints {
+                if conflicting_constraints.contains(&c.id()) {
+                    collect_constraint_entities(c, &mut conflicting_entities);
+                }
+            }
+        }
+
         let mut entity_status = HashMap::new();
         for ent in &self.entities {
+            let eid = ent.id();
             let st = match status {
-                SolveStatus::OverDefined => SolveStatus::OverDefined,
+                SolveStatus::NotConverged => SolveStatus::NotConverged,
+                SolveStatus::Inconsistent => {
+                    if conflicting_entities.contains(&eid) {
+                        SolveStatus::Inconsistent
+                    } else if matches!(
+                        ent,
+                        SketchEntity::Point { fixed: true, .. }
+                            | SketchEntity::Rectangle { .. }
+                            | SketchEntity::Slot { .. }
+                    ) {
+                        SolveStatus::FullyDefined
+                    } else {
+                        SolveStatus::UnderDefined
+                    }
+                }
+                SolveStatus::OverDefined => {
+                    if constrained_entities.contains(&eid) {
+                        SolveStatus::OverDefined
+                    } else if matches!(
+                        ent,
+                        SketchEntity::Point { fixed: true, .. }
+                            | SketchEntity::Rectangle { .. }
+                            | SketchEntity::Slot { .. }
+                    ) {
+                        SolveStatus::FullyDefined
+                    } else {
+                        SolveStatus::UnderDefined
+                    }
+                }
                 SolveStatus::FullyDefined => SolveStatus::FullyDefined,
                 SolveStatus::UnderDefined => match ent {
                     SketchEntity::Point { fixed: true, .. }
                     | SketchEntity::Rectangle { .. }
                     | SketchEntity::Slot { .. } => SolveStatus::FullyDefined,
-                    _ if constrained_entities.contains(&ent.id()) => SolveStatus::UnderDefined,
                     _ => SolveStatus::UnderDefined,
                 },
             };
-            entity_status.insert(ent.id(), st);
+            entity_status.insert(eid, st);
         }
 
         SolveReport {
@@ -1040,6 +1099,11 @@ impl Sketch2D {
             max_residual: max_res,
             iterations,
             entity_status,
+            rank,
+            num_variables: n,
+            num_equations: m,
+            redundant_equations,
+            conflicting_constraints,
         }
     }
 
@@ -1445,6 +1509,74 @@ fn solve_linear_system(n: usize, a: &mut [f64], b: &mut [f64]) -> Option<Vec<f64
     Some(x)
 }
 
+fn compute_jacobian(
+    x: &[f64],
+    m: usize,
+    eval: &dyn Fn(&[f64]) -> (Vec<f64>, Vec<ConstraintId>),
+) -> Vec<f64> {
+    let n = x.len();
+    let mut jac = vec![0.0_f64; m * n];
+    let mut x_pert = x.to_vec();
+    let eps = 1e-6;
+    for j in 0..n {
+        let h = eps * x[j].abs().max(1.0);
+        x_pert[j] = x[j] + h;
+        let (rp, _) = eval(&x_pert);
+        x_pert[j] = x[j] - h;
+        let (rm, _) = eval(&x_pert);
+        x_pert[j] = x[j];
+        let denom = 2.0 * h;
+        for i in 0..m {
+            jac[i * n + j] = (rp[i] - rm[i]) / denom;
+        }
+    }
+    jac
+}
+
+fn matrix_rank(m: usize, n: usize, mat: &[f64]) -> usize {
+    if m == 0 || n == 0 {
+        return 0;
+    }
+    let mut work = mat.to_vec();
+    let max_entry = work.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let tol = 1e-9 * max_entry.max(1.0);
+    let mut rank = 0usize;
+    for col in 0..n {
+        if rank >= m {
+            break;
+        }
+        let mut pivot = rank;
+        let mut max_val = work[rank * n + col].abs();
+        for r in (rank + 1)..m {
+            let v = work[r * n + col].abs();
+            if v > max_val {
+                max_val = v;
+                pivot = r;
+            }
+        }
+        if max_val <= tol {
+            continue;
+        }
+        if pivot != rank {
+            for c in col..n {
+                work.swap(rank * n + c, pivot * n + c);
+            }
+        }
+        let diag = work[rank * n + col];
+        for r in (rank + 1)..m {
+            let factor = work[r * n + col] / diag;
+            if factor.abs() < 1e-15 {
+                continue;
+            }
+            for c in col..n {
+                work[r * n + c] -= factor * work[rank * n + c];
+            }
+        }
+        rank += 1;
+    }
+    rank
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,5 +1647,81 @@ mod tests {
         assert_eq!(sk.mirror_all(true), 2);
         assert!(sk.trim_entity(c));
         assert_eq!(sk.extract_profiles().len(), 3);
+    }
+
+    #[test]
+    fn rank_based_dof_counts_correctly() {
+        let mut sk = Sketch2D::new();
+        let p1 = sk.add_point(0.0, 0.0, false);
+        let p2 = sk.add_point(30.0, 12.0, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p1,
+            b: p2,
+        });
+        let rep = sk.solve();
+        assert_eq!(rep.num_variables, 4);
+        assert_eq!(rep.rank, 1);
+        assert_eq!(rep.degrees_of_freedom, 3);
+        assert_eq!(rep.status, SolveStatus::UnderDefined);
+    }
+
+    #[test]
+    fn redundant_but_consistent_is_overdefined() {
+        let mut sk = Sketch2D::new();
+        let p1 = sk.add_point(0.0, 0.0, true);
+        let p2 = sk.add_point(10.0, 5.0, false);
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 50.0,
+        });
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p1,
+            b: p2,
+        });
+        sk.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 0.0,
+        });
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::OverDefined);
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+        assert!(rep.redundant_equations >= 1);
+        assert_eq!(rep.degrees_of_freedom, 0);
+    }
+
+    #[test]
+    fn conflicting_dimensions_are_inconsistent() {
+        let mut sk = Sketch2D::new();
+        let p1 = sk.add_point(0.0, 0.0, true);
+        let p2 = sk.add_point(20.0, 5.0, false);
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 50.0,
+        });
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 80.0,
+        });
+        sk.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 0.0,
+        });
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::Inconsistent);
+        assert!(!rep.conflicting_constraints.is_empty());
+        let coords = sk.point_coords(p2).unwrap();
+        assert!(coords[0].is_finite() && coords[1].is_finite());
     }
 }
