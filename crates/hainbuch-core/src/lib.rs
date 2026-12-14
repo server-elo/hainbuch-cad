@@ -361,11 +361,20 @@ pub enum FeatureKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartConfiguration {
+    pub name: String,
+    #[serde(default)]
+    pub suppressed_features: Vec<FeatureId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureNode {
     pub id: FeatureId,
     pub name: String,
     pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub kind: FeatureKind,
 }
 
@@ -406,6 +415,10 @@ pub struct PartDocument {
     pub features: Vec<FeatureNode>,
     /// Optional rollback cutoff (number of features evaluated from the start).
     pub rollback_count: Option<usize>,
+    #[serde(default)]
+    pub configurations: Vec<PartConfiguration>,
+    #[serde(default)]
+    pub active_configuration: Option<String>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -599,6 +612,8 @@ impl PartDocument {
             material: MaterialKind::AlloySteel42CrMo4,
             features: Vec::new(),
             rollback_count: None,
+            configurations: Vec::new(),
+            active_configuration: None,
             next_id: 1,
         }
     }
@@ -728,6 +743,7 @@ impl PartDocument {
             id,
             name: name.into(),
             suppressed: false,
+            folder: None,
             kind,
         });
         id
@@ -739,6 +755,78 @@ impl PartDocument {
 
     pub fn feature_mut(&mut self, id: FeatureId) -> Option<&mut FeatureNode> {
         self.features.iter_mut().find(|f| f.id == id)
+    }
+
+    pub fn move_feature(&mut self, id: FeatureId, new_index: usize) -> bool {
+        let Some(old_index) = self.features.iter().position(|f| f.id == id) else {
+            return false;
+        };
+        if self.features.is_empty() {
+            return false;
+        }
+        let target = new_index.min(self.features.len().saturating_sub(1));
+        if old_index == target {
+            return false;
+        }
+        let node = self.features.remove(old_index);
+        self.features.insert(target, node);
+        true
+    }
+
+    pub fn set_feature_folder(&mut self, id: FeatureId, folder: Option<String>) -> bool {
+        let clean = folder.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let Some(feat) = self.feature_mut(id) else {
+            return false;
+        };
+        feat.folder = clean;
+        true
+    }
+
+    pub fn save_configuration(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        let suppressed_features: Vec<FeatureId> = self
+            .features
+            .iter()
+            .filter(|f| f.suppressed)
+            .map(|f| f.id)
+            .collect();
+        if let Some(cfg) = self.configurations.iter_mut().find(|c| c.name == name) {
+            cfg.suppressed_features = suppressed_features;
+        } else {
+            self.configurations.push(PartConfiguration {
+                name: name.clone(),
+                suppressed_features,
+            });
+        }
+        self.active_configuration = Some(name);
+    }
+
+    pub fn activate_configuration(&mut self, name: &str) -> bool {
+        let Some(cfg) = self.configurations.iter().find(|c| c.name == name).cloned() else {
+            return false;
+        };
+        for feat in &mut self.features {
+            feat.suppressed = cfg.suppressed_features.contains(&feat.id);
+        }
+        self.active_configuration = Some(cfg.name);
+        true
+    }
+
+    pub fn delete_configuration(&mut self, name: &str) -> bool {
+        let prev_len = self.configurations.len();
+        self.configurations.retain(|c| c.name != name);
+        let removed = self.configurations.len() != prev_len;
+        if removed && self.active_configuration.as_deref() == Some(name) {
+            self.active_configuration = None;
+        }
+        removed
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
@@ -2520,6 +2608,7 @@ mod tests {
             id: 1,
             name: "Dup".into(),
             suppressed: false,
+            folder: None,
             kind: FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
                 sketch: sk,
@@ -2815,5 +2904,65 @@ mod tests {
         let out = doc.rebuild(0.2);
         assert!(out.has_errors());
         assert_eq!(out.diagnostics[0].code, DiagCode::InvalidParameter);
+    }
+
+    #[test]
+    fn move_feature_reorders_and_preserves_ids() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let orig_ids: Vec<FeatureId> = doc.features.iter().map(|f| f.id).collect();
+        let last_id = *orig_ids.last().unwrap();
+        assert!(doc.move_feature(last_id, 2));
+        assert_eq!(doc.features[2].id, last_id);
+        let mut sorted = doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
+        sorted.sort();
+        let mut orig_sorted = orig_ids.clone();
+        orig_sorted.sort();
+        assert_eq!(sorted, orig_sorted);
+        assert!(!doc.move_feature(last_id, 2)); // no-op returns false
+        assert!(!doc.move_feature(99999, 0)); // missing returns false
+    }
+
+    #[test]
+    fn configurations_save_switch_and_restore_suppression() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let last_idx = doc.features.len() - 1;
+        let fillet_id = doc.features[last_idx].id;
+        assert!(!doc.features[last_idx].suppressed);
+
+        doc.save_configuration("Voll");
+        assert_eq!(doc.active_configuration.as_deref(), Some("Voll"));
+
+        doc.features[last_idx].suppressed = true;
+        doc.save_configuration("Rohling");
+        assert_eq!(doc.active_configuration.as_deref(), Some("Rohling"));
+
+        assert!(doc.activate_configuration("Voll"));
+        assert!(!doc.feature(fillet_id).unwrap().suppressed);
+        assert_eq!(doc.active_configuration.as_deref(), Some("Voll"));
+
+        assert!(doc.activate_configuration("Rohling"));
+        assert!(doc.feature(fillet_id).unwrap().suppressed);
+
+        assert!(doc.delete_configuration("Rohling"));
+        assert_eq!(doc.configurations.len(), 1);
+    }
+
+    #[test]
+    fn feature_folder_does_not_invalidate_rebuild_cache() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let n = doc.features.len();
+        let mut cache = RebuildCache::default();
+
+        let o1 = doc.rebuild_incremental(&mut cache, 0.18);
+        assert_eq!(o1.evaluated_features, n);
+
+        let fid = doc.features[4].id;
+        assert!(doc.set_feature_folder(fid, Some("  Bohrungen  ".into())));
+        assert_eq!(doc.feature(fid).unwrap().folder.as_deref(), Some("Bohrungen"));
+        doc.features[4].name = "Umbenannt".into();
+
+        let o2 = doc.rebuild_incremental(&mut cache, 0.18);
+        assert_eq!(o2.reused_features, n);
+        assert_eq!(o2.evaluated_features, 0);
     }
 }
