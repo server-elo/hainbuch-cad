@@ -1,14 +1,22 @@
 //! Parametric feature tree, rollback bar, material library, undo/redo, and .hcad persistence.
 
-use hainbuch_kernel::{BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh};
-use hainbuch_sketch::{ClosedProfile2D, Sketch2D, WireSegment2D};
+use hainbuch_kernel::{
+    BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh,
+};
+pub use hainbuch_kernel::KernelErrorCode;
+use hainbuch_sketch::{ClosedProfile2D, Sketch2D, SolveReport, SolveStatus, WireSegment2D};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 
 pub type FeatureId = u32;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+fn legacy_schema_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -18,6 +26,10 @@ pub enum CoreError {
     MissingSketch(FeatureId),
     #[error("Feature has no closed profiles")]
     NoProfiles,
+    #[error("Nicht unterstützte Dokumentversion {found} (unterstützt bis v{supported})")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error("Ungültiges CAD-Dokument: {0}")]
+    InvalidDocument(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Serialization error: {0}")]
@@ -311,18 +323,76 @@ impl FeatureNode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartDocument {
+    #[serde(default = "legacy_schema_version")]
+    pub schema_version: u32,
     pub name: String,
     pub material: MaterialKind,
     pub features: Vec<FeatureNode>,
     /// Optional rollback cutoff (number of features evaluated from the start).
     pub rollback_count: Option<usize>,
+    #[serde(default)]
     next_id: FeatureId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagCode {
+    SketchInconsistent,
+    SketchNotConverged,
+    SketchRedundant,
+    NoClosedProfiles,
+    MissingReference,
+    NoBaseBody,
+    InvalidParameter,
+    Kernel,
+    MultipleSolids,
+    UnsupportedProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureDiagnostic {
     pub feature_id: FeatureId,
+    pub severity: Severity,
+    pub code: DiagCode,
+    pub kernel_code: Option<KernelErrorCode>,
     pub message: String,
+}
+
+impl FeatureDiagnostic {
+    pub fn error(feature_id: FeatureId, code: DiagCode, message: impl Into<String>) -> Self {
+        Self {
+            feature_id,
+            severity: Severity::Error,
+            code,
+            kernel_code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(feature_id: FeatureId, code: DiagCode, message: impl Into<String>) -> Self {
+        Self {
+            feature_id,
+            severity: Severity::Warning,
+            code,
+            kernel_code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn kernel(feature_id: FeatureId, err: &KernelError) -> Self {
+        Self {
+            feature_id,
+            severity: Severity::Error,
+            code: DiagCode::Kernel,
+            kernel_code: Some(err.code),
+            message: err.message.clone(),
+        }
+    }
 }
 
 pub struct RebuildOutput {
@@ -331,7 +401,16 @@ pub struct RebuildOutput {
     pub mass_props: MassProperties,
     pub mass_grams: f64,
     pub diagnostics: Vec<FeatureDiagnostic>,
+    pub sketch_reports: HashMap<FeatureId, SolveReport>,
     pub elapsed_ms: f64,
+}
+
+impl RebuildOutput {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    }
 }
 
 impl Default for PartDocument {
@@ -343,6 +422,7 @@ impl Default for PartDocument {
 impl PartDocument {
     pub fn empty(name: impl Into<String>) -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             name: name.into(),
             material: MaterialKind::AlloySteel42CrMo4,
             features: Vec::new(),
@@ -490,15 +570,77 @@ impl PartDocument {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
-        let json = serde_json::to_string_pretty(self)?;
+        let mut out = self.clone();
+        out.schema_version = CURRENT_SCHEMA_VERSION;
+        let json = serde_json::to_string_pretty(&out)?;
         std::fs::write(path, json)?;
         Ok(())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
         let json = std::fs::read_to_string(path)?;
-        let doc: Self = serde_json::from_str(&json)?;
+        Self::from_json_str(&json)
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
+        Self::from_json_value(serde_json::from_str(s)?)
+    }
+
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, CoreError> {
+        Self::from_json_value(serde_json::from_slice(bytes)?)
+    }
+
+    fn from_json_value(mut val: serde_json::Value) -> Result<Self, CoreError> {
+        let version = match val.get("schema_version") {
+            None | Some(serde_json::Value::Null) => 1,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| CoreError::InvalidDocument("Ungültige schema_version".into()))?,
+        };
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(CoreError::UnsupportedVersion {
+                found: version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        Self::migrate_value(&mut val, version);
+        let mut doc: Self = serde_json::from_value(val)?;
+        doc.repair_ids()?;
         Ok(doc)
+    }
+
+    fn migrate_value(val: &mut serde_json::Value, from_version: u32) {
+        if let Some(obj) = val.as_object_mut() {
+            if from_version < 2 {
+                obj.insert(
+                    "schema_version".to_string(),
+                    serde_json::Value::from(CURRENT_SCHEMA_VERSION),
+                );
+                obj.entry("rollback_count".to_string())
+                    .or_insert(serde_json::Value::Null);
+            }
+        }
+    }
+
+    fn repair_ids(&mut self) -> Result<(), CoreError> {
+        let mut seen = HashSet::new();
+        let mut max_id = 0u32;
+        for f in &self.features {
+            if !seen.insert(f.id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte Feature-ID #{}",
+                    f.id
+                )));
+            }
+            max_id = max_id.max(f.id);
+        }
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        self.schema_version = CURRENT_SCHEMA_VERSION;
+        Ok(())
     }
 
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
@@ -510,19 +652,73 @@ impl PartDocument {
             .min(self.features.len());
 
         let mut sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)> = HashMap::new();
+        let mut failed_sketches: HashSet<FeatureId> = HashSet::new();
+        let mut sketch_reports: HashMap<FeatureId, SolveReport> = HashMap::new();
         let mut current_solid: Option<BrepSolid> = None;
         let mut diagnostics = Vec::new();
+        let mut last_evaluated_id: Option<FeatureId> = None;
 
         for feat in &self.features[..limit] {
             if feat.suppressed {
                 continue;
             }
+            last_evaluated_id = Some(feat.id);
             match &feat.kind {
                 FeatureKind::Sketch { plane, sketch } => {
                     let mut sk = sketch.clone();
-                    let _ = sk.solve();
-                    let profiles = sk.extract_profiles();
-                    sketches.insert(feat.id, (plane.to_frame(), profiles));
+                    let report = sk.solve();
+                    let status = report.status;
+                    let redundant = report.redundant_equations;
+                    let max_res = report.max_residual;
+                    let conflicts = report.conflicting_constraints.clone();
+                    sketch_reports.insert(feat.id, report);
+
+                    match status {
+                        SolveStatus::Inconsistent => {
+                            let cids: Vec<String> =
+                                conflicts.iter().map(|c| format!("#{c}")).collect();
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::SketchInconsistent,
+                                format!(
+                                    "Skizze widersprüchlich (Bedingungen: {})",
+                                    if cids.is_empty() {
+                                        "-".to_string()
+                                    } else {
+                                        cids.join(", ")
+                                    }
+                                ),
+                            ));
+                            failed_sketches.insert(feat.id);
+                        }
+                        SolveStatus::NotConverged => {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::SketchNotConverged,
+                                format!(
+                                    "Skizzen-Solver nicht konvergiert (Restfehler {:.4})",
+                                    max_res
+                                ),
+                            ));
+                            failed_sketches.insert(feat.id);
+                        }
+                        SolveStatus::OverDefined => {
+                            diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::SketchRedundant,
+                                format!(
+                                    "Skizze enthält {} redundante Bedingung(en)",
+                                    redundant
+                                ),
+                            ));
+                            let profiles = sk.extract_profiles();
+                            sketches.insert(feat.id, (plane.to_frame(), profiles));
+                        }
+                        SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
+                            let profiles = sk.extract_profiles();
+                            sketches.insert(feat.id, (plane.to_frame(), profiles));
+                        }
+                    }
                 }
                 FeatureKind::ExtrudeBoss {
                     sketch_id,
@@ -530,36 +726,53 @@ impl PartDocument {
                     symmetric,
                     reverse,
                 } => {
-                    if let Some((frame, profiles)) = sketches.get(sketch_id) {
-                        let depth = if *reverse { -*depth_mm } else { *depth_mm };
-                        for prof in profiles {
-                            match extrude_profile(*frame, prof, depth, *symmetric) {
-                                Ok(part) => {
-                                    current_solid = match current_solid {
-                                        None => Some(part),
-                                        Some(prev) => match prev.fuse(&part) {
-                                            Ok(fused) => Some(fused),
-                                            Err(e) => {
-                                                diagnostics.push(FeatureDiagnostic {
-                                                    feature_id: feat.id,
-                                                    message: e.to_string(),
-                                                });
-                                                Some(prev)
-                                            }
-                                        },
-                                    };
+                    if *depth_mm <= 0.001 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Austragungstiefe muss größer als 0,001 mm sein",
+                        ));
+                    } else if failed_sketches.contains(sketch_id) {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} ist fehlerhaft – Feature übersprungen"),
+                        ));
+                    } else if let Some((frame, profiles)) = sketches.get(sketch_id) {
+                        if profiles.is_empty() {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoClosedProfiles,
+                                "Skizze enthält keine geschlossene Kontur",
+                            ));
+                        } else {
+                            let depth = if *reverse { -*depth_mm } else { *depth_mm };
+                            for prof in profiles {
+                                match extrude_profile(*frame, prof, depth, *symmetric) {
+                                    Ok(part) => {
+                                        current_solid = match current_solid {
+                                            None => Some(part),
+                                            Some(prev) => match prev.fuse(&part) {
+                                                Ok(fused) => Some(fused),
+                                                Err(e) => {
+                                                    diagnostics
+                                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                                    Some(prev)
+                                                }
+                                            },
+                                        };
+                                    }
+                                    Err(e) => diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
                                 }
-                                Err(e) => diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                }),
                             }
                         }
                     } else {
-                        diagnostics.push(FeatureDiagnostic {
-                            feature_id: feat.id,
-                            message: format!("Referenced sketch #{sketch_id} not found"),
-                        });
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} nicht gefunden"),
+                        ));
                     }
                 }
                 FeatureKind::ExtrudeCut {
@@ -569,33 +782,59 @@ impl PartDocument {
                     symmetric,
                     reverse,
                 } => {
-                    if let (Some((frame, profiles)), Some(base)) =
-                        (sketches.get(sketch_id), current_solid.take())
-                    {
-                        let effective_depth = if *through_all { 500.0 } else { *depth_mm };
-                        let depth = if *reverse {
-                            -effective_depth
-                        } else {
-                            effective_depth
-                        };
-                        let sym = *symmetric || *through_all;
-                        let mut acc = base;
-                        for prof in profiles {
-                            match extrude_profile(*frame, prof, depth, sym) {
-                                Ok(tool) => match acc.cut(&tool) {
-                                    Ok(cut_res) => acc = cut_res,
-                                    Err(e) => diagnostics.push(FeatureDiagnostic {
-                                        feature_id: feat.id,
-                                        message: e.to_string(),
-                                    }),
-                                },
-                                Err(e) => diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                }),
+                    if *depth_mm <= 0.001 && !*through_all {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Schnitttiefe muss größer als 0,001 mm sein",
+                        ));
+                    } else if failed_sketches.contains(sketch_id) {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} ist fehlerhaft – Feature übersprungen"),
+                        ));
+                    } else if let Some((frame, profiles)) = sketches.get(sketch_id) {
+                        if profiles.is_empty() {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoClosedProfiles,
+                                "Skizze enthält keine geschlossene Kontur",
+                            ));
+                        } else if let Some(base) = current_solid.take() {
+                            let effective_depth = if *through_all { 500.0 } else { *depth_mm };
+                            let depth = if *reverse {
+                                -effective_depth
+                            } else {
+                                effective_depth
+                            };
+                            let sym = *symmetric || *through_all;
+                            let mut acc = base;
+                            for prof in profiles {
+                                match extrude_profile(*frame, prof, depth, sym) {
+                                    Ok(tool) => match acc.cut(&tool) {
+                                        Ok(cut_res) => acc = cut_res,
+                                        Err(e) => diagnostics
+                                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                    },
+                                    Err(e) => diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                }
                             }
+                            current_solid = Some(acc);
+                        } else {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoBaseBody,
+                                "Kein Grundkörper vorhanden",
+                            ));
                         }
-                        current_solid = Some(acc);
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} nicht gefunden"),
+                        ));
                     }
                 }
                 FeatureKind::HoleWizard {
@@ -608,38 +847,48 @@ impl PartDocument {
                     counterbore_dia_mm,
                     counterbore_depth_mm,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *diameter_mm <= 0.0 || (!*through_all && *depth_mm <= 0.001) {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Bohrungsdurchmesser und -tiefe müssen positiv sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let frame = plane.to_frame();
-                        let r = (diameter_mm * 0.5).max(0.2);
+                        let r = (*diameter_mm * 0.5).max(0.2);
                         let d = if *through_all { 500.0 } else { *depth_mm };
                         let mut acc = base;
                         match BrepSolid::extrude_circle(frame, [*x_mm, *y_mm], r, d, *through_all) {
                             Ok(hole) => match acc.cut(&hole) {
                                 Ok(res) => acc = res,
-                                Err(e) => diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                }),
+                                Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                             },
-                            Err(e) => diagnostics.push(FeatureDiagnostic {
-                                feature_id: feat.id,
-                                message: e.to_string(),
-                            }),
+                            Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                         if *counterbore_dia_mm > *diameter_mm && *counterbore_depth_mm > 0.05 {
-                            if let Ok(cb) = BrepSolid::extrude_circle(
+                            match BrepSolid::extrude_circle(
                                 frame,
                                 [*x_mm, *y_mm],
                                 *counterbore_dia_mm * 0.5,
                                 *counterbore_depth_mm,
                                 false,
                             ) {
-                                if let Ok(res) = acc.cut(&cb) {
-                                    acc = res;
-                                }
+                                Ok(cb) => match acc.cut(&cb) {
+                                    Ok(res) => acc = res,
+                                    Err(e) => {
+                                        diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
+                                    }
+                                },
+                                Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
                         current_solid = Some(acc);
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::CircularHolePattern {
@@ -651,12 +900,21 @@ impl PartDocument {
                     depth_mm,
                     through_all,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *count == 0
+                        || *hole_dia_mm <= 0.0
+                        || (!*through_all && *depth_mm <= 0.001)
+                    {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Lochkreis-Anzahl, Durchmesser und Tiefe müssen positiv sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let frame = plane.to_frame();
                         let bcr = bolt_circle_dia_mm * 0.5;
-                        let hr = (hole_dia_mm * 0.5).max(0.2);
+                        let hr = (*hole_dia_mm * 0.5).max(0.2);
                         let d = if *through_all { 500.0 } else { *depth_mm };
-                        let n = (*count).max(1);
+                        let n = *count;
                         let mut acc = base;
                         for i in 0..n {
                             let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64))
@@ -666,18 +924,20 @@ impl PartDocument {
                             match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
                                 Ok(hole) => match acc.cut(&hole) {
                                     Ok(res) => acc = res,
-                                    Err(e) => diagnostics.push(FeatureDiagnostic {
-                                        feature_id: feat.id,
-                                        message: e.to_string(),
-                                    }),
+                                    Err(e) => {
+                                        diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
+                                    }
                                 },
-                                Err(e) => diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                }),
+                                Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
                         current_solid = Some(acc);
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::Fillet {
@@ -685,18 +945,27 @@ impl PartDocument {
                     edge_signatures,
                     radius_mm,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *radius_mm <= 0.0 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Verrundungsradius muss größer als 0 sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let resolved = resolve_edge_targets(&base, edge_ids, edge_signatures);
                         match base.fillet(&resolved, *radius_mm) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::Chamfer {
@@ -704,18 +973,27 @@ impl PartDocument {
                     edge_signatures,
                     distance_mm,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *distance_mm <= 0.0 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Fasenabstand muss größer als 0 sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let resolved = resolve_edge_targets(&base, edge_ids, edge_signatures);
                         match base.chamfer(&resolved, *distance_mm) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::Shell {
@@ -723,18 +1001,27 @@ impl PartDocument {
                     face_signatures,
                     thickness_mm,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *thickness_mm <= 0.0 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Wandstärke muss größer als 0 sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let resolved = resolve_face_targets(&base, remove_face_ids, face_signatures);
                         match base.shell(&resolved, *thickness_mm) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::LoftConic {
@@ -756,43 +1043,78 @@ impl PartDocument {
                         Ok(part) => {
                             current_solid = match current_solid {
                                 None => Some(part),
-                                Some(prev) => prev.fuse(&part).ok().or(Some(part)),
+                                Some(prev) => match prev.fuse(&part) {
+                                    Ok(fused) => Some(fused),
+                                    Err(e) => {
+                                        diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                        Some(prev)
+                                    }
+                                },
                             };
                         }
-                        Err(e) => diagnostics.push(FeatureDiagnostic {
-                            feature_id: feat.id,
-                            message: e.to_string(),
-                        }),
+                        Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
                 FeatureKind::RevolveBoss {
                     sketch_id,
                     angle_deg,
                 } => {
-                    if let Some((frame, profiles)) = sketches.get(sketch_id) {
-                        for prof in profiles {
-                            if let ClosedProfile2D::Polygon { points, .. } = prof {
-                                // Revolve around the sketch plane's V-axis through origin
-                                match BrepSolid::revolve_polygon(
-                                    *frame,
-                                    points,
-                                    frame.origin,
-                                    frame.v_axis,
-                                    *angle_deg,
-                                ) {
-                                    Ok(part) => {
-                                        current_solid = match current_solid {
-                                            None => Some(part),
-                                            Some(prev) => prev.fuse(&part).ok().or(Some(part)),
-                                        };
+                    if failed_sketches.contains(sketch_id) {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} ist fehlerhaft – Feature übersprungen"),
+                        ));
+                    } else if let Some((frame, profiles)) = sketches.get(sketch_id) {
+                        if profiles.is_empty() {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoClosedProfiles,
+                                "Skizze enthält keine geschlossene Kontur",
+                            ));
+                        } else {
+                            for prof in profiles {
+                                if let ClosedProfile2D::Polygon { points, .. } = prof {
+                                    // Revolve around the sketch plane's V-axis through origin
+                                    match BrepSolid::revolve_polygon(
+                                        *frame,
+                                        points,
+                                        frame.origin,
+                                        frame.v_axis,
+                                        *angle_deg,
+                                    ) {
+                                        Ok(part) => {
+                                            current_solid = match current_solid {
+                                                None => Some(part),
+                                                Some(prev) => match prev.fuse(&part) {
+                                                    Ok(fused) => Some(fused),
+                                                    Err(e) => {
+                                                        diagnostics.push(
+                                                            FeatureDiagnostic::kernel(feat.id, &e),
+                                                        );
+                                                        Some(prev)
+                                                    }
+                                                },
+                                            };
+                                        }
+                                        Err(e) => diagnostics
+                                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                                     }
-                                    Err(e) => diagnostics.push(FeatureDiagnostic {
-                                        feature_id: feat.id,
-                                        message: e.to_string(),
-                                    }),
+                                } else {
+                                    diagnostics.push(FeatureDiagnostic::warning(
+                                        feat.id,
+                                        DiagCode::UnsupportedProfile,
+                                        "Rotation unterstützt derzeit nur Polygon-Profile – Kontur übersprungen",
+                                    ));
                                 }
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} nicht gefunden"),
+                        ));
                     }
                 }
                 FeatureKind::MirrorBody { plane, fuse } => {
@@ -800,13 +1122,16 @@ impl PartDocument {
                         match base.mirror(plane.to_frame(), *fuse) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::SweepPipe {
@@ -815,45 +1140,48 @@ impl PartDocument {
                     wall_mm,
                     cut,
                 } => {
-                    let r_out = (*outer_dia_mm * 0.5).max(0.5);
-                    let r_in = if *wall_mm > 0.1 && *wall_mm < r_out - 0.15 {
-                        r_out - *wall_mm
+                    if *outer_dia_mm <= 0.0 || spine_points.len() < 2 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Sweep benötigt Außendurchmesser > 0 und mindestens 2 Leitkurven-Punkte",
+                        ));
+                    } else if *cut && current_solid.is_none() {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     } else {
-                        0.0
-                    };
-                    match BrepSolid::sweep_pipe(spine_points, r_out, r_in) {
-                        Ok(pipe) => {
-                            current_solid = match current_solid.take() {
-                                None => {
-                                    if *cut {
-                                        None
-                                    } else {
-                                        Some(pipe)
-                                    }
-                                }
-                                Some(prev) => {
-                                    let op_res = if *cut {
-                                        prev.cut(&pipe)
-                                    } else {
-                                        prev.fuse(&pipe)
-                                    };
-                                    match op_res {
-                                        Ok(res) => Some(res),
-                                        Err(e) => {
-                                            diagnostics.push(FeatureDiagnostic {
-                                                feature_id: feat.id,
-                                                message: e.to_string(),
-                                            });
-                                            Some(prev)
+                        let r_out = (*outer_dia_mm * 0.5).max(0.5);
+                        let r_in = if *wall_mm > 0.1 && *wall_mm < r_out - 0.15 {
+                            r_out - *wall_mm
+                        } else {
+                            0.0
+                        };
+                        match BrepSolid::sweep_pipe(spine_points, r_out, r_in) {
+                            Ok(pipe) => {
+                                current_solid = match current_solid.take() {
+                                    None => Some(pipe),
+                                    Some(prev) => {
+                                        let op_res = if *cut {
+                                            prev.cut(&pipe)
+                                        } else {
+                                            prev.fuse(&pipe)
+                                        };
+                                        match op_res {
+                                            Ok(res) => Some(res),
+                                            Err(e) => {
+                                                diagnostics
+                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                                Some(prev)
+                                            }
                                         }
                                     }
-                                }
-                            };
+                                };
+                            }
+                            Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
-                        Err(e) => diagnostics.push(FeatureDiagnostic {
-                            feature_id: feat.id,
-                            message: e.to_string(),
-                        }),
                     }
                 }
                 FeatureKind::Draft {
@@ -864,13 +1192,16 @@ impl PartDocument {
                         match base.draft(neutral_plane.to_frame(), *angle_deg) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::LinearPattern {
@@ -879,18 +1210,27 @@ impl PartDocument {
                     count_z,
                     spacing_z_mm,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *count_x == 0 || *count_z == 0 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Musteranzahl in X und Z muss mindestens 1 sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         match base.linear_pattern(*count_x, *spacing_x_mm, *count_z, *spacing_z_mm)
                         {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::CircularBodyPattern {
@@ -898,18 +1238,27 @@ impl PartDocument {
                     count,
                     total_angle_deg,
                 } => {
-                    if let Some(base) = current_solid.take() {
+                    if *count == 0 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Kreismuster-Anzahl muss mindestens 1 sein",
+                        ));
+                    } else if let Some(base) = current_solid.take() {
                         let f = axis_plane.to_frame();
                         match base.circular_pattern(f.origin, f.normal, *count, *total_angle_deg) {
                             Ok(res) => current_solid = Some(res),
                             Err(e) => {
-                                diagnostics.push(FeatureDiagnostic {
-                                    feature_id: feat.id,
-                                    message: e.to_string(),
-                                });
+                                diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
                                 current_solid = Some(base);
                             }
                         }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper vorhanden",
+                        ));
                     }
                 }
                 FeatureKind::Rib {
@@ -924,7 +1273,13 @@ impl PartDocument {
                     let dx = x2_mm - x1_mm;
                     let dy = y2_mm - y1_mm;
                     let len = (dx * dx + dy * dy).sqrt();
-                    if len > 0.5 && *thickness_mm > 0.2 && *height_mm > 0.2 {
+                    if len <= 0.5 || *thickness_mm <= 0.2 || *height_mm <= 0.2 {
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Rippenlänge (> 0,5 mm), Dicke (> 0,2 mm) und Höhe (> 0,2 mm) ungültig",
+                        ));
+                    } else {
                         let nx = -dy / len * (*thickness_mm * 0.5);
                         let ny = dx / len * (*thickness_mm * 0.5);
                         let poly = [
@@ -938,21 +1293,37 @@ impl PartDocument {
                             Ok(rib) => {
                                 current_solid = match current_solid.take() {
                                     None => Some(rib),
-                                    Some(prev) => prev.fuse(&rib).ok().or(Some(prev)),
+                                    Some(prev) => match prev.fuse(&rib) {
+                                        Ok(fused) => Some(fused),
+                                        Err(e) => {
+                                            diagnostics
+                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                            Some(prev)
+                                        }
+                                    },
                                 };
                             }
-                            Err(e) => diagnostics.push(FeatureDiagnostic {
-                                feature_id: feat.id,
-                                message: e.to_string(),
-                            }),
+                            Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     }
                 }
                 FeatureKind::MultiSketchLoft { sketch_ids, ruled } => {
                     let mut sections: Vec<Vec<[f64; 3]>> = Vec::new();
                     for sid in sketch_ids {
-                        if let Some((frame, profs)) = sketches.get(sid) {
-                            if let Some(prof) = profs.first() {
+                        if failed_sketches.contains(sid) {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte Skizze #{sid} ist fehlerhaft – Feature übersprungen"),
+                            ));
+                        } else if let Some((frame, profs)) = sketches.get(sid) {
+                            if profs.is_empty() {
+                                diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::NoClosedProfiles,
+                                    format!("Skizze #{sid} enthält keine geschlossene Kontur"),
+                                ));
+                            } else if let Some(prof) = profs.first() {
                                 let pts_2d: Vec<[f64; 2]> = match prof {
                                     ClosedProfile2D::Polygon { points, .. } => points.clone(),
                                     ClosedProfile2D::Circle { cx, cy, radius, .. } => {
@@ -980,6 +1351,12 @@ impl PartDocument {
                                     sections.push(pts_3d);
                                 }
                             }
+                        } else {
+                            diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte Skizze #{sid} nicht gefunden"),
+                            ));
                         }
                     }
                     if sections.len() >= 2 {
@@ -987,32 +1364,40 @@ impl PartDocument {
                             Ok(loft) => {
                                 current_solid = match current_solid.take() {
                                     None => Some(loft),
-                                    Some(prev) => prev.fuse(&loft).ok().or(Some(loft)),
+                                    Some(prev) => match prev.fuse(&loft) {
+                                        Ok(fused) => Some(fused),
+                                        Err(e) => {
+                                            diagnostics
+                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                            Some(prev)
+                                        }
+                                    },
                                 };
                             }
-                            Err(e) => diagnostics.push(FeatureDiagnostic {
-                                feature_id: feat.id,
-                                message: e.to_string(),
-                            }),
+                            Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     } else {
-                        diagnostics.push(FeatureDiagnostic {
-                            feature_id: feat.id,
-                            message: "Multi-Loft benötigt mindestens 2 gültige Skizzen".into(),
-                        });
+                        diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Multi-Loft benötigt mindestens 2 gültige Skizzen",
+                        ));
                     }
                 }
                 FeatureKind::ImportedStep { path } => match BrepSolid::import_step(path) {
                     Ok(imported) => {
                         current_solid = match current_solid {
                             None => Some(imported),
-                            Some(prev) => prev.fuse(&imported).ok().or(Some(imported)),
+                            Some(prev) => match prev.fuse(&imported) {
+                                Ok(fused) => Some(fused),
+                                Err(e) => {
+                                    diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    Some(prev)
+                                }
+                            },
                         };
                     }
-                    Err(e) => diagnostics.push(FeatureDiagnostic {
-                        feature_id: feat.id,
-                        message: e.to_string(),
-                    }),
+                    Err(e) => diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                 },
             }
         }
@@ -1026,6 +1411,19 @@ impl PartDocument {
             (RenderMesh::default(), MassProperties::default())
         };
 
+        if mass_props.num_solids > 1 {
+            if let Some(fid) = last_evaluated_id {
+                diagnostics.push(FeatureDiagnostic::warning(
+                    fid,
+                    DiagCode::MultipleSolids,
+                    format!(
+                        "Bauteil besteht aus {} getrennten Volumenkörpern",
+                        mass_props.num_solids
+                    ),
+                ));
+            }
+        }
+
         // 1 cm³ = 1000 mm³
         let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
 
@@ -1035,6 +1433,7 @@ impl PartDocument {
             mass_props,
             mass_grams,
             diagnostics,
+            sketch_reports,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
@@ -1378,8 +1777,200 @@ mod tests {
             },
         );
         let pat_out = pat_doc.rebuild(0.3);
-        assert!(pat_out.diagnostics.is_empty(), "{:?}", pat_out.diagnostics);
+        assert!(
+            !pat_out.has_errors(),
+            "unexpected errors: {:?}",
+            pat_out.diagnostics
+        );
+        assert_eq!(
+            pat_out
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagCode::MultipleSolids && d.severity == Severity::Warning)
+                .count(),
+            1
+        );
         // 6 blocks * 15*15*10 = 13,500 mm³
         assert!((pat_out.mass_props.volume_mm3 - 13_500.0).abs() < 20.0);
+    }
+
+    #[test]
+    fn inconsistent_sketch_blocks_dependent_extrude() {
+        let mut doc = PartDocument::empty("BrokenSketch");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 20.0, false);
+        let p1 = sk.add_point(0.0, 0.0, true);
+        let p2 = sk.add_point(10.0, 0.0, false);
+        sk.add_constraint(hainbuch_sketch::SketchConstraint::Distance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 50.0,
+        });
+        sk.add_constraint(hainbuch_sketch::SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 80.0,
+        });
+        sk.add_constraint(hainbuch_sketch::SketchConstraint::VerticalDistance {
+            id: 0,
+            a: p1,
+            b: p2,
+            value: 0.0,
+        });
+        let sid = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(out.solid.is_none());
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::SketchInconsistent));
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::MissingReference));
+    }
+
+    #[test]
+    fn cut_without_base_body_reports_error() {
+        let mut doc = PartDocument::empty("CutNoBase");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 15.0, false);
+        let sid = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Schnitt1",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                through_all: false,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(out.solid.is_none());
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::NoBaseBody));
+    }
+
+    #[test]
+    fn cut_with_missing_sketch_keeps_body() {
+        let mut doc = PartDocument::empty("CutMissingSketch");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 30.0, 20.0, false);
+        let sid = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let vol_before = doc.rebuild(0.2).mass_props.volume_mm3;
+        doc.push_feature(
+            "SchnittFehlt",
+            FeatureKind::ExtrudeCut {
+                sketch_id: 999,
+                depth_mm: 10.0,
+                through_all: false,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        assert!(out.solid.is_some());
+        assert!((out.mass_props.volume_mm3 - vol_before).abs() < 1e-3);
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == DiagCode::MissingReference));
+    }
+
+    #[test]
+    fn schema_v1_document_migrates() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let mut val = serde_json::to_value(&doc).unwrap();
+        val.as_object_mut().unwrap().remove("schema_version");
+        let json = serde_json::to_string(&val).unwrap();
+        let migrated = PartDocument::from_json_str(&json).expect("v1 migration");
+        assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
+        let out = migrated.rebuild(0.2);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn future_schema_version_rejected() {
+        let doc = PartDocument::empty("FutureDoc");
+        let mut val = serde_json::to_value(&doc).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("schema_version".into(), serde_json::Value::from(999));
+        let json = serde_json::to_string(&val).unwrap();
+        let err = PartDocument::from_json_str(&json).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::UnsupportedVersion {
+                found: 999,
+                supported: CURRENT_SCHEMA_VERSION
+            }
+        ));
+    }
+
+    #[test]
+    fn duplicate_feature_ids_rejected() {
+        let mut doc = PartDocument::empty("DupIds");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 10.0, false);
+        doc.push_feature(
+            "S1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk.clone(),
+            },
+        );
+        doc.features.push(FeatureNode {
+            id: 1,
+            name: "Dup".into(),
+            suppressed: false,
+            kind: FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        });
+        let json = serde_json::to_string(&doc).unwrap();
+        let err = PartDocument::from_json_str(&json).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidDocument(_)));
     }
 }
