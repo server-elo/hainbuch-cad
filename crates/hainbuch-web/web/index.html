@@ -223,9 +223,15 @@
     <button class="btn" id="btn-preset-empty">Neu (Leer)</button>
     <button class="btn" id="btn-preset-flange">Spannflansch</button>
     <button class="btn" id="btn-preset-collet">Spannkopf SK65</button>
+    <button class="btn" id="btn-preset-manifold">Kühlblock (M3)</button>
     <button class="btn" id="btn-preset-bracket">Spannbock</button>
     <span class="sep"></span>
     <button class="btn primary" id="btn-start-sketch">✏️ Skizze starten</button>
+    <button class="btn" id="btn-add-sweep">+ Sweep/Rohr</button>
+    <button class="btn" id="btn-add-draft">+ Formschräge</button>
+    <button class="btn" id="btn-add-rib">+ Rippe</button>
+    <button class="btn" id="btn-add-linpat">+ Lin. Muster</button>
+    <button class="btn" id="btn-add-circpat">+ Kreismuster</button>
     <button class="btn" id="btn-add-loft">+ Ausformung</button>
     <button class="btn" id="btn-add-shell">+ Wandung</button>
     <button class="btn" id="btn-add-mirror">+ Spiegeln</button>
@@ -1244,10 +1250,10 @@ async function pushDocNow() {
 
 function featureIcon(kind) {
   const k = Object.keys(kind)[0];
-  return ({ Sketch:'[S]', ExtrudeBoss:'[+]', ExtrudeCut:'[-]', HoleWizard:'[O]', CircularHolePattern:'[*]', Fillet:'[R]', Chamfer:'[F]', Shell:'[W]', LoftConic:'[L]', RevolveBoss:'[↻]', MirrorBody:'[⇄]', ImportedStep:'[I]' })[k] || '[F]';
+  return ({ Sketch:'[S]', ExtrudeBoss:'[+]', ExtrudeCut:'[-]', HoleWizard:'[O]', CircularHolePattern:'[*]', Fillet:'[R]', Chamfer:'[F]', Shell:'[W]', LoftConic:'[L]', RevolveBoss:'[↻]', MirrorBody:'[⇄]', SweepPipe:'[∿]', Draft:'[∠]', LinearPattern:'[▦]', CircularBodyPattern:'[◎]', Rib:'[⊥]', MultiSketchLoft:'[⟐]', ImportedStep:'[I]' })[k] || '[F]';
 }
 function kindLabelDe(k) {
-  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'Bohrungsassistent', CircularHolePattern:'Lochkreis-Muster', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung (Shell)', LoftConic:'Ausformung (Loft)', RevolveBoss:'Rotation (Drehteil)', MirrorBody:'Spiegeln', ImportedStep:'STEP-Import' })[k] || k;
+  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'Bohrungsassistent', CircularHolePattern:'Lochkreis-Muster', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung (Shell)', LoftConic:'Ausformung (Loft)', RevolveBoss:'Rotation (Drehteil)', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge (Draft)', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreisförmiges Muster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import' })[k] || k;
 }
 
 function activeFeatureNode() {
@@ -1417,6 +1423,33 @@ function renderProps() {
     addSlider(box, 'Drehwinkel', k.angle_deg, 15, 360, 5, '°', v => k.angle_deg = v);
   } else if (kindKey === 'MirrorBody') {
     addSlider(box, 'Spiegelebene Versatz', k.plane.offset_mm, -100, 100, 1, 'mm', v => k.plane.offset_mm = v);
+  } else if (kindKey === 'SweepPipe') {
+    addSlider(box, 'Rohr-Außen-Ø', k.outer_dia_mm, 3, 50, 0.5, 'mm', v => k.outer_dia_mm = v);
+    addSlider(box, 'Wandstärke (0 = Voll/Kanal)', k.wall_mm, 0, 10, 0.5, 'mm', v => k.wall_mm = v);
+    if (k.spine_points && k.spine_points.length >= 3) {
+      addSlider(box, 'Bogen-Auslenkung Z', k.spine_points[1][2], -35, 35, 1, 'mm', v => k.spine_points[1][2] = v);
+      addSlider(box, 'Höhe Y', k.spine_points[1][1], 5, 80, 1, 'mm', v => { k.spine_points.forEach(p => p[1] = v); });
+    }
+    const cutBtn = document.createElement('button');
+    cutBtn.className = 'btn' + (k.cut ? ' active' : '');
+    cutBtn.textContent = k.cut ? 'Modus: Kanal ausschneiden (−)' : 'Modus: Rohr hinzufügen (+)';
+    cutBtn.onclick = () => { k.cut = !k.cut; pushDocNow(); };
+    box.appendChild(cutBtn);
+  } else if (kindKey === 'Draft') {
+    addSlider(box, 'Formschrägen-Winkel', k.angle_deg, -20, 20, 0.5, '°', v => k.angle_deg = v);
+    addSlider(box, 'Neutrale Ebene Versatz', k.neutral_plane.offset_mm, -50, 80, 1, 'mm', v => k.neutral_plane.offset_mm = v);
+  } else if (kindKey === 'Rib') {
+    addSlider(box, 'Rippen-Dicke', k.thickness_mm, 2, 30, 0.5, 'mm', v => k.thickness_mm = v);
+    addSlider(box, 'Rippen-Höhe', k.height_mm, 2, 60, 1, 'mm', v => k.height_mm = v);
+    addSlider(box, 'Ebenen-Höhe', k.plane.offset_mm, 0, 100, 1, 'mm', v => k.plane.offset_mm = v);
+  } else if (kindKey === 'LinearPattern') {
+    addSlider(box, 'Anzahl X', k.count_x, 1, 6, 1, 'Stk.', v => k.count_x = Math.round(v));
+    addSlider(box, 'Abstand X', k.spacing_x_mm, 10, 160, 2, 'mm', v => k.spacing_x_mm = v);
+    addSlider(box, 'Anzahl Z', k.count_z, 1, 6, 1, 'Stk.', v => k.count_z = Math.round(v));
+    addSlider(box, 'Abstand Z', k.spacing_z_mm, 10, 160, 2, 'mm', v => k.spacing_z_mm = v);
+  } else if (kindKey === 'CircularBodyPattern') {
+    addSlider(box, 'Anzahl Instanzen', k.count, 2, 12, 1, 'Stk.', v => k.count = Math.round(v));
+    addSlider(box, 'Gesamtwinkel', k.total_angle_deg, 60, 360, 15, '°', v => k.total_angle_deg = v);
   }
 }
 
@@ -1611,6 +1644,21 @@ function addFeature(name, kind) {
   pushDocNow();
 }
 
+document.getElementById('btn-add-sweep').onclick = () => addFeature('3D-Sweep / Rohr', {
+  SweepPipe: { spine_points: [[-55, 16, -8], [0, 16, 14], [55, 16, -8]], outer_dia_mm: 12, wall_mm: 2.0, cut: false }
+});
+document.getElementById('btn-add-draft').onclick = () => addFeature('Formschräge (5°)', {
+  Draft: { neutral_plane: { base: 'Top', offset_mm: 0 }, angle_deg: 5.0 }
+});
+document.getElementById('btn-add-rib').onclick = () => addFeature('Verstärkungsrippe', {
+  Rib: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, x1_mm: -35, y1_mm: 0, x2_mm: 35, y2_mm: 0, thickness_mm: 8, height_mm: 14 }
+});
+document.getElementById('btn-add-linpat').onclick = () => addFeature('Lineares Muster (2×1)', {
+  LinearPattern: { count_x: 2, spacing_x_mm: 120, count_z: 1, spacing_z_mm: 120 }
+});
+document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismuster (4×)', {
+  CircularBodyPattern: { axis_plane: { base: 'Top', offset_mm: 0 }, count: 4, total_angle_deg: 360 }
+});
 document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', {
   LoftConic: { plane: { base: selectedWorkPlane.base, offset_mm: selectedWorkPlane.offset_mm }, bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false }
 });
@@ -1651,6 +1699,10 @@ document.getElementById('btn-preset-flange').onclick = async () => {
 document.getElementById('btn-preset-collet').onclick = async () => {
   exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
   updateScene(await (await fetch('/api/preset/collet', { method: 'POST' })).json(), true);
+};
+document.getElementById('btn-preset-manifold').onclick = async () => {
+  exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;
+  updateScene(await (await fetch('/api/preset/manifold', { method: 'POST' })).json(), true);
 };
 document.getElementById('btn-preset-bracket').onclick = async () => {
   exitSketchMode(); selectedFeatureId = null; selectedEdgeId = 0;

@@ -467,6 +467,64 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let json = serialize_state(&guard);
             send_response(&mut stream, "200 OK", "application/json", "", &json);
         }
+        ("POST", "/api/preset/manifold") => {
+            let mut doc = PartDocument::empty("Hainbuch_Kuehlblock_M3");
+            doc.material = MaterialKind::Aluminum6061;
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, 100.0, 66.0, false);
+            let s1 = doc.push_feature(
+                "Skizze1 (Gusskörper 100×66)",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    sketch: sk,
+                },
+            );
+            doc.push_feature(
+                "Austragen1 (Körper 32 mm)",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: s1,
+                    depth_mm: 32.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            doc.push_feature(
+                "Formschräge1 (5° Entformung)",
+                FeatureKind::Draft {
+                    neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    angle_deg: 5.0,
+                },
+            );
+            doc.push_feature(
+                "Rippe1 (Verstärkungsrippe)",
+                FeatureKind::Rib {
+                    plane: PlaneRef::new(BasePlane::Top, 32.0),
+                    x1_mm: -34.0,
+                    y1_mm: 0.0,
+                    x2_mm: 34.0,
+                    y2_mm: 0.0,
+                    thickness_mm: 8.0,
+                    height_mm: 14.0,
+                },
+            );
+            doc.push_feature(
+                "Sweep1 (3D-Kühlkanal Ø12)",
+                FeatureKind::SweepPipe {
+                    spine_points: vec![[-62.0, 15.0, -10.0], [0.0, 15.0, 14.0], [62.0, 15.0, -10.0]],
+                    outer_dia_mm: 12.0,
+                    wall_mm: 0.0,
+                    cut: true,
+                },
+            );
+            let rebuilt = doc.rebuild(0.18);
+            let mut guard = state.lock().unwrap();
+            let sec = guard.section;
+            guard.section_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+            guard.doc = doc;
+            guard.last_build = rebuilt;
+            let json = serialize_state(&guard);
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
         ("POST", "/api/preset/bracket") => {
             let doc = sample_hainbuch_bracket();
             let rebuilt = doc.rebuild(0.18);

@@ -102,6 +102,36 @@ std::unique_ptr<ShapeHandle> mirror_shape(
     double nx, double ny, double nz,
     bool fuse_with_original);
 
+std::unique_ptr<ShapeHandle> make_sweep_pipe(
+    rust::Slice<const double> spine_xyz,
+    double profile_radius,
+    double inner_radius);
+
+std::unique_ptr<ShapeHandle> apply_draft_angle(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double dx, double dy, double dz,
+    double angle_deg);
+
+std::unique_ptr<ShapeHandle> linear_pattern_shape(
+    const ShapeHandle& shape,
+    uint32_t count_x,
+    double spacing_x,
+    uint32_t count_z,
+    double spacing_z);
+
+std::unique_ptr<ShapeHandle> circular_pattern_shape(
+    const ShapeHandle& shape,
+    double ax_ox, double ax_oy, double ax_oz,
+    double ax_dx, double ax_dy, double ax_dz,
+    uint32_t count,
+    double total_angle_deg);
+
+std::unique_ptr<ShapeHandle> make_loft_polygons(
+    rust::Slice<const uint32_t> section_point_counts,
+    rust::Slice<const double> all_xyz,
+    bool ruled);
+
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,
     double linear_deflection,

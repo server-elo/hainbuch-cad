@@ -219,6 +219,51 @@ mod ffi {
             fuse_with_original: bool,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn make_sweep_pipe(
+            spine_xyz: &[f64],
+            profile_radius: f64,
+            inner_radius: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn apply_draft_angle(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            dx: f64,
+            dy: f64,
+            dz: f64,
+            angle_deg: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn linear_pattern_shape(
+            shape: &ShapeHandle,
+            count_x: u32,
+            spacing_x: f64,
+            count_z: u32,
+            spacing_z: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn circular_pattern_shape(
+            shape: &ShapeHandle,
+            ax_ox: f64,
+            ax_oy: f64,
+            ax_oz: f64,
+            ax_dx: f64,
+            ax_dy: f64,
+            ax_dz: f64,
+            count: u32,
+            total_angle_deg: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_loft_polygons(
+            section_point_counts: &[u32],
+            all_xyz: &[f64],
+            ruled: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn tessellate_shape(
             shape: &ShapeHandle,
             linear_deflection: f64,
@@ -575,6 +620,83 @@ impl BrepSolid {
                 plane.normal[2],
                 fuse_with_original,
             )?,
+        })
+    }
+
+    pub fn sweep_pipe(
+        spine_3d: &[[f64; 3]],
+        outer_radius: f64,
+        inner_radius: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(spine_3d.len() * 3);
+        for p in spine_3d {
+            flat.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_sweep_pipe(&flat, outer_radius, inner_radius)?,
+        })
+    }
+
+    pub fn draft(&self, neutral_plane: PlaneFrame, angle_deg: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_draft_angle(
+                &self.inner,
+                neutral_plane.origin[0],
+                neutral_plane.origin[1],
+                neutral_plane.origin[2],
+                neutral_plane.normal[0],
+                neutral_plane.normal[1],
+                neutral_plane.normal[2],
+                angle_deg,
+            )?,
+        })
+    }
+
+    pub fn linear_pattern(
+        &self,
+        count_x: u32,
+        spacing_x: f64,
+        count_z: u32,
+        spacing_z: f64,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::linear_pattern_shape(&self.inner, count_x, spacing_x, count_z, spacing_z)?,
+        })
+    }
+
+    pub fn circular_pattern(
+        &self,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        count: u32,
+        total_angle_deg: f64,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::circular_pattern_shape(
+                &self.inner,
+                axis_origin[0],
+                axis_origin[1],
+                axis_origin[2],
+                axis_dir[0],
+                axis_dir[1],
+                axis_dir[2],
+                count,
+                total_angle_deg,
+            )?,
+        })
+    }
+
+    pub fn loft_polygons(sections: &[Vec<[f64; 3]>], ruled: bool) -> Result<Self, KernelError> {
+        let mut counts = Vec::with_capacity(sections.len());
+        let mut flat = Vec::new();
+        for sec in sections {
+            counts.push(sec.len() as u32);
+            for p in sec {
+                flat.extend_from_slice(p);
+            }
+        }
+        Ok(Self {
+            inner: ffi::make_loft_polygons(&counts, &flat, ruled)?,
         })
     }
 

@@ -1123,6 +1123,64 @@ impl HainbuchCadApp {
                         changed |= draw_plane_editor(ui, plane);
                         changed |= ui.checkbox(fuse, "Mit Original verschmelzen").changed();
                     }
+                    FeatureKind::SweepPipe {
+                        outer_dia_mm,
+                        wall_mm,
+                        cut,
+                        ..
+                    } => {
+                        changed |= ui
+                            .add(egui::DragValue::new(outer_dia_mm).prefix("Außen-Ø ").suffix(" mm"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(wall_mm).prefix("Wand ").suffix(" mm"))
+                            .changed();
+                        changed |= ui.checkbox(cut, "Als Kanal ausschneiden").changed();
+                    }
+                    FeatureKind::Draft {
+                        neutral_plane,
+                        angle_deg,
+                    } => {
+                        changed |= draw_plane_editor(ui, neutral_plane);
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(angle_deg)
+                                    .speed(0.5)
+                                    .range(-25.0..=25.0)
+                                    .suffix("°"),
+                            )
+                            .changed();
+                    }
+                    FeatureKind::LinearPattern {
+                        count_x,
+                        spacing_x_mm,
+                        count_z,
+                        spacing_z_mm,
+                    } => {
+                        changed |= ui.add(egui::DragValue::new(count_x).prefix("X Anz. ").range(1..=10)).changed();
+                        changed |= ui.add(egui::DragValue::new(spacing_x_mm).prefix("ΔX ").suffix(" mm")).changed();
+                        changed |= ui.add(egui::DragValue::new(count_z).prefix("Z Anz. ").range(1..=10)).changed();
+                        changed |= ui.add(egui::DragValue::new(spacing_z_mm).prefix("ΔZ ").suffix(" mm")).changed();
+                    }
+                    FeatureKind::CircularBodyPattern {
+                        count,
+                        total_angle_deg,
+                        ..
+                    } => {
+                        changed |= ui.add(egui::DragValue::new(count).prefix("Anz. ").range(1..=24)).changed();
+                        changed |= ui.add(egui::DragValue::new(total_angle_deg).prefix("Winkel ").suffix("°")).changed();
+                    }
+                    FeatureKind::Rib {
+                        thickness_mm,
+                        height_mm,
+                        ..
+                    } => {
+                        changed |= ui.add(egui::DragValue::new(thickness_mm).prefix("Dicke ").suffix(" mm")).changed();
+                        changed |= ui.add(egui::DragValue::new(height_mm).prefix("Höhe ").suffix(" mm")).changed();
+                    }
+                    FeatureKind::MultiSketchLoft { ruled, .. } => {
+                        changed |= ui.checkbox(ruled, "Regelfläche (gerade)").changed();
+                    }
                     FeatureKind::ImportedStep { path } => {
                         ui.label(format!("Source: {}", path.display()));
                     }

@@ -237,6 +237,40 @@ pub enum FeatureKind {
         plane: PlaneRef,
         fuse: bool,
     },
+    SweepPipe {
+        spine_points: Vec<[f64; 3]>,
+        outer_dia_mm: f64,
+        wall_mm: f64,
+        cut: bool,
+    },
+    Draft {
+        neutral_plane: PlaneRef,
+        angle_deg: f64,
+    },
+    LinearPattern {
+        count_x: u32,
+        spacing_x_mm: f64,
+        count_z: u32,
+        spacing_z_mm: f64,
+    },
+    CircularBodyPattern {
+        axis_plane: PlaneRef,
+        count: u32,
+        total_angle_deg: f64,
+    },
+    Rib {
+        plane: PlaneRef,
+        x1_mm: f64,
+        y1_mm: f64,
+        x2_mm: f64,
+        y2_mm: f64,
+        thickness_mm: f64,
+        height_mm: f64,
+    },
+    MultiSketchLoft {
+        sketch_ids: Vec<FeatureId>,
+        ruled: bool,
+    },
     ImportedStep {
         path: PathBuf,
     },
@@ -264,6 +298,12 @@ impl FeatureNode {
             FeatureKind::LoftConic { .. } => "[L]",
             FeatureKind::RevolveBoss { .. } => "[↻]",
             FeatureKind::MirrorBody { .. } => "[⇄]",
+            FeatureKind::SweepPipe { .. } => "[∿]",
+            FeatureKind::Draft { .. } => "[∠]",
+            FeatureKind::LinearPattern { .. } => "[▦]",
+            FeatureKind::CircularBodyPattern { .. } => "[◎]",
+            FeatureKind::Rib { .. } => "[⊥]",
+            FeatureKind::MultiSketchLoft { .. } => "[⟐]",
             FeatureKind::ImportedStep { .. } => "[I]",
         }
     }
@@ -769,6 +809,199 @@ impl PartDocument {
                         }
                     }
                 }
+                FeatureKind::SweepPipe {
+                    spine_points,
+                    outer_dia_mm,
+                    wall_mm,
+                    cut,
+                } => {
+                    let r_out = (*outer_dia_mm * 0.5).max(0.5);
+                    let r_in = if *wall_mm > 0.1 && *wall_mm < r_out - 0.15 {
+                        r_out - *wall_mm
+                    } else {
+                        0.0
+                    };
+                    match BrepSolid::sweep_pipe(spine_points, r_out, r_in) {
+                        Ok(pipe) => {
+                            current_solid = match current_solid.take() {
+                                None => {
+                                    if *cut {
+                                        None
+                                    } else {
+                                        Some(pipe)
+                                    }
+                                }
+                                Some(prev) => {
+                                    let op_res = if *cut {
+                                        prev.cut(&pipe)
+                                    } else {
+                                        prev.fuse(&pipe)
+                                    };
+                                    match op_res {
+                                        Ok(res) => Some(res),
+                                        Err(e) => {
+                                            diagnostics.push(FeatureDiagnostic {
+                                                feature_id: feat.id,
+                                                message: e.to_string(),
+                                            });
+                                            Some(prev)
+                                        }
+                                    }
+                                }
+                            };
+                        }
+                        Err(e) => diagnostics.push(FeatureDiagnostic {
+                            feature_id: feat.id,
+                            message: e.to_string(),
+                        }),
+                    }
+                }
+                FeatureKind::Draft {
+                    neutral_plane,
+                    angle_deg,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        match base.draft(neutral_plane.to_frame(), *angle_deg) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::LinearPattern {
+                    count_x,
+                    spacing_x_mm,
+                    count_z,
+                    spacing_z_mm,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        match base.linear_pattern(*count_x, *spacing_x_mm, *count_z, *spacing_z_mm)
+                        {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::CircularBodyPattern {
+                    axis_plane,
+                    count,
+                    total_angle_deg,
+                } => {
+                    if let Some(base) = current_solid.take() {
+                        let f = axis_plane.to_frame();
+                        match base.circular_pattern(f.origin, f.normal, *count, *total_angle_deg) {
+                            Ok(res) => current_solid = Some(res),
+                            Err(e) => {
+                                diagnostics.push(FeatureDiagnostic {
+                                    feature_id: feat.id,
+                                    message: e.to_string(),
+                                });
+                                current_solid = Some(base);
+                            }
+                        }
+                    }
+                }
+                FeatureKind::Rib {
+                    plane,
+                    x1_mm,
+                    y1_mm,
+                    x2_mm,
+                    y2_mm,
+                    thickness_mm,
+                    height_mm,
+                } => {
+                    let dx = x2_mm - x1_mm;
+                    let dy = y2_mm - y1_mm;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 0.5 && *thickness_mm > 0.2 && *height_mm > 0.2 {
+                        let nx = -dy / len * (*thickness_mm * 0.5);
+                        let ny = dx / len * (*thickness_mm * 0.5);
+                        let poly = [
+                            [x1_mm + nx, y1_mm + ny],
+                            [x2_mm + nx, y2_mm + ny],
+                            [x2_mm - nx, y2_mm - ny],
+                            [x1_mm - nx, y1_mm - ny],
+                        ];
+                        match BrepSolid::extrude_polygon(plane.to_frame(), &poly, *height_mm, false)
+                        {
+                            Ok(rib) => {
+                                current_solid = match current_solid.take() {
+                                    None => Some(rib),
+                                    Some(prev) => prev.fuse(&rib).ok().or(Some(prev)),
+                                };
+                            }
+                            Err(e) => diagnostics.push(FeatureDiagnostic {
+                                feature_id: feat.id,
+                                message: e.to_string(),
+                            }),
+                        }
+                    }
+                }
+                FeatureKind::MultiSketchLoft { sketch_ids, ruled } => {
+                    let mut sections: Vec<Vec<[f64; 3]>> = Vec::new();
+                    for sid in sketch_ids {
+                        if let Some((frame, profs)) = sketches.get(sid) {
+                            if let Some(prof) = profs.first() {
+                                let pts_2d: Vec<[f64; 2]> = match prof {
+                                    ClosedProfile2D::Polygon { points, .. } => points.clone(),
+                                    ClosedProfile2D::Circle { cx, cy, radius, .. } => {
+                                        // Sample 16 points evenly so square-to-circle / polygon-to-circle lofts work cleanly
+                                        (0..16)
+                                            .map(|i| {
+                                                let a = (i as f64) * std::f64::consts::TAU / 16.0;
+                                                [cx + radius * a.cos(), cy + radius * a.sin()]
+                                            })
+                                            .collect()
+                                    }
+                                    ClosedProfile2D::WireLoop { segments, .. } => segments
+                                        .iter()
+                                        .map(|s| match *s {
+                                            WireSegment2D::Line { start, .. }
+                                            | WireSegment2D::Arc3Pt { start, .. } => start,
+                                        })
+                                        .collect(),
+                                };
+                                let pts_3d: Vec<[f64; 3]> = pts_2d
+                                    .into_iter()
+                                    .map(|[u, v]| frame.to_world(u, v).to_array())
+                                    .collect();
+                                if pts_3d.len() >= 3 {
+                                    sections.push(pts_3d);
+                                }
+                            }
+                        }
+                    }
+                    if sections.len() >= 2 {
+                        match BrepSolid::loft_polygons(&sections, *ruled) {
+                            Ok(loft) => {
+                                current_solid = match current_solid.take() {
+                                    None => Some(loft),
+                                    Some(prev) => prev.fuse(&loft).ok().or(Some(loft)),
+                                };
+                            }
+                            Err(e) => diagnostics.push(FeatureDiagnostic {
+                                feature_id: feat.id,
+                                message: e.to_string(),
+                            }),
+                        }
+                    } else {
+                        diagnostics.push(FeatureDiagnostic {
+                            feature_id: feat.id,
+                            message: "Multi-Loft benötigt mindestens 2 gültige Skizzen".into(),
+                        });
+                    }
+                }
                 FeatureKind::ImportedStep { path } => match BrepSolid::import_step(path) {
                     Ok(imported) => {
                         current_solid = match current_solid {
@@ -1058,5 +1291,95 @@ mod tests {
         let out2 = doc.rebuild(0.2);
         assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
         assert!(out2.mass_props.volume_mm3 > out1.mass_props.volume_mm3);
+    }
+
+    #[test]
+    fn m3_draft_sweep_rib_and_patterns_build_cleanly() {
+        let mut doc = PartDocument::empty("M3_Casting_Manifold");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 90.0, 60.0, false);
+        let s1 = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "Formschräge1 (5°)",
+            FeatureKind::Draft {
+                neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                angle_deg: 5.0,
+            },
+        );
+        doc.push_feature(
+            "Rippe1",
+            FeatureKind::Rib {
+                plane: PlaneRef::new(BasePlane::Top, 30.0),
+                x1_mm: -30.0,
+                y1_mm: 0.0,
+                x2_mm: 30.0,
+                y2_mm: 0.0,
+                thickness_mm: 8.0,
+                height_mm: 14.0,
+            },
+        );
+        doc.push_feature(
+            "Kühlkanal1 (3D Sweep)",
+            FeatureKind::SweepPipe {
+                spine_points: vec![[-55.0, 14.0, 0.0], [0.0, 14.0, 12.0], [55.0, 14.0, 0.0]],
+                outer_dia_mm: 10.0,
+                wall_mm: 0.0,
+                cut: true,
+            },
+        );
+
+        let out = doc.rebuild(0.25);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert!(out.solid.is_some());
+        assert!(out.mass_props.volume_mm3 > 100_000.0);
+
+        // Also test Linear Pattern on a small block
+        let mut pat_doc = PartDocument::empty("PatternTest");
+        let mut psk = Sketch2D::new();
+        psk.add_rectangle(0.0, 0.0, 15.0, 15.0, false);
+        let ps = pat_doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: psk,
+            },
+        );
+        pat_doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: ps,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        pat_doc.push_feature(
+            "Muster",
+            FeatureKind::LinearPattern {
+                count_x: 3,
+                spacing_x_mm: 25.0,
+                count_z: 2,
+                spacing_z_mm: 25.0,
+            },
+        );
+        let pat_out = pat_doc.rebuild(0.3);
+        assert!(pat_out.diagnostics.is_empty(), "{:?}", pat_out.diagnostics);
+        // 6 blocks * 15*15*10 = 13,500 mm³
+        assert!((pat_out.mass_props.volume_mm3 - 13_500.0).abs() < 20.0);
     }
 }

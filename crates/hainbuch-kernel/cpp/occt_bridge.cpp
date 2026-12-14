@@ -18,6 +18,8 @@
 #include <BRepGProp.hxx>
 #include <BRepGProp_Face.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepOffsetAPI_DraftAngle.hxx>
+#include <BRepOffsetAPI_MakePipe.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -29,9 +31,12 @@
 #include <GC_MakeArcOfCircle.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <GeomAPI_PointsToBSpline.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom_BSplineCurve.hxx>
 #include <IGESControl_Writer.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <Poly_Triangulation.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
@@ -538,6 +543,227 @@ std::unique_ptr<ShapeHandle> mirror_shape(
         throw std::runtime_error("OCCT Mirror + Fuse failed");
     }
     return std::make_unique<ShapeHandle>(fuse.Shape());
+}
+
+std::unique_ptr<ShapeHandle> make_sweep_pipe(
+    rust::Slice<const double> spine_xyz,
+    double profile_radius,
+    double inner_radius) {
+    size_t n_pts = spine_xyz.size() / 3;
+    if (n_pts < 2 || (spine_xyz.size() % 3) != 0) {
+        throw std::runtime_error("Sweep spine requires at least 2 3D points");
+    }
+    if (profile_radius <= 1e-4) {
+        throw std::runtime_error("Sweep profile radius must be positive");
+    }
+    try {
+        TopoDS_Wire spine_wire;
+        gp_Pnt p0(spine_xyz[0], spine_xyz[1], spine_xyz[2]);
+        gp_Vec tangent;
+
+        if (n_pts == 2) {
+            gp_Pnt p1(spine_xyz[3], spine_xyz[4], spine_xyz[5]);
+            tangent = gp_Vec(p0, p1);
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(p0, p1);
+            spine_wire = BRepBuilderAPI_MakeWire(e);
+        } else {
+            TColgp_Array1OfPnt arr(1, static_cast<int>(n_pts));
+            for (size_t i = 0; i < n_pts; ++i) {
+                arr.SetValue(
+                    static_cast<int>(i + 1),
+                    gp_Pnt(spine_xyz[3 * i], spine_xyz[3 * i + 1], spine_xyz[3 * i + 2]));
+            }
+            GeomAPI_PointsToBSpline bsp(arr, 2, 3, GeomAbs_C2, 1e-3);
+            if (!bsp.IsDone()) {
+                throw std::runtime_error("OCCT BSpline spine fit failed");
+            }
+            Handle(Geom_BSplineCurve) curve = bsp.Curve();
+            gp_Pnt d0;
+            curve->D1(curve->FirstParameter(), d0, tangent);
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(curve);
+            spine_wire = BRepBuilderAPI_MakeWire(e);
+        }
+
+        if (tangent.Magnitude() < 1e-6) {
+            tangent = gp_Vec(0.0, 1.0, 0.0);
+        }
+        gp_Ax2 profile_ax(p0, gp_Dir(tangent));
+        gp_Circ outer_circ(profile_ax, profile_radius);
+        TopoDS_Wire outer_wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(outer_circ));
+        BRepBuilderAPI_MakeFace mk_face(outer_wire, true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("OCCT Sweep profile face failed");
+        }
+
+        BRepOffsetAPI_MakePipe pipe_outer(spine_wire, mk_face.Face());
+        pipe_outer.Build();
+        if (!pipe_outer.IsDone()) {
+            throw std::runtime_error("OCCT MakePipe failed (check bend radius vs pipe diameter)");
+        }
+        TopoDS_Shape result = pipe_outer.Shape();
+
+        if (inner_radius > 0.2 && inner_radius < profile_radius - 0.15) {
+            gp_Circ inner_circ(profile_ax, inner_radius);
+            TopoDS_Wire inner_wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(inner_circ));
+            BRepBuilderAPI_MakeFace mk_in(inner_wire, true);
+            if (mk_in.IsDone()) {
+                BRepOffsetAPI_MakePipe pipe_inner(spine_wire, mk_in.Face());
+                pipe_inner.Build();
+                if (pipe_inner.IsDone()) {
+                    BRepAlgoAPI_Cut hollow(result, pipe_inner.Shape());
+                    hollow.SetFuzzyValue(1e-4);
+                    hollow.Build();
+                    if (hollow.IsDone()) {
+                        result = hollow.Shape();
+                    }
+                }
+            }
+        }
+        return std::make_unique<ShapeHandle>(result);
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Sweep error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> apply_draft_angle(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double dx, double dy, double dz,
+    double angle_deg) {
+    if (std::abs(angle_deg) < 0.05) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    try {
+        gp_Dir pull_dir(dx, dy, dz);
+        gp_Pln neutral_plane(gp_Pnt(ox, oy, oz), pull_dir);
+        double rad = angle_deg * M_PI / 180.0;
+
+        BRepOffsetAPI_DraftAngle draft(shape.shape);
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+
+        int added = 0;
+        for (int i = 1; i <= face_map.Extent(); ++i) {
+            const TopoDS_Face& f = TopoDS::Face(face_map(i));
+            BRepAdaptor_Surface surf(f, true);
+            if (surf.GetType() == GeomAbs_Plane) {
+                gp_Dir fn = surf.Plane().Axis().Direction();
+                // Side walls have normal roughly perpendicular to pull direction
+                if (std::abs(fn.Dot(pull_dir)) < 0.15) {
+                    draft.Add(f, pull_dir, rad, neutral_plane);
+                    if (draft.AddDone()) {
+                        added++;
+                    } else {
+                        draft.Remove(f);
+                    }
+                }
+            }
+        }
+
+        if (added == 0) {
+            return std::make_unique<ShapeHandle>(shape.shape);
+        }
+        draft.Build();
+        if (!draft.IsDone()) {
+            throw std::runtime_error("OCCT DraftAngle failed — try smaller draft angle");
+        }
+        return std::make_unique<ShapeHandle>(draft.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Draft error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> linear_pattern_shape(
+    const ShapeHandle& shape,
+    uint32_t count_x,
+    double spacing_x,
+    uint32_t count_z,
+    double spacing_z) {
+    uint32_t nx = std::max<uint32_t>(1, count_x);
+    uint32_t nz = std::max<uint32_t>(1, count_z);
+    if (nx == 1 && nz == 1) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    TopoDS_Shape acc = shape.shape;
+    for (uint32_t ix = 0; ix < nx; ++ix) {
+        for (uint32_t iz = 0; iz < nz; ++iz) {
+            if (ix == 0 && iz == 0) continue;
+            gp_Trsf trsf;
+            trsf.SetTranslation(gp_Vec(ix * spacing_x, 0.0, iz * spacing_z));
+            BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
+            if (!xf.IsDone()) continue;
+            BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
+            fuse.SetFuzzyValue(1e-4);
+            fuse.Build();
+            if (fuse.IsDone()) {
+                acc = fuse.Shape();
+            }
+        }
+    }
+    return std::make_unique<ShapeHandle>(acc);
+}
+
+std::unique_ptr<ShapeHandle> circular_pattern_shape(
+    const ShapeHandle& shape,
+    double ax_ox, double ax_oy, double ax_oz,
+    double ax_dx, double ax_dy, double ax_dz,
+    uint32_t count,
+    double total_angle_deg) {
+    if (count <= 1) {
+        return std::make_unique<ShapeHandle>(shape.shape);
+    }
+    gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
+    double step_rad = (total_angle_deg * M_PI / 180.0) / static_cast<double>(count);
+    TopoDS_Shape acc = shape.shape;
+    for (uint32_t i = 1; i < count; ++i) {
+        gp_Trsf trsf;
+        trsf.SetRotation(axis, step_rad * static_cast<double>(i));
+        BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
+        if (!xf.IsDone()) continue;
+        BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
+        fuse.SetFuzzyValue(1e-4);
+        fuse.Build();
+        if (fuse.IsDone()) {
+            acc = fuse.Shape();
+        }
+    }
+    return std::make_unique<ShapeHandle>(acc);
+}
+
+std::unique_ptr<ShapeHandle> make_loft_polygons(
+    rust::Slice<const uint32_t> section_point_counts,
+    rust::Slice<const double> all_xyz,
+    bool ruled) {
+    if (section_point_counts.size() < 2) {
+        throw std::runtime_error("Multi-profile Loft requires at least 2 sections");
+    }
+    try {
+        BRepOffsetAPI_ThruSections loft(true, ruled, 1e-5);
+        size_t offset = 0;
+        for (uint32_t cnt : section_point_counts) {
+            if (cnt < 3 || (offset + cnt) * 3 > all_xyz.size()) {
+                throw std::runtime_error("Invalid section point count in Loft");
+            }
+            BRepBuilderAPI_MakePolygon poly;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                size_t idx = (offset + k) * 3;
+                poly.Add(gp_Pnt(all_xyz[idx], all_xyz[idx + 1], all_xyz[idx + 2]));
+            }
+            poly.Close();
+            if (!poly.IsDone()) {
+                throw std::runtime_error("OCCT Loft section polygon failed");
+            }
+            loft.AddWire(poly.Wire());
+            offset += cnt;
+        }
+        loft.Build();
+        if (!loft.IsDone()) {
+            throw std::runtime_error("OCCT Multi-profile Loft failed");
+        }
+        return std::make_unique<ShapeHandle>(loft.Shape());
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("OCCT Multi-Loft error: ") + ex.GetMessageString());
+    }
 }
 
 TessellationResult tessellate_shape(
