@@ -422,6 +422,69 @@
       background: var(--red-tint); border-top: 1px solid #f1b0ba; display: none;
     }
     #diag.warn { color: #92400e; background: #fffbeb; border-top-color: #f3d19c; }
+
+    /* ===== 6. Engineering Workbenches (Assembly, Drawing, FEM, CAM) ===== */
+    .side-drawer {
+      position: absolute; top: 48px; right: 10px; bottom: 52px; width: 320px; max-width: calc(100% - 20px);
+      z-index: 16; display: none; flex-direction: column; overflow: hidden;
+      background: rgba(255,255,255,0.97); border: 1px solid var(--border-strong);
+      border-top: 2px solid var(--red); border-radius: 6px;
+      box-shadow: 0 10px 28px rgba(15,23,42,0.16);
+    }
+    .side-drawer.visible { display: flex; }
+    .drawer-hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 11px; background: var(--surface-alt); border-bottom: 1px solid var(--border);
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-2);
+    }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 9px 11px; font-size: 11.5px; }
+    .eng-sec { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-3); margin: 10px 0 5px; }
+    .eng-sec:first-child { margin-top: 0; }
+    .eng-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+    .eng-table th { text-align: left; padding: 4px 5px; background: var(--surface-alt); border-bottom: 1px solid var(--border-strong); color: var(--text-3); font-weight: 700; }
+    .eng-table td { padding: 4px 5px; border-bottom: 1px solid var(--border); color: var(--text); }
+    .eng-card {
+      padding: 6px 8px; border: 1px solid var(--border); border-radius: 4px;
+      background: #fff; margin-bottom: 5px;
+    }
+    .eng-card.hit { border-color: #f1b0ba; background: var(--red-tint); }
+    .gcode-pre {
+      font-family: var(--mono); font-size: 10.5px; line-height: 1.45;
+      background: var(--obsidian); color: #e5e7eb; padding: 8px 10px;
+      border-radius: 4px; overflow: auto; max-height: 260px; white-space: pre; margin: 4px 0 0;
+    }
+
+    #drawing-overlay {
+      position: absolute; inset: 0; z-index: 22; display: none; flex-direction: column;
+      background: #d9dfe8; overflow: hidden;
+    }
+    #drawing-overlay.visible { display: flex; }
+    .drw-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 6px 12px; background: var(--obsidian); color: #f3f4f6;
+      border-bottom: 1px solid #2b313c; font-size: 11.5px; flex-shrink: 0;
+    }
+    .drw-stage {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      overflow: auto; padding: 18px;
+    }
+    #drw-svg-host {
+      background: #ffffff; box-shadow: 0 12px 36px rgba(15,23,42,0.28);
+      max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center;
+    }
+    #drw-svg-host svg { width: 100%; height: auto; max-height: calc(100vh - 175px); display: block; }
+
+    #fem-legend {
+      position: absolute; left: 12px; top: 54px; z-index: 15; display: none;
+      width: 175px; background: rgba(255,255,255,0.95); border: 1px solid var(--border-strong);
+      border-top: 2px solid var(--red); border-radius: 6px; padding: 8px 10px;
+      box-shadow: 0 6px 20px rgba(15,23,42,0.12); font-size: 11px;
+    }
+    #fem-legend.visible { display: block; }
+    .fem-grad {
+      height: 10px; border-radius: 3px; margin: 6px 0 4px;
+      background: linear-gradient(90deg, #1d4ed8 0%, #06b6d4 28%, #22c55e 52%, #eab308 76%, #dc2626 100%);
+    }
   </style>
   <script type="importmap">
     {
@@ -452,6 +515,10 @@
     <nav class="nav-tabs" id="nav-tabs">
       <button class="nav-tab active" data-tab="features">Features</button>
       <button class="nav-tab" data-tab="sketch">Skizze</button>
+      <button class="nav-tab" data-tab="assembly">Baugruppe</button>
+      <button class="nav-tab" data-tab="drawing">Zeichnung</button>
+      <button class="nav-tab" data-tab="fem">FEM</button>
+      <button class="nav-tab" data-tab="cam">CAM</button>
       <button class="nav-tab" data-tab="evaluate">Auswerten</button>
       <button class="nav-tab" data-tab="library">Vorlagen</button>
       <button class="nav-tab" data-tab="export">Export</button>
@@ -635,6 +702,154 @@
       </button>
     </div>
 
+    <!-- TAB: ASSEMBLY (Phase 4 — Baugruppen .hcasm, Mates, Collision, BOM) -->
+    <div class="tool-group ribbon-pane" data-pane="assembly" style="display:none">
+      <span class="solve-badge solve-full" id="asm-collision-pill"><span class="solve-dot"></span><span id="asm-collision-text">0 Kollisionen</span></span>
+      <button class="tool-btn primary" id="btn-asm-preset">
+        <svg viewBox="0 0 24 24"><rect x="4" y="13" width="16" height="7" rx="1"/><path d="M7 13L9 5h6l2 8"/><path d="M12 2v3"/></svg>
+        <span>Spannsystem</span>
+      </button>
+      <button class="tool-btn" id="btn-asm-add-part">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+        <span>Teil einfügen</span>
+      </button>
+      <button class="tool-btn" id="btn-asm-refresh">
+        <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span>Prüfen</span>
+      </button>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="assembly" style="display:none">
+      <div class="ribbon-field">
+        <label for="asm-explode">Explosion</label>
+        <input id="asm-explode" type="range" min="0" max="150" step="5" value="0" style="width:92px;accent-color:var(--red)" />
+        <span class="tnum" id="asm-explode-val" style="font-family:var(--mono);font-size:11px;min-width:34px">0%</span>
+      </div>
+      <a class="tool-btn" href="/api/assembly/export/step" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>STEP Baugruppe</span>
+      </a>
+      <a class="tool-btn" href="/api/assembly/export/bom.csv" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1"/><path d="M4 9h16M4 14h16M10 4v16"/></svg>
+        <span>Stückliste CSV</span>
+      </a>
+      <a class="tool-btn" href="/api/assembly/export/hcasm" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>
+        <span>.hcasm</span>
+      </a>
+    </div>
+
+    <!-- TAB: DRAWING (Phase 5a — OCCT HLR 2D Technical Drawings .hcdrw / PDF / DXF) -->
+    <div class="tool-group ribbon-pane" data-pane="drawing" style="display:none">
+      <button class="tool-btn primary" id="btn-drw-gen">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 14h18M12 4v16"/></svg>
+        <span>Ableiten (HLR)</span>
+      </button>
+      <div class="ribbon-field">
+        <label for="drw-sheet">Blatt</label>
+        <select id="drw-sheet" class="cad-select" style="width:98px;padding:2px 5px;font-size:11px">
+          <option value="A4Landscape">ISO A4 Quer</option>
+          <option value="A3Landscape">ISO A3 Quer</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="drw-hidden" checked />Verdeckte</label>
+        <label class="chk"><input type="checkbox" id="drw-section" checked />Schnitt A-A</label>
+      </div>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="drawing" style="display:none">
+      <a class="tool-btn primary" href="/api/drawing/export/pdf" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>Vektor-PDF</span>
+      </a>
+      <a class="tool-btn" href="/api/drawing/export/dxf" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>AutoCAD DXF</span>
+      </a>
+      <a class="tool-btn" href="/api/drawing/export/svg" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>SVG</span>
+      </a>
+      <a class="tool-btn" href="/api/drawing/export/hcdrw" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>
+        <span>.hcdrw</span>
+      </a>
+    </div>
+
+    <!-- TAB: FEM (Phase 5b — 3D Hexahedral Linear-Elastic Structural Analysis) -->
+    <div class="tool-group ribbon-pane" data-pane="fem" style="display:none">
+      <button class="tool-btn primary" id="btn-fem-run">
+        <svg viewBox="0 0 24 24"><polygon points="12,3 21,8 21,16 12,21 3,16 3,8"/><path d="M12 3v18M3 8l9 5 9-5"/></svg>
+        <span>FEM lösen</span>
+      </button>
+      <button class="tool-btn" id="btn-fem-clear">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        <span>Reset</span>
+      </button>
+      <div class="ribbon-field">
+        <label for="fem-mat">Werkstoff</label>
+        <select id="fem-mat" class="cad-select" style="width:128px;padding:2px 5px;font-size:11px">
+          <option value="AlloySteel42CrMo4">42CrMo4 (210 GPa)</option>
+          <option value="Aluminum6061">Al 6061-T6 (69 GPa)</option>
+          <option value="Stainless304">1.4301 V2A (193 GPa)</option>
+          <option value="TitaniumTi6Al4V">Ti-6Al-4V (114 GPa)</option>
+          <option value="BrassCuZn39Pb3">Messing (97 GPa)</option>
+          <option value="PomDelrin">POM-C (3,1 GPa)</option>
+        </select>
+        <label for="fem-fixed">Lager</label>
+        <select id="fem-fixed" class="cad-select" style="width:74px;padding:2px 4px;font-size:11px">
+          <option value="BottomY">Unten</option>
+          <option value="TopY">Oben</option>
+          <option value="LeftX">Links</option>
+          <option value="RightX">Rechts</option>
+          <option value="BackZ">Hinten</option>
+        </select>
+        <label for="fem-load">Last</label>
+        <select id="fem-load" class="cad-select" style="width:74px;padding:2px 4px;font-size:11px">
+          <option value="TopY">Oben</option>
+          <option value="RightX">Rechts</option>
+          <option value="FrontZ">Vorne</option>
+          <option value="BottomY">Unten</option>
+        </select>
+        <label for="fem-fy">F<sub>Y</sub> (N)</label>
+        <input class="num-input" id="fem-fy" type="number" value="-15000" step="1000" style="width:70px" />
+        <label for="fem-scale">Verf.</label>
+        <input id="fem-scale" type="range" min="0" max="600" step="10" value="150" style="width:68px;accent-color:var(--red)" />
+      </div>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="fem" style="display:none">
+      <div class="ribbon-field" id="fem-summary"><span class="tnum" style="font-size:11px;font-weight:600">Bereit für 3D-Strukturanalyse</span></div>
+    </div>
+
+    <!-- TAB: CAM (Phase 5c — 2.5D / 3-Axis / 5-Axis CNC Toolpaths & G-Code) -->
+    <div class="tool-group ribbon-pane" data-pane="cam" style="display:none">
+      <button class="tool-btn primary" id="btn-cam-gen">
+        <svg viewBox="0 0 24 24"><path d="M9 3h6v7l-3 5-3-5V3z"/><path d="M4 19h16" stroke-dasharray="3 2"/></svg>
+        <span>Werkzeugwege</span>
+      </button>
+      <button class="tool-btn" id="btn-cam-play">
+        <svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>
+        <span id="cam-play-label">Simulieren</span>
+      </button>
+      <button class="tool-btn" id="btn-cam-clear">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        <span>Ausblenden</span>
+      </button>
+      <div class="ribbon-field">
+        <label class="chk"><input type="checkbox" id="cam-op-face" checked />Plan</label>
+        <label class="chk"><input type="checkbox" id="cam-op-cont" checked />2,5D</label>
+        <label class="chk"><input type="checkbox" id="cam-op-drill" checked />G83</label>
+        <label class="chk"><input type="checkbox" id="cam-op-3ax" checked />3-Achs</label>
+        <label class="chk"><input type="checkbox" id="cam-op-5ax" checked />5-Achs</label>
+        <label for="cam-allow">Aufmaß</label>
+        <input class="num-input" id="cam-allow" type="number" value="2" min="0" max="15" step="0.5" style="width:48px" />
+      </div>
+      <a class="tool-btn" href="/api/cam/export/gcode" style="text-decoration:none">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
+        <span>G-Code (.nc)</span>
+      </a>
+    </div>
+    <div class="tool-group ribbon-pane" data-pane="cam" style="display:none">
+      <div class="ribbon-field" id="cam-summary"><span class="tnum" style="font-size:11px;font-weight:600">Werkzeugbibliothek: 5 Werkzeuge</span></div>
+    </div>
+
     <!-- TAB: EVALUATE -->
     <div class="tool-group ribbon-pane" data-pane="evaluate" style="display:none">
       <button class="tool-btn" id="btn-measure">
@@ -808,6 +1023,48 @@
       <div id="bottom-hud">
         <div id="pick-hud">Ebene oder Bauteilfläche wählen · Orbit: Ziehen · Zoom: Scroll / Pinch</div>
         <button id="btn-sketch-selected">Auf Ebene skizzieren</button>
+      </div>
+
+      <!-- Phase 4: Assembly Inspector Drawer -->
+      <div class="side-drawer" id="asm-drawer">
+        <div class="drawer-hdr">
+          <span>Baugruppen-Manager</span>
+          <button class="mini-btn" id="btn-asm-close">×</button>
+        </div>
+        <div class="drawer-body" id="asm-drawer-body">Lade Baugruppe…</div>
+      </div>
+
+      <!-- Phase 5a: 2D Technical Drawing Sheet Overlay -->
+      <div id="drawing-overlay">
+        <div class="drw-bar">
+          <span id="drw-bar-title" style="font-weight:700">2D-Zeichnungsableitung (OpenCASCADE HLR)</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span id="drw-dims-inline" class="tnum" style="color:#cbd5e1;font-size:11px"></span>
+            <button class="mini-btn red" id="btn-drw-close">Zurück zu 3D</button>
+          </div>
+        </div>
+        <div class="drw-stage">
+          <div id="drw-svg-host"></div>
+        </div>
+      </div>
+
+      <!-- Phase 5b: FEM Von-Mises Stress Legend -->
+      <div id="fem-legend">
+        <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-2)">Von-Mises Spannung</div>
+        <div class="fem-grad"></div>
+        <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--text-2)">
+          <span>0 MPa</span><span id="fem-max-lbl">0 MPa</span>
+        </div>
+        <div id="fem-legend-stats" class="tnum" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);font-size:11px;line-height:1.45;color:var(--text-2)"></div>
+      </div>
+
+      <!-- Phase 5c: CAM G-Code & Tool Library Drawer -->
+      <div class="side-drawer" id="cam-drawer">
+        <div class="drawer-hdr">
+          <span>CAM-Werkzeuge &amp; G-Code</span>
+          <button class="mini-btn" id="btn-cam-drawer-close">×</button>
+        </div>
+        <div class="drawer-body" id="cam-drawer-body">Noch keine Werkzeugwege berechnet.</div>
       </div>
     </div>
   </div>
@@ -1043,6 +1300,25 @@ let manipPickMeshes = [];
 let activeManipDrag = null;
 let suppressNextPickUp = false;
 
+// Phase 4 / 5 Scene Groups & Workbench States
+const assemblyGroup = new THREE.Group();
+assemblyGroup.visible = false;
+scene.add(assemblyGroup);
+let assemblyMode = false;
+let currentAssembly = null;
+
+const camGroup = new THREE.Group();
+scene.add(camGroup);
+let currentCam = null;
+let camToolMesh = null;
+let camPlaying = false;
+let camPlaySeg = 0;
+let camPlayT = 0;
+
+let currentFem = null;
+let basePositionsBackup = null;
+let baseColorsBackup = null;
+
 let sectionConfig = { enabled: false, axis: 'Z', offset_mm: 0 };
 let sectionTimer = null;
 let showEdges = true;
@@ -1118,6 +1394,19 @@ function setActiveRibbonTab(tabName) {
   document.querySelectorAll('.ribbon-pane').forEach(p => {
     p.style.display = (p.dataset.pane === tabName) ? 'flex' : 'none';
   });
+  const drwOv = document.getElementById('drawing-overlay');
+  if (tabName === 'assembly') {
+    setAssemblyMode(true);
+    drwOv.classList.remove('visible');
+  } else {
+    if (assemblyMode) setAssemblyMode(false);
+    if (tabName === 'drawing') {
+      drwOv.classList.add('visible');
+      generateDrawingLive();
+    } else {
+      drwOv.classList.remove('visible');
+    }
+  }
 }
 document.querySelectorAll('.nav-tab').forEach(t => {
   t.onclick = () => {
@@ -1145,6 +1434,7 @@ resize();
 function animate() {
   requestAnimationFrame(animate);
   if (controls.enabled) controls.update();
+  stepCamAnimation();
   renderer.render(scene, camera);
   drawSketchOverlay2D();
 }
@@ -1961,8 +2251,12 @@ function updateScene(state, fit = false) {
       polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     });
     solidMesh = new THREE.Mesh(geom, mat);
-    solidMesh.visible = !wireframeOnly;
+    solidMesh.visible = !wireframeOnly && !assemblyMode;
     scene.add(solidMesh);
+    basePositionsBackup = new Float32Array(pos);
+    baseColorsBackup = new Float32Array(col);
+    currentFem = null;
+    document.getElementById('fem-legend').classList.remove('visible');
   }
 
   if (m.edge_positions.length) {
@@ -1973,7 +2267,7 @@ function updateScene(state, fit = false) {
     }
     egeom.setAttribute('position', new THREE.BufferAttribute(epos, 3));
     edgeLines = new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x1e242c, transparent: true, opacity: 0.85 }));
-    edgeLines.visible = showEdges || wireframeOnly;
+    edgeLines.visible = (showEdges || wireframeOnly) && !assemblyMode;
     scene.add(edgeLines);
   }
 
@@ -3167,6 +3461,371 @@ window.addEventListener('keydown', e => {
     pushDocNow();
   }
 });
+
+// ===== Phase 4: Assembly Workbench =====
+function setAssemblyMode(enabled) {
+  assemblyMode = enabled;
+  assemblyGroup.visible = enabled;
+  if (solidMesh) solidMesh.visible = !enabled && !wireframeOnly;
+  if (edgeLines) edgeLines.visible = !enabled && (showEdges || wireframeOnly);
+  manipGroup.visible = !enabled;
+  camGroup.visible = !enabled;
+  document.getElementById('asm-drawer').classList.toggle('visible', enabled);
+  if (enabled) {
+    if (!currentAssembly) loadAssembly('/api/assembly', 'GET');
+    else renderAssembly3D(currentAssembly);
+  }
+}
+
+async function loadAssembly(url, method = 'GET', body = null) {
+  const opts = { method };
+  if (body !== null) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(url, opts);
+  if (!r.ok) return;
+  currentAssembly = await r.json();
+  renderAssembly3D(currentAssembly);
+  renderAssemblyDrawer(currentAssembly);
+}
+
+function renderAssembly3D(asm) {
+  disposeObject3D(assemblyGroup);
+  let bbox = new THREE.Box3();
+  for (const comp of (asm.components || [])) {
+    const m = comp.mesh;
+    if (!m?.positions?.length || !m?.indices?.length) continue;
+    const geom = new THREE.BufferGeometry();
+    const pos = new Float32Array(m.positions.length * 3);
+    const norm = new Float32Array(m.normals.length * 3);
+    for (let i = 0; i < m.positions.length; i++) {
+      pos[3*i] = m.positions[i][0]; pos[3*i+1] = m.positions[i][1]; pos[3*i+2] = m.positions[i][2];
+      norm[3*i] = m.normals[i][0]; norm[3*i+1] = m.normals[i][1]; norm[3*i+2] = m.normals[i][2];
+    }
+    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geom.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    geom.setIndex(m.indices);
+    geom.computeBoundingBox();
+    if (geom.boundingBox) bbox.union(geom.boundingBox);
+
+    const col = comp.interferes
+      ? new THREE.Color(0xc8102e)
+      : new THREE.Color(comp.color[0], comp.color[1], comp.color[2]);
+    const mat = new THREE.MeshStandardMaterial({
+      color: col, metalness: 0.56, roughness: 0.34, envMapIntensity: 0.9,
+      polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    });
+    assemblyGroup.add(new THREE.Mesh(geom, mat));
+
+    if (m.edge_positions?.length) {
+      const egeom = new THREE.BufferGeometry();
+      const epos = new Float32Array(m.edge_positions.length * 3);
+      for (let i = 0; i < m.edge_positions.length; i++) {
+        epos[3*i] = m.edge_positions[i][0]; epos[3*i+1] = m.edge_positions[i][1]; epos[3*i+2] = m.edge_positions[i][2];
+      }
+      egeom.setAttribute('position', new THREE.BufferAttribute(epos, 3));
+      assemblyGroup.add(new THREE.LineSegments(egeom, new THREE.LineBasicMaterial({ color: 0x1e242c, transparent: true, opacity: 0.8 })));
+    }
+  }
+  if (!bbox.isEmpty() && assemblyMode) {
+    const center = bbox.getCenter(new THREE.Vector3());
+    const diag = bbox.min.distanceTo(bbox.max);
+    if (diag > 1) {
+      controls.target.copy(center);
+      const dir = camera.position.clone().sub(center).normalize();
+      if (dir.lengthSq() < 0.01) dir.set(1, 0.72, 1).normalize();
+      camera.position.copy(center).addScaledVector(dir, diag * 1.45);
+      controls.update();
+    }
+  }
+}
+
+function renderAssemblyDrawer(asm) {
+  const hits = (asm.collisions || []).filter(c => c.report.interferes);
+  const pill = document.getElementById('asm-collision-pill');
+  const ptxt = document.getElementById('asm-collision-text');
+  pill.className = 'solve-badge ' + (hits.length ? 'solve-over' : 'solve-full');
+  ptxt.textContent = hits.length ? `${hits.length} Kollision${hits.length > 1 ? 'en' : ''}!` : '0 Kollisionen';
+
+  const expPct = Math.round((asm.doc.exploded_factor || 0) * 100);
+  document.getElementById('asm-explode').value = String(expPct);
+  document.getElementById('asm-explode-val').textContent = `${expPct}%`;
+  document.getElementById('st-left').textContent = `Baugruppe: ${asm.doc.name}`;
+  document.getElementById('st-right').textContent = `${asm.components.length} Teile | ${fmtDe(asm.total_mass_grams / 1000, 2)} kg | ${hits.length} Kollisionen | ${Math.round(asm.elapsed_ms)} ms`;
+
+  const body = document.getElementById('asm-drawer-body');
+  body.innerHTML = '';
+
+  const sec1 = document.createElement('div'); sec1.className = 'eng-sec'; sec1.textContent = `Komponenten (${asm.doc.components.length})`;
+  body.appendChild(sec1);
+  asm.doc.components.forEach(c => {
+    const rc = asm.components.find(x => x.id === c.id);
+    const card = document.createElement('div');
+    card.className = 'eng-card' + (rc?.interferes ? ' hit' : '');
+    const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:6px';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !c.suppressed; cb.style.accentColor = '#c8102e';
+    cb.onchange = () => { c.suppressed = !cb.checked; loadAssembly('/api/assembly', 'POST', asm.doc); };
+    const nm = document.createElement('span'); nm.style.cssText = 'font-weight:700;flex:1'; nm.textContent = `${c.name}${c.fixed ? ' (Fix)' : ''}`;
+    const ms = document.createElement('span'); ms.className = 'tnum'; ms.style.color = 'var(--text-3)'; ms.textContent = rc ? `${fmtDe(rc.mass_grams, 0)} g` : '–';
+    row.append(cb, nm, ms); card.appendChild(row); body.appendChild(card);
+  });
+
+  const sec2 = document.createElement('div'); sec2.className = 'eng-sec'; sec2.textContent = `Verknüpfungen / Mates (${asm.doc.mates.length})`;
+  body.appendChild(sec2);
+  asm.doc.mates.forEach(m => {
+    const card = document.createElement('div'); card.className = 'eng-card';
+    const top = document.createElement('div'); top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-weight:600';
+    top.textContent = m.name;
+    card.appendChild(top);
+    const kindKey = Object.keys(m.kind)[0], kv = m.kind[kindKey];
+    if (kindKey === 'Distance' || kindKey === 'Slider' || kindKey === 'Revolute') {
+      const fld = kindKey === 'Distance' ? 'distance_mm' : (kindKey === 'Slider' ? 'travel_mm' : 'angle_deg');
+      const unit = kindKey === 'Revolute' ? '°' : 'mm';
+      const min = kindKey === 'Revolute' ? -180 : -60, max = kindKey === 'Revolute' ? 180 : 100;
+      const rng = document.createElement('input'); rng.type = 'range'; rng.min = min; rng.max = max; rng.step = 1; rng.value = kv[fld];
+      rng.style.cssText = 'width:100%;accent-color:var(--red);margin-top:4px';
+      const valSpan = document.createElement('span'); valSpan.className = 'tnum'; valSpan.style.cssText = 'font-family:var(--mono);font-size:10.5px;color:var(--text-2)';
+      valSpan.textContent = `${fmtDe(kv[fld], 1)} ${unit}`;
+      top.appendChild(valSpan);
+      rng.onchange = () => { kv[fld] = parseFloat(rng.value); loadAssembly('/api/assembly', 'POST', asm.doc); };
+      rng.oninput = () => { valSpan.textContent = `${fmtDe(parseFloat(rng.value), 1)} ${unit}`; };
+      card.appendChild(rng);
+    }
+    body.appendChild(card);
+  });
+
+  const sec3 = document.createElement('div'); sec3.className = 'eng-sec'; sec3.textContent = 'Kollisionsprüfung (OCCT BRepExtrema)';
+  body.appendChild(sec3);
+  const ctbl = document.createElement('table'); ctbl.className = 'eng-table';
+  ctbl.innerHTML = '<thead><tr><th>Paarung</th><th>Abstand</th><th>Status</th></tr></thead>';
+  const ctb = document.createElement('tbody');
+  (asm.collisions || []).forEach(c => {
+    const tr = document.createElement('tr');
+    const st = c.report.interferes
+      ? `<b style="color:var(--red)">Kollision (${fmtDe(c.report.interference_volume_mm3, 0)} mm³)</b>`
+      : '<span style="color:#15803d">Frei</span>';
+    tr.innerHTML = `<td>${c.comp_a_name} / ${c.comp_b_name}</td><td>${fmtDe(c.report.min_distance_mm, 2)} mm</td><td>${st}</td>`;
+    ctb.appendChild(tr);
+  });
+  ctbl.appendChild(ctb); body.appendChild(ctbl);
+
+  const sec4 = document.createElement('div'); sec4.className = 'eng-sec'; sec4.textContent = 'Stückliste (BOM)';
+  body.appendChild(sec4);
+  const btbl = document.createElement('table'); btbl.className = 'eng-table';
+  btbl.innerHTML = '<thead><tr><th>Pos</th><th>Art.-Nr.</th><th>Benennung</th><th>Anz</th><th>Masse</th></tr></thead>';
+  const btb = document.createElement('tbody');
+  (asm.bom || []).forEach(row => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${row.item_no}</td><td>${row.part_number}</td><td>${row.name}</td><td>${row.quantity}</td><td>${fmtDe(row.total_mass_grams, 0)} g</td>`;
+    btb.appendChild(tr);
+  });
+  btbl.appendChild(btb); body.appendChild(btbl);
+}
+
+document.getElementById('btn-asm-preset').onclick = () => loadAssembly('/api/assembly/preset/chuck', 'POST');
+document.getElementById('btn-asm-add-part').onclick = () => loadAssembly('/api/assembly/add-current-part', 'POST');
+document.getElementById('btn-asm-refresh').onclick = () => currentAssembly ? loadAssembly('/api/assembly', 'POST', currentAssembly.doc) : loadAssembly('/api/assembly');
+document.getElementById('btn-asm-close').onclick = () => setActiveRibbonTab('features');
+document.getElementById('asm-explode').oninput = (e) => {
+  const v = parseFloat(e.target.value);
+  document.getElementById('asm-explode-val').textContent = `${Math.round(v)}%`;
+};
+document.getElementById('asm-explode').onchange = (e) => {
+  if (!currentAssembly) return;
+  currentAssembly.doc.exploded_factor = parseFloat(e.target.value) / 100.0;
+  loadAssembly('/api/assembly', 'POST', currentAssembly.doc);
+};
+
+// ===== Phase 5a: 2D Technical Drawing Workbench =====
+async function generateDrawingLive() {
+  const host = document.getElementById('drw-svg-host');
+  host.innerHTML = '<div style="padding:28px;color:#4b5563;font-size:13px">Berechne OpenCASCADE HLR-Projektion…</div>';
+  const cfg = {
+    schema_version: 1,
+    title: currentState?.doc?.name || 'HAINBUCH Bauteil',
+    part_number: 'HB-' + (currentState?.doc?.name || 'PART').replace(/[^A-Za-z0-9]/g, '').slice(0, 10).toUpperCase(),
+    author: 'Hainbuch CAD',
+    sheet_size: document.getElementById('drw-sheet').value,
+    show_hidden_lines: document.getElementById('drw-hidden').checked,
+    include_section_view: document.getElementById('drw-section').checked,
+    gdt_callouts: [
+      { symbol: 'Flatness', tolerance_mm: 0.01, datum: 'A', note: 'Planfläche' },
+      { symbol: 'Runout', tolerance_mm: 0.015, datum: 'A', note: 'Spannbohrung' },
+      { symbol: 'Perpendicularity', tolerance_mm: 0.02, datum: 'A', note: 'Stirnfläche' },
+    ],
+  };
+  const r = await fetch('/api/drawing/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  if (!r.ok) {
+    host.innerHTML = '<div style="padding:28px;color:#c8102e">Kein 3D-Bauteil für Zeichnungsableitung vorhanden.</div>';
+    return;
+  }
+  const drw = await r.json();
+  host.innerHTML = drw.svg;
+  document.getElementById('drw-bar-title').textContent = `${drw.config.title} · Maßstab ${drw.scale_label} · ${drw.views.length} Ansichten`;
+  document.getElementById('drw-dims-inline').textContent = (drw.dimensions || []).map(d => `${d.label}: ${fmtDe(d.value_mm, 1)} mm`).join('  |  ');
+}
+document.getElementById('btn-drw-gen').onclick = generateDrawingLive;
+document.getElementById('drw-sheet').onchange = generateDrawingLive;
+document.getElementById('drw-hidden').onchange = generateDrawingLive;
+document.getElementById('drw-section').onchange = generateDrawingLive;
+document.getElementById('btn-drw-close').onclick = () => setActiveRibbonTab('features');
+
+// ===== Phase 5b: 3D FEM Structural Simulation =====
+function jetColor(t) {
+  const c = Math.max(0, Math.min(1, t));
+  if (c < 0.25) { const k = c / 0.25; return [0.11*(1-k)+0.02*k, 0.31*(1-k)+0.71*k, 0.85*(1-k)+0.83*k]; }
+  if (c < 0.50) { const k = (c-0.25)/0.25; return [0.02*(1-k)+0.13*k, 0.71*(1-k)+0.77*k, 0.83*(1-k)+0.37*k]; }
+  if (c < 0.75) { const k = (c-0.50)/0.25; return [0.13*(1-k)+0.92*k, 0.77*(1-k)+0.70*k, 0.37*(1-k)+0.03*k]; }
+  const k = (c-0.75)/0.25; return [0.92*(1-k)+0.86*k, 0.70*(1-k)+0.15*k, 0.03*(1-k)+0.15*k];
+}
+
+function applyFemOverlay() {
+  if (!solidMesh || !currentFem || !basePositionsBackup) return;
+  const geom = solidMesh.geometry;
+  const posAttr = geom.getAttribute('position');
+  const colAttr = geom.getAttribute('color');
+  const scale = parseFloat(document.getElementById('fem-scale').value) || 0;
+  const maxVm = Math.max(currentFem.max_von_mises_mpa, 1e-4);
+  const vms = currentFem.vertex_von_mises_mpa;
+  const disps = currentFem.vertex_displacements;
+  for (let i = 0; i < posAttr.count; i++) {
+    const d = disps[i] || [0, 0, 0];
+    posAttr.setXYZ(i, basePositionsBackup[3*i] + d[0]*scale, basePositionsBackup[3*i+1] + d[1]*scale, basePositionsBackup[3*i+2] + d[2]*scale);
+    const [r, g, b] = jetColor((vms[i] || 0) / maxVm);
+    colAttr.setXYZ(i, r, g, b);
+  }
+  posAttr.needsUpdate = true;
+  colAttr.needsUpdate = true;
+}
+
+function clearFemOverlay() {
+  currentFem = null;
+  document.getElementById('fem-legend').classList.remove('visible');
+  if (solidMesh && basePositionsBackup && baseColorsBackup) {
+    solidMesh.geometry.getAttribute('position').array.set(basePositionsBackup);
+    solidMesh.geometry.getAttribute('color').array.set(baseColorsBackup);
+    solidMesh.geometry.getAttribute('position').needsUpdate = true;
+    solidMesh.geometry.getAttribute('color').needsUpdate = true;
+  }
+}
+
+document.getElementById('btn-fem-run').onclick = async () => {
+  const sumEl = document.getElementById('fem-summary');
+  sumEl.innerHTML = '<span style="font-size:11px;font-weight:600">Löse 3D-FEM-Steifigkeitsmatrix (PCG)…</span>';
+  const cfg = {
+    grid_resolution: 11,
+    fixed_side: document.getElementById('fem-fixed').value,
+    load_side: document.getElementById('fem-load').value,
+    force_n: [0, parseFloat(document.getElementById('fem-fy').value) || -15000, 0],
+    material: document.getElementById('fem-mat').value,
+  };
+  const r = await fetch('/api/fem/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  if (!r.ok) { sumEl.textContent = 'FEM-Fehler: kein 3D-Bauteil.'; return; }
+  currentFem = await r.json();
+  applyFemOverlay();
+  const sfColor = currentFem.min_safety_factor < 1.5 ? 'var(--red)' : '#15803d';
+  sumEl.innerHTML = `<span class="tnum" style="font-size:11px;font-weight:600">Max σ<sub>vM</sub>: <b>${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa</b> · Max u: <b>${fmtDe(currentFem.max_displacement_mm, 4)} mm</b> · SF: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b> (${Math.round(currentFem.elapsed_ms)} ms)</span>`;
+  document.getElementById('fem-max-lbl').textContent = `${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa`;
+  document.getElementById('fem-legend-stats').innerHTML =
+    `Elemente: <b>${currentFem.num_elements}</b> (H8)<br>Freiheitsgrade: <b>${currentFem.num_dofs}</b><br>Streckgrenze R<sub>p0,2</sub>: <b>${fmtDe(currentFem.yield_strength_mpa, 0)} MPa</b><br>Sicherheit: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b>`;
+  document.getElementById('fem-legend').classList.add('visible');
+};
+document.getElementById('btn-fem-clear').onclick = clearFemOverlay;
+document.getElementById('fem-scale').oninput = applyFemOverlay;
+
+// ===== Phase 5c: CAM Toolpaths, Simulation & ISO G-Code =====
+function clearCamOverlay() {
+  camPlaying = false;
+  document.getElementById('cam-play-label').textContent = 'Simulieren';
+  disposeObject3D(camGroup);
+  camToolMesh = null;
+  document.getElementById('cam-drawer').classList.remove('visible');
+}
+
+function renderCam3D(cam) {
+  disposeObject3D(camGroup);
+  const rapidPts = [];
+  const cutBuckets = { 1: [], 2: [], 3: [], 4: [], 5: [] };
+  for (const seg of (cam.segments || [])) {
+    if (seg.rapid) rapidPts.push(...seg.from_cad, ...seg.to_cad);
+    else (cutBuckets[seg.op_index] || cutBuckets[1]).push(...seg.from_cad, ...seg.to_cad);
+  }
+  if (rapidPts.length) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(rapidPts, 3));
+    const ln = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color: 0xd97706, dashSize: 4, gapSize: 3, transparent: true, opacity: 0.72 }));
+    ln.computeLineDistances();
+    camGroup.add(ln);
+  }
+  const opColors = { 1: 0x0284c7, 2: 0x155ec2, 3: 0xc8102e, 4: 0x16a34a, 5: 0x7c3aed };
+  for (const [op, pts] of Object.entries(cutBuckets)) {
+    if (!pts.length) continue;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    camGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: opColors[op] || 0x155ec2 })));
+  }
+  // 3D animated CNC cutter tool
+  const toolGrp = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(3.0, 3.0, 26, 16), new THREE.MeshStandardMaterial({ color: 0xc8102e, metalness: 0.6, roughness: 0.25 }));
+  body.position.y = 13;
+  const tip = new THREE.Mesh(new THREE.CylinderGeometry(3.0, 1.5, 4, 16), new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.8, roughness: 0.2 }));
+  tip.position.y = 2;
+  toolGrp.add(body, tip);
+  if (cam.segments?.length) toolGrp.position.set(...cam.segments[0].from_cad);
+  camToolMesh = toolGrp;
+  camGroup.add(toolGrp);
+}
+
+function stepCamAnimation() {
+  if (!camPlaying || !currentCam?.segments?.length || !camToolMesh) return;
+  const seg = currentCam.segments[camPlaySeg];
+  camPlayT += seg.rapid ? 0.25 : 0.14;
+  if (camPlayT >= 1.0) {
+    camPlayT = 0;
+    camPlaySeg = (camPlaySeg + 1) % currentCam.segments.length;
+  }
+  const s = currentCam.segments[camPlaySeg];
+  camToolMesh.position.set(
+    s.from_cad[0] + (s.to_cad[0] - s.from_cad[0]) * camPlayT,
+    s.from_cad[1] + (s.to_cad[1] - s.from_cad[1]) * camPlayT,
+    s.from_cad[2] + (s.to_cad[2] - s.from_cad[2]) * camPlayT
+  );
+}
+
+document.getElementById('btn-cam-gen').onclick = async () => {
+  const cfg = {
+    stock_allowance_mm: parseFloat(document.getElementById('cam-allow').value) || 2.0,
+    stepdown_mm: 6.0,
+    stepover_ratio: 0.55,
+    safe_z_mm: 15.0,
+    enable_facing: document.getElementById('cam-op-face').checked,
+    enable_contour_25d: document.getElementById('cam-op-cont').checked,
+    enable_drilling: document.getElementById('cam-op-drill').checked,
+    enable_3axis_surface: document.getElementById('cam-op-3ax').checked,
+    enable_5axis_indexed: document.getElementById('cam-op-5ax').checked,
+  };
+  const r = await fetch('/api/cam/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  if (!r.ok) return;
+  currentCam = await r.json();
+  camPlaySeg = 0; camPlayT = 0;
+  renderCam3D(currentCam);
+  document.getElementById('cam-summary').innerHTML =
+    `<span class="tnum" style="font-size:11px;font-weight:600">Laufzeit: <b>${fmtDe(currentCam.estimated_time_min, 1)} min</b> · Weg: <b>${fmtDe(currentCam.total_cut_length_mm, 0)} mm</b> · Bohrungen: <b>${currentCam.detected_holes.length}</b> · 5-Achs: <b>${currentCam.detected_tilted_faces}</b></span>`;
+  const drawer = document.getElementById('cam-drawer-body');
+  const tRows = (currentCam.tools || []).map(t => `<tr><td>T${String(t.number).padStart(2,'0')}</td><td>${t.name}</td><td>${t.rpm}</td><td>${Math.round(t.feed_mm_min)}</td></tr>`).join('');
+  const gLines = currentCam.gcode.split('\n');
+  const gPreview = gLines.slice(0, 140).join('\n') + (gLines.length > 140 ? `\n... (${gLines.length} Zeilen gesamt — G-Code exportieren)` : '');
+  drawer.innerHTML = `<div class="eng-sec">Werkzeugbibliothek</div><table class="eng-table"><thead><tr><th>Nr</th><th>Werkzeug</th><th>n (1/min)</th><th>F (mm/min)</th></tr></thead><tbody>${tRows}</tbody></table><div class="eng-sec">DIN/ISO G-Code (${gLines.length} Zeilen)</div><pre class="gcode-pre">${gPreview.replace(/</g,'&lt;')}</pre>`;
+  document.getElementById('cam-drawer').classList.add('visible');
+};
+document.getElementById('btn-cam-play').onclick = () => {
+  if (!currentCam) { document.getElementById('btn-cam-gen').click(); return; }
+  camPlaying = !camPlaying;
+  document.getElementById('cam-play-label').textContent = camPlaying ? 'Pause' : 'Simulieren';
+};
+document.getElementById('btn-cam-clear').onclick = clearCamOverlay;
+document.getElementById('btn-cam-drawer-close').onclick = () => document.getElementById('cam-drawer').classList.remove('visible');
 
 fetchState(true);
 </script>

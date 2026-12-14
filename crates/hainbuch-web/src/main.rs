@@ -1,4 +1,8 @@
 use hainbuch_core::{
+    assembly::{bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem, ComponentRenderData},
+    cam::{generate_cam_program, CamConfig, CamResult},
+    drawing::{export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput},
+    fem::{run_fem_analysis, FemConfig},
     BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind,
     MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
@@ -72,6 +76,71 @@ struct ServerState {
     section_mesh: Option<RenderMesh>,
     request_seq: u64,
     doc_revision: u64,
+    assembly: AssemblyDocument,
+    last_assembly: Option<AssemblyBuildOutput>,
+    last_drawing: Option<DrawingOutput>,
+    last_cam: Option<CamResult>,
+}
+
+#[derive(Serialize)]
+struct AssemblyApiResponse<'a> {
+    doc: &'a AssemblyDocument,
+    components: &'a [ComponentRenderData],
+    collisions: &'a [AssemblyCollision],
+    bom: &'a [BomItem],
+    total_mass_grams: f64,
+    diagnostics: &'a [String],
+    elapsed_ms: f64,
+}
+
+fn serialize_assembly(doc: &AssemblyDocument, out: &AssemblyBuildOutput) -> Vec<u8> {
+    let payload = AssemblyApiResponse {
+        doc,
+        components: &out.components,
+        collisions: &out.collisions,
+        bom: &out.bom,
+        total_mass_grams: out.total_mass_grams,
+        diagnostics: &out.diagnostics,
+        elapsed_ms: out.elapsed_ms,
+    };
+    serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn ensure_assembly_built(state: &Arc<Mutex<ServerState>>) -> Vec<u8> {
+    let asm_opt = {
+        let guard = lock_state(state);
+        if let Some(ref out) = guard.last_assembly {
+            return serialize_assembly(&guard.assembly, out);
+        }
+        guard.assembly.clone()
+    };
+    let built = asm_opt.solve_and_build(0.24);
+    let mut guard = lock_state(state);
+    let json = serialize_assembly(&guard.assembly, &built);
+    guard.last_assembly = Some(built);
+    json
+}
+
+fn ensure_drawing_built(state: &Arc<Mutex<ServerState>>, custom_cfg: Option<DrawingDocument>) -> Result<DrawingOutput, String> {
+    let (doc, solid_opt, mesh, mp, mass_g) = {
+        let guard = lock_state(state);
+        let copy = guard.last_build.solid.as_ref().and_then(|s| s.deep_copy().ok());
+        (
+            guard.doc.clone(),
+            copy,
+            guard.last_build.mesh.clone(),
+            guard.last_build.mass_props,
+            guard.last_build.mass_grams,
+        )
+    };
+    let Some(solid) = solid_opt else {
+        return Err("Kein gültiges 3D-Bauteil für Zeichnungsableitung vorhanden".into());
+    };
+    let cfg = custom_cfg.unwrap_or_else(|| DrawingDocument::for_part(&doc));
+    let drw = generate_drawing(&doc, &solid, &mesh, &mp, mass_g, &cfg);
+    let mut guard = lock_state(state);
+    guard.last_drawing = Some(drw.clone());
+    Ok(drw)
 }
 
 #[derive(Serialize)]
@@ -767,6 +836,261 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         ("GET", "/api/export/stl") => handle_export(&mut stream, &state, "stl"),
         ("GET", "/api/export/iges") => handle_export(&mut stream, &state, "iges"),
         ("GET", "/api/export/brep") => handle_export(&mut stream, &state, "brep"),
+        // ===== Phase 4: Assembly (Baugruppen .hcasm) =====
+        ("GET", "/api/assembly") => {
+            let json = ensure_assembly_built(&state);
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
+        ("POST", "/api/assembly") => match serde_json::from_slice::<AssemblyDocument>(&body) {
+            Ok(asm) => {
+                let built = asm.solve_and_build(0.24);
+                let json = serialize_assembly(&asm, &built);
+                let mut guard = lock_state(&state);
+                guard.assembly = asm;
+                guard.last_assembly = Some(built);
+                send_response(&mut stream, "200 OK", "application/json", "", &json);
+            }
+            Err(e) => {
+                json_error(&mut stream, "400 Bad Request", "invalid_assembly", &e.to_string());
+            }
+        },
+        ("POST", "/api/assembly/preset/chuck") => {
+            let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+            let built = asm.solve_and_build(0.24);
+            let json = serialize_assembly(&asm, &built);
+            let mut guard = lock_state(&state);
+            guard.assembly = asm;
+            guard.last_assembly = Some(built);
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
+        ("POST", "/api/assembly/add-current-part") => {
+            let mut asm = {
+                let guard = lock_state(&state);
+                let mut a = guard.assembly.clone();
+                let part = guard.doc.clone();
+                let offset_x = (a.components.len() as f64) * 35.0;
+                let nm = part.name.clone();
+                let pn = format!("HB-PART-{}", a.components.len() + 1);
+                let col = part.material.base_color();
+                a.add_part_component(nm, pn, part, [offset_x, 0.0, 0.0], [0.0, 0.0, 0.0], false, col);
+                a
+            };
+            asm.exploded_factor = asm.exploded_factor.clamp(0.0, 2.5);
+            let built = asm.solve_and_build(0.24);
+            let json = serialize_assembly(&asm, &built);
+            let mut guard = lock_state(&state);
+            guard.assembly = asm;
+            guard.last_assembly = Some(built);
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
+        ("GET", "/api/assembly/export/step") => {
+            let _ = ensure_assembly_built(&state);
+            let (name, solid_opt) = {
+                let guard = lock_state(&state);
+                let s = guard
+                    .last_assembly
+                    .as_ref()
+                    .and_then(|a| a.compound_solid.as_ref())
+                    .and_then(|c| c.deep_copy().ok());
+                (guard.assembly.name.clone(), s)
+            };
+            let Some(solid) = solid_opt else {
+                json_error(&mut stream, "400 Bad Request", "empty_assembly", "Keine Baugruppen-Geometrie vorhanden");
+                return;
+            };
+            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!("{safe}_asm_{}_{seq}.step", std::process::id()));
+            match solid.export_step(&tmp) {
+                Ok(()) => {
+                    let bytes = std::fs::read(&tmp).unwrap_or_default();
+                    let _ = std::fs::remove_file(&tmp);
+                    let disp = format!("Content-Disposition: attachment; filename=\"{safe}.step\"\r\n");
+                    send_response(&mut stream, "200 OK", "application/step", &disp, &bytes);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    json_error(&mut stream, "500 Internal Server Error", "export_failed", &e.to_string());
+                }
+            }
+        }
+        ("GET", "/api/assembly/export/bom.csv") => {
+            let _ = ensure_assembly_built(&state);
+            let (name, csv) = {
+                let guard = lock_state(&state);
+                let bom = guard.last_assembly.as_ref().map(|a| a.bom.as_slice()).unwrap_or(&[]);
+                (guard.assembly.name.clone(), bom_to_csv(bom))
+            };
+            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let disp = format!("Content-Disposition: attachment; filename=\"{safe}_BOM.csv\"\r\n");
+            send_response(&mut stream, "200 OK", "text/csv; charset=utf-8", &disp, csv.as_bytes());
+        }
+        ("GET", "/api/assembly/export/hcasm") => {
+            let (name, bytes) = {
+                let guard = lock_state(&state);
+                (guard.assembly.name.clone(), serde_json::to_vec_pretty(&guard.assembly).unwrap_or_default())
+            };
+            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let disp = format!("Content-Disposition: attachment; filename=\"{safe}.hcasm\"\r\n");
+            send_response(&mut stream, "200 OK", "application/json", &disp, &bytes);
+        }
+        // ===== Phase 5a: 2D Technical Drawings (.hcdrw / SVG / PDF / DXF) =====
+        ("POST", "/api/drawing/generate") => {
+            let cfg_opt = if body.is_empty() {
+                None
+            } else {
+                match serde_json::from_slice::<DrawingDocument>(&body) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        json_error(&mut stream, "400 Bad Request", "invalid_drawing", &e.to_string());
+                        return;
+                    }
+                }
+            };
+            match ensure_drawing_built(&state, cfg_opt) {
+                Ok(drw) => {
+                    let json = serde_json::to_vec(&drw).unwrap_or_else(|_| b"{}".to_vec());
+                    send_response(&mut stream, "200 OK", "application/json", "", &json);
+                }
+                Err(msg) => json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg),
+            }
+        }
+        ("GET", "/api/drawing/export/svg") => {
+            let drw_res = {
+                let guard = lock_state(&state);
+                guard.last_drawing.clone()
+            };
+            let drw = match drw_res {
+                Some(d) => d,
+                None => match ensure_drawing_built(&state, None) {
+                    Ok(d) => d,
+                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                },
+            };
+            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.svg\"\r\n";
+            send_response(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", disp, drw.svg.as_bytes());
+        }
+        ("GET", "/api/drawing/export/pdf") => {
+            let drw_res = {
+                let guard = lock_state(&state);
+                guard.last_drawing.clone()
+            };
+            let drw = match drw_res {
+                Some(d) => d,
+                None => match ensure_drawing_built(&state, None) {
+                    Ok(d) => d,
+                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                },
+            };
+            let pdf = export_drawing_pdf(&drw);
+            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.pdf\"\r\n";
+            send_response(&mut stream, "200 OK", "application/pdf", disp, &pdf);
+        }
+        ("GET", "/api/drawing/export/dxf") => {
+            let drw_res = {
+                let guard = lock_state(&state);
+                guard.last_drawing.clone()
+            };
+            let drw = match drw_res {
+                Some(d) => d,
+                None => match ensure_drawing_built(&state, None) {
+                    Ok(d) => d,
+                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                },
+            };
+            let dxf = export_drawing_dxf(&drw);
+            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.dxf\"\r\n";
+            send_response(&mut stream, "200 OK", "application/dxf", disp, dxf.as_bytes());
+        }
+        ("GET", "/api/drawing/export/hcdrw") => {
+            let drw_res = {
+                let guard = lock_state(&state);
+                guard.last_drawing.clone()
+            };
+            let drw = match drw_res {
+                Some(d) => d,
+                None => match ensure_drawing_built(&state, None) {
+                    Ok(d) => d,
+                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                },
+            };
+            let bytes = serde_json::to_vec_pretty(&drw.config).unwrap_or_default();
+            let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.hcdrw\"\r\n";
+            send_response(&mut stream, "200 OK", "application/json", disp, &bytes);
+        }
+        // ===== Phase 5b: 3D FEM Structural Simulation =====
+        ("POST", "/api/fem/run") => {
+            let cfg: FemConfig = if body.is_empty() {
+                FemConfig::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        json_error(&mut stream, "400 Bad Request", "invalid_fem_config", &e.to_string());
+                        return;
+                    }
+                }
+            };
+            let (solid_opt, mesh, mp) = {
+                let guard = lock_state(&state);
+                (
+                    guard.last_build.solid.as_ref().and_then(|s| s.deep_copy().ok()),
+                    guard.last_build.mesh.clone(),
+                    guard.last_build.mass_props,
+                )
+            };
+            let Some(solid) = solid_opt else {
+                json_error(&mut stream, "400 Bad Request", "empty_solid", "Kein 3D-Bauteil für FEM-Analyse vorhanden");
+                return;
+            };
+            let res = run_fem_analysis(&solid, &mesh, &mp, &cfg);
+            let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
+        // ===== Phase 5c: CAM & CNC G-Code =====
+        ("POST", "/api/cam/generate") => {
+            let cfg: CamConfig = if body.is_empty() {
+                CamConfig::default()
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        json_error(&mut stream, "400 Bad Request", "invalid_cam_config", &e.to_string());
+                        return;
+                    }
+                }
+            };
+            let (doc, mesh, mp) = {
+                let guard = lock_state(&state);
+                (guard.doc.clone(), guard.last_build.mesh.clone(), guard.last_build.mass_props)
+            };
+            let res = generate_cam_program(&doc, &mesh, &mp, &cfg);
+            let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
+            let mut guard = lock_state(&state);
+            guard.last_cam = Some(res);
+            send_response(&mut stream, "200 OK", "application/json", "", &json);
+        }
+        ("GET", "/api/cam/export/gcode") => {
+            let cam_opt = {
+                let guard = lock_state(&state);
+                guard.last_cam.clone()
+            };
+            let cam = match cam_opt {
+                Some(c) => c,
+                None => {
+                    let (doc, mesh, mp) = {
+                        let guard = lock_state(&state);
+                        (guard.doc.clone(), guard.last_build.mesh.clone(), guard.last_build.mass_props)
+                    };
+                    let res = generate_cam_program(&doc, &mesh, &mp, &CamConfig::default());
+                    let mut guard = lock_state(&state);
+                    guard.last_cam = Some(res.clone());
+                    res
+                }
+            };
+            let disp = "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n";
+            send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", disp, cam.gcode.as_bytes());
+        }
         ("OPTIONS", _) => {
             send_response(
                 &mut stream,
@@ -807,6 +1131,10 @@ fn main() {
         section_mesh: None,
         request_seq: 0,
         doc_revision: 0,
+        assembly: AssemblyDocument::sample_hainbuch_chuck_assembly(),
+        last_assembly: None,
+        last_drawing: None,
+        last_cam: None,
     }));
     let listener = TcpListener::bind(&addr).expect("bind web server port");
 
