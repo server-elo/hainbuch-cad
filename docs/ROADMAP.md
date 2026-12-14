@@ -54,15 +54,15 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Phase 3 – Benutzeroberfläche *(Nächster Schritt)*
+## Phase 3 – Benutzeroberfläche *(Umgesetzt)*
 
-- Professioneller FeatureManager mit Drag-and-Drop-Reihenfolge, Ordnern und Konfigurationsvarianten.
-- Kontexabhängige PropertyManager-Dialoge für alle 18+ Features inkl. 3D-Pfeilen/Direktmanipulation im Viewport.
-- Kontextmenüs an Flächen/Kanten, konfigurierbare Tastaturkürzel, Multi-Selektion und detaillierte Auswahl-Hervorhebung.
+- **Professioneller FeatureManager:** Drag-and-Drop-Reihenfolge, zusammenklappbare Ordner (`FeatureNode.folder` ohne Cache-Invalidierung), Konfigurationsvarianten (`PartConfiguration` mit Snapshot/Wechsel/Löschen), Multi-Selektion (`Strg/Umschalt`) sowie Doppelklick-Umbenennen und Undo/Redo-Verlauf.
+- **Direkte 3D-Manipulation & Auswahl:** Ziehbarer 3D-Pfeil-Manipulator im Viewport für `ExtrudeBoss`, `ExtrudeCut`, `RefPlane`, `LoftConic` und `HoleWizard`; mehrfache Kanten- und Flächenselektion inkl. Hover-Hervorhebung (Kanten/Flächen in Rot bzw. Blau-Vorschau).
+- **Kontextmenüs & Tastaturkürzel:** Kontextmenüs per Rechtsklick auf Kanten, ebene/zylindrische Flächen, Hintergrund und Modellbaum-Features sowie globale Tastaturkürzel (`F`, `1/2/3/7`, `E`, `P`, `W`, `X`, `S`, `Strg+Z`, `Strg+Y`, `Entf`, `Esc`, `?`) inkl. Übersichtsdialog.
 
 ---
 
-## Phase 4 – Baugruppen (Assembly)
+## Phase 4 – Baugruppen (Assembly) *(Nächster Schritt)*
 
 - Eigenes Baugruppen-Dokumentformat (`.hcasm`) mit Referenzierung mehrerer `.hcad`-Bauteile und STEP-Komponenten.
 - Verknüpfungen (Mates: Konzentrisch, Deckungsgleich, Abstand, Parallel, Winkel) inklusive starrer, Dreh- und Schiebegelenke.
