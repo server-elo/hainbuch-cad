@@ -1652,6 +1652,7 @@ dependencies = [
  "hainbuch-kernel",
  "hainbuch-sketch",
  "log",
+ "naga",
  "rfd",
  "wgpu",
  "winresource",

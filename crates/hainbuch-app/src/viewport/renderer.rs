@@ -97,8 +97,8 @@ struct Uniforms {
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
 
-fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
-    if (target == 0u || count == 0u) {
+fn contains_id(arr: array<vec4<u32>, 16>, count: u32, needle: u32) -> bool {
+    if (needle == 0u || count == 0u) {
         return false;
     }
     for (var i: u32 = 0u; i < 64u; i = i + 1u) {
@@ -111,7 +111,7 @@ fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
         if (lane == 1u) { val = v.y; }
         else if (lane == 2u) { val = v.z; }
         else if (lane == 3u) { val = v.w; }
-        if (val == target) {
+        if (val == needle) {
             return true;
         }
     }
@@ -212,8 +212,8 @@ struct Uniforms {
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
 
-fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
-    if (target == 0u || count == 0u) {
+fn contains_id(arr: array<vec4<u32>, 16>, count: u32, needle: u32) -> bool {
+    if (needle == 0u || count == 0u) {
         return false;
     }
     for (var i: u32 = 0u; i < 64u; i = i + 1u) {
@@ -226,7 +226,7 @@ fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
         if (lane == 1u) { val = v.y; }
         else if (lane == 2u) { val = v.z; }
         else if (lane == 3u) { val = v.w; }
-        if (val == target) {
+        if (val == needle) {
             return true;
         }
     }
@@ -863,4 +863,24 @@ fn build_ref_planes() -> Vec<LineVertex> {
     push_line(&mut v, [0.0, s, s], [0.0, -s, s], c_right);
     push_line(&mut v, [0.0, -s, s], [0.0, -s, -s], c_right);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgsl_shaders_parse_and_validate_cleanly() {
+        for (name, src) in [("MESH_SHADER", MESH_SHADER), ("LINE_SHADER", LINE_SHADER)] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} WGSL parse failed:\n{}", e.emit_to_string(src)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} WGSL validation failed: {e:?}"));
+        }
+    }
 }
