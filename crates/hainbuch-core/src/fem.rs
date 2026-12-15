@@ -117,6 +117,10 @@ pub struct FemResult {
     pub max_displacement_mm: f64,
     pub max_von_mises_mpa: f64,
     pub min_safety_factor: f64,
+    #[serde(default)]
+    pub reaction_force_n: [f64; 3],
+    #[serde(default)]
+    pub equilibrium_error_rel: f64,
     pub fallback_vertex_count: usize,
     pub vertex_von_mises_mpa: Vec<f32>,
     pub vertex_displacements: Vec<[f32; 3]>,
@@ -259,6 +263,8 @@ fn fail_fem(
         max_displacement_mm: 0.0,
         max_von_mises_mpa: 0.0,
         min_safety_factor: 0.0,
+        reaction_force_n: [0.0; 3],
+        equilibrium_error_rel: 1.0,
         fallback_vertex_count: 0,
         vertex_von_mises_mpa: vec![0.0; n_verts],
         vertex_displacements: vec![[0.0; 3]; n_verts],
@@ -592,11 +598,63 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    // Consistent area-weighted nodal load distribution over Tet4 boundary triangles on `load_side`
+    // Filter out any disconnected Tet4 components not anchored to fixed nodes (prevents singular rigid-body modes!)
+    let mut node_adj: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for tet in &tets {
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                node_adj[tet[a]].push(tet[b]);
+                node_adj[tet[b]].push(tet[a]);
+            }
+        }
+    }
+    let mut anchored_node = vec![false; num_nodes];
+    let mut bfs_q = VecDeque::new();
+    for nid in 0..num_nodes {
+        if fixed_dof[3 * nid] {
+            anchored_node[nid] = true;
+            bfs_q.push_back(nid);
+        }
+    }
+    while let Some(cur) = bfs_q.pop_front() {
+        for &nb in &node_adj[cur] {
+            if !anchored_node[nb] {
+                anchored_node[nb] = true;
+                bfs_q.push_back(nb);
+            }
+        }
+    }
+    let orig_tet_count = tets.len();
+    tets.retain(|tet| tet.iter().all(|&nid| anchored_node[nid]));
+    if tets.len() < orig_tet_count {
+        warnings.push(format!(
+            "{} unverbundene Tet4-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
+            orig_tet_count - tets.len()
+        ));
+    }
+    if tets.is_empty() {
+        return Ok(fail_fem(
+            FemStatus::InvalidNoFixedNodes,
+            "Conformal Tet4 (Gmsh)",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            "Abbruch: Kein zusammenhängendes Tet4-Netz mit Lagerkontakt.",
+            warnings,
+        ));
+    }
+
+    // Consistent area-weighted nodal load distribution over anchored Tet4 boundary triangles on `load_side`
     let mut load_weight = vec![0.0_f64; num_nodes];
     let mut total_weight = 0.0_f64;
     let is_load_node: Vec<bool> = (0..num_nodes)
-        .map(|nid| !fixed_dof[3 * nid] && side_matches(config.load_side, node_coords[nid], amin, amax, btol))
+        .map(|nid| {
+            anchored_node[nid]
+                && !fixed_dof[3 * nid]
+                && side_matches(config.load_side, node_coords[nid], amin, amax, btol)
+        })
         .collect();
     const TET_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
     for tet in &tets {
@@ -657,7 +715,7 @@ fn run_conformal_tet4_gmsh(
 
     let dmat = elasticity_matrix(e_mpa, nu);
     let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
-    let mut elem_b: Vec<Option<[[f64; 12]; 6]>> = Vec::with_capacity(tets.len());
+    let mut elem_b: Vec<Option<([[f64; 12]; 6], f64)>> = Vec::with_capacity(tets.len());
     let mut valid_tets = 0usize;
 
     for tet in &tets {
@@ -667,9 +725,9 @@ fn run_conformal_tet4_gmsh(
             node_coords[tet[2]],
             node_coords[tet[3]],
         ];
-        if let Some((ke, bmat, _vol)) = tet4_stiffness_and_b(&pts, &dmat) {
+        if let Some((ke, bmat, vol)) = tet4_stiffness_and_b(&pts, &dmat) {
             valid_tets += 1;
-            elem_b.push(Some(bmat));
+            elem_b.push(Some((bmat, vol)));
             let mut dofs = [0usize; 12];
             for a in 0..4 {
                 dofs[3 * a] = 3 * tet[a];
@@ -790,8 +848,9 @@ fn run_conformal_tet4_gmsh(
     let mut node_vm_sum = vec![0.0_f64; num_nodes];
     let mut node_vm_cnt = vec![0u32; num_nodes];
     let mut max_vm = 0.0_f64;
+    let mut reaction_force_n = [0.0_f64; 3];
     for (ti, tet) in tets.iter().enumerate() {
-        let Some(bmat) = elem_b[ti] else { continue };
+        let Some((bmat, vol)) = elem_b[ti] else { continue };
         let mut ue = [0.0_f64; 12];
         for a in 0..4 {
             ue[3 * a] = u[3 * tet[a]];
@@ -814,6 +873,20 @@ fn run_conformal_tet4_gmsh(
             }
             sig[r_i] = s;
         }
+        // Global static equilibrium: integrate element internal nodal forces f_int = V * B^T * sigma at fixed supports
+        for a in 0..4 {
+            let nid = tet[a];
+            if fixed_dof[3 * nid] {
+                for d in 0..3 {
+                    let col = 3 * a + d;
+                    let mut fi = 0.0;
+                    for r_i in 0..6 {
+                        fi += bmat[r_i][col] * sig[r_i];
+                    }
+                    reaction_force_n[d] += fi * vol;
+                }
+            }
+        }
         let vm = (0.5
             * ((sig[0] - sig[1]).powi(2)
                 + (sig[1] - sig[2]).powi(2)
@@ -828,6 +901,14 @@ fn run_conformal_tet4_gmsh(
             node_vm_cnt[nid] += 1;
         }
     }
+    let f_app_norm = (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
+        .sqrt()
+        .max(1e-12);
+    let eq_err_abs = ((reaction_force_n[0] + config.force_n[0]).powi(2)
+        + (reaction_force_n[1] + config.force_n[1]).powi(2)
+        + (reaction_force_n[2] + config.force_n[2]).powi(2))
+    .sqrt();
+    let equilibrium_error_rel = eq_err_abs / f_app_norm;
     let node_vm: Vec<f64> = (0..num_nodes)
         .map(|i| if node_vm_cnt[i] > 0 { node_vm_sum[i] / node_vm_cnt[i] as f64 } else { 0.0 })
         .collect();
@@ -920,6 +1001,8 @@ fn run_conformal_tet4_gmsh(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         min_safety_factor,
+        reaction_force_n,
+        equilibrium_error_rel,
         fallback_vertex_count,
         vertex_von_mises_mpa,
         vertex_displacements,
@@ -1526,6 +1609,36 @@ pub fn run_fem_analysis(
         0.0
     };
 
+    // Compute global static support reactions R_fixed = sum(Ke * ue) at fixed DOFs
+    let mut reaction_force_n = [0.0_f64; 3];
+    for en in &elem_nodes {
+        let mut ue = [0.0_f64; 24];
+        for a in 0..8 {
+            let nid = en[a];
+            ue[3 * a] = u[3 * nid];
+            ue[3 * a + 1] = u[3 * nid + 1];
+            ue[3 * a + 2] = u[3 * nid + 2];
+        }
+        for a in 0..8 {
+            let nid = en[a];
+            if fixed_dof[3 * nid] {
+                for d in 0..3 {
+                    let row = 3 * a + d;
+                    let mut fi = 0.0;
+                    for col in 0..24 {
+                        fi += ke[row][col] * ue[col];
+                    }
+                    reaction_force_n[d] += fi;
+                }
+            }
+        }
+    }
+    let eq_err_abs = ((reaction_force_n[0] + config.force_n[0]).powi(2)
+        + (reaction_force_n[1] + config.force_n[1]).powi(2)
+        + (reaction_force_n[2] + config.force_n[2]).powi(2))
+    .sqrt();
+    let equilibrium_error_rel = eq_err_abs / f_mag.max(1e-12);
+
     FemResult {
         status: FemStatus::Valid,
         mesher_used: format!("Voxel Hex8 ({nx}x{ny}x{nz})"),
@@ -1540,6 +1653,8 @@ pub fn run_fem_analysis(
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
         min_safety_factor,
+        reaction_force_n,
+        equilibrium_error_rel,
         fallback_vertex_count,
         vertex_von_mises_mpa,
         vertex_displacements,
@@ -1581,18 +1696,25 @@ impl Default for MeshConvergenceTolerance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshConvergenceReport {
     pub levels: Vec<MeshConvergencePoint>,
+    /// Strictly increasing, deduplicated refinement sequence actually evaluated.
+    #[serde(default)]
+    pub normalized_resolutions: Vec<usize>,
     pub stress_delta_pct: f64,
     pub displacement_delta_pct: f64,
     pub stress_tolerance_pct: f64,
     pub displacement_tolerance_pct: f64,
     pub stress_converged: bool,
     pub displacement_converged: bool,
+    #[serde(default)]
+    pub strictly_refined: bool,
     pub failed_levels: Vec<(usize, FemStatus, String)>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub mesh_converged: bool,
 }
 
 /// Runs a multi-level mesh refinement convergence study with default engineering tolerances
-/// (requires >= 3 valid refinement levels; stress <= 10%, displacement <= 5%).
+/// (requires >= 3 distinct strictly-increasing refinement levels; stress <= 10%, displacement <= 5%).
 pub fn run_mesh_convergence(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -1611,6 +1733,8 @@ pub fn run_mesh_convergence(
 }
 
 /// Runs a multi-level mesh refinement convergence study with explicit stress & displacement tolerances.
+/// Automatically normalizes (clamps, sorts, deduplicates) the resolution sequence and verifies that
+/// element counts strictly increase across levels before declaring convergence.
 pub fn run_mesh_convergence_with_tol(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -1619,9 +1743,22 @@ pub fn run_mesh_convergence_with_tol(
     resolutions: &[usize],
     tol: MeshConvergenceTolerance,
 ) -> MeshConvergenceReport {
-    let mut levels = Vec::with_capacity(resolutions.len());
+    let mut warnings = Vec::new();
+    let clamped: Vec<usize> = resolutions.iter().map(|&r| r.clamp(4, 18)).collect();
+    let mut normalized_resolutions = clamped.clone();
+    normalized_resolutions.sort_unstable();
+    normalized_resolutions.dedup();
+
+    if normalized_resolutions != clamped {
+        warnings.push(format!(
+            "Verfeinerungsfolge normalisiert (sortiert & dedupliziert): {:?} -> {:?}",
+            resolutions, normalized_resolutions
+        ));
+    }
+
+    let mut levels = Vec::with_capacity(normalized_resolutions.len());
     let mut failed_levels = Vec::new();
-    for &res in resolutions {
+    for &res in &normalized_resolutions {
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = res;
         let r = run_fem_analysis(solid, mesh, mass_props, &cfg);
@@ -1644,6 +1781,11 @@ pub fn run_mesh_convergence_with_tol(
 
     let has_enough_levels = levels.len() >= 3;
     let all_valid = failed_levels.is_empty() && levels.iter().all(|l| l.converged);
+    let strictly_refined = has_enough_levels
+        && levels.windows(2).all(|w| w[1].num_elements > w[0].num_elements);
+    if has_enough_levels && all_valid && !strictly_refined {
+        warnings.push("Elementanzahl stieg zwischen zwei Stufen nicht streng monoton an.".into());
+    }
 
     let (stress_delta_pct, displacement_delta_pct) = if levels.len() >= 2 && all_valid {
         let prev = &levels[levels.len() - 2];
@@ -1666,23 +1808,28 @@ pub fn run_mesh_convergence_with_tol(
 
     let stress_converged = has_enough_levels
         && all_valid
+        && strictly_refined
         && stress_delta_pct.is_finite()
         && stress_delta_pct <= tol.max_stress_delta_pct;
     let displacement_converged = has_enough_levels
         && all_valid
+        && strictly_refined
         && displacement_delta_pct.is_finite()
         && displacement_delta_pct <= tol.max_displacement_delta_pct;
     let mesh_converged = stress_converged && displacement_converged;
 
     MeshConvergenceReport {
         levels,
+        normalized_resolutions,
         stress_delta_pct,
         displacement_delta_pct,
         stress_tolerance_pct: tol.max_stress_delta_pct,
         displacement_tolerance_pct: tol.max_displacement_delta_pct,
         stress_converged,
         displacement_converged,
+        strictly_refined,
         failed_levels,
+        warnings,
         mesh_converged,
     }
 }
@@ -1990,5 +2137,112 @@ mod tests {
         assert!(!failed.mesh_converged);
         assert_eq!(failed.failed_levels.len(), 3);
         assert_eq!(failed.failed_levels[0].1, FemStatus::InvalidZeroForce);
+
+        // Unordered + duplicate resolutions [10, 6, 8, 8] MUST be normalized to [6, 8, 10] with warning
+        let norm = run_mesh_convergence(&bar, &mesh, &mp, &cfg, &[10, 6, 8, 8]);
+        assert_eq!(norm.normalized_resolutions, vec![6, 8, 10]);
+        assert!(!norm.warnings.is_empty());
+        assert!(norm.strictly_refined);
+
+        // Duplicate single resolution [8, 8, 8] deduplicates to [8] -> MUST NOT report mesh_converged!
+        let dup_only = run_mesh_convergence(&bar, &mesh, &mp, &cfg, &[8, 8, 8]);
+        assert_eq!(dup_only.normalized_resolutions, vec![8]);
+        assert!(!dup_only.mesh_converged);
+    }
+
+    #[test]
+    fn tet4_distorted_elements_pure_shear_patch_and_global_equilibrium() {
+        // 1. Distorted / sheared parallelepiped subdivided into 5 non-orthogonal Tet4 elements
+        //    under exact pure shear displacement u = [gamma * y, 0, 0] -> exact tau_xy = G * gamma!
+        let e = 210_000.0_f64;
+        let nu = 0.3_f64;
+        let g_shear = e / (2.0 * (1.0 + nu));
+        let gamma = 2e-3_f64;
+        let expected_tau_xy = g_shear * gamma;
+        let dmat = elasticity_matrix(e, nu);
+
+        // Intentionally skewed & stretched 3D parallelepiped
+        let nodes: [[f64; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [12.0, 1.5, 0.5],
+            [15.0, 11.0, 2.0],
+            [3.0, 9.5, 1.5],
+            [1.0, 0.5, 8.0],
+            [13.0, 2.0, 8.5],
+            [16.0, 11.5, 10.0],
+            [4.0, 10.0, 9.5],
+        ];
+        let tets: [[usize; 4]; 5] = [
+            [0, 1, 3, 4],
+            [1, 2, 3, 6],
+            [1, 4, 5, 6],
+            [3, 4, 6, 7],
+            [1, 3, 4, 6],
+        ];
+        let u_shear: Vec<[f64; 3]> = nodes.iter().map(|p| [gamma * p[1], 0.0, 0.0]).collect();
+        for tet in &tets {
+            let pts = [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
+            let (_ke, bmat, vol) = tet4_stiffness_and_b(&pts, &dmat).expect("valid distorted tet");
+            assert!(vol > 1.0);
+            let mut ue = [0.0_f64; 12];
+            for a in 0..4 {
+                ue[3 * a] = u_shear[tet[a]][0];
+                ue[3 * a + 1] = u_shear[tet[a]][1];
+                ue[3 * a + 2] = u_shear[tet[a]][2];
+            }
+            let mut eps = [0.0_f64; 6];
+            for r in 0..6 {
+                for c in 0..12 {
+                    eps[r] += bmat[r][c] * ue[c];
+                }
+            }
+            let mut sig = [0.0_f64; 6];
+            for r in 0..6 {
+                for k in 0..6 {
+                    sig[r] += dmat[r][k] * eps[k];
+                }
+            }
+            assert!((sig[3] - expected_tau_xy).abs() < 1e-6, "tau_xy mismatch: {} vs {}", sig[3], expected_tau_xy);
+            for k in [0, 1, 2, 4, 5] {
+                assert!(sig[k].abs() < 1e-6, "non-zero spurious stress component {k}: {}", sig[k]);
+            }
+        }
+
+        // 2. Global static equilibrium (Newton's 3rd law: R_fixed + F_applied == 0) on BOTH Hex8 and Tet4!
+        let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let cfg_h8 = FemConfig {
+            grid_resolution: 7,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [3000.0, -25_000.0, -1500.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::VoxelHex8,
+        };
+        let r_h8 = run_fem_analysis(&bar, &mesh, &mp, &cfg_h8);
+        assert_eq!(r_h8.status, FemStatus::Valid);
+        assert!(
+            r_h8.equilibrium_error_rel < 1e-4,
+            "Hex8 static equilibrium error too high: {:.6} (R={:?})",
+            r_h8.equilibrium_error_rel,
+            r_h8.reaction_force_n
+        );
+
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
+        if find_gmsh_binary().is_some() {
+            let mut cfg_t4 = cfg_h8;
+            cfg_t4.mesher = FemMesherKind::ConformalTet4Gmsh;
+            let r_t4 = run_fem_analysis(&bar, &mesh, &mp, &cfg_t4);
+            assert_eq!(r_t4.status, FemStatus::Valid);
+            assert!(
+                r_t4.equilibrium_error_rel < 1e-4,
+                "Tet4 static equilibrium error too high: {:.6} (R={:?})",
+                r_t4.equilibrium_error_rel,
+                r_t4.reaction_force_n
+            );
+        } else {
+            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+        }
     }
 }

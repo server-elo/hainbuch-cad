@@ -217,33 +217,15 @@ pub fn validate_toolpath_safety(
     let mut holder_collisions = Vec::new();
 
     for (idx, seg) in segments.iter().enumerate() {
-        for pt in [seg.from_cad, seg.to_cad] {
-            let cx = pt[0] as f64;
-            let cy = -(pt[2] as f64);
-            let cz = pt[1] as f64;
-            if cx < env.x_min
-                || cx > env.x_max
-                || cy < env.y_min
-                || cy > env.y_max
-                || cz < env.z_min
-                || cz > env.z_max
-            {
-                if travel_violations.len() < 12 {
-                    travel_violations.push(format!(
-                        "Seg #{idx}: Verfahrweg überschritten (X={cx:.1}, Y={cy:.1}, Z={cz:.1})"
-                    ));
-                }
-            }
-        }
-
         let (r_tool, r_holder, stickout) = tool_for_op(tools, seg.op_index);
         let vx = (seg.to_cad[0] - seg.from_cad[0]) as f64;
         let vy = (seg.to_cad[1] - seg.from_cad[1]) as f64;
         let vz = (seg.to_cad[2] - seg.from_cad[2]) as f64;
         let seg_len = (vx * vx + vy * vy + vz * vz).sqrt();
-        let hdist = (vx * vx + vz * vz).sqrt();
-        let steps = ((seg_len / 1.5).ceil() as usize).clamp(2, 96);
+        let step_len = (r_tool * 0.5).clamp(0.5, 1.0);
+        let steps = ((seg_len / step_len).ceil() as usize).clamp(4, 160);
 
+        let mut seg_travel_hit = false;
         let mut seg_rapid_hit = false;
         let mut seg_holder_hit = false;
 
@@ -252,6 +234,26 @@ pub fn validate_toolpath_safety(
             let px = seg.from_cad[0] as f64 + vx * t;
             let py = seg.from_cad[1] as f64 + vy * t;
             let pz = seg.from_cad[2] as f64 + vz * t;
+
+            // Check machine envelope limits along the full sampled segment
+            let mc_x = px;
+            let mc_y = -pz;
+            let mc_z = py;
+            if !seg_travel_hit
+                && (mc_x < env.x_min
+                    || mc_x > env.x_max
+                    || mc_y < env.y_min
+                    || mc_y > env.y_max
+                    || mc_z < env.z_min
+                    || mc_z > env.z_max)
+            {
+                if travel_violations.len() < 12 {
+                    travel_violations.push(format!(
+                        "Seg #{idx} (t={t:.2}): Verfahrweg überschritten (X={mc_x:.1}, Y={mc_y:.1}, Z={mc_z:.1})"
+                    ));
+                }
+                seg_travel_hit = true;
+            }
 
             // Compute grid window covering swept cutter or holder footprint
             let r_scan = r_tool.max(r_holder);
@@ -284,7 +286,8 @@ pub fn validate_toolpath_safety(
 
                     if dist2 <= r_tool2 {
                         if seg.rapid {
-                            if hdist > 0.5 && py < *cell - 0.5 && !seg_rapid_hit && rapid_collisions.len() < 12 {
+                            // Catch vertical, diagonal AND horizontal rapid plunges into remaining stock!
+                            if py < *cell - 0.5 && !seg_rapid_hit && rapid_collisions.len() < 12 {
                                 rapid_collisions.push(format!(
                                     "Seg #{idx} (t={t:.2}): Eilgang G0 (Ø{:.1}) kollidiert mit Restmaterial (Z={py:.1} < {:.1})",
                                     r_tool * 2.0,
@@ -1115,6 +1118,87 @@ mod tests {
         assert!(
             !holder_rep.holder_collisions.is_empty(),
             "holder collision with adjacent unmachined stock must be caught"
+        );
+
+        // 1. PURE VERTICAL RAPID PLUNGE (hdist == 0.0!) from above stock (Y=60) straight into stock (Y=10 < 40)
+        let vert_plunge = vec![ToolpathSegment {
+            from_cad: [0.0, 60.0, 0.0],
+            to_cad: [0.0, 10.0, 0.0],
+            rapid: true,
+            op_index: 2,
+        }];
+        let vert_rep = validate_toolpath_safety(
+            &vert_plunge,
+            &tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(!vert_rep.envelope_checks_passed);
+        assert!(
+            !vert_rep.rapid_collisions.is_empty(),
+            "pure vertical rapid plunge into stock MUST be caught!"
+        );
+
+        // 2. DIAGONAL RAPID PLUNGE from outside stock into stock
+        let diag_plunge = vec![ToolpathSegment {
+            from_cad: [-80.0, 60.0, 0.0],
+            to_cad: [0.0, 15.0, 0.0],
+            rapid: true,
+            op_index: 2,
+        }];
+        let diag_rep = validate_toolpath_safety(
+            &diag_plunge,
+            &tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(!diag_rep.rapid_collisions.is_empty(), "diagonal rapid plunge MUST be caught!");
+
+        // 3. SWEPT CUTTER EDGE-GRAZE: tool centerline is outside stock (X=52 > 50),
+        //    but Ø10 mm cutter (R=5) overlaps stock by 3 mm!
+        let graze = vec![ToolpathSegment {
+            from_cad: [52.0, 10.0, -60.0],
+            to_cad: [52.0, 10.0, 60.0],
+            rapid: true,
+            op_index: 2,
+        }];
+        let graze_rep = validate_toolpath_safety(
+            &graze,
+            &tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(!graze_rep.rapid_collisions.is_empty(), "swept cutter edge graze MUST be caught!");
+
+        // 4. LEGITIMATE CUTTING PLUNGE + VERTICAL RAPID RETRACT out of the freshly drilled hole -> 0 collisions!
+        let drill_then_retract = vec![
+            ToolpathSegment {
+                from_cad: [0.0, 45.0, 0.0],
+                to_cad: [0.0, 10.0, 0.0],
+                rapid: false,
+                op_index: 3,
+            },
+            ToolpathSegment {
+                from_cad: [0.0, 10.0, 0.0],
+                to_cad: [0.0, 60.0, 0.0],
+                rapid: true,
+                op_index: 3,
+            },
+        ];
+        let retract_rep = validate_toolpath_safety(
+            &drill_then_retract,
+            &tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(
+            retract_rep.rapid_collisions.is_empty(),
+            "legitimate vertical retract out of drilled hole should not false-positive: {:?}",
+            retract_rep.rapid_collisions
         );
     }
 }

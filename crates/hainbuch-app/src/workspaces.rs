@@ -13,8 +13,8 @@ use hainbuch_core::assembly::{
 };
 use hainbuch_core::cam::{generate_cam_program, CamConfig, CamResult, PostProcessor};
 use hainbuch_core::drawing::{
-    export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingApprovalChecklist,
-    DrawingDocument, DrawingOutput, GdtCallout, GdtSymbol, SheetSize,
+    compute_part_model_fingerprint, export_drawing_dxf, export_drawing_pdf, generate_drawing,
+    DrawingApprovalChecklist, DrawingDocument, DrawingOutput, GdtCallout, GdtSymbol, SheetSize,
 };
 use hainbuch_core::fem::{
     find_gmsh_binary, run_fem_analysis, run_mesh_convergence, BoundarySide, FemConfig,
@@ -514,7 +514,10 @@ impl EngineeringWorkspaces {
                 .color(Color32::from_gray(95)),
             );
         });
-        // Controlled auditable manufacturing approval workflow (replaces single checkbox!)
+        // Controlled auditable manufacturing approval workflow bound to SHA-256 model + drawing fingerprint
+        let current_model_fp = compute_part_model_fingerprint(doc, mass_props, mesh);
+        let invalid_reason = self.drawing_cfg.approval_invalidation_reason(&current_model_fp);
+        let is_valid_now = invalid_reason.is_none();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Freigabe-Workflow:");
             ui.checkbox(&mut self.drw_checklist.dimensions_verified, "Masse geprueft");
@@ -530,7 +533,7 @@ impl EngineeringWorkspaces {
                     .hint_text("YYYY-MM-DD")
                     .desired_width(82.0),
             );
-            if !self.drawing_cfg.is_approved_for_manufacturing() {
+            if !is_valid_now {
                 if ui.small_button("Fertigungsfreigabe erteilen").clicked() {
                     self.drawing_cfg.title = doc.name.clone();
                     match self.drawing_cfg.approve_for_manufacturing(
@@ -538,6 +541,7 @@ impl EngineeringWorkspaces {
                         &self.drw_date_iso,
                         &self.drw_note,
                         self.drw_checklist.clone(),
+                        &current_model_fp,
                     ) {
                         Ok(()) => {
                             if let Some(s) = solid {
@@ -551,7 +555,7 @@ impl EngineeringWorkspaces {
                                 ));
                             }
                             *status_toast = format!(
-                                "Fertigungsfreigabe Rev. {} durch {} erteilt",
+                                "Fertigungsfreigabe Rev. {} durch {} (SHA-256 gebunden) erteilt",
                                 self.drawing_cfg.revision, self.drw_approver
                             );
                         }
@@ -560,10 +564,20 @@ impl EngineeringWorkspaces {
                         }
                     }
                 }
+                if self.drawing_cfg.approval.is_some() {
+                    if let Some(ref reason) = invalid_reason {
+                        ui.colored_label(Color32::from_rgb(200, 30, 30), format!("UNGUELTIG: {reason}"));
+                    }
+                }
             } else {
                 ui.colored_label(
                     Color32::from_rgb(16, 124, 65),
-                    format!("FREIGEGEBEN (Rev. {}, {} Hist.)", self.drawing_cfg.revision, self.drawing_cfg.revision_history.len()),
+                    format!(
+                        "FREIGEGEBEN (Rev. {}, {} Hist., SHA:{})",
+                        self.drawing_cfg.revision,
+                        self.drawing_cfg.revision_history.len(),
+                        &current_model_fp[..8.min(current_model_fp.len())]
+                    ),
                 );
                 if ui.small_button("Freigabe widerrufen").clicked() {
                     self.drawing_cfg.revoke_approval();
@@ -649,8 +663,8 @@ impl EngineeringWorkspaces {
                 );
             }
 
-            // Draft warning badge on live preview sheet when unapproved
-            if !drw.config.is_approved_for_manufacturing() {
+            // Draft warning badge on live preview sheet whenever unapproved or invalidated after edits
+            if !drw.approval_valid {
                 let badge = Rect::from_min_max(
                     mm_to_px(21.0, 10.5),
                     mm_to_px(142.0, 17.5),
@@ -806,6 +820,12 @@ impl EngineeringWorkspaces {
                     ui.label(format!(
                         "{} Elemente, {} Knoten, {} DOFs, {} PCG-Iterationen ({:.1} ms) | Fallback-Vertices: {}",
                         r.num_elements, r.num_nodes, r.num_dofs, r.cg_iterations, r.elapsed_ms, r.fallback_vertex_count
+                    ));
+                    ui.end_row();
+                    ui.strong("Gleichgewicht (R + F = 0):");
+                    ui.label(format!(
+                        "Reaktion ({:.1}, {:.1}, {:.1}) N | rel. Fehler {:.2e}",
+                        r.reaction_force_n[0], r.reaction_force_n[1], r.reaction_force_n[2], r.equilibrium_error_rel
                     ));
                     ui.end_row();
                 });

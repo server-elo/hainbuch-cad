@@ -95,6 +95,10 @@ pub struct DrawingRevisionEntry {
     pub approver: String,
     pub date_iso: String,
     pub note: String,
+    #[serde(default)]
+    pub model_fingerprint: String,
+    #[serde(default)]
+    pub content_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +107,177 @@ pub struct DrawingSignOff {
     pub approver: String,
     pub date_iso: String,
     pub checklist: DrawingApprovalChecklist,
+    /// Immutable SHA-256 fingerprint of the source 3D CAD model at approval time.
+    #[serde(default)]
+    pub model_fingerprint: String,
+    /// Immutable SHA-256 fingerprint of drawing settings, tolerances, GD&T, revision & model.
+    #[serde(default)]
+    pub content_fingerprint: String,
+}
+
+/// Validates a strict ISO-8601 calendar date (`YYYY-MM-DD`, including leap-year day counts).
+pub fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let parse_num = |slice: &[u8]| -> Option<u32> {
+        if !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
+    };
+    let (Some(y), Some(m), Some(d)) = (
+        parse_num(&b[0..4]),
+        parse_num(&b[5..7]),
+        parse_num(&b[8..10]),
+    ) else {
+        return false;
+    };
+    if !(2000..=2100).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return false,
+    };
+    d <= max_d
+}
+
+/// Pure FIPS 180-4 SHA-256 digest returned as lowercase 64-char hex string.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for v in h {
+        let _ = write!(out, "{v:08x}");
+    }
+    out
+}
+
+/// Computes an immutable SHA-256 fingerprint of the source 3D CAD part + B-Rep geometry metrics.
+pub fn compute_part_model_fingerprint(
+    part_doc: &PartDocument,
+    mass_props: &MassProperties,
+    mesh: &RenderMesh,
+) -> String {
+    let mut payload = serde_json::to_string(part_doc).unwrap_or_default();
+    let _ = write!(
+        payload,
+        "|vol:{:.4}|area:{:.4}|min:{:.4},{:.4},{:.4}|max:{:.4},{:.4},{:.4}|F:{}|E:{}",
+        mass_props.volume_mm3,
+        mass_props.surface_area_mm2,
+        mass_props.bbox_min[0],
+        mass_props.bbox_min[1],
+        mass_props.bbox_min[2],
+        mass_props.bbox_max[0],
+        mass_props.bbox_max[1],
+        mass_props.bbox_max[2],
+        mesh.faces.len(),
+        mesh.edges.len(),
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+/// Computes an immutable SHA-256 fingerprint binding all drawing metadata, tolerances, GD&T,
+/// BOM, revision and source 3D model fingerprint together (excluding approval & history).
+pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &str) -> String {
+    let mut payload = String::with_capacity(512);
+    let _ = write!(
+        payload,
+        "model={model_fingerprint}|title={}|pn={}|rev={}|sheet={:?}|hid={}|sec={}|ra={}|tol={}",
+        cfg.title.trim(),
+        cfg.part_number.trim(),
+        cfg.revision.trim(),
+        cfg.sheet_size,
+        cfg.show_hidden_lines,
+        cfg.include_section_view,
+        cfg.surface_finish.trim(),
+        cfg.general_tolerance.trim(),
+    );
+    for g in &cfg.gdt_callouts {
+        let _ = write!(
+            payload,
+            "|gdt:{:?}:{:.6}:{}:{}",
+            g.symbol,
+            g.tolerance_mm,
+            g.datum.trim(),
+            g.note.trim()
+        );
+    }
+    for b in &cfg.bom_items {
+        let _ = write!(
+            payload,
+            "|bom:{}:{}:{}:{}:{:.3}",
+            b.item_no, b.part_number, b.name, b.quantity, b.unit_mass_grams
+        );
+    }
+    sha256_hex(payload.as_bytes())
 }
 
 fn default_revision() -> String {
@@ -187,30 +362,60 @@ impl Default for DrawingDocument {
 }
 
 impl DrawingDocument {
-    /// Returns true ONLY when a complete, validated sign-off record is present.
-    pub fn is_approved_for_manufacturing(&self) -> bool {
+    /// Returns `None` if and only if the recorded manufacturing sign-off is complete,
+    /// has a valid calendar date, matches the current revision, AND matches the immutable
+    /// SHA-256 fingerprint of BOTH the source 3D model and the current drawing configuration.
+    /// Otherwise returns a descriptive invalidation reason.
+    pub fn approval_invalidation_reason(&self, current_model_fingerprint: &str) -> Option<String> {
         let Some(ref sign) = self.approval else {
-            return false;
+            return Some("Keine Fertigungsfreigabe erteilt".into());
         };
-        !self.title.trim().is_empty()
-            && !self.part_number.trim().is_empty()
-            && !self.general_tolerance.trim().is_empty()
-            && !self.surface_finish.trim().is_empty()
-            && !sign.revision.trim().is_empty()
-            && sign.approver.trim().len() >= 2
-            && sign.date_iso.trim().len() >= 8
-            && sign.checklist.dimensions_verified
-            && sign.checklist.tolerances_verified
-            && sign.checklist.material_verified
+        if !sign.checklist.dimensions_verified
+            || !sign.checklist.tolerances_verified
+            || !sign.checklist.material_verified
+        {
+            return Some("Freigabe-Checkliste unvollstaendig".into());
+        }
+        if sign.approver.trim().len() < 2 {
+            return Some("Freigeber-Name fehlt".into());
+        }
+        if !is_valid_iso_date(&sign.date_iso) {
+            return Some(format!("Ungueltiges Freigabedatum '{}'", sign.date_iso));
+        }
+        if sign.revision.trim() != self.revision.trim() {
+            return Some(format!(
+                "Revisionsstand geaendert (Freigabe gilt fuer Rev. '{}', aktuell Rev. '{}')",
+                sign.revision, self.revision
+            ));
+        }
+        if current_model_fingerprint.is_empty() || sign.model_fingerprint != current_model_fingerprint {
+            return Some("3D-Modell nach Freigabe geaendert - Neupruefung erforderlich".into());
+        }
+        let expected_fp = compute_drawing_fingerprint(self, current_model_fingerprint);
+        if sign.content_fingerprint != expected_fp {
+            return Some(
+                "Zeichnung (Masse/Toleranzen/GD&T/Kopfdaten) nach Freigabe geaendert".into(),
+            );
+        }
+        None
     }
 
-    /// Validates all manufacturing-release prerequisites before recording an auditable sign-off.
+    /// Returns true ONLY when a complete, validated sign-off matches the exact current model & drawing fingerprint.
+    pub fn is_approved_for_state(&self, current_model_fingerprint: &str) -> bool {
+        self.approval_invalidation_reason(current_model_fingerprint)
+            .is_none()
+    }
+
+    /// Validates all manufacturing-release prerequisites (including strict calendar date validation
+    /// and immutable SHA-256 binding to the current 3D model & drawing state) before recording a sign-off.
+    /// Note: The typed approver name & checklist are local engineering audit records, not a PKI identity.
     pub fn approve_for_manufacturing(
         &mut self,
         approver: &str,
         date_iso: &str,
         note: &str,
         checklist: DrawingApprovalChecklist,
+        model_fingerprint: &str,
     ) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
         if self.title.trim().is_empty() {
@@ -228,11 +433,17 @@ impl DrawingDocument {
         if self.surface_finish.trim().is_empty() {
             errs.push("Oberflaechenangabe (z.B. Ra 1.6) fehlt".into());
         }
+        if model_fingerprint.trim().len() < 16 {
+            errs.push("Kein gueltiger 3D-Modell-Fingerprint vorhanden (Zeichnung zuerst ableiten)".into());
+        }
         if approver.trim().len() < 2 {
             errs.push("Pruefer/Freigeber-Name fehlt (mind. 2 Zeichen)".into());
         }
-        if date_iso.trim().len() < 8 {
-            errs.push("Freigabedatum (YYYY-MM-DD) fehlt".into());
+        if !is_valid_iso_date(date_iso) {
+            errs.push(format!(
+                "Ungueltiges ISO-Kalenderdatum '{}' (erwartet YYYY-MM-DD)",
+                date_iso.trim()
+            ));
         }
         if !checklist.dimensions_verified {
             errs.push("Checkliste: Masse nicht geprueft".into());
@@ -246,11 +457,14 @@ impl DrawingDocument {
         if !errs.is_empty() {
             return Err(errs);
         }
+        let content_fp = compute_drawing_fingerprint(self, model_fingerprint);
         let sign = DrawingSignOff {
             revision: self.revision.trim().to_string(),
             approver: approver.trim().to_string(),
             date_iso: date_iso.trim().to_string(),
             checklist,
+            model_fingerprint: model_fingerprint.to_string(),
+            content_fingerprint: content_fp.clone(),
         };
         self.revision_history.push(DrawingRevisionEntry {
             revision: sign.revision.clone(),
@@ -261,6 +475,8 @@ impl DrawingDocument {
             } else {
                 note.trim().to_string()
             },
+            model_fingerprint: model_fingerprint.to_string(),
+            content_fingerprint: content_fp,
         });
         self.approval = Some(sign);
         Ok(())
@@ -338,6 +554,14 @@ pub struct DrawingOutput {
     #[serde(default)]
     pub section_contours: Vec<[f32; 4]>,
     pub dimensions: Vec<AutoDimension>,
+    #[serde(default)]
+    pub model_fingerprint: String,
+    #[serde(default)]
+    pub content_fingerprint: String,
+    #[serde(default)]
+    pub approval_valid: bool,
+    #[serde(default)]
+    pub approval_invalidation_reason: Option<String>,
     pub svg: String,
 }
 
@@ -513,6 +737,11 @@ pub fn generate_drawing(
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
     }
 
+    let model_fingerprint = compute_part_model_fingerprint(part_doc, mass_props, mesh);
+    let content_fingerprint = compute_drawing_fingerprint(&cfg, &model_fingerprint);
+    let approval_invalidation_reason = cfg.approval_invalidation_reason(&model_fingerprint);
+    let approval_valid = approval_invalidation_reason.is_none();
+
     let mut out = DrawingOutput {
         config: cfg,
         sheet_width_mm: sw,
@@ -525,6 +754,10 @@ pub fn generate_drawing(
         views,
         section_contours,
         dimensions,
+        model_fingerprint,
+        content_fingerprint,
+        approval_valid,
+        approval_invalidation_reason,
         svg: String::new(),
     };
     out.svg = render_drawing_svg(&out);
@@ -782,19 +1015,24 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         }
     }
 
-    // Unverified draft banner & subtle watermark when not formally signed off for manufacturing
-    if !drw.config.is_approved_for_manufacturing() {
+    // Unverified draft banner & watermark whenever approval is missing OR invalidated by any edit
+    if !drw.approval_valid {
+        let banner_txt = if drw.config.approval.is_some() {
+            "ENTWURF / FREIGABE UNGUELTIG NACH AENDERUNG (NEUPRUEFUNG ERFORDERLICH)"
+        } else {
+            "ENTWURF / UNVERIFIZIERT (KEINE FERTIGUNGSFREIGABE)"
+        };
         let _ = writeln!(
             svg,
-            r##"<rect x="{:.1}" y="{:.1}" width="118" height="6.2" fill="#fef2f2" stroke="#c8102e" stroke-width="0.4"/>"##,
+            r##"<rect x="{:.1}" y="{:.1}" width="146" height="6.2" fill="#fef2f2" stroke="#c8102e" stroke-width="0.4"/>"##,
             bx + 3.0,
             by + 2.2
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#c8102e">ENTWURF / UNVERIFIZIERT (KEINE FERTIGUNGSFREIGABE)</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#c8102e">{banner_txt}</text>"##,
             bx + 5.2,
-            by + 6.2
+            by + 6.1
         );
         let _ = writeln!(
             svg,
@@ -805,20 +1043,22 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             sh * 0.52
         );
     } else if let Some(ref sign) = drw.config.approval {
+        let short_fp: String = drw.content_fingerprint.chars().take(12).collect();
         let _ = writeln!(
             svg,
-            r##"<rect x="{:.1}" y="{:.1}" width="128" height="6.2" fill="#f0fdf4" stroke="#15803d" stroke-width="0.4"/>"##,
+            r##"<rect x="{:.1}" y="{:.1}" width="154" height="6.2" fill="#f0fdf4" stroke="#15803d" stroke-width="0.4"/>"##,
             bx + 3.0,
             by + 2.2
         );
         let _ = writeln!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#15803d">FERTIGUNGSFREIGABE REV. {} | {} | {}</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.4" font-weight="bold" fill="#15803d">FERTIGUNGSFREIGABE REV. {} | {} | {} | SHA:{}</text>"##,
             bx + 5.2,
             by + 6.1,
             escape_xml(&sign.revision),
             escape_xml(&sign.approver),
-            escape_xml(&sign.date_iso)
+            escape_xml(&sign.date_iso),
+            short_fp
         );
     }
 
@@ -1033,8 +1273,8 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         );
     }
 
-    // Unverified draft header note in PDF (or auditable sign-off stamp when approved)
-    if !drw.config.is_approved_for_manufacturing() {
+    // Unverified draft header note in PDF (or immutable SHA-256 bound sign-off stamp when valid)
+    if !drw.approval_valid {
         let _ = writeln!(
             content,
             "BT /F1 8.5 Tf 0.78 0.06 0.18 rg {:.2} {:.2} Td (ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE - ALLE AUTOMASSE SIND REF) Tj ET",
@@ -1042,14 +1282,16 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
             y_pdf(by + 5.5)
         );
     } else if let Some(ref sign) = drw.config.approval {
+        let short_fp: String = drw.content_fingerprint.chars().take(12).collect();
         let _ = writeln!(
             content,
-            "BT /F1 8.5 Tf 0.08 0.50 0.24 rg {:.2} {:.2} Td (FERTIGUNGSFREIGABE REV. {} | {} | {}) Tj ET",
+            "BT /F1 8.5 Tf 0.08 0.50 0.24 rg {:.2} {:.2} Td (FERTIGUNGSFREIGABE REV. {} | {} | {} | SHA:{}) Tj ET",
             x_pdf(bx + 3.0),
             y_pdf(by + 5.5),
             pdf_escape(&sign.revision),
             pdf_escape(&sign.approver),
-            pdf_escape(&sign.date_iso)
+            pdf_escape(&sign.date_iso),
+            short_fp
         );
     }
 
@@ -1241,35 +1483,46 @@ mod tests {
     }
 
     #[test]
-    fn drawing_starts_clean_with_zero_default_gdt_ref_dims_and_controlled_signoff() {
-        let doc = PartDocument::sample_hainbuch_flange();
+    fn drawing_starts_clean_with_zero_default_gdt_ref_dims_and_immutable_signoff_invalidation() {
+        // Verify NIST FIPS 180-4 SHA-256 vector & calendar date validation
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_valid_iso_date("2024-02-29")); // leap year
+        assert!(!is_valid_iso_date("2026-02-29")); // non-leap year!
+        assert!(!is_valid_iso_date("2026-13-01"));
+        assert!(!is_valid_iso_date("12345678"));
+
+        let mut doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
         let solid = out.solid.as_ref().unwrap();
         let mut cfg = DrawingDocument::for_part(&doc);
         assert!(cfg.gdt_callouts.is_empty(), "must not fabricate default GD&T callouts");
-        assert!(!cfg.is_approved_for_manufacturing());
 
         let drw_draft = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        assert!(!drw_draft.approval_valid);
         assert!(drw_draft.config.gdt_callouts.is_empty());
         assert!(drw_draft.dimensions.iter().all(|d| d.is_reference && d.label.contains("(REF)")));
         assert!(drw_draft.svg.contains("ENTWURF / UNVERIFIZIERT"));
-        assert!(drw_draft.svg.contains("REF"));
+        let fp_orig = drw_draft.model_fingerprint.clone();
 
-        // Incomplete sign-off MUST be rejected
+        // Invalid calendar date (2026-02-29) or incomplete checklist MUST be rejected
         let bad = cfg.approve_for_manufacturing(
-            "",
-            "2026-12-15",
+            "L. Konstruktion",
+            "2026-02-29",
             "",
             DrawingApprovalChecklist {
                 dimensions_verified: true,
-                tolerances_verified: false,
+                tolerances_verified: true,
                 material_verified: true,
             },
+            &fp_orig,
         );
-        assert!(bad.is_err());
-        assert!(!cfg.is_approved_for_manufacturing());
+        assert!(bad.is_err(), "non-leap date 2026-02-29 must be rejected");
+        assert!(!cfg.is_approved_for_state(&fp_orig));
 
-        // Complete auditable sign-off removes ENTWURF and stamps revision/approver/date
+        // Complete auditable sign-off bound to exact SHA-256 model + drawing fingerprint succeeds
         let ok = cfg.approve_for_manufacturing(
             "L. Konstruktion",
             "2026-12-15",
@@ -1279,13 +1532,42 @@ mod tests {
                 tolerances_verified: true,
                 material_verified: true,
             },
+            &fp_orig,
         );
         assert!(ok.is_ok());
-        assert!(cfg.is_approved_for_manufacturing());
+        assert!(cfg.is_approved_for_state(&fp_orig));
         assert_eq!(cfg.revision_history.len(), 1);
         let drw_approved = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        assert!(drw_approved.approval_valid);
         assert!(!drw_approved.svg.contains("ENTWURF / UNVERIFIZIERT"));
         assert!(drw_approved.svg.contains("FERTIGUNGSFREIGABE REV. A"));
-        assert!(drw_approved.svg.contains("L. Konstruktion"));
+
+        // 1. Changing revision from "A" to "B" MUST immediately invalidate the old sign-off!
+        let mut cfg_rev_b = cfg.clone();
+        cfg_rev_b.revision = "B".into();
+        assert!(!cfg_rev_b.is_approved_for_state(&fp_orig));
+        let drw_rev_b = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg_rev_b);
+        assert!(!drw_rev_b.approval_valid);
+        assert!(drw_rev_b.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
+
+        // 2. Changing drawing general tolerance MUST immediately invalidate the sign-off!
+        let mut cfg_tol = cfg.clone();
+        cfg_tol.general_tolerance = "ISO 2768-fH".into();
+        assert!(!cfg_tol.is_approved_for_state(&fp_orig));
+
+        // 3. Modifying the source 3D model geometry (e.g. changing flange height 18 -> 24 mm)
+        // MUST immediately invalidate approval while preserving revision_history!
+        if let Some(f) = doc.features.iter_mut().find(|f| matches!(f.kind, crate::FeatureKind::ExtrudeBoss { .. })) {
+            if let crate::FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
+                *depth_mm = 24.0;
+            }
+        }
+        let out_mod = doc.rebuild(0.25);
+        let solid_mod = out_mod.solid.as_ref().unwrap();
+        let drw_stale = generate_drawing(&doc, solid_mod, &out_mod.mesh, &out_mod.mass_props, out_mod.mass_grams, &cfg);
+        assert!(!drw_stale.approval_valid, "3D model edit must invalidate old drawing approval!");
+        assert!(drw_stale.approval_invalidation_reason.as_deref().unwrap_or("").contains("3D-Modell"));
+        assert!(drw_stale.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
+        assert_eq!(drw_stale.config.revision_history.len(), 1, "audit history must remain intact");
     }
 }

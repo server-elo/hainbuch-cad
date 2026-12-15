@@ -80,8 +80,20 @@ pub enum MateKind {
     Coincident { axis: MateAxis, offset_mm: f64 },
     Concentric { axis: MateAxis },
     Distance { axis: MateAxis, distance_mm: f64 },
-    Revolute { axis: MateAxis, angle_deg: f64 },
-    Slider { axis: MateAxis, travel_mm: f64 },
+    /// Revolute (hinge) joint: constrains all 3 translations + 2 axis tilts (5 DOF),
+    /// leaving 1 rotational DOF free about the mate axis.
+    Revolute {
+        axis: MateAxis,
+        #[serde(default)]
+        axial_offset_mm: f64,
+    },
+    /// Prismatic (slider) joint: constrains 2 transverse translations + all 3 rotations (5 DOF),
+    /// leaving 1 translational DOF free along the mate axis.
+    Slider {
+        axis: MateAxis,
+        #[serde(default)]
+        angle_deg: f64,
+    },
     Parallel { axis: MateAxis },
     Perpendicular { axis: MateAxis },
     Angle { axis: MateAxis, angle_deg: f64 },
@@ -527,16 +539,7 @@ impl AssemblyDocument {
             shaft_id,
             MateKind::Revolute {
                 axis: MateAxis::Y,
-                angle_deg: 0.0,
-            },
-        );
-        asm.add_mate(
-            "Einschubtiefe Welle",
-            collet_id,
-            shaft_id,
-            MateKind::Distance {
-                axis: MateAxis::Y,
-                distance_mm: 7.5,
+                axial_offset_mm: 7.5,
             },
         );
         asm.add_mate(
@@ -682,42 +685,51 @@ impl AssemblyDocument {
                     }
                     MateKind::Coincident { offset_mm, .. } => {
                         buf.lin(v3_dot(dp, wa_n) - *offset_mm);
-                        buf.ang(v3_dot(wb_n, ua));
-                        buf.ang(v3_dot(wb_n, va));
+                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                        buf.ang(ea);
+                        buf.ang(eb);
                     }
                     MateKind::Concentric { .. } => {
                         buf.lin(v3_dot(dp, ua));
                         buf.lin(v3_dot(dp, va));
-                        buf.ang(v3_dot(wb_n, ua));
-                        buf.ang(v3_dot(wb_n, va));
+                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                        buf.ang(ea);
+                        buf.ang(eb);
                     }
                     MateKind::Distance { distance_mm, .. } => {
                         buf.lin(v3_dot(dp, wa_n) - *distance_mm);
                     }
-                    MateKind::Revolute { angle_deg, .. } => {
+                    MateKind::Revolute { axial_offset_mm, .. } => {
+                        // True Revolute (Hinge) joint: locks all 3 translations + 2 axis tilts = 5 constraints.
+                        // Rotation about the mate axis `wa_n` remains FREE (1 rotational DOF).
                         buf.lin(v3_dot(dp, ua));
                         buf.lin(v3_dot(dp, va));
-                        buf.ang(v3_dot(wb_n, ua));
-                        buf.ang(v3_dot(wb_n, va));
-                        let rel_rad = twist_angle_around_axis(pa_pose.q, pb_pose.q, anc_a.axis);
+                        buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
+                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                        buf.ang(ea);
+                        buf.ang(eb);
+                    }
+                    MateKind::Slider { angle_deg, .. } => {
+                        // True Prismatic (Slider) joint: locks 2 transverse translations + all 3 rotations = 5 constraints.
+                        // Translation along the mate axis `wa_n` remains FREE (1 translational DOF).
+                        buf.lin(v3_dot(dp, ua));
+                        buf.lin(v3_dot(dp, va));
+                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                        buf.ang(ea);
+                        buf.ang(eb);
+                        let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
                         buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                     }
-                    MateKind::Slider { travel_mm, .. } => {
-                        buf.lin(v3_dot(dp, ua));
-                        buf.lin(v3_dot(dp, va));
-                        buf.ang(v3_dot(wb_n, ua));
-                        buf.ang(v3_dot(wb_n, va));
-                        buf.lin(v3_dot(dp, wa_n) - *travel_mm);
-                    }
                     MateKind::Parallel { .. } => {
-                        buf.ang(v3_dot(wb_n, ua));
-                        buf.ang(v3_dot(wb_n, va));
+                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                        buf.ang(ea);
+                        buf.ang(eb);
                     }
                     MateKind::Perpendicular { .. } => {
-                        buf.ang(v3_dot(wa_n, wb_n));
+                        buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin());
                     }
                     MateKind::Angle { angle_deg, .. } => {
-                        let rel_rad = twist_angle_around_axis(pa_pose.q, pb_pose.q, anc_a.axis);
+                        let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
                         buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                     }
                     MateKind::LimitDistance { min_mm, max_mm, .. } => {
@@ -732,8 +744,8 @@ impl AssemblyDocument {
                     }
                     MateKind::GearRatio { axis, ratio } => {
                         let ax = axis.unit_vec();
-                        let ta = twist_angle_around_axis(Quat::IDENTITY, pa_pose.q, ax);
-                        let tb = twist_angle_around_axis(Quat::IDENTITY, pb_pose.q, ax);
+                        let ta = twist_between_frames(Quat::IDENTITY, ax, pa_pose.q, ax);
+                        let tb = twist_between_frames(Quat::IDENTITY, ax, pb_pose.q, ax);
                         buf.ang(wrap_rad(tb + ta * (*ratio)));
                     }
                 }
@@ -1391,26 +1403,51 @@ fn wrap_rad(mut a: f64) -> f64 {
     a
 }
 
-/// Extracts signed twist angle (radians) of `qb` relative to `qa` around `local_axis`.
-fn twist_angle_around_axis(qa: Quat, qb: Quat, local_axis: [f64; 3]) -> f64 {
-    let ax = v3_norm(local_axis);
-    let q_rel = qa.conjugate().mul(qb).normalized();
-    let proj = q_rel.x * ax[0] + q_rel.y * ax[1] + q_rel.z * ax[2];
-    let mut twist = Quat {
-        w: q_rel.w,
-        x: proj * ax[0],
-        y: proj * ax[1],
-        z: proj * ax[2],
+/// Geodesic 2D axis-alignment residual (in radians) projecting the exact minimal rotation vector
+/// from `wa_n` to `wb_n` onto the tangent basis `(ua, va)`.
+/// Equals `[0, 0]` IF AND ONLY IF `wb_n == +wa_n` (never vanishes at the 180-deg inverted state!).
+fn axis_align_err(wa_n: [f64; 3], wb_n: [f64; 3], ua: [f64; 3], va: [f64; 3]) -> [f64; 2] {
+    let c = v3_cross(wa_n, wb_n);
+    let sin_t = v3_dot(c, c).sqrt();
+    let cos_t = v3_dot(wa_n, wb_n).clamp(-1.0, 1.0);
+    if sin_t > 1e-8 {
+        let theta = sin_t.atan2(cos_t);
+        let scale = theta / sin_t;
+        let rv = [c[0] * scale, c[1] * scale, c[2] * scale];
+        [v3_dot(rv, ua), v3_dot(rv, va)]
+    } else if cos_t >= 0.0 {
+        [0.0, 0.0]
+    } else {
+        // Exact 180-degree antiparallel inversion: non-zero pi residual breaks the saddle point
+        [std::f64::consts::PI, 0.0]
     }
-    .normalized();
-    if twist.w < 0.0 {
-        twist.w = -twist.w;
-        twist.x = -twist.x;
-        twist.y = -twist.y;
-        twist.z = -twist.z;
+}
+
+/// Signed twist angle (radians) of body B's local anchor tangent relative to body A's local anchor
+/// tangent projected perpendicular to world axis `wa_n = qa * local_ax_a`.
+/// Works cleanly even when `local_ax_a != local_ax_b` and at arbitrary 3D orientations.
+fn twist_between_frames(qa: Quat, local_ax_a: [f64; 3], qb: Quat, local_ax_b: [f64; 3]) -> f64 {
+    let ax_a = v3_norm(local_ax_a);
+    let ax_b = v3_norm(local_ax_b);
+    let (ref_a, _) = ortho_basis(ax_a);
+    let (ref_b, _) = ortho_basis(ax_b);
+    let wa_n = v3_norm(qa.rot_vec(ax_a));
+    let ta = v3_norm(qa.rot_vec(ref_a));
+    let tb_raw = qb.rot_vec(ref_b);
+    let dot_n = v3_dot(tb_raw, wa_n);
+    let tb_proj = [
+        tb_raw[0] - dot_n * wa_n[0],
+        tb_raw[1] - dot_n * wa_n[1],
+        tb_raw[2] - dot_n * wa_n[2],
+    ];
+    let tb_norm = v3_dot(tb_proj, tb_proj).sqrt();
+    if tb_norm < 1e-9 {
+        return 0.0;
     }
-    let sin_half = twist.x * ax[0] + twist.y * ax[1] + twist.z * ax[2];
-    2.0 * sin_half.atan2(twist.w)
+    let tb = [tb_proj[0] / tb_norm, tb_proj[1] / tb_norm, tb_proj[2] / tb_norm];
+    let sin_a = v3_dot(wa_n, v3_cross(ta, tb));
+    let cos_a = v3_dot(ta, tb);
+    sin_a.atan2(cos_a)
 }
 
 fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
@@ -1595,7 +1632,7 @@ mod tests {
         let json = serde_json::to_string(&asm).unwrap();
         let loaded = AssemblyDocument::from_json_str(&json).unwrap();
         assert_eq!(loaded.components.len(), 4);
-        assert_eq!(loaded.mates.len(), 6);
+        assert_eq!(loaded.mates.len(), 5);
         let out = loaded.solve_and_build(0.3);
         // Collet should be exploded higher than its assembled Y=36.5
         assert!(out.components[1].translation_mm[1] > 50.0);
@@ -1685,5 +1722,74 @@ mod tests {
         let expected_sep = [wa_n[0] * 12.0, wa_n[1] * 12.0, wa_n[2] * 12.0];
         let pos_err = v3_dot(v3_sub(sep, expected_sep), v3_sub(sep, expected_sep)).sqrt();
         assert!(pos_err < 1e-3, "3D anchor offset error: {} mm", pos_err);
+    }
+
+    #[test]
+    fn revolute_leaves_only_axial_rotation_free_and_slider_leaves_only_axial_translation_free() {
+        let base_part = PartDocument::sample_hainbuch_flange();
+
+        // 1. REVOLUTE JOINT: perturb axial Y, transverse X/Z, tilt X/Z, AND spin around Y (37 deg & -112 deg)
+        for &spin_deg in &[37.0_f64, -112.0_f64] {
+            let mut asm = AssemblyDocument::empty("RevoluteDofTest");
+            let a = asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+            let b = asm.add_part_component("Rotor", "B", base_part.clone(), [15.0, 42.0, -9.0], [18.0, spin_deg, -14.0], false, [0.8; 3]);
+            asm.add_mate("HingeY", a, b, MateKind::Revolute { axis: MateAxis::Y, axial_offset_mm: 20.0 });
+            let out = asm.solve_and_build(0.5);
+            assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
+            assert_eq!(out.total_remaining_dof, 1, "Revolute must leave exactly 1 rotational DOF");
+            assert!(out.mate_residual_mm < 1e-4);
+            assert!(out.mate_angular_residual_deg < 1e-3);
+            // Axial position MUST be locked to 20.0 mm, transverse to 0.0 mm
+            let p = out.components[1].translation_mm;
+            assert!((p[0]).abs() < 1e-3 && (p[1] - 20.0).abs() < 1e-3 && (p[2]).abs() < 1e-3, "Revolute translation not locked: {:?}", p);
+            // Verify exact SO(3) axis alignment (zero tilt) and preserved free spin around Y
+            // (checked via quaternion invariants rather than Euler branches which flip at |ry|>90 deg!)
+            let qb = Quat::from_euler_xyz_deg(out.components[1].rotation_deg);
+            let wb_n = qb.rot_vec([0.0, 1.0, 0.0]);
+            assert!(wb_n[1] > 0.99999, "Revolute tilt not zeroed: world axis = {:?}", wb_n);
+            let solved_spin = twist_between_frames(Quat::IDENTITY, [0.0, 1.0, 0.0], qb, [0.0, 1.0, 0.0]).to_degrees();
+            let spin_diff = wrap_rad((solved_spin - spin_deg).to_radians()).to_degrees().abs();
+            assert!(spin_diff < 25.0, "Revolute should leave spin free near {spin_deg}, got {solved_spin}");
+        }
+
+        // 2. SLIDER (PRISMATIC) JOINT: perturb axial Y (25 mm & 95 mm), transverse X/Z, AND all 3 rotations
+        for &slide_y in &[25.0_f64, 95.0_f64] {
+            let mut asm = AssemblyDocument::empty("SliderDofTest");
+            let a = asm.add_part_component("Rail", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+            let b = asm.add_part_component("Carriage", "B", base_part.clone(), [12.0, slide_y, -8.0], [15.0, 40.0, -12.0], false, [0.8; 3]);
+            asm.add_mate("SlideY", a, b, MateKind::Slider { axis: MateAxis::Y, angle_deg: 0.0 });
+            let out = asm.solve_and_build(0.5);
+            assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
+            assert_eq!(out.total_remaining_dof, 1, "Slider must leave exactly 1 translational DOF");
+            assert!(out.mate_residual_mm < 1e-4);
+            assert!(out.mate_angular_residual_deg < 1e-3);
+            // Transverse X, Z locked to 0; axial Y MUST stay free at slide_y!
+            let p = out.components[1].translation_mm;
+            assert!(p[0].abs() < 1e-3 && p[2].abs() < 1e-3, "Slider transverse not locked: {:?}", p);
+            assert!((p[1] - slide_y).abs() < 1e-3, "Slider must preserve free axial position {slide_y}, got {}", p[1]);
+            // ALL 3 rotations (including axial spin!) MUST be locked to 0 deg!
+            let r = out.components[1].rotation_deg;
+            assert!(r[0].abs() < 1e-2 && r[1].abs() < 1e-2 && r[2].abs() < 1e-2, "Slider must lock all 3 rotations: {:?}", r);
+        }
+
+        // 3. 170-deg INVERTED AXIS MUST ALIGN TO +axis (NEVER CONVERGE TO 180-deg ANTIPARALLEL!)
+        let mut inv_asm = AssemblyDocument::empty("InvertedAxisTest");
+        let a = inv_asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+        let b = inv_asm.add_part_component("Flipped", "B", base_part.clone(), [0.0, 30.0, 0.0], [170.0, 0.0, 0.0], false, [0.8; 3]);
+        inv_asm.add_mate("CoincFlip", a, b, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
+        let out_inv = inv_asm.solve_and_build(0.5);
+        assert!(out_inv.mate_residual_mm < 1e-3 && out_inv.mate_angular_residual_deg < 0.05);
+        let qb = Quat::from_euler_xyz_deg(out_inv.components[1].rotation_deg);
+        let wb_n = qb.rot_vec([0.0, 1.0, 0.0]);
+        assert!(wb_n[1] > 0.9999, "170-deg flipped body must align to +Y, not -Y! got {:?}", wb_n);
+
+        // 4. MULTIPLE FIXED COMPONENTS CONFLICT DETECTION
+        let mut two_fix = AssemblyDocument::empty("TwoFixedConflict");
+        let fa = two_fix.add_part_component("FixA", "A", base_part.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        let fb = two_fix.add_part_component("FixB", "B", base_part, [0.0, 50.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        two_fix.add_mate("ImpossibleDist", fa, fb, MateKind::Distance { axis: MateAxis::Y, distance_mm: 20.0 });
+        let out_two = two_fix.solve_and_build(0.5);
+        assert_eq!(out_two.solve_status, AssemblySolveStatus::Inconsistent);
+        assert!((out_two.mate_residual_mm - 30.0).abs() < 1e-3);
     }
 }

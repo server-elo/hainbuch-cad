@@ -3743,4 +3743,50 @@ mod tests {
         assert!(doc.set_feature_suppressed_checked(e1, false).is_ok());
         assert!(doc.set_feature_suppressed_checked(f1, false).is_ok());
     }
+
+    #[test]
+    fn step_export_reimport_preserves_volume_bbox_and_supports_downstream_boolean() {
+        let orig = PartDocument::sample_hainbuch_flange();
+        let out_orig = orig.rebuild(0.25);
+        let solid_orig = out_orig.solid.expect("flange solid");
+        let step_path = std::env::temp_dir().join(format!("hainbuch_step_rt_{}.step", std::process::id()));
+        solid_orig.export_step(&step_path).expect("export STEP");
+
+        let mut reimp = PartDocument::empty("ReimportedFlange");
+        reimp.push_feature(
+            "STEP Import",
+            FeatureKind::ImportedStep {
+                path: step_path.clone(),
+            },
+        );
+        let out_imp = reimp.rebuild(0.25);
+        assert!(!out_imp.has_errors(), "reimport errors: {:?}", out_imp.diagnostics);
+        let vol_diff_pct = ((out_imp.mass_props.volume_mm3 - out_orig.mass_props.volume_mm3).abs()
+            / out_orig.mass_props.volume_mm3)
+            * 100.0;
+        assert!(vol_diff_pct < 0.05, "STEP round-trip volume drift {vol_diff_pct:.4}%");
+        for k in 0..3 {
+            assert!((out_imp.mass_props.bbox_min[k] - out_orig.mass_props.bbox_min[k]).abs() < 0.05);
+            assert!((out_imp.mass_props.bbox_max[k] - out_orig.mass_props.bbox_max[k]).abs() < 0.05);
+        }
+
+        // Downstream boolean hole cut MUST succeed cleanly on the re-imported STEP B-Rep solid!
+        reimp.push_feature(
+            "Zusatzbohrung",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 24.0,
+                y_mm: 0.0,
+                diameter_mm: 6.0,
+                depth_mm: 50.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+            },
+        );
+        let out_cut = reimp.rebuild(0.25);
+        assert!(!out_cut.has_errors(), "cut on imported STEP failed: {:?}", out_cut.diagnostics);
+        assert!(out_cut.mass_props.volume_mm3 < out_imp.mass_props.volume_mm3 - 300.0);
+        let _ = std::fs::remove_file(&step_path);
+    }
 }
