@@ -1,6 +1,9 @@
 #include "occt_bridge.h"
 #include "hainbuch-kernel/src/lib.rs.h"
 
+#include <mutex>
+#include <sstream>
+
 #include <Bnd_Box.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -1111,10 +1114,15 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
     return out;
 }
 
+// OCCT STEPControl / IGESControl share non-thread-safe global XSControl / Interface_Static state.
+// Guard all STEP/IGES data-exchange calls to prevent SIGBUS/SIGSEGV under concurrent threads.
+static std::mutex g_occt_exchange_mutex;
+
 void export_step_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
     }
+    std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
     STEPControl_Writer writer;
     IFSelect_ReturnStatus st = writer.Transfer(shape.shape, STEPControl_AsIs);
     if (st != IFSelect_RetDone) {
@@ -1127,6 +1135,7 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
+    std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
     STEPControl_Reader reader;
     std::string p = to_std_string(path);
     IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
@@ -1159,6 +1168,7 @@ void export_iges_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to IGES");
     }
+    std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
     IGESControl_Writer writer;
     writer.AddShape(shape.shape);
     writer.ComputeModel();
@@ -1176,6 +1186,20 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
     if (!BRepTools::Write(shape.shape, p.c_str())) {
         throw std::runtime_error("E_IO|OCCT BREP write failed: " + p);
     }
+}
+
+rust::String export_brep_ascii(const ShapeHandle& shape) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
+    }
+    // Deep-copy & strip transient display triangulations so the analytical B-Rep serialization
+    // depends strictly on exact geometry & topology, independent of tessellation deflection.
+    BRepBuilderAPI_Copy copier(shape.shape, true, false);
+    TopoDS_Shape clean = copier.Shape();
+    BRepTools::Clean(clean);
+    std::ostringstream oss;
+    BRepTools::Write(clean, oss);
+    return rust::String(oss.str());
 }
 
 std::unique_ptr<ShapeHandle> transform_shape(

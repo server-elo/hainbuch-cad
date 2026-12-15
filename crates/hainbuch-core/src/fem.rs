@@ -2245,4 +2245,118 @@ mod tests {
             assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
         }
     }
+
+    #[test]
+    fn fem_kirsch_stress_concentration_thin_wall_and_disconnected_body_benchmarks() {
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
+        if find_gmsh_binary().is_none() {
+            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            return;
+        }
+
+        // 1. STRESS CONCENTRATION BENCHMARK: 60 x 80 x 6 mm plate with central Ø16 mm through-hole
+        //    under uniaxial tension (F = +36,000 N -> nominal gross stress = 36000 / (60*6) = 100 MPa;
+        //    finite-width Peterson/Kirsch Kt ~ 2.4 -> peak stress >> 180 MPa around hole equator).
+        let plate = BrepSolid::make_box([60.0, 80.0, 6.0], [-30.0, 0.0, -3.0]).unwrap();
+        let hole = BrepSolid::extrude_circle(
+            hainbuch_kernel::PlaneFrame::front(),
+            [0.0, 40.0],
+            8.0,
+            20.0,
+            true,
+        )
+        .unwrap();
+        let holed_plate = plate.cut(&hole).unwrap();
+        let mesh_p = holed_plate.tessellate(0.4, 0.25);
+        let mp_p = holed_plate.mass_properties();
+        let cfg_p = FemConfig {
+            grid_resolution: 12,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, 36_000.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+        };
+        let r_p = run_fem_analysis(&holed_plate, &mesh_p, &mp_p, &cfg_p);
+        assert_eq!(r_p.status, FemStatus::Valid, "plate-with-hole errors: {:?}", r_p.errors);
+        assert!(r_p.equilibrium_error_rel < 1e-4, "plate equilibrium error: {}", r_p.equilibrium_error_rel);
+        let sigma_nom = 36_000.0 / (60.0 * 6.0); // 100 MPa
+        assert!(
+            r_p.max_von_mises_mpa > sigma_nom * 1.75,
+            "expected stress concentration > 1.75x nominal ({sigma_nom} MPa), got {:.1} MPa",
+            r_p.max_von_mises_mpa
+        );
+
+        // 2. THIN-WALLED HOLLOW STEEL SLEEVE (OD 50, ID 42 -> 4 mm wall, H=30 mm) axial compression
+        let outer = BrepSolid::extrude_circle(hainbuch_kernel::PlaneFrame::top(), [0.0, 0.0], 25.0, 30.0, false).unwrap();
+        let inner = BrepSolid::extrude_circle(hainbuch_kernel::PlaneFrame::top(), [0.0, 0.0], 21.0, 80.0, true).unwrap();
+        let sleeve = outer.cut(&inner).unwrap();
+        let mesh_s = sleeve.tessellate(0.4, 0.25);
+        let mp_s = sleeve.mass_properties();
+        let area_ring = std::f64::consts::PI * (25.0_f64.powi(2) - 21.0_f64.powi(2)); // 578.05 mm^2
+        let force_y = -20_000.0_f64;
+        let expected_u = (force_y.abs() * 30.0) / (210_000.0 * area_ring); // 0.00494 mm
+        let cfg_s = FemConfig {
+            grid_resolution: 10,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, force_y, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+        };
+        let r_s = run_fem_analysis(&sleeve, &mesh_s, &mp_s, &cfg_s);
+        assert_eq!(r_s.status, FemStatus::Valid, "thin sleeve errors: {:?}", r_s.errors);
+        assert!(r_s.equilibrium_error_rel < 1e-4);
+        assert!(
+            r_s.max_displacement_mm > expected_u * 0.65 && r_s.max_displacement_mm < expected_u * 1.35,
+            "thin-wall sleeve displacement: expected ~{expected_u:.5} mm, got {:.5} mm",
+            r_s.max_displacement_mm
+        );
+
+        // 3. DISCONNECTED MULTI-BODY GEOMETRY: floating unanchored box MUST be filtered by Tet4 BFS
+        //    without rigid-body singularity!
+        let b1 = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let b2 = BrepSolid::make_box([20.0, 20.0, 20.0], [60.0, 0.0, 0.0]).unwrap();
+        let disconnected = b1.combine_compound(&b2).unwrap();
+        let mesh_d = disconnected.tessellate(0.5, 0.3);
+        let mp_d = disconnected.mass_properties();
+        let cfg_d = FemConfig {
+            grid_resolution: 7,
+            fixed_side: BoundarySide::LeftX, // only anchors b1 (x=0), leaves b2 (x=60..80) floating!
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -5000.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+        };
+        let r_d = run_fem_analysis(&disconnected, &mesh_d, &mp_d, &cfg_d);
+        assert_eq!(r_d.status, FemStatus::Valid, "disconnected body should isolate anchored body: {:?}", r_d.errors);
+        assert!(r_d.converged && r_d.equilibrium_error_rel < 1e-4);
+        assert!(
+            r_d.warnings.iter().any(|w| w.contains("unverbundene Tet4-Elemente")),
+            "expected explicit warning about removed floating body elements: {:?}",
+            r_d.warnings
+        );
+
+        // 4. TIMOSHENKO CANTILEVER BEAM CONVERGENCE ON CONFORMAL TET4
+        let beam = BrepSolid::make_box([60.0, 12.0, 12.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh_b = beam.tessellate(0.5, 0.3);
+        let mp_b = beam.mass_properties();
+        let cfg_b = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::ConformalTet4Gmsh,
+        };
+        let conv_t4 = run_mesh_convergence(&beam, &mesh_b, &mp_b, &cfg_b, &[6, 9, 13]);
+        assert!(conv_t4.failed_levels.is_empty());
+        assert!(conv_t4.strictly_refined);
+        // Refinement relieves linear-Tet4 bending stiffness monotonically toward analytical Timoshenko (~0.102 mm)
+        assert!(
+            conv_t4.levels[2].max_displacement_mm > conv_t4.levels[0].max_displacement_mm,
+            "expected finer Tet4 cantilever mesh to relieve bending stiffness: {:?}",
+            conv_t4.levels
+        );
+    }
 }

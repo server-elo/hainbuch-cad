@@ -157,11 +157,20 @@ pub enum CamVerificationStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FixtureBox {
+    pub name: String,
+    pub min_cad: [f64; 3],
+    pub max_cad: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CamSafetyReport {
     pub travel_violations: Vec<String>,
     pub rapid_collisions: Vec<String>,
     #[serde(default)]
     pub holder_collisions: Vec<String>,
+    #[serde(default)]
+    pub fixture_collisions: Vec<String>,
     #[serde(default)]
     pub postprocessor_warnings: Vec<String>,
     #[serde(default)]
@@ -172,7 +181,93 @@ pub struct CamSafetyReport {
 }
 
 pub const CAM_DRAFT_DISCLAIMER: &str =
-    "ENTWURF / NICHT MASCHINENGEPRÜFT — 2.5D-Rohteil-, Werkzeug- & Halter-Vorprüfung aktiv, jedoch keine vollständige 5-Achs-Maschinen- & Spannmittel-Kollisionsprüfung. Vor Maschinenlauf extern prüfen & simulieren!";
+    "ENTWURF / NICHT MASCHINENGEPRÜFT — Kontinuierliche 2.5D-Swept-Capsule Rohteil-, Werkzeug-, Halter- & Spannmittel-Vorprüfung aktiv, jedoch keine vollständige 5-Achs-Maschinenkinematik-Simulation. Vor Maschinenlauf extern prüfen!";
+
+/// Exact continuous parameter interval `[t_lo, t_hi] ⊆ [0, 1]` where the linearly moving 2D point
+/// `(ax + t*vx, az + t*vz)` is within horizontal distance `radius` of cell center `(cx, cz)`.
+/// Zero sampling cap — handles pure vertical (`vx=vz=0`), diagonal, and arbitrarily long moves exactly.
+fn swept_disk_interval(
+    ax: f64,
+    az: f64,
+    vx: f64,
+    vz: f64,
+    cx: f64,
+    cz: f64,
+    radius: f64,
+) -> Option<(f64, f64)> {
+    let dx0 = ax - cx;
+    let dz0 = az - cz;
+    let r2 = radius * radius;
+    let a = vx * vx + vz * vz;
+    if a < 1e-12 {
+        return if dx0 * dx0 + dz0 * dz0 <= r2 {
+            Some((0.0, 1.0))
+        } else {
+            None
+        };
+    }
+    let b = 2.0 * (dx0 * vx + dz0 * vz);
+    let c = dx0 * dx0 + dz0 * dz0 - r2;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sd = disc.sqrt();
+    let t0 = ((-b - sd) / (2.0 * a)).max(0.0);
+    let t1 = ((-b + sd) / (2.0 * a)).min(1.0);
+    if t0 <= t1 {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
+/// Exact continuous Kay-Kajiya slab intersection testing whether a vertically-oriented cylinder
+/// `[py + y_lo_off .. py + y_hi_off]` of radius `radius` swept linearly from `from` to `to`
+/// intersects axis-aligned obstacle box `[bmin .. bmax]` at any `t ∈ [0, 1]`.
+fn swept_cylinder_hits_fixture(
+    from: [f32; 3],
+    to: [f32; 3],
+    radius: f64,
+    y_lo_off: f64,
+    y_hi_off: f64,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+) -> Option<f64> {
+    let p0 = [from[0] as f64, from[1] as f64, from[2] as f64];
+    let d = [
+        to[0] as f64 - p0[0],
+        to[1] as f64 - p0[1],
+        to[2] as f64 - p0[2],
+    ];
+    // Conservative Minkowski-expanded AABB in XZ and exact vertical overlap interval in Y:
+    // cylinder [py + y_lo_off, py + y_hi_off] overlaps [bmin[1], bmax[1]]
+    // iff py ∈ [bmin[1] - y_hi_off, bmax[1] - y_lo_off].
+    let lo = [bmin[0] - radius, bmin[1] - y_hi_off + 0.1, bmin[2] - radius];
+    let hi = [bmax[0] + radius, bmax[1] - y_lo_off - 0.1, bmax[2] + radius];
+    let mut tmin = 0.0_f64;
+    let mut tmax = 1.0_f64;
+    for k in 0..3 {
+        if d[k].abs() < 1e-12 {
+            if p0[k] < lo[k] || p0[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[k];
+            let mut t1 = (lo[k] - p0[k]) * inv;
+            let mut t2 = (hi[k] - p0[k]) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
 
 fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
     let idx = match op_index {
@@ -190,18 +285,20 @@ fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
     }
 }
 
-/// Checks machine envelope travel limits, runs a 2.5D height-field (48x48 dexel) stock-removal
-/// simulation with adaptive sampling (<= 1.5 mm step), checks swept cutter diameter on rapid G0
-/// moves, and checks tool-holder clearance against remaining unmachined stock on all moves.
+/// Checks machine envelope travel limits (exact convex AABB check), runs a continuous exact
+/// swept-capsule 2.5D height-field (64x64 dexel) stock-removal & collision simulation (ZERO
+/// max-step cap — handles vertical, diagonal, and arbitrarily long moves without gaps), checks
+/// tool-holder clearance against remaining stock, and checks continuous fixture/clamp collisions.
 pub fn validate_toolpath_safety(
     segments: &[ToolpathSegment],
     tools: &[CamTool],
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     env: MachineEnvelope,
+    fixtures: &[FixtureBox],
 ) -> CamSafetyReport {
-    const NX: usize = 48;
-    const NZ: usize = 48;
+    const NX: usize = 64;
+    const NZ: usize = 64;
     let span_x = (stock_max[0] - stock_min[0]).max(1.0);
     let span_z = (stock_max[2] - stock_min[2]).max(1.0);
     let dx = span_x / NX as f64;
@@ -215,99 +312,134 @@ pub fn validate_toolpath_safety(
     let mut travel_violations = Vec::new();
     let mut rapid_collisions = Vec::new();
     let mut holder_collisions = Vec::new();
+    let mut fixture_collisions = Vec::new();
 
     for (idx, seg) in segments.iter().enumerate() {
-        let (r_tool, r_holder, stickout) = tool_for_op(tools, seg.op_index);
-        let vx = (seg.to_cad[0] - seg.from_cad[0]) as f64;
-        let vy = (seg.to_cad[1] - seg.from_cad[1]) as f64;
-        let vz = (seg.to_cad[2] - seg.from_cad[2]) as f64;
-        let seg_len = (vx * vx + vy * vy + vz * vz).sqrt();
-        let step_len = (r_tool * 0.5).clamp(0.5, 1.0);
-        let steps = ((seg_len / step_len).ceil() as usize).clamp(4, 160);
-
-        let mut seg_travel_hit = false;
-        let mut seg_rapid_hit = false;
-        let mut seg_holder_hit = false;
-
-        for s in 0..=steps {
-            let t = s as f64 / steps as f64;
-            let px = seg.from_cad[0] as f64 + vx * t;
-            let py = seg.from_cad[1] as f64 + vy * t;
-            let pz = seg.from_cad[2] as f64 + vz * t;
-
-            // Check machine envelope limits along the full sampled segment
-            let mc_x = px;
-            let mc_y = -pz;
-            let mc_z = py;
-            if !seg_travel_hit
-                && (mc_x < env.x_min
-                    || mc_x > env.x_max
-                    || mc_y < env.y_min
-                    || mc_y > env.y_max
-                    || mc_z < env.z_min
-                    || mc_z > env.z_max)
+        // Exact convex AABB machine-envelope check: a line segment lies inside a convex box iff both endpoints do.
+        for pt in [seg.from_cad, seg.to_cad] {
+            let mc_x = pt[0] as f64;
+            let mc_y = -(pt[2] as f64);
+            let mc_z = pt[1] as f64;
+            if mc_x < env.x_min
+                || mc_x > env.x_max
+                || mc_y < env.y_min
+                || mc_y > env.y_max
+                || mc_z < env.z_min
+                || mc_z > env.z_max
             {
                 if travel_violations.len() < 12 {
                     travel_violations.push(format!(
-                        "Seg #{idx} (t={t:.2}): Verfahrweg überschritten (X={mc_x:.1}, Y={mc_y:.1}, Z={mc_z:.1})"
+                        "Seg #{idx}: Verfahrweg überschritten (X={mc_x:.1}, Y={mc_y:.1}, Z={mc_z:.1})"
                     ));
                 }
-                seg_travel_hit = true;
+                break;
             }
+        }
 
-            // Compute grid window covering swept cutter or holder footprint
-            let r_scan = r_tool.max(r_holder);
-            let ix0 = (((px - r_scan - stock_min[0]) / dx).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
-            let ix1 = (((px + r_scan - stock_min[0]) / dx).ceil() as isize).clamp(0, (NX - 1) as isize) as usize;
-            let iz0 = (((pz - r_scan - stock_min[2]) / dz).floor() as isize).clamp(0, (NZ - 1) as isize) as usize;
-            let iz1 = (((pz + r_scan - stock_min[2]) / dz).ceil() as isize).clamp(0, (NZ - 1) as isize) as usize;
+        let (r_tool, r_holder, stickout) = tool_for_op(tools, seg.op_index);
 
-            if px + r_scan < stock_min[0]
-                || px - r_scan > stock_max[0]
-                || pz + r_scan < stock_min[2]
-                || pz - r_scan > stock_max[2]
-            {
-                continue;
+        // Continuous fixture / clamp collision check (both cutter & tool holder cylinders)
+        for fix in fixtures {
+            if fixture_collisions.len() >= 12 {
+                break;
             }
+            if let Some(t_hit) = swept_cylinder_hits_fixture(
+                seg.from_cad,
+                seg.to_cad,
+                r_tool,
+                0.0,
+                stickout,
+                fix.min_cad,
+                fix.max_cad,
+            ) {
+                fixture_collisions.push(format!(
+                    "Seg #{idx} (t={t_hit:.2}): Werkzeug (Ø{:.1}) kollidiert mit Spannmittel '{}'",
+                    r_tool * 2.0,
+                    fix.name
+                ));
+            } else if let Some(t_hit) = swept_cylinder_hits_fixture(
+                seg.from_cad,
+                seg.to_cad,
+                r_holder,
+                stickout,
+                stickout + 120.0,
+                fix.min_cad,
+                fix.max_cad,
+            ) {
+                fixture_collisions.push(format!(
+                    "Seg #{idx} (t={t_hit:.2}): Werkzeughalter (Ø{:.0}) kollidiert mit Spannmittel '{}'",
+                    r_holder * 2.0,
+                    fix.name
+                ));
+            }
+        }
 
-            let r_tool2 = r_tool * r_tool;
-            let r_hold2 = r_holder * r_holder;
-            let holder_y = py + stickout;
+        // Exact continuous swept-capsule height-field stock check & material removal (NO step cap!)
+        let ax = seg.from_cad[0] as f64;
+        let ay = seg.from_cad[1] as f64;
+        let az = seg.from_cad[2] as f64;
+        let bx = seg.to_cad[0] as f64;
+        let by = seg.to_cad[1] as f64;
+        let bz = seg.to_cad[2] as f64;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let vz = bz - az;
 
-            for ix in ix0..=ix1 {
-                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
-                let ddx = cx - px;
-                let ddx2 = ddx * ddx;
-                for iz in iz0..=iz1 {
-                    let cz = stock_min[2] + (iz as f64 + 0.5) * dz;
-                    let ddz = cz - pz;
-                    let dist2 = ddx2 + ddz * ddz;
-                    let cell = &mut stock_z[ix * NZ + iz];
+        let r_scan = r_tool.max(r_holder);
+        let seg_min_x = ax.min(bx) - r_scan;
+        let seg_max_x = ax.max(bx) + r_scan;
+        let seg_min_z = az.min(bz) - r_scan;
+        let seg_max_z = az.max(bz) + r_scan;
+        if seg_max_x < stock_min[0]
+            || seg_min_x > stock_max[0]
+            || seg_max_z < stock_min[2]
+            || seg_min_z > stock_max[2]
+        {
+            continue;
+        }
 
-                    if dist2 <= r_tool2 {
-                        if seg.rapid {
-                            // Catch vertical, diagonal AND horizontal rapid plunges into remaining stock!
-                            if py < *cell - 0.5 && !seg_rapid_hit && rapid_collisions.len() < 12 {
-                                rapid_collisions.push(format!(
-                                    "Seg #{idx} (t={t:.2}): Eilgang G0 (Ø{:.1}) kollidiert mit Restmaterial (Z={py:.1} < {:.1})",
-                                    r_tool * 2.0,
-                                    *cell
-                                ));
-                                seg_rapid_hit = true;
-                            }
-                        } else if py < *cell {
-                            *cell = py.max(stock_min[1]);
+        let ix0 = (((seg_min_x - stock_min[0]) / dx).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
+        let ix1 = (((seg_max_x - stock_min[0]) / dx).ceil() as isize).clamp(0, (NX - 1) as isize) as usize;
+        let iz0 = (((seg_min_z - stock_min[2]) / dz).floor() as isize).clamp(0, (NZ - 1) as isize) as usize;
+        let iz1 = (((seg_max_z - stock_min[2]) / dz).ceil() as isize).clamp(0, (NZ - 1) as isize) as usize;
+
+        let mut seg_rapid_hit = false;
+        let mut seg_holder_hit = false;
+
+        for ix in ix0..=ix1 {
+            let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+            for iz in iz0..=iz1 {
+                let cz = stock_min[2] + (iz as f64 + 0.5) * dz;
+                let cell = &mut stock_z[ix * NZ + iz];
+
+                if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_tool) {
+                    let y_min = (ay + vy * t0).min(ay + vy * t1);
+                    if seg.rapid {
+                        if y_min < *cell - 0.5 && !seg_rapid_hit && rapid_collisions.len() < 12 {
+                            rapid_collisions.push(format!(
+                                "Seg #{idx} (t={t0:.2}..{t1:.2}): Eilgang G0 (Ø{:.1}) kollidiert mit Restmaterial (Z={y_min:.1} < {:.1})",
+                                r_tool * 2.0,
+                                *cell
+                            ));
+                            seg_rapid_hit = true;
                         }
+                    } else if y_min < *cell {
+                        *cell = y_min.max(stock_min[1]);
                     }
+                }
 
-                    if dist2 <= r_hold2 && holder_y < *cell - 0.25 && !seg_holder_hit && holder_collisions.len() < 12 {
-                        holder_collisions.push(format!(
-                            "Seg #{idx} (t={t:.2}): Werkzeughalter (Ø{:.0}, Auskragung {:.0}) kollidiert mit Restmaterial (Halter-Z={holder_y:.1} < {:.1})",
-                            r_holder * 2.0,
-                            stickout,
-                            *cell
-                        ));
-                        seg_holder_hit = true;
+                if !seg_holder_hit && holder_collisions.len() < 12 {
+                    if let Some((t0, t1)) = swept_disk_interval(ax, az, vx, vz, cx, cz, r_holder) {
+                        let holder_y_min = (ay + vy * t0).min(ay + vy * t1) + stickout;
+                        if holder_y_min < *cell - 0.25 {
+                            holder_collisions.push(format!(
+                                "Seg #{idx} (t={t0:.2}..{t1:.2}): Werkzeughalter (Ø{:.0}, Auskragung {:.0}) kollidiert mit Restmaterial (Halter-Z={holder_y_min:.1} < {:.1})",
+                                r_holder * 2.0,
+                                stickout,
+                                *cell
+                            ));
+                            seg_holder_hit = true;
+                        }
                     }
                 }
             }
@@ -323,12 +455,14 @@ pub fn validate_toolpath_safety(
     CamSafetyReport {
         envelope_checks_passed: travel_violations.is_empty()
             && rapid_collisions.is_empty()
-            && holder_collisions.is_empty(),
+            && holder_collisions.is_empty()
+            && fixture_collisions.is_empty(),
         verification_status: CamVerificationStatus::UnverifiedDraft,
         disclaimer: CAM_DRAFT_DISCLAIMER.to_string(),
         travel_violations,
         rapid_collisions,
         holder_collisions,
+        fixture_collisions,
         postprocessor_warnings: Vec::new(),
         removed_volume_cm3,
     }
@@ -396,6 +530,8 @@ pub struct CamConfig {
     pub post_processor: PostProcessor,
     #[serde(default)]
     pub machine_envelope: MachineEnvelope,
+    #[serde(default)]
+    pub fixtures: Vec<FixtureBox>,
 }
 
 fn default_stock_allow() -> f64 {
@@ -428,6 +564,7 @@ impl Default for CamConfig {
             enable_5axis_indexed: true,
             post_processor: PostProcessor::IsoFanuc,
             machine_envelope: MachineEnvelope::default(),
+            fixtures: Vec::new(),
         }
     }
 }
@@ -831,13 +968,14 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
-    // Safety validation: 2.5D stock-removal simulation + swept tool & holder collision checks
+    // Safety validation: exact continuous swept-capsule 2.5D stock, holder & fixture checks
     let mut safety = validate_toolpath_safety(
         &em.segments,
         &tools,
         stock_min,
         stock_max,
         config.machine_envelope,
+        &config.fixtures,
     );
 
     let final_gcode = postprocess_gcode(
@@ -1090,6 +1228,7 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(!rep.envelope_checks_passed);
         assert!(
@@ -1113,6 +1252,7 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(!holder_rep.envelope_checks_passed);
         assert!(
@@ -1133,6 +1273,7 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(!vert_rep.envelope_checks_passed);
         assert!(
@@ -1153,6 +1294,7 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(!diag_rep.rapid_collisions.is_empty(), "diagonal rapid plunge MUST be caught!");
 
@@ -1170,10 +1312,65 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(!graze_rep.rapid_collisions.is_empty(), "swept cutter edge graze MUST be caught!");
 
-        // 4. LEGITIMATE CUTTING PLUNGE + VERTICAL RAPID RETRACT out of the freshly drilled hole -> 0 collisions!
+        // 4. LONG 1500 mm RAPID MOVE OVER A NARROW 4 mm STOCK PILLAR (zero max-step miss!)
+        let long_move = vec![ToolpathSegment {
+            from_cad: [-750.0, 10.0, 0.0],
+            to_cad: [750.0, 10.0, 0.0],
+            rapid: true,
+            op_index: 2,
+        }];
+        let wide_env = MachineEnvelope {
+            x_min: -1000.0,
+            x_max: 1000.0,
+            y_min: -500.0,
+            y_max: 500.0,
+            z_min: -200.0,
+            z_max: 300.0,
+        };
+        let pillar_rep = validate_toolpath_safety(
+            &long_move,
+            &tools,
+            [-2.0, 0.0, -2.0],
+            [2.0, 40.0, 2.0],
+            wide_env,
+            &[],
+        );
+        assert!(
+            !pillar_rep.rapid_collisions.is_empty(),
+            "continuous swept-capsule MUST catch narrow 4mm pillar on 1500mm rapid move!"
+        );
+
+        // 5. CONTINUOUS FIXTURE / CLAMP COLLISION DETECTION
+        let clamp = FixtureBox {
+            name: "Spannpratze Links".into(),
+            min_cad: [-90.0, 0.0, -20.0],
+            max_cad: [-60.0, 45.0, 20.0],
+        };
+        let hit_clamp = vec![ToolpathSegment {
+            from_cad: [-120.0, 30.0, 0.0],
+            to_cad: [0.0, 30.0, 0.0],
+            rapid: false,
+            op_index: 2,
+        }];
+        let fix_rep = validate_toolpath_safety(
+            &hit_clamp,
+            &tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+            &[clamp],
+        );
+        assert!(!fix_rep.envelope_checks_passed);
+        assert!(
+            !fix_rep.fixture_collisions.is_empty(),
+            "cutting move through fixture clamp MUST be caught!"
+        );
+
+        // 6. LEGITIMATE CUTTING PLUNGE + VERTICAL RAPID RETRACT out of the freshly drilled hole -> 0 collisions!
         let drill_then_retract = vec![
             ToolpathSegment {
                 from_cad: [0.0, 45.0, 0.0],
@@ -1194,6 +1391,7 @@ mod tests {
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
+            &[],
         );
         assert!(
             retract_rep.rapid_collisions.is_empty(),

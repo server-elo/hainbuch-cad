@@ -93,21 +93,38 @@ pub struct DrawingApprovalChecklist {
 pub struct DrawingRevisionEntry {
     pub revision: String,
     pub approver: String,
+    #[serde(default)]
+    pub approver_role: String,
+    #[serde(default)]
+    pub system_actor: String,
     pub date_iso: String,
+    #[serde(default)]
+    pub recorded_utc_epoch_s: u64,
     pub note: String,
     #[serde(default)]
     pub model_fingerprint: String,
     #[serde(default)]
     pub content_fingerprint: String,
+    /// Tamper-evident SHA-256 hash chaining this audit record to the previous revision entry.
+    #[serde(default)]
+    pub entry_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrawingSignOff {
     pub revision: String,
     pub approver: String,
+    #[serde(default)]
+    pub approver_role: String,
+    #[serde(default)]
+    pub system_actor: String,
+    #[serde(default)]
+    pub sign_off_mode: String,
     pub date_iso: String,
+    #[serde(default)]
+    pub recorded_utc_epoch_s: u64,
     pub checklist: DrawingApprovalChecklist,
-    /// Immutable SHA-256 fingerprint of the source 3D CAD model at approval time.
+    /// Immutable SHA-256 fingerprint of the exact B-Rep geometry + imported STEP files + document.
     #[serde(default)]
     pub model_fingerprint: String,
     /// Immutable SHA-256 fingerprint of drawing settings, tolerances, GD&T, revision & model.
@@ -220,16 +237,128 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Computes an immutable SHA-256 fingerprint of the source 3D CAD part + B-Rep geometry metrics.
+fn current_system_actor() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown-user".into());
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "local-host".into());
+    format!("{user}@{host}")
+}
+
+fn current_utc_epoch_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn compute_audit_entry_hash(prev_hash: &str, e: &DrawingRevisionEntry) -> String {
+    let payload = format!(
+        "prev={prev_hash}|rev={}|approver={}|role={}|actor={}|date={}|utc={}|note={}|model={}|content={}",
+        e.revision,
+        e.approver,
+        e.approver_role,
+        e.system_actor,
+        e.date_iso,
+        e.recorded_utc_epoch_s,
+        e.note,
+        e.model_fingerprint,
+        e.content_fingerprint,
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+/// Computes a true cryptographic SHA-256 fingerprint of the physical 3D CAD model by hashing:
+/// 1. Exact `PartDocument` parameters, feature tree & material
+/// 2. Raw bytes of EVERY referenced external `ImportedStep` file on disk
+/// 3. Exact analytical OpenCASCADE B-Rep geometry & topology (`BRepTools::Write`, triangulations stripped)
+/// 4. Canonical sorted quantized B-Rep face/edge geometry descriptors and mesh vertex coordinates
 pub fn compute_part_model_fingerprint(
     part_doc: &PartDocument,
+    solid: Option<&BrepSolid>,
     mass_props: &MassProperties,
     mesh: &RenderMesh,
 ) -> String {
-    let mut payload = serde_json::to_string(part_doc).unwrap_or_default();
+    let mut payload = String::with_capacity(4096);
+    payload.push_str("DOC:");
+    payload.push_str(&serde_json::to_string(part_doc).unwrap_or_default());
+
+    // Hash exact raw contents of every imported external STEP file referenced in the feature tree!
+    for feat in &part_doc.features {
+        if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
+            payload.push_str("|STEP_FILE:");
+            payload.push_str(&feat.id.to_string());
+            payload.push(':');
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    payload.push_str(&sha256_hex(&bytes));
+                }
+                Err(_) => {
+                    payload.push_str("MISSING:");
+                    payload.push_str(&path.to_string_lossy());
+                }
+            }
+        }
+    }
+
+    // Hash exact analytical OpenCASCADE B-Rep serialization (curves, surfaces, vertices, topology)
+    if let Some(s) = solid {
+        payload.push_str("|BREP:");
+        match s.brep_ascii() {
+            Ok(brep_txt) => payload.push_str(&sha256_hex(brep_txt.as_bytes())),
+            Err(_) => payload.push_str("BREP_ERR"),
+        }
+    }
+
+    // Canonical sorted quantized face descriptors (independent of topological ID numbering)
+    let q = |v: f64| -> i64 { (v * 1000.0).round() as i64 };
+    let mut face_keys: Vec<String> = mesh
+        .faces
+        .iter()
+        .map(|f| {
+            format!(
+                "{:?}:{},{},{}:{},{},{}:{}:{}",
+                f.surface_type,
+                q(f.centroid[0] as f64),
+                q(f.centroid[1] as f64),
+                q(f.centroid[2] as f64),
+                q(f.normal[0] as f64),
+                q(f.normal[1] as f64),
+                q(f.normal[2] as f64),
+                q(f.radius_mm),
+                q(f.area_mm2),
+            )
+        })
+        .collect();
+    face_keys.sort_unstable();
+    payload.push_str("|FACES:");
+    payload.push_str(&sha256_hex(face_keys.join(";").as_bytes()));
+
+    // Canonical sorted quantized edge descriptors
+    let mut edge_keys: Vec<String> = mesh
+        .edges
+        .iter()
+        .map(|e| {
+            format!(
+                "{:?}:{},{},{}:{}:{}",
+                e.curve_type,
+                q(e.midpoint[0] as f64),
+                q(e.midpoint[1] as f64),
+                q(e.midpoint[2] as f64),
+                q(e.length_mm),
+                q(e.radius_mm),
+            )
+        })
+        .collect();
+    edge_keys.sort_unstable();
+    payload.push_str("|EDGES:");
+    payload.push_str(&sha256_hex(edge_keys.join(";").as_bytes()));
+
     let _ = write!(
         payload,
-        "|vol:{:.4}|area:{:.4}|min:{:.4},{:.4},{:.4}|max:{:.4},{:.4},{:.4}|F:{}|E:{}",
+        "|vol:{:.4}|area:{:.4}|min:{:.4},{:.4},{:.4}|max:{:.4},{:.4},{:.4}",
         mass_props.volume_mm3,
         mass_props.surface_area_mm2,
         mass_props.bbox_min[0],
@@ -238,8 +367,6 @@ pub fn compute_part_model_fingerprint(
         mass_props.bbox_max[0],
         mass_props.bbox_max[1],
         mass_props.bbox_max[2],
-        mesh.faces.len(),
-        mesh.edges.len(),
     );
     sha256_hex(payload.as_bytes())
 }
@@ -458,18 +585,32 @@ impl DrawingDocument {
             return Err(errs);
         }
         let content_fp = compute_drawing_fingerprint(self, model_fingerprint);
+        let actor = current_system_actor();
+        let utc_s = current_utc_epoch_s();
         let sign = DrawingSignOff {
             revision: self.revision.trim().to_string(),
             approver: approver.trim().to_string(),
+            approver_role: "Konstruktion / Pruefer (Lokal)".into(),
+            system_actor: actor.clone(),
+            sign_off_mode: "LocalAuditRecord (keine externe PKI/SSO-Identitaet)".into(),
             date_iso: date_iso.trim().to_string(),
+            recorded_utc_epoch_s: utc_s,
             checklist,
             model_fingerprint: model_fingerprint.to_string(),
             content_fingerprint: content_fp.clone(),
         };
-        self.revision_history.push(DrawingRevisionEntry {
+        let prev_hash = self
+            .revision_history
+            .last()
+            .map(|e| e.entry_hash.as_str())
+            .unwrap_or("GENESIS");
+        let mut entry = DrawingRevisionEntry {
             revision: sign.revision.clone(),
             approver: sign.approver.clone(),
+            approver_role: sign.approver_role.clone(),
+            system_actor: actor,
             date_iso: sign.date_iso.clone(),
+            recorded_utc_epoch_s: utc_s,
             note: if note.trim().is_empty() {
                 "Fertigungsfreigabe erteilt".into()
             } else {
@@ -477,9 +618,25 @@ impl DrawingDocument {
             },
             model_fingerprint: model_fingerprint.to_string(),
             content_fingerprint: content_fp,
-        });
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = compute_audit_entry_hash(prev_hash, &entry);
+        self.revision_history.push(entry);
         self.approval = Some(sign);
         Ok(())
+    }
+
+    /// Verifies the tamper-evident SHA-256 hash chain across all recorded revision history entries.
+    pub fn verify_revision_history_chain(&self) -> bool {
+        let mut prev = "GENESIS";
+        for e in &self.revision_history {
+            let expected = compute_audit_entry_hash(prev, e);
+            if e.entry_hash != expected {
+                return false;
+            }
+            prev = &e.entry_hash;
+        }
+        true
     }
 
     pub fn revoke_approval(&mut self) {
@@ -737,7 +894,7 @@ pub fn generate_drawing(
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
     }
 
-    let model_fingerprint = compute_part_model_fingerprint(part_doc, mass_props, mesh);
+    let model_fingerprint = compute_part_model_fingerprint(part_doc, Some(solid), mass_props, mesh);
     let content_fingerprint = compute_drawing_fingerprint(&cfg, &model_fingerprint);
     let approval_invalidation_reason = cfg.approval_invalidation_reason(&model_fingerprint);
     let approval_valid = approval_invalidation_reason.is_none();
@@ -1569,5 +1726,84 @@ mod tests {
         assert!(drw_stale.approval_invalidation_reason.as_deref().unwrap_or("").contains("3D-Modell"));
         assert!(drw_stale.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
         assert_eq!(drw_stale.config.revision_history.len(), 1, "audit history must remain intact");
+        assert!(drw_stale.config.verify_revision_history_chain());
+    }
+
+    #[test]
+    fn imported_step_silent_file_swap_same_volume_invalidates_approval() {
+        // Construct two physically distinct parts with IDENTICAL volume, IDENTICAL surface area,
+        // IDENTICAL outer bounding box, and IDENTICAL face/edge counts:
+        // a 40x20x40 mm block with an off-center Ø8 hole at X=+10 vs X=-10!
+        let make_block_with_hole = |hx: f64| -> BrepSolid {
+            let blk = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).unwrap();
+            let hole = BrepSolid::extrude_circle(
+                PlaneFrame::top(),
+                [hx, 0.0],
+                4.0,
+                40.0,
+                true,
+            )
+            .unwrap();
+            blk.cut(&hole).unwrap()
+        };
+
+        let step_path = std::env::temp_dir().join(format!(
+            "hainbuch_swap_step_test_{}.step",
+            std::process::id()
+        ));
+        make_block_with_hole(10.0).export_step(&step_path).unwrap();
+
+        let mut doc = PartDocument::empty("ExternalStepPart");
+        doc.push_feature(
+            "ImportedStep",
+            crate::FeatureKind::ImportedStep {
+                path: step_path.clone(),
+            },
+        );
+        let out_a = doc.rebuild(0.25);
+        let solid_a = out_a.solid.as_ref().unwrap();
+        let mut cfg = DrawingDocument::for_part(&doc);
+        let drw_a = generate_drawing(&doc, solid_a, &out_a.mesh, &out_a.mass_props, out_a.mass_grams, &cfg);
+        cfg.approve_for_manufacturing(
+            "Q. Pruefer",
+            "2026-12-15",
+            "Freigabe STEP A",
+            DrawingApprovalChecklist {
+                dimensions_verified: true,
+                tolerances_verified: true,
+                material_verified: true,
+            },
+            &drw_a.model_fingerprint,
+        )
+        .expect("approve A");
+        let drw_a_ok = generate_drawing(&doc, solid_a, &out_a.mesh, &out_a.mass_props, out_a.mass_grams, &cfg);
+        assert!(drw_a_ok.approval_valid);
+        assert!(cfg.verify_revision_history_chain());
+
+        // Silently overwrite the external STEP file on disk with mirrored/shifted hole (X=-10)!
+        // Volume, area, bbox, face count, edge count, AND PartDocument JSON are all identical!
+        make_block_with_hole(-10.0).export_step(&step_path).unwrap();
+        let out_b = doc.rebuild(0.25);
+        let solid_b = out_b.solid.as_ref().unwrap();
+        assert!((out_a.mass_props.volume_mm3 - out_b.mass_props.volume_mm3).abs() < 1e-2);
+        assert_eq!(out_a.mesh.faces.len(), out_b.mesh.faces.len());
+
+        let drw_b = generate_drawing(&doc, solid_b, &out_b.mesh, &out_b.mass_props, out_b.mass_grams, &cfg);
+        assert_ne!(
+            drw_a.model_fingerprint, drw_b.model_fingerprint,
+            "silent STEP file replacement MUST change true B-Rep + STEP fingerprint!"
+        );
+        assert!(
+            !drw_b.approval_valid,
+            "approval MUST be invalidated when external STEP geometry changes!"
+        );
+        assert!(drw_b.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
+
+        // Verify tampering with audit history breaks hash chain
+        let mut tampered = cfg.clone();
+        tampered.revision_history[0].approver = "Fake Approver".into();
+        assert!(!tampered.verify_revision_history_chain());
+
+        let _ = std::fs::remove_file(&step_path);
     }
 }

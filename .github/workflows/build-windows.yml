@@ -134,12 +134,11 @@ jobs:
             ## Hainbuch CAD ${{ github.ref_name }} — Windows 64-Bit (Native OpenCASCADE + Rust)
             - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
             - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (`HainbuchCAD.exe` + alle OpenCASCADE-DLLs)
-            - **Neu in v2.3.0 (Deep Kinematics, Immutable SHA-256 Sign-Off & Vertical CAM Safety):**
-              - **Baugruppen-Kinematik:** `Revolute` sperrt exakt 3 Translationen + 2 Achsneigungen (1 freier Rotations-DOF) und `Slider` sperrt exakt 2 Quer-Translationen + alle 3 Rotationen (1 freier Translations-DOF); geodätische Achsausrichtung ohne 180°-Antiparallel-Singularität + Perturbations-DOF-Tests.
-              - **Zeichnungsfreigabe:** Unveränderliche **SHA-256**-Bindung der Fertigungsfreigabe an 3D-Modell + Zeichnung + Revision + echte ISO-Kalenderdatum-Validierung (inkl. Schaltjahre); jede Modell-, Toleranz- oder Revisionsänderung macht alte Freigaben automatisch ungültig.
-              - **CAM-Sicherheit:** Eilgang-Kollisionsprüfung (`G0`) erkennt jetzt **vertikale**, diagonale und horizontale Kollisionen inkl. Fräserdurchmesser & Werkzeughalter (ohne Falsch-Positive bei regulärem Bohr-Rückzug).
-              - **FEM-Verifizierung:** Sortierung/Deduplizierung & Monotonieprüfung der Netzverfeinerungsfolge, Tet4-Zusammenhangs-BFS (gegen Starrkörpermoden), globale Reaktionskraft-Gleichgewichtsprüfung (`R + F = 0 < 1e-4`), verzerrter Tet4-Schub-Patch-Test & STEP-Roundtrip-Regression.
-              - **Cross-Platform CI:** Alle 3 Plattformen (`macos-latest`, `ubuntu-latest`, `windows-latest`) mit verpflichtendem Gmsh (`HAINBUCH_REQUIRE_GMSH=1`).
+            - **Neu in v2.4.0 (True B-Rep Geometry Integrity, Continuous Swept-Capsule CAM & Analytical FEM Benchmarks):**
+              - **Echte B-Rep- & STEP-Geometrie-Identität:** `compute_part_model_fingerprint()` hasht jetzt die exakte analytische OpenCASCADE-B-Rep-Geometrie (`BRepTools::Write`, ohne Meshes), kanonisch sortierte Flächen-/Kantendeskriptoren UND die exakten Rohbytes aller referenzierten `ImportedStep`-Dateien (getestet mit stillem Tausch einer volumengleichen STEP-Datei). Verketteter SHA-256-Audit-Log für `revision_history` (`verify_revision_history_chain`).
+              - **Kontinuierliche CAM-Swept-Capsule-Kollisionsprüfung:** Exakte analytische Quadrat-Lösung ohne Max-Step-Begrenzung (erkennt schmale 4-mm-Hindernisse auch auf 1.500-mm-Eilgangssegmenten) + kontinuierliche **Spannmittel-/Fixture-Kollisionsprüfung** (`FixtureBox`) für Fräser und Werkzeughalter.
+              - **Analytische FEM-Benchmarks:** Kirsch-Kerbwirkung (Platte mit Zentralbohrung), dünnwandige Hohlzylinder-Stauchung, unverbundene Mehrkörper-Trennung (Tet4-BFS ohne Starrkörper-Singularität) und Timoshenko-Kragträger-Konvergenz.
+              - **OCCT-Thread-Sicherheit:** Mutex-Schutz für nicht-threadsichere OpenCASCADE STEP/IGES-Export/Import-Aufrufe.
           files: |
             dist/Hainbuch-CAD-Setup.exe
             dist/Hainbuch-CAD-Portable-Win64.zip

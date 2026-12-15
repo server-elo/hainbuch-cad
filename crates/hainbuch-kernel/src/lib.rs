@@ -394,6 +394,7 @@ mod ffi {
         fn export_stl_file(shape: &ShapeHandle, path: &str, deflection: f64) -> Result<()>;
         fn export_iges_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+        fn export_brep_ascii(shape: &ShapeHandle) -> Result<String>;
     }
 }
 
@@ -1182,6 +1183,12 @@ impl BrepSolid {
             max_x: r.max_x,
             max_y: r.max_y,
         }
+    }
+
+    /// Returns deterministic analytical OpenCASCADE BREP ASCII representation (triangulations stripped)
+    /// for cryptographic geometry fingerprinting and integrity verification.
+    pub fn brep_ascii(&self) -> Result<String, KernelError> {
+        ffi::export_brep_ascii(&self.inner).map_err(KernelError::from)
     }
 }
 

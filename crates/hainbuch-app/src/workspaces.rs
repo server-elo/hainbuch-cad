@@ -514,8 +514,8 @@ impl EngineeringWorkspaces {
                 .color(Color32::from_gray(95)),
             );
         });
-        // Controlled auditable manufacturing approval workflow bound to SHA-256 model + drawing fingerprint
-        let current_model_fp = compute_part_model_fingerprint(doc, mass_props, mesh);
+        // Controlled auditable manufacturing approval workflow bound to true B-Rep + STEP + drawing SHA-256
+        let current_model_fp = compute_part_model_fingerprint(doc, solid, mass_props, mesh);
         let invalid_reason = self.drawing_cfg.approval_invalidation_reason(&current_model_fp);
         let is_valid_now = invalid_reason.is_none();
         ui.horizontal_wrapped(|ui| {
@@ -950,16 +950,17 @@ impl EngineeringWorkspaces {
                 if cam.safety.envelope_checks_passed {
                     ui.colored_label(
                         Color32::from_rgb(16, 124, 65),
-                        "Vorpruefung (DMU 50 + Halter + Rohteil): OK (keine vollst. 5-Achs-Kollisionspruefung!)",
+                        "Vorpruefung (Swept-Capsule + Halter + Spannmittel): OK (keine vollst. 5-Achs-Kinematik!)",
                     );
                 } else {
                     ui.colored_label(
                         Color32::from_rgb(200, 30, 30),
                         format!(
-                            "WARNUNG: {} Verfahrweg- / {} Eilgang- / {} Halter-Konflikte!",
+                            "WARNUNG: {} Verfahrweg- / {} Eilgang- / {} Halter- / {} Spannmittel-Konflikte!",
                             cam.safety.travel_violations.len(),
                             cam.safety.rapid_collisions.len(),
-                            cam.safety.holder_collisions.len()
+                            cam.safety.holder_collisions.len(),
+                            cam.safety.fixture_collisions.len()
                         ),
                     );
                 }

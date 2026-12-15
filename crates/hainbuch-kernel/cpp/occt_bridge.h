@@ -190,5 +190,6 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path);
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection);
 void export_iges_file(const ShapeHandle& shape, rust::Str path);
 void export_brep_file(const ShapeHandle& shape, rust::Str path);
+rust::String export_brep_ascii(const ShapeHandle& shape);
 
 } // namespace hainbuch

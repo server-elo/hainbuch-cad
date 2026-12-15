@@ -16,7 +16,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Hainbuch CAD 2.3 - Parametric 3D Mechanical CAD")
+            .with_title("Hainbuch CAD 2.4 - Parametric 3D Mechanical CAD")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0]),
         renderer: eframe::Renderer::Wgpu,
