@@ -11,6 +11,16 @@ pub enum ToolType {
     Drill,
 }
 
+fn default_flute_len() -> f64 {
+    30.0
+}
+fn default_holder_dia() -> f64 {
+    50.0
+}
+fn default_stickout() -> f64 {
+    65.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CamTool {
     pub number: u32,
@@ -22,6 +32,12 @@ pub struct CamTool {
     pub feed_per_tooth_mm: f64,
     pub rpm: u32,
     pub feed_mm_min: f64,
+    #[serde(default = "default_flute_len")]
+    pub flute_length_mm: f64,
+    #[serde(default = "default_holder_dia")]
+    pub holder_diameter_mm: f64,
+    #[serde(default = "default_stickout")]
+    pub stickout_mm: f64,
 }
 
 impl CamTool {
@@ -47,6 +63,12 @@ impl CamTool {
         let rpm_f = (1000.0 * vc) / (std::f64::consts::PI * diameter_mm.max(0.5));
         let rpm = rpm_f.round().clamp(400.0, 18000.0) as u32;
         let feed = (rpm as f64 * flutes as f64 * fz).clamp(60.0, 6000.0);
+        let (flute_length_mm, holder_diameter_mm, stickout_mm) = match tool_type {
+            ToolType::FaceMill => (18.0, 63.0, 58.0),
+            ToolType::EndMill => (32.0, 46.0, 68.0),
+            ToolType::BallMill => (24.0, 42.0, 62.0),
+            ToolType::Drill => (62.0, 46.0, 82.0),
+        };
         Self {
             number,
             name: name.into(),
@@ -57,6 +79,9 @@ impl CamTool {
             feed_per_tooth_mm: fz,
             rpm,
             feed_mm_min: feed,
+            flute_length_mm,
+            holder_diameter_mm,
+            stickout_mm,
         }
     }
 }
@@ -135,24 +160,62 @@ pub enum CamVerificationStatus {
 pub struct CamSafetyReport {
     pub travel_violations: Vec<String>,
     pub rapid_collisions: Vec<String>,
+    #[serde(default)]
+    pub holder_collisions: Vec<String>,
+    #[serde(default)]
+    pub postprocessor_warnings: Vec<String>,
+    #[serde(default)]
+    pub removed_volume_cm3: f64,
     pub envelope_checks_passed: bool,
     pub verification_status: CamVerificationStatus,
     pub disclaimer: String,
 }
 
 pub const CAM_DRAFT_DISCLAIMER: &str =
-    "ENTWURF / NICHT MASCHINENGEPRÜFT — Keine vollständige Werkzeug-, Halter-, Spannmittel- oder Maschinenkollisionsprüfung. Vor Maschinenlauf extern prüfen & simulieren!";
+    "ENTWURF / NICHT MASCHINENGEPRÜFT — 2.5D-Rohteil-, Werkzeug- & Halter-Vorprüfung aktiv, jedoch keine vollständige 5-Achs-Maschinen- & Spannmittel-Kollisionsprüfung. Vor Maschinenlauf extern prüfen & simulieren!";
 
-/// Checks machine envelope travel limits and samples 10 intermediate points along every rapid G0
-/// segment to catch mid-segment plunges into the stock bounding volume.
+fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
+    let idx = match op_index {
+        1 => 0,
+        2 => 1,
+        3 => 3,
+        4 => 2,
+        5 => 4,
+        _ => 1,
+    };
+    if let Some(t) = tools.get(idx) {
+        (t.diameter_mm * 0.5, t.holder_diameter_mm * 0.5, t.stickout_mm)
+    } else {
+        (5.0, 23.0, 65.0)
+    }
+}
+
+/// Checks machine envelope travel limits, runs a 2.5D height-field (48x48 dexel) stock-removal
+/// simulation with adaptive sampling (<= 1.5 mm step), checks swept cutter diameter on rapid G0
+/// moves, and checks tool-holder clearance against remaining unmachined stock on all moves.
 pub fn validate_toolpath_safety(
     segments: &[ToolpathSegment],
+    tools: &[CamTool],
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     env: MachineEnvelope,
 ) -> CamSafetyReport {
+    const NX: usize = 48;
+    const NZ: usize = 48;
+    let span_x = (stock_max[0] - stock_min[0]).max(1.0);
+    let span_z = (stock_max[2] - stock_min[2]).max(1.0);
+    let dx = span_x / NX as f64;
+    let dz = span_z / NZ as f64;
+    let mut stock_z = vec![stock_max[1]; NX * NZ];
+    let init_vol_mm3: f64 = stock_z
+        .iter()
+        .map(|&h| (h - stock_min[1]).max(0.0) * dx * dz)
+        .sum();
+
     let mut travel_violations = Vec::new();
     let mut rapid_collisions = Vec::new();
+    let mut holder_collisions = Vec::new();
+
     for (idx, seg) in segments.iter().enumerate() {
         for pt in [seg.from_cad, seg.to_cad] {
             let cx = pt[0] as f64;
@@ -172,40 +235,138 @@ pub fn validate_toolpath_safety(
                 }
             }
         }
-        if seg.rapid {
-            let hdist = ((seg.to_cad[0] - seg.from_cad[0]).powi(2)
-                + (seg.to_cad[2] - seg.from_cad[2]).powi(2))
-            .sqrt() as f64;
-            if hdist > 0.5 && rapid_collisions.len() < 12 {
-                // Sample 10 intermediate points along the rapid segment to catch mid-segment stock plunges
-                const SAMPLES: usize = 10;
-                for s in 0..=SAMPLES {
-                    let t = (s as f64) / (SAMPLES as f64);
-                    let px = seg.from_cad[0] as f64 + (seg.to_cad[0] as f64 - seg.from_cad[0] as f64) * t;
-                    let py = seg.from_cad[1] as f64 + (seg.to_cad[1] as f64 - seg.from_cad[1] as f64) * t;
-                    let pz = seg.from_cad[2] as f64 + (seg.to_cad[2] as f64 - seg.from_cad[2] as f64) * t;
-                    let inside_xz = px >= stock_min[0]
-                        && px <= stock_max[0]
-                        && pz >= stock_min[2]
-                        && pz <= stock_max[2];
-                    if inside_xz && py < stock_max[1] - 0.5 {
-                        rapid_collisions.push(format!(
-                            "Seg #{idx} (t={t:.1}): Eilgang G0 durchdringt Rohteil (Z={py:.1} < {:.1})",
-                            stock_max[1]
+
+        let (r_tool, r_holder, stickout) = tool_for_op(tools, seg.op_index);
+        let vx = (seg.to_cad[0] - seg.from_cad[0]) as f64;
+        let vy = (seg.to_cad[1] - seg.from_cad[1]) as f64;
+        let vz = (seg.to_cad[2] - seg.from_cad[2]) as f64;
+        let seg_len = (vx * vx + vy * vy + vz * vz).sqrt();
+        let hdist = (vx * vx + vz * vz).sqrt();
+        let steps = ((seg_len / 1.5).ceil() as usize).clamp(2, 96);
+
+        let mut seg_rapid_hit = false;
+        let mut seg_holder_hit = false;
+
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let px = seg.from_cad[0] as f64 + vx * t;
+            let py = seg.from_cad[1] as f64 + vy * t;
+            let pz = seg.from_cad[2] as f64 + vz * t;
+
+            // Compute grid window covering swept cutter or holder footprint
+            let r_scan = r_tool.max(r_holder);
+            let ix0 = (((px - r_scan - stock_min[0]) / dx).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
+            let ix1 = (((px + r_scan - stock_min[0]) / dx).ceil() as isize).clamp(0, (NX - 1) as isize) as usize;
+            let iz0 = (((pz - r_scan - stock_min[2]) / dz).floor() as isize).clamp(0, (NZ - 1) as isize) as usize;
+            let iz1 = (((pz + r_scan - stock_min[2]) / dz).ceil() as isize).clamp(0, (NZ - 1) as isize) as usize;
+
+            if px + r_scan < stock_min[0]
+                || px - r_scan > stock_max[0]
+                || pz + r_scan < stock_min[2]
+                || pz - r_scan > stock_max[2]
+            {
+                continue;
+            }
+
+            let r_tool2 = r_tool * r_tool;
+            let r_hold2 = r_holder * r_holder;
+            let holder_y = py + stickout;
+
+            for ix in ix0..=ix1 {
+                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                let ddx = cx - px;
+                let ddx2 = ddx * ddx;
+                for iz in iz0..=iz1 {
+                    let cz = stock_min[2] + (iz as f64 + 0.5) * dz;
+                    let ddz = cz - pz;
+                    let dist2 = ddx2 + ddz * ddz;
+                    let cell = &mut stock_z[ix * NZ + iz];
+
+                    if dist2 <= r_tool2 {
+                        if seg.rapid {
+                            if hdist > 0.5 && py < *cell - 0.5 && !seg_rapid_hit && rapid_collisions.len() < 12 {
+                                rapid_collisions.push(format!(
+                                    "Seg #{idx} (t={t:.2}): Eilgang G0 (Ø{:.1}) kollidiert mit Restmaterial (Z={py:.1} < {:.1})",
+                                    r_tool * 2.0,
+                                    *cell
+                                ));
+                                seg_rapid_hit = true;
+                            }
+                        } else if py < *cell {
+                            *cell = py.max(stock_min[1]);
+                        }
+                    }
+
+                    if dist2 <= r_hold2 && holder_y < *cell - 0.25 && !seg_holder_hit && holder_collisions.len() < 12 {
+                        holder_collisions.push(format!(
+                            "Seg #{idx} (t={t:.2}): Werkzeughalter (Ø{:.0}, Auskragung {:.0}) kollidiert mit Restmaterial (Halter-Z={holder_y:.1} < {:.1})",
+                            r_holder * 2.0,
+                            stickout,
+                            *cell
                         ));
-                        break;
+                        seg_holder_hit = true;
                     }
                 }
             }
         }
     }
+
+    let rem_vol_mm3: f64 = stock_z
+        .iter()
+        .map(|&h| (h - stock_min[1]).max(0.0) * dx * dz)
+        .sum();
+    let removed_volume_cm3 = ((init_vol_mm3 - rem_vol_mm3).max(0.0)) / 1000.0;
+
     CamSafetyReport {
-        envelope_checks_passed: travel_violations.is_empty() && rapid_collisions.is_empty(),
+        envelope_checks_passed: travel_violations.is_empty()
+            && rapid_collisions.is_empty()
+            && holder_collisions.is_empty(),
         verification_status: CamVerificationStatus::UnverifiedDraft,
         disclaimer: CAM_DRAFT_DISCLAIMER.to_string(),
         travel_violations,
         rapid_collisions,
+        holder_collisions,
+        postprocessor_warnings: Vec::new(),
+        removed_volume_cm3,
     }
+}
+
+/// Validates controller-specific NC syntax to prevent cross-dialect token leakage.
+pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !gcode.contains("NICHT MASCHINENGEPRUEFT") {
+        warnings.push("Fehlender Sicherheits-Entwurfshinweis im NC-Kopf".into());
+    }
+    match post {
+        PostProcessor::IsoFanuc => {
+            if !gcode.contains("G90") || !gcode.contains("M30") {
+                warnings.push("ISO/Fanuc: G90 oder M30 fehlt".into());
+            }
+        }
+        PostProcessor::Siemens840D => {
+            if !gcode.contains("G54") || !gcode.contains("M30") {
+                warnings.push("Siemens 840D: G54 oder M30 fehlt".into());
+            }
+            if gcode.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with(';') && t.starts_with("G83 ")
+            }) {
+                warnings.push("Siemens 840D: Unkonvertiertes ISO G83 gefunden (erwartet CYCLE83)".into());
+            }
+        }
+        PostProcessor::HeidenhainTnc => {
+            if !gcode.contains("BEGIN PGM ") || !gcode.contains("END PGM ") || !gcode.contains("BLK FORM 0.1") {
+                warnings.push("Heidenhain TNC: BEGIN PGM, BLK FORM oder END PGM fehlt".into());
+            }
+            if gcode.lines().any(|l| {
+                let rest = l.split_once(' ').map(|(_, r)| r.trim()).unwrap_or(l.trim());
+                !rest.starts_with(';') && (rest.starts_with("G00 ") || rest.starts_with("G01 ") || rest.starts_with("G83 "))
+            }) {
+                warnings.push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden".into());
+            }
+        }
+    }
+    warnings
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,8 +828,14 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
-    // Safety validation: check machine travel limits & mid-segment rapid collisions against stock envelope
-    let safety = validate_toolpath_safety(&em.segments, stock_min, stock_max, config.machine_envelope);
+    // Safety validation: 2.5D stock-removal simulation + swept tool & holder collision checks
+    let mut safety = validate_toolpath_safety(
+        &em.segments,
+        &tools,
+        stock_min,
+        stock_max,
+        config.machine_envelope,
+    );
 
     let final_gcode = postprocess_gcode(
         &em.gcode,
@@ -680,6 +847,10 @@ pub fn generate_cam_program(
         stock_max,
         config.post_processor,
     );
+    safety.postprocessor_warnings = validate_postprocessor_output(&final_gcode, config.post_processor);
+    if !safety.postprocessor_warnings.is_empty() {
+        safety.envelope_checks_passed = false;
+    }
 
     CamResult {
         tools,
@@ -852,12 +1023,15 @@ mod tests {
             "expected safe DMU50 envelope: {:?}",
             cam.safety
         );
+        assert!(cam.safety.removed_volume_cm3 > 10.0, "expected real stock removal volume");
+        assert!(cam.safety.postprocessor_warnings.is_empty());
     }
 
     #[test]
-    fn siemens_and_heidenhain_postprocessors_use_real_hole_depths_and_detect_midsegment_plunge() {
+    fn siemens_and_heidenhain_postprocessors_use_real_hole_depths_and_detect_swept_and_holder_collisions() {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
+        let tools = default_tool_library(doc.material);
 
         let mut cfg_hh = CamConfig::default();
         cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
@@ -869,6 +1043,7 @@ mod tests {
         assert!(cam_hh.gcode.contains("CYCL DEF 200 BOHREN"));
         assert!(cam_hh.gcode.contains("R0 FMAX M99"));
         assert!(!cam_hh.gcode.contains("Q4.0"), "Heidenhain must not leak ISO G83 Q4.0 tokens");
+        assert!(cam_hh.safety.postprocessor_warnings.is_empty(), "{:?}", cam_hh.safety.postprocessor_warnings);
         // Must emit the ACTUAL detected hole depth in Q201 (not a hardcoded constant!)
         let expected_q201 = format!("Q201=-{:.2}", cam_hh.detected_holes[0].depth_mm);
         assert!(
@@ -892,22 +1067,23 @@ mod tests {
         assert!(cam_s.gcode.contains("SINUMERIK 840D"));
         assert!(cam_s.gcode.contains("NICHT MASCHINENGEPRUEFT"));
         assert!(cam_s.gcode.contains("CYCLE83("));
+        assert!(cam_s.safety.postprocessor_warnings.is_empty());
         assert!(
             !cam_s.safety.envelope_checks_passed,
             "tiny envelope must flag travel violations"
         );
         assert!(!cam_s.safety.travel_violations.is_empty());
 
-        // Mid-segment rapid collision test: both endpoints are OUTSIDE stock XZ,
-        // but midpoint passes straight through stock below stock_max[1]!
+        // Mid-segment rapid collision test with swept cutter diameter
         let bad_seg = vec![ToolpathSegment {
             from_cad: [-80.0, 5.0, 0.0],
             to_cad: [80.0, 5.0, 0.0],
             rapid: true,
-            op_index: 1,
+            op_index: 2,
         }];
         let rep = validate_toolpath_safety(
             &bad_seg,
+            &tools,
             [-50.0, 0.0, -50.0],
             [50.0, 40.0, 50.0],
             MachineEnvelope::default(),
@@ -916,6 +1092,29 @@ mod tests {
         assert!(
             !rep.rapid_collisions.is_empty(),
             "mid-segment rapid move cutting through stock must be caught"
+        );
+
+        // Short-stickout tool-holder collision test during a cutting G1 move next to unmachined stock!
+        let mut short_tools = tools.clone();
+        short_tools[1].stickout_mm = 15.0; // Holder bottom is only 15 mm above tip
+        short_tools[1].holder_diameter_mm = 50.0;
+        let deep_cut = vec![ToolpathSegment {
+            from_cad: [58.0, 5.0, 0.0], // Cutter (R=5) misses stock (x<=50), but holder (R=25) slams into stock at Z=20 < 40!
+            to_cad: [58.0, 5.0, 10.0],
+            rapid: false,
+            op_index: 2,
+        }];
+        let holder_rep = validate_toolpath_safety(
+            &deep_cut,
+            &short_tools,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(!holder_rep.envelope_checks_passed);
+        assert!(
+            !holder_rep.holder_collisions.is_empty(),
+            "holder collision with adjacent unmachined stock must be caught"
         );
     }
 }

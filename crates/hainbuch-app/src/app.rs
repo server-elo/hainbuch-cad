@@ -1008,8 +1008,18 @@ impl HainbuchCadApp {
                                         .clicked()
                                     {
                                         self.push_undo();
-                                        self.doc.features[idx].suppressed = !suppressed;
-                                        need_rebuild = true;
+                                        match self.doc.set_feature_suppressed_checked(feat_id, !suppressed) {
+                                            Ok(cascaded) => {
+                                                if !cascaded.is_empty() {
+                                                    self.status_toast = format!(
+                                                        "Feature #{feat_id} + {} abhaengige Kinder unterdrueckt",
+                                                        cascaded.len()
+                                                    );
+                                                }
+                                                need_rebuild = true;
+                                            }
+                                            Err(msg) => self.status_toast = msg,
+                                        }
                                         ui.close_menu();
                                     }
                                     if ui.button("Rollback bis hier").clicked() {

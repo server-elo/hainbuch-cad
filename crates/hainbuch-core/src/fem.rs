@@ -318,7 +318,7 @@ fn tet4_stiffness_and_b(
         - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0]);
     let vol = det6.abs() / 6.0;
-    if vol < 1e-10 {
+    if !vol.is_finite() || vol < 1e-12 {
         return None;
     }
 
@@ -390,6 +390,22 @@ fn tet4_stiffness_and_b(
     Some((ke, bmat, vol))
 }
 
+/// Computes a scale-invariant Gmsh characteristic element length (`-clmax`) that safely handles
+/// micro-components (< 1 mm) through large industrial housings (> 1000 mm) without clamping panics.
+pub fn compute_gmsh_clmax(bmin: [f64; 3], bmax: [f64; 3], grid_resolution: usize) -> f64 {
+    let max_span = (bmax[0] - bmin[0])
+        .abs()
+        .max((bmax[1] - bmin[1]).abs())
+        .max((bmax[2] - bmin[2]).abs());
+    if !max_span.is_finite() || max_span <= 1e-6 {
+        return 1.0;
+    }
+    let res = grid_resolution.clamp(4, 18) as f64;
+    let lo = (max_span * 0.02).max(1e-4);
+    let hi = (max_span * 0.30).max(lo);
+    (max_span / (res * 1.15)).clamp(lo, hi)
+}
+
 fn run_conformal_tet4_gmsh(
     gmsh_bin: &PathBuf,
     solid: &BrepSolid,
@@ -405,12 +421,7 @@ fn run_conformal_tet4_gmsh(
 
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
-    let max_span = (bmax[0] - bmin[0])
-        .max(bmax[1] - bmin[1])
-        .max(bmax[2] - bmin[2])
-        .max(1.0);
-    let res = config.grid_resolution.clamp(4, 18) as f64;
-    let clmax = (max_span / (res * 1.15)).clamp(1.5, max_span * 0.25);
+    let clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
     let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -427,7 +438,7 @@ fn run_conformal_tet4_gmsh(
         .arg("-format")
         .arg("msh2")
         .arg("-clmax")
-        .arg(format!("{clmax:.3}"))
+        .arg(format!("{clmax:.6}"))
         .arg("-v")
         .arg("1")
         .arg("-o")
@@ -539,9 +550,9 @@ fn run_conformal_tet4_gmsh(
         }
     }
     let btol = [
-        ((amax[0] - amin[0]) * 0.025).max(0.25),
-        ((amax[1] - amin[1]) * 0.025).max(0.25),
-        ((amax[2] - amin[2]) * 0.025).max(0.25),
+        ((amax[0] - amin[0]) * 0.02).max(1e-4),
+        ((amax[1] - amin[1]) * 0.02).max(1e-4),
+        ((amax[2] - amin[2]) * 0.02).max(1e-4),
     ];
 
     let mut fixed_dof = vec![false; ndof];
@@ -581,13 +592,45 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    let mut load_nodes = Vec::new();
-    for (nid, &p) in node_coords.iter().enumerate() {
-        if !fixed_dof[3 * nid] && side_matches(config.load_side, p, amin, amax, btol) {
-            load_nodes.push(nid);
+    // Consistent area-weighted nodal load distribution over Tet4 boundary triangles on `load_side`
+    let mut load_weight = vec![0.0_f64; num_nodes];
+    let mut total_weight = 0.0_f64;
+    let is_load_node: Vec<bool> = (0..num_nodes)
+        .map(|nid| !fixed_dof[3 * nid] && side_matches(config.load_side, node_coords[nid], amin, amax, btol))
+        .collect();
+    const TET_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
+    for tet in &tets {
+        for f in TET_FACES {
+            let (a, b, c) = (tet[f[0]], tet[f[1]], tet[f[2]]);
+            if is_load_node[a] && is_load_node[b] && is_load_node[c] {
+                let pa = node_coords[a];
+                let pb = node_coords[b];
+                let pc = node_coords[c];
+                let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cx = ab[1] * ac[2] - ab[2] * ac[1];
+                let cy = ab[2] * ac[0] - ab[0] * ac[2];
+                let cz = ab[0] * ac[1] - ab[1] * ac[0];
+                let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+                if tri_area > 1e-12 {
+                    let w = tri_area / 3.0;
+                    load_weight[a] += w;
+                    load_weight[b] += w;
+                    load_weight[c] += w;
+                    total_weight += tri_area;
+                }
+            }
         }
     }
-    if load_nodes.is_empty() {
+    if total_weight <= 1e-12 {
+        for (nid, &ok) in is_load_node.iter().enumerate() {
+            if ok {
+                load_weight[nid] = 1.0;
+                total_weight += 1.0;
+            }
+        }
+    }
+    if total_weight <= 1e-12 {
         return Ok(fail_fem(
             FemStatus::InvalidNoLoadNodes,
             "Conformal Tet4 (Gmsh)",
@@ -602,11 +645,14 @@ fn run_conformal_tet4_gmsh(
     }
 
     let mut rhs = vec![0.0_f64; ndof];
-    let share = 1.0 / load_nodes.len() as f64;
-    for &nid in &load_nodes {
-        rhs[3 * nid] += config.force_n[0] * share;
-        rhs[3 * nid + 1] += config.force_n[1] * share;
-        rhs[3 * nid + 2] += config.force_n[2] * share;
+    let inv_w = 1.0 / total_weight;
+    for (nid, &w) in load_weight.iter().enumerate() {
+        if w > 0.0 {
+            let s = w * inv_w;
+            rhs[3 * nid] += config.force_n[0] * s;
+            rhs[3 * nid + 1] += config.force_n[1] * s;
+            rhs[3 * nid + 2] += config.force_n[2] * s;
+        }
     }
 
     let dmat = elasticity_matrix(e_mpa, nu);
@@ -795,7 +841,7 @@ fn run_conformal_tet4_gmsh(
     }
 
     // Spatial-hash mapping of Tet4 surface nodes to RenderMesh vertices
-    let cell = clmax.max(1.0);
+    let cell = clmax.max(1e-3);
     let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
     for (nid, &nc) in node_coords.iter().enumerate() {
         let key = (
@@ -1506,6 +1552,7 @@ pub fn run_fem_analysis(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshConvergencePoint {
     pub grid_resolution: usize,
+    pub status: FemStatus,
     pub num_elements: usize,
     pub num_dofs: usize,
     pub max_displacement_mm: f64,
@@ -1513,6 +1560,22 @@ pub struct MeshConvergencePoint {
     pub min_safety_factor: f64,
     pub converged: bool,
     pub elapsed_ms: f64,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MeshConvergenceTolerance {
+    pub max_stress_delta_pct: f64,
+    pub max_displacement_delta_pct: f64,
+}
+
+impl Default for MeshConvergenceTolerance {
+    fn default() -> Self {
+        Self {
+            max_stress_delta_pct: 10.0,
+            max_displacement_delta_pct: 5.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1520,10 +1583,16 @@ pub struct MeshConvergenceReport {
     pub levels: Vec<MeshConvergencePoint>,
     pub stress_delta_pct: f64,
     pub displacement_delta_pct: f64,
+    pub stress_tolerance_pct: f64,
+    pub displacement_tolerance_pct: f64,
+    pub stress_converged: bool,
+    pub displacement_converged: bool,
+    pub failed_levels: Vec<(usize, FemStatus, String)>,
     pub mesh_converged: bool,
 }
 
-/// Runs a multi-level mesh refinement convergence study (SOLIDWORKS Simulation Mesh Convergence).
+/// Runs a multi-level mesh refinement convergence study with default engineering tolerances
+/// (requires >= 3 valid refinement levels; stress <= 10%, displacement <= 5%).
 pub fn run_mesh_convergence(
     solid: &BrepSolid,
     mesh: &RenderMesh,
@@ -1531,45 +1600,89 @@ pub fn run_mesh_convergence(
     base_cfg: &FemConfig,
     resolutions: &[usize],
 ) -> MeshConvergenceReport {
+    run_mesh_convergence_with_tol(
+        solid,
+        mesh,
+        mass_props,
+        base_cfg,
+        resolutions,
+        MeshConvergenceTolerance::default(),
+    )
+}
+
+/// Runs a multi-level mesh refinement convergence study with explicit stress & displacement tolerances.
+pub fn run_mesh_convergence_with_tol(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_cfg: &FemConfig,
+    resolutions: &[usize],
+    tol: MeshConvergenceTolerance,
+) -> MeshConvergenceReport {
     let mut levels = Vec::with_capacity(resolutions.len());
+    let mut failed_levels = Vec::new();
     for &res in resolutions {
         let mut cfg = base_cfg.clone();
         cfg.grid_resolution = res;
         let r = run_fem_analysis(solid, mesh, mass_props, &cfg);
+        if r.status != FemStatus::Valid || !r.converged {
+            failed_levels.push((res, r.status, r.errors.join("; ")));
+        }
         levels.push(MeshConvergencePoint {
             grid_resolution: res,
+            status: r.status,
             num_elements: r.num_elements,
             num_dofs: r.num_dofs,
             max_displacement_mm: r.max_displacement_mm,
             max_von_mises_mpa: r.max_von_mises_mpa,
             min_safety_factor: r.min_safety_factor,
-            converged: r.converged,
+            converged: r.status == FemStatus::Valid && r.converged,
             elapsed_ms: r.elapsed_ms,
+            errors: r.errors,
         });
     }
-    let (stress_delta_pct, displacement_delta_pct) = if levels.len() >= 2 {
+
+    let has_enough_levels = levels.len() >= 3;
+    let all_valid = failed_levels.is_empty() && levels.iter().all(|l| l.converged);
+
+    let (stress_delta_pct, displacement_delta_pct) = if levels.len() >= 2 && all_valid {
         let prev = &levels[levels.len() - 2];
         let last = &levels[levels.len() - 1];
         let ds = if last.max_von_mises_mpa.abs() > 1e-6 {
             ((last.max_von_mises_mpa - prev.max_von_mises_mpa).abs() / last.max_von_mises_mpa) * 100.0
         } else {
-            0.0
+            f64::INFINITY
         };
         let dd = if last.max_displacement_mm.abs() > 1e-9 {
             ((last.max_displacement_mm - prev.max_displacement_mm).abs() / last.max_displacement_mm)
                 * 100.0
         } else {
-            0.0
+            f64::INFINITY
         };
         (ds, dd)
     } else {
-        (0.0, 0.0)
+        (f64::NAN, f64::NAN)
     };
-    let mesh_converged = levels.iter().all(|l| l.converged) && displacement_delta_pct < 25.0;
+
+    let stress_converged = has_enough_levels
+        && all_valid
+        && stress_delta_pct.is_finite()
+        && stress_delta_pct <= tol.max_stress_delta_pct;
+    let displacement_converged = has_enough_levels
+        && all_valid
+        && displacement_delta_pct.is_finite()
+        && displacement_delta_pct <= tol.max_displacement_delta_pct;
+    let mesh_converged = stress_converged && displacement_converged;
+
     MeshConvergenceReport {
         levels,
         stress_delta_pct,
         displacement_delta_pct,
+        stress_tolerance_pct: tol.max_stress_delta_pct,
+        displacement_tolerance_pct: tol.max_displacement_delta_pct,
+        stress_converged,
+        displacement_converged,
+        failed_levels,
         mesh_converged,
     }
 }
@@ -1682,7 +1795,9 @@ mod tests {
 
     #[test]
     fn conformal_tet4_gmsh_solves_hooke_bar_when_available() {
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
+            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
             return;
         }
         let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
@@ -1710,7 +1825,9 @@ mod tests {
 
     #[test]
     fn conformal_tet4_gmsh_solves_hainbuch_flange() {
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
+            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
             return;
         }
         let doc = crate::PartDocument::sample_hainbuch_flange();
@@ -1732,5 +1849,146 @@ mod tests {
         assert!(res.mesher_used.contains("Conformal Tet4"));
         assert!(res.num_elements > 100);
         assert!(res.max_von_mises_mpa > 0.5 && res.min_safety_factor > 1.0);
+    }
+
+    #[test]
+    fn gmsh_small_and_large_parts_scale_without_panicking() {
+        // Verify scale-invariant clmax never panics across 0.5 mm, 2 mm, 5 mm, and 100 mm
+        for span in [0.5_f64, 2.0, 5.0, 100.0] {
+            let cl = compute_gmsh_clmax([0.0; 3], [span, span, span], 8);
+            assert!(cl.is_finite() && cl > 0.0 && cl < span, "bad clmax {cl} for span {span}");
+        }
+        let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
+        if find_gmsh_binary().is_none() {
+            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            return;
+        }
+        for &span in &[0.5_f64, 2.0, 5.0, 100.0] {
+            let cube = BrepSolid::make_box([span, span, span], [0.0, 0.0, 0.0]).unwrap();
+            let mesh = cube.tessellate((span * 0.05).max(0.01), 0.3);
+            let mp = cube.mass_properties();
+            let area = span * span;
+            let force_n = -100.0 * area; // constant 100 MPa nominal axial pressure
+            let cfg = FemConfig {
+                grid_resolution: 6,
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n: [0.0, force_n, 0.0],
+                material: MaterialKind::AlloySteel42CrMo4,
+                mesher: FemMesherKind::ConformalTet4Gmsh,
+            };
+            let res = run_fem_analysis(&cube, &mesh, &mp, &cfg);
+            assert_eq!(res.status, FemStatus::Valid, "failed for span={span}mm: {:?}", res.errors);
+            assert!(res.converged && res.num_elements >= 5);
+            let expected_u = 100.0 * span / 210_000.0;
+            assert!(
+                res.max_displacement_mm > expected_u * 0.55 && res.max_displacement_mm < expected_u * 1.45,
+                "span={span}mm: expected u ~ {expected_u:.6} mm, got {:.6} mm",
+                res.max_displacement_mm
+            );
+        }
+    }
+
+    #[test]
+    fn tet4_constant_strain_patch_test_exact_to_machine_precision() {
+        // Exact FEM Patch Test: subdivide a 10x10x10 mm cube into 5 conformal Tet4 elements
+        // and prescribe exact uniaxial tension displacement field u = [eps*x, -nu*eps*y, -nu*eps*z].
+        let e = 210_000.0_f64;
+        let nu = 0.3_f64;
+        let eps_x = 1e-3_f64; // analytical sigma_xx = E * eps_x = 210.0 MPa, all other stresses = 0
+        let dmat = elasticity_matrix(e, nu);
+        let l = 10.0_f64;
+        let nodes: [[f64; 3]; 8] = [
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, l, 0.0],
+            [0.0, l, 0.0],
+            [0.0, 0.0, l],
+            [l, 0.0, l],
+            [l, l, l],
+            [0.0, l, l],
+        ];
+        // Kuhn/5-tet exact conformal subdivision of cube (total volume = l^3 = 1000 mm^3)
+        let tets: [[usize; 4]; 5] = [
+            [0, 1, 3, 4],
+            [1, 2, 3, 6],
+            [1, 4, 5, 6],
+            [3, 4, 6, 7],
+            [1, 3, 4, 6],
+        ];
+        let u_exact: Vec<[f64; 3]> = nodes
+            .iter()
+            .map(|p| [eps_x * p[0], -nu * eps_x * p[1], -nu * eps_x * p[2]])
+            .collect();
+
+        let mut total_vol = 0.0;
+        let mut net_force = [0.0_f64; 3];
+        for tet in &tets {
+            let pts = [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
+            let (ke, bmat, vol) = tet4_stiffness_and_b(&pts, &dmat).expect("valid tet");
+            total_vol += vol;
+            let mut ue = [0.0_f64; 12];
+            for a in 0..4 {
+                ue[3 * a] = u_exact[tet[a]][0];
+                ue[3 * a + 1] = u_exact[tet[a]][1];
+                ue[3 * a + 2] = u_exact[tet[a]][2];
+            }
+            // Recover element strain & stress
+            let mut eps = [0.0_f64; 6];
+            for r in 0..6 {
+                for c in 0..12 {
+                    eps[r] += bmat[r][c] * ue[c];
+                }
+            }
+            let mut sig = [0.0_f64; 6];
+            for r in 0..6 {
+                for k in 0..6 {
+                    sig[r] += dmat[r][k] * eps[k];
+                }
+            }
+            assert!((sig[0] - 210.0).abs() < 1e-6, "sigma_xx mismatch: {}", sig[0]);
+            for k in 1..6 {
+                assert!(sig[k].abs() < 1e-6, "non-zero stress component {k}: {}", sig[k]);
+            }
+            // Verify nodal internal force balance (sum of forces on every element = 0)
+            for i in 0..12 {
+                let mut fi = 0.0;
+                for j in 0..12 {
+                    fi += ke[i][j] * ue[j];
+                }
+                net_force[i % 3] += fi;
+            }
+        }
+        assert!((total_vol - 1000.0).abs() < 1e-9);
+        assert!(net_force[0].abs() < 1e-6 && net_force[1].abs() < 1e-6 && net_force[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn mesh_convergence_rejects_single_level_and_failed_levels() {
+        let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -40_000.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::VoxelHex8,
+        };
+        // Single resolution MUST NEVER report mesh_converged = true!
+        let one = run_mesh_convergence(&bar, &mesh, &mp, &cfg, &[8]);
+        assert!(!one.mesh_converged);
+        assert!(!one.stress_converged);
+        assert!(!one.displacement_converged);
+        assert!(one.stress_delta_pct.is_nan());
+
+        // Zero-force failure MUST report failed_levels explicitly
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.force_n = [0.0, 0.0, 0.0];
+        let failed = run_mesh_convergence(&bar, &mesh, &mp, &bad_cfg, &[6, 8, 10]);
+        assert!(!failed.mesh_converged);
+        assert_eq!(failed.failed_levels.len(), 3);
+        assert_eq!(failed.failed_levels[0].1, FemStatus::InvalidZeroForce);
     }
 }

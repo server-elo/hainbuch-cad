@@ -13,8 +13,8 @@ use hainbuch_core::assembly::{
 };
 use hainbuch_core::cam::{generate_cam_program, CamConfig, CamResult, PostProcessor};
 use hainbuch_core::drawing::{
-    export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
-    GdtCallout, GdtSymbol, SheetSize,
+    export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingApprovalChecklist,
+    DrawingDocument, DrawingOutput, GdtCallout, GdtSymbol, SheetSize,
 };
 use hainbuch_core::fem::{
     find_gmsh_binary, run_fem_analysis, run_mesh_convergence, BoundarySide, FemConfig,
@@ -44,6 +44,10 @@ pub struct EngineeringWorkspaces {
     pub new_gdt_tol: f64,
     pub new_gdt_datum: String,
     pub new_gdt_note: String,
+    pub drw_approver: String,
+    pub drw_date_iso: String,
+    pub drw_note: String,
+    pub drw_checklist: DrawingApprovalChecklist,
 
     // FEM
     pub fem_cfg: FemConfig,
@@ -78,6 +82,10 @@ impl Default for EngineeringWorkspaces {
             new_gdt_tol: 0.01,
             new_gdt_datum: "A".into(),
             new_gdt_note: "Planflaeche".into(),
+            drw_approver: String::new(),
+            drw_date_iso: "2026-12-15".into(),
+            drw_note: "Erstfreigabe".into(),
+            drw_checklist: DrawingApprovalChecklist::default(),
             fem_cfg: FemConfig::default(),
             fem_out: None,
             fem_conv: None,
@@ -293,7 +301,10 @@ impl EngineeringWorkspaces {
                     ui.label(format!("Min. Abstand: {cl:.2} mm"));
                     ui.separator();
                 }
-                ui.label(format!("Mate-Restfehler: {:.5} mm", out.mate_residual_mm));
+                ui.label(format!(
+                    "Mate-Restfehler: {:.5} mm | {:.3} deg",
+                    out.mate_residual_mm, out.mate_angular_residual_deg
+                ));
                 ui.separator();
                 let (st_txt, st_col) = match out.solve_status {
                     AssemblySolveStatus::FullyConstrained => (
@@ -352,7 +363,7 @@ impl EngineeringWorkspaces {
                 egui::Grid::new("asm_mates_diag").striped(true).show(&mut cols[0], |ui| {
                     ui.strong("Verknuepfung");
                     ui.strong("Status");
-                    ui.strong("Restfehler");
+                    ui.strong("Linear / Winkel");
                     ui.end_row();
                     for md in &out.mate_diagnostics {
                         ui.label(&md.name);
@@ -362,7 +373,7 @@ impl EngineeringWorkspaces {
                             MateStatus::Conflicting => ("Konflikt!", Color32::from_rgb(200, 30, 30)),
                         };
                         ui.colored_label(mc, ms);
-                        ui.label(format!("{:.4} mm", md.residual_mm));
+                        ui.label(format!("{:.4} mm | {:.2} deg", md.residual_mm, md.angular_residual_deg));
                         ui.end_row();
                     }
                 });
@@ -413,10 +424,8 @@ impl EngineeringWorkspaces {
             ui.add(egui::TextEdit::singleline(&mut self.drawing_cfg.surface_finish).desired_width(60.0));
             ui.label("Toleranz:");
             ui.add(egui::TextEdit::singleline(&mut self.drawing_cfg.general_tolerance).desired_width(90.0));
-            ui.checkbox(
-                &mut self.drawing_cfg.approved_for_manufacturing,
-                "Fertigungsfreigabe (ENTWURF-Stempel entfernen)",
-            );
+            ui.label("Rev:");
+            ui.add(egui::TextEdit::singleline(&mut self.drawing_cfg.revision).desired_width(34.0));
 
             if ui.button("Zeichnung ableiten (HLR)").clicked() {
                 if let Some(s) = solid {
@@ -505,6 +514,73 @@ impl EngineeringWorkspaces {
                 .color(Color32::from_gray(95)),
             );
         });
+        // Controlled auditable manufacturing approval workflow (replaces single checkbox!)
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Freigabe-Workflow:");
+            ui.checkbox(&mut self.drw_checklist.dimensions_verified, "Masse geprueft");
+            ui.checkbox(&mut self.drw_checklist.tolerances_verified, "Toleranzen/GD&T geprueft");
+            ui.checkbox(&mut self.drw_checklist.material_verified, "Werkstoff/Rauheit geprueft");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.drw_approver)
+                    .hint_text("Pruefer-Name")
+                    .desired_width(110.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.drw_date_iso)
+                    .hint_text("YYYY-MM-DD")
+                    .desired_width(82.0),
+            );
+            if !self.drawing_cfg.is_approved_for_manufacturing() {
+                if ui.small_button("Fertigungsfreigabe erteilen").clicked() {
+                    self.drawing_cfg.title = doc.name.clone();
+                    match self.drawing_cfg.approve_for_manufacturing(
+                        &self.drw_approver,
+                        &self.drw_date_iso,
+                        &self.drw_note,
+                        self.drw_checklist.clone(),
+                    ) {
+                        Ok(()) => {
+                            if let Some(s) = solid {
+                                self.drawing_out = Some(generate_drawing(
+                                    doc,
+                                    s,
+                                    mesh,
+                                    mass_props,
+                                    mass_grams,
+                                    &self.drawing_cfg,
+                                ));
+                            }
+                            *status_toast = format!(
+                                "Fertigungsfreigabe Rev. {} durch {} erteilt",
+                                self.drawing_cfg.revision, self.drw_approver
+                            );
+                        }
+                        Err(errs) => {
+                            *status_toast = format!("Freigabe verweigert: {}", errs.join(" | "));
+                        }
+                    }
+                }
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(16, 124, 65),
+                    format!("FREIGEGEBEN (Rev. {}, {} Hist.)", self.drawing_cfg.revision, self.drawing_cfg.revision_history.len()),
+                );
+                if ui.small_button("Freigabe widerrufen").clicked() {
+                    self.drawing_cfg.revoke_approval();
+                    if let Some(s) = solid {
+                        self.drawing_out = Some(generate_drawing(
+                            doc,
+                            s,
+                            mesh,
+                            mass_props,
+                            mass_grams,
+                            &self.drawing_cfg,
+                        ));
+                    }
+                    *status_toast = "Fertigungsfreigabe widerrufen (zurueck auf ENTWURF)".into();
+                }
+            }
+        });
         ui.separator();
 
         if self.drawing_out.is_none() {
@@ -574,7 +650,7 @@ impl EngineeringWorkspaces {
             }
 
             // Draft warning badge on live preview sheet when unapproved
-            if !drw.config.approved_for_manufacturing {
+            if !drw.config.is_approved_for_manufacturing() {
                 let badge = Rect::from_min_max(
                     mm_to_px(21.0, 10.5),
                     mm_to_px(142.0, 17.5),
@@ -742,11 +818,21 @@ impl EngineeringWorkspaces {
         if let Some(ref c) = self.fem_conv {
             ui.add_space(8.0);
             ui.strong(format!(
-                "Netzkonvergenz: dSpannung={:.1}%, dVerformung={:.1}% ({})",
+                "Netzkonvergenz (>=3 Stufen): dSpannung={:.1}% (Tol {:.0}%, {}), dVerformung={:.1}% (Tol {:.0}%, {}) -> {}",
                 c.stress_delta_pct,
+                c.stress_tolerance_pct,
+                if c.stress_converged { "OK" } else { "OFFEN" },
                 c.displacement_delta_pct,
-                if c.mesh_converged { "KONVERGIERT" } else { "WEITER VERFEINERN" }
+                c.displacement_tolerance_pct,
+                if c.displacement_converged { "OK" } else { "OFFEN" },
+                if c.mesh_converged { "KONVERGIERT" } else { "NICHT KONVERGIERT" }
             ));
+            for (res, st, err) in &c.failed_levels {
+                ui.colored_label(
+                    Color32::from_rgb(200, 30, 30),
+                    format!("Stufe {res} fehlgeschlagen ({st:?}): {err}"),
+                );
+            }
             egui::Grid::new("fem_conv_grid").striped(true).show(ui, |ui| {
                 ui.strong("Gitter");
                 ui.strong("Elemente");
@@ -839,18 +925,21 @@ impl EngineeringWorkspaces {
                 ui.separator();
                 ui.label(format!("Bohrungen: {}", cam.detected_holes.len()));
                 ui.separator();
+                ui.label(format!("Abtrag (2.5D): {:.1} cm3", cam.safety.removed_volume_cm3));
+                ui.separator();
                 if cam.safety.envelope_checks_passed {
                     ui.colored_label(
                         Color32::from_rgb(16, 124, 65),
-                        "Huellkurven-Vorpruefung (DMU 50): OK (keine vollst. Kollisionspruefung!)",
+                        "Vorpruefung (DMU 50 + Halter + Rohteil): OK (keine vollst. 5-Achs-Kollisionspruefung!)",
                     );
                 } else {
                     ui.colored_label(
                         Color32::from_rgb(200, 30, 30),
                         format!(
-                            "WARNUNG: {} Verfahrweg- / {} Eilgang-Konflikte!",
+                            "WARNUNG: {} Verfahrweg- / {} Eilgang- / {} Halter-Konflikte!",
                             cam.safety.travel_violations.len(),
-                            cam.safety.rapid_collisions.len()
+                            cam.safety.rapid_collisions.len(),
+                            cam.safety.holder_collisions.len()
                         ),
                     );
                 }

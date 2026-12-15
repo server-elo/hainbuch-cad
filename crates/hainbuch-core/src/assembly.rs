@@ -48,11 +48,28 @@ pub enum MateAxis {
 }
 
 impl MateAxis {
-    fn index(self) -> usize {
+    pub fn unit_vec(self) -> [f64; 3] {
         match self {
-            MateAxis::X => 0,
-            MateAxis::Y => 1,
-            MateAxis::Z => 2,
+            MateAxis::X => [1.0, 0.0, 0.0],
+            MateAxis::Y => [0.0, 1.0, 0.0],
+            MateAxis::Z => [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Local 3D geometric reference (point + unit axis) attached in a component's own body frame
+/// (e.g. a planar face centroid + normal, or a cylindrical bore axis).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MateAnchor {
+    pub origin_mm: [f64; 3],
+    pub axis: [f64; 3],
+}
+
+impl MateAnchor {
+    pub fn new(origin_mm: [f64; 3], axis: [f64; 3]) -> Self {
+        Self {
+            origin_mm,
+            axis: v3_norm(axis),
         }
     }
 }
@@ -99,7 +116,11 @@ pub struct MateDiagnostic {
     pub mate_id: MateId,
     pub name: String,
     pub status: MateStatus,
+    /// Strictly linear position residual in millimetres (never mixed with degrees).
     pub residual_mm: f64,
+    /// Strictly angular orientation residual in degrees.
+    #[serde(default)]
+    pub angular_residual_deg: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +130,10 @@ pub struct AssemblyMate {
     pub comp_a: ComponentId,
     pub comp_b: ComponentId,
     pub kind: MateKind,
+    #[serde(default)]
+    pub anchor_a: Option<MateAnchor>,
+    #[serde(default)]
+    pub anchor_b: Option<MateAnchor>,
     #[serde(default)]
     pub suppressed: bool,
 }
@@ -183,7 +208,10 @@ pub struct AssemblyBuildOutput {
     pub total_remaining_dof: usize,
     pub dof_status: HashMap<ComponentId, ComponentDofStatus>,
     pub mate_diagnostics: Vec<MateDiagnostic>,
+    /// Maximum linear position residual across all active mates (strictly in mm).
     pub mate_residual_mm: f64,
+    /// Maximum angular orientation residual across all active mates (strictly in degrees).
+    pub mate_angular_residual_deg: f64,
     pub compound_solid: Option<BrepSolid>,
     pub diagnostics: Vec<String>,
     pub elapsed_ms: f64,
@@ -287,6 +315,18 @@ impl AssemblyDocument {
         comp_b: ComponentId,
         kind: MateKind,
     ) -> MateId {
+        self.add_geometric_mate(name, comp_a, comp_b, kind, None, None)
+    }
+
+    pub fn add_geometric_mate(
+        &mut self,
+        name: impl Into<String>,
+        comp_a: ComponentId,
+        comp_b: ComponentId,
+        kind: MateKind,
+        anchor_a: Option<MateAnchor>,
+        anchor_b: Option<MateAnchor>,
+    ) -> MateId {
         let id = self.next_mate_id;
         self.next_mate_id += 1;
         self.mates.push(AssemblyMate {
@@ -295,6 +335,8 @@ impl AssemblyDocument {
             comp_a,
             comp_b,
             kind,
+            anchor_a,
+            anchor_b,
             suppressed: false,
         });
         id
@@ -520,34 +562,35 @@ impl AssemblyDocument {
         let t0 = Instant::now();
         let mut diagnostics = Vec::new();
 
-        // 1. Build 6-DOF pose state vector q for all active free components
+        // 1. Build 6-DOF SE(3) pose state (translation + unit quaternion) for all active components
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
+        let mut fixed_poses: HashMap<ComponentId, Pose3D> = HashMap::new();
         let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
         let mut free_ids: Vec<ComponentId> = Vec::new();
+        let mut free_poses: Vec<Pose3D> = Vec::new();
         for c in &self.components {
             pos.insert(c.id, c.translation_mm);
             rot.insert(c.id, c.rotation_deg);
+            let p3 = Pose3D {
+                t: c.translation_mm,
+                q: Quat::from_euler_xyz_deg(c.rotation_deg),
+            };
             if !c.suppressed && !c.fixed {
                 let idx = free_ids.len();
                 free_index.insert(c.id, idx);
                 free_ids.push(c.id);
+                free_poses.push(p3);
+            } else {
+                fixed_poses.insert(c.id, p3);
             }
         }
         let n_vars = free_ids.len() * 6;
-        let mut q = vec![0.0_f64; n_vars];
-        for (k, &cid) in free_ids.iter().enumerate() {
-            let p = pos[&cid];
-            let r = rot[&cid];
-            q[6 * k] = p[0];
-            q[6 * k + 1] = p[1];
-            q[6 * k + 2] = p[2];
-            q[6 * k + 3] = r[0];
-            q[6 * k + 4] = r[1];
-            q[6 * k + 5] = r[2];
-        }
 
-        // 2. Real Numerical 6-DOF Levenberg-Marquardt Jacobian Constraint Solver
+        // 2. Real SE(3) Quaternion Tangent-Space Levenberg-Marquardt Jacobian Constraint Solver
+        // Characteristic length L_CHAR scales angular residuals (rad) into mm-equivalent units
+        // for well-conditioned least-squares solves without mixing units in diagnostics.
+        const L_CHAR_MM: f64 = 50.0;
         let active_mates: Vec<&AssemblyMate> = self
             .mates
             .iter()
@@ -556,162 +599,193 @@ impl AssemblyDocument {
             })
             .collect();
 
-        let eval_pose = |q_vec: &[f64], cid: ComponentId| -> [f64; 6] {
+        let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
             if let Some(&k) = free_index.get(&cid) {
-                [
-                    q_vec[6 * k],
-                    q_vec[6 * k + 1],
-                    q_vec[6 * k + 2],
-                    q_vec[6 * k + 3],
-                    q_vec[6 * k + 4],
-                    q_vec[6 * k + 5],
-                ]
+                poses[k]
             } else {
-                let p = pos[&cid];
-                let r = rot[&cid];
-                [p[0], p[1], p[2], r[0], r[1], r[2]]
+                fixed_poses[&cid]
             }
         };
 
-        let eval_residuals = |q_vec: &[f64]| -> (Vec<f64>, Vec<(usize, usize)>) {
-            let mut r = Vec::new();
+        struct ResidualBuf {
+            scaled: Vec<f64>,
+            raw: Vec<f64>,
+            is_ang: Vec<bool>,
+        }
+        impl ResidualBuf {
+            fn lin(&mut self, v_mm: f64) {
+                self.scaled.push(v_mm);
+                self.raw.push(v_mm);
+                self.is_ang.push(false);
+            }
+            fn ang(&mut self, v_rad: f64) {
+                self.scaled.push(v_rad * L_CHAR_MM);
+                self.raw.push(v_rad);
+                self.is_ang.push(true);
+            }
+        }
+
+        // Returns (scaled_residuals, raw_residuals, is_angular_rad, mate_spans)
+        let eval_residuals = |poses: &[Pose3D]| -> (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>) {
+            let mut buf = ResidualBuf {
+                scaled: Vec::new(),
+                raw: Vec::new(),
+                is_ang: Vec::new(),
+            };
             let mut spans = Vec::with_capacity(active_mates.len());
+
             for mate in &active_mates {
-                let start = r.len();
-                let a = eval_pose(q_vec, mate.comp_a);
-                let b = eval_pose(q_vec, mate.comp_b);
+                let start = buf.scaled.len();
+                let pa_pose = eval_pose(poses, mate.comp_a);
+                let pb_pose = eval_pose(poses, mate.comp_b);
+
+                let default_axis = match &mate.kind {
+                    MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+                    MateKind::Coincident { axis, .. }
+                    | MateKind::Concentric { axis }
+                    | MateKind::Distance { axis, .. }
+                    | MateKind::Revolute { axis, .. }
+                    | MateKind::Slider { axis, .. }
+                    | MateKind::Parallel { axis }
+                    | MateKind::Perpendicular { axis }
+                    | MateKind::Angle { axis, .. }
+                    | MateKind::LimitDistance { axis, .. }
+                    | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+                };
+                let anc_a = mate
+                    .anchor_a
+                    .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                let anc_b = mate
+                    .anchor_b
+                    .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+
+                // Transform local anchor points & unit axes into world space via exact SO(3) quaternions
+                let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
+                let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
+                let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+                let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
+                let (ua, va) = ortho_basis(wa_n);
+                let dp = v3_sub(wb_p, wa_p);
+
                 match &mate.kind {
                     MateKind::Rigid { offset_mm } => {
+                        let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
+                        let err_p = v3_sub(wb_p, target);
                         for k in 0..3 {
-                            r.push(b[k] - a[k] - offset_mm[k]);
+                            buf.lin(err_p[k]);
                         }
-                        for k in 3..6 {
-                            r.push(b[k] - a[k]);
+                        let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
+                        let rv = q_rel.to_rotvec();
+                        for k in 0..3 {
+                            buf.ang(rv[k]);
                         }
                     }
-                    MateKind::Coincident { axis, offset_mm } => {
-                        let i = axis.index();
-                        r.push(b[i] - a[i] - *offset_mm);
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[3 + k] - a[3 + k]);
-                            }
-                        }
+                    MateKind::Coincident { offset_mm, .. } => {
+                        buf.lin(v3_dot(dp, wa_n) - *offset_mm);
+                        buf.ang(v3_dot(wb_n, ua));
+                        buf.ang(v3_dot(wb_n, va));
                     }
-                    MateKind::Concentric { axis } => {
-                        let i = axis.index();
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[k] - a[k]);
-                            }
-                        }
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[3 + k] - a[3 + k]);
-                            }
-                        }
+                    MateKind::Concentric { .. } => {
+                        buf.lin(v3_dot(dp, ua));
+                        buf.lin(v3_dot(dp, va));
+                        buf.ang(v3_dot(wb_n, ua));
+                        buf.ang(v3_dot(wb_n, va));
                     }
-                    MateKind::Distance { axis, distance_mm } => {
-                        let i = axis.index();
-                        r.push(b[i] - a[i] - *distance_mm);
+                    MateKind::Distance { distance_mm, .. } => {
+                        buf.lin(v3_dot(dp, wa_n) - *distance_mm);
                     }
-                    MateKind::Revolute { axis, angle_deg } => {
-                        let i = axis.index();
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[k] - a[k]);
-                            }
-                        }
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[3 + k] - a[3 + k]);
-                            }
-                        }
-                        r.push(b[3 + i] - a[3 + i] - *angle_deg);
+                    MateKind::Revolute { angle_deg, .. } => {
+                        buf.lin(v3_dot(dp, ua));
+                        buf.lin(v3_dot(dp, va));
+                        buf.ang(v3_dot(wb_n, ua));
+                        buf.ang(v3_dot(wb_n, va));
+                        let rel_rad = twist_angle_around_axis(pa_pose.q, pb_pose.q, anc_a.axis);
+                        buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                     }
-                    MateKind::Slider { axis, travel_mm } => {
-                        let i = axis.index();
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[k] - a[k]);
-                            }
-                        }
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[3 + k] - a[3 + k]);
-                            }
-                        }
-                        r.push(b[i] - a[i] - *travel_mm);
+                    MateKind::Slider { travel_mm, .. } => {
+                        buf.lin(v3_dot(dp, ua));
+                        buf.lin(v3_dot(dp, va));
+                        buf.ang(v3_dot(wb_n, ua));
+                        buf.ang(v3_dot(wb_n, va));
+                        buf.lin(v3_dot(dp, wa_n) - *travel_mm);
                     }
-                    MateKind::Parallel { axis } => {
-                        let i = axis.index();
-                        for k in 0..3 {
-                            if k != i {
-                                r.push(b[3 + k] - a[3 + k]);
-                            }
-                        }
+                    MateKind::Parallel { .. } => {
+                        buf.ang(v3_dot(wb_n, ua));
+                        buf.ang(v3_dot(wb_n, va));
                     }
-                    MateKind::Perpendicular { axis } => {
-                        let i = axis.index();
-                        r.push(b[3 + i] - a[3 + i] - 90.0);
+                    MateKind::Perpendicular { .. } => {
+                        buf.ang(v3_dot(wa_n, wb_n));
                     }
-                    MateKind::Angle { axis, angle_deg } => {
-                        let i = axis.index();
-                        r.push(b[3 + i] - a[3 + i] - *angle_deg);
+                    MateKind::Angle { angle_deg, .. } => {
+                        let rel_rad = twist_angle_around_axis(pa_pose.q, pb_pose.q, anc_a.axis);
+                        buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
                     }
-                    MateKind::LimitDistance {
-                        axis,
-                        min_mm,
-                        max_mm,
-                    } => {
-                        let i = axis.index();
-                        let rel = b[i] - a[i];
+                    MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                        let rel = v3_dot(dp, wa_n);
                         if rel < *min_mm {
-                            r.push(rel - *min_mm);
+                            buf.lin(rel - *min_mm);
                         } else if rel > *max_mm {
-                            r.push(rel - *max_mm);
+                            buf.lin(rel - *max_mm);
                         } else {
-                            // Inside valid limit window: 0 residual (inactive inequality)
-                            r.push(0.0);
+                            buf.lin(0.0);
                         }
                     }
                     MateKind::GearRatio { axis, ratio } => {
-                        let i = axis.index();
-                        r.push(b[3 + i] + a[3 + i] * (*ratio));
+                        let ax = axis.unit_vec();
+                        let ta = twist_angle_around_axis(Quat::IDENTITY, pa_pose.q, ax);
+                        let tb = twist_angle_around_axis(Quat::IDENTITY, pb_pose.q, ax);
+                        buf.ang(wrap_rad(tb + ta * (*ratio)));
                     }
                 }
-                spans.push((start, r.len() - start));
+                spans.push((start, buf.scaled.len() - start));
             }
-            (r, spans)
+            (buf.scaled, buf.raw, buf.is_ang, spans)
         };
 
-        let compute_jacobian = |q_vec: &[f64], m_rows: usize| -> Vec<f64> {
+        let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
+            let mut out = base.to_vec();
+            for k in 0..base.len() {
+                out[k].t[0] += dx[6 * k];
+                out[k].t[1] += dx[6 * k + 1];
+                out[k].t[2] += dx[6 * k + 2];
+                // Retract angular step (in rad) onto SO(3) via exponential map
+                let w = [
+                    dx[6 * k + 3] / L_CHAR_MM,
+                    dx[6 * k + 4] / L_CHAR_MM,
+                    dx[6 * k + 5] / L_CHAR_MM,
+                ];
+                out[k].q = Quat::from_rotvec(w).mul(out[k].q).normalized();
+            }
+            out
+        };
+
+        let compute_jacobian = |poses: &[Pose3D], m_rows: usize| -> Vec<f64> {
             let mut jac = vec![0.0_f64; m_rows * n_vars];
             if m_rows == 0 || n_vars == 0 {
                 return jac;
             }
             let eps = 1e-6_f64;
-            let mut qp = q_vec.to_vec();
-            let mut qm = q_vec.to_vec();
+            let mut dx = vec![0.0_f64; n_vars];
             for c in 0..n_vars {
-                qp[c] = q_vec[c] + eps;
-                qm[c] = q_vec[c] - eps;
-                let (rp, _) = eval_residuals(&qp);
-                let (rm, _) = eval_residuals(&qm);
+                dx[c] = eps;
+                let pp = apply_tangent_step(poses, &dx);
+                dx[c] = -eps;
+                let pm = apply_tangent_step(poses, &dx);
+                dx[c] = 0.0;
+                let (rp, _, _, _) = eval_residuals(&pp);
+                let (rm, _, _, _) = eval_residuals(&pm);
                 let inv_2eps = 0.5 / eps;
                 for row in 0..m_rows.min(rp.len()).min(rm.len()) {
                     jac[row * n_vars + c] = (rp[row] - rm[row]) * inv_2eps;
                 }
-                qp[c] = q_vec[c];
-                qm[c] = q_vec[c];
             }
             jac
         };
 
         let mut lambda = 1e-4_f64;
         if n_vars > 0 && !active_mates.is_empty() {
-            for _iter in 0..40 {
-                let (r_cur, _) = eval_residuals(&q);
+            for _iter in 0..50 {
+                let (r_cur, _, _, _) = eval_residuals(&free_poses);
                 let m = r_cur.len();
                 if m == 0 {
                     break;
@@ -721,7 +795,7 @@ impl AssemblyDocument {
                     break;
                 }
                 let cost_cur: f64 = r_cur.iter().map(|v| v * v).sum();
-                let jac = compute_jacobian(&q, m);
+                let jac = compute_jacobian(&free_poses, m);
 
                 // Form H = J^T J + lambda * I and g = -J^T r
                 let mut h_mat = vec![0.0_f64; n_vars * n_vars];
@@ -752,14 +826,27 @@ impl AssemblyDocument {
                     break;
                 }
 
-                let mut q_try = q.clone();
-                for i in 0..n_vars {
-                    q_try[i] += dq[i];
+                // Cap single rotational step for global convergence from large initial misorientations
+                let mut dq_clamped = dq;
+                for k in 0..free_ids.len() {
+                    let w_norm = (dq_clamped[6 * k + 3].powi(2)
+                        + dq_clamped[6 * k + 4].powi(2)
+                        + dq_clamped[6 * k + 5].powi(2))
+                    .sqrt()
+                        / L_CHAR_MM;
+                    if w_norm > 0.7 {
+                        let s = 0.7 / w_norm;
+                        dq_clamped[6 * k + 3] *= s;
+                        dq_clamped[6 * k + 4] *= s;
+                        dq_clamped[6 * k + 5] *= s;
+                    }
                 }
-                let (r_try, _) = eval_residuals(&q_try);
+
+                let poses_try = apply_tangent_step(&free_poses, &dq_clamped);
+                let (r_try, _, _, _) = eval_residuals(&poses_try);
                 let cost_try: f64 = r_try.iter().map(|v| v * v).sum();
                 if cost_try < cost_cur {
-                    q = q_try;
+                    free_poses = poses_try;
                     lambda = (lambda * 0.3).max(1e-10);
                 } else {
                     lambda = (lambda * 5.0).min(1e8);
@@ -767,16 +854,26 @@ impl AssemblyDocument {
             }
         }
 
-        // 2b. Jacobian Rank-Based DOF, Redundancy & Conflict Diagnostics
-        let (r_final, mate_spans) = eval_residuals(&q);
-        let m_total = r_final.len();
-        let mate_residual_mm = r_final.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        let jac_final = compute_jacobian(&q, m_total);
+        // 2b. Jacobian Rank-Based DOF, Redundancy & Separated Linear/Angular Conflict Diagnostics
+        let (_r_final_scaled, r_raw_final, is_ang_final, mate_spans) = eval_residuals(&free_poses);
+        let m_total = r_raw_final.len();
+        let jac_final = compute_jacobian(&free_poses, m_total);
 
-        // Write solved poses back into pos/rot maps (after closures borrowing pos/rot end)
+        let mut mate_residual_mm = 0.0_f64;
+        let mut mate_angular_residual_deg = 0.0_f64;
+        for row in 0..m_total {
+            if is_ang_final[row] {
+                mate_angular_residual_deg =
+                    mate_angular_residual_deg.max(r_raw_final[row].abs().to_degrees());
+            } else {
+                mate_residual_mm = mate_residual_mm.max(r_raw_final[row].abs());
+            }
+        }
+
+        // Write solved SE(3) poses back into pos/rot maps (exact Rz*Ry*Rx Euler matching OCCT)
         for (k, &cid) in free_ids.iter().enumerate() {
-            pos.insert(cid, [q[6 * k], q[6 * k + 1], q[6 * k + 2]]);
-            rot.insert(cid, [q[6 * k + 3], q[6 * k + 4], q[6 * k + 5]]);
+            pos.insert(cid, free_poses[k].t);
+            rot.insert(cid, free_poses[k].q.to_euler_xyz_deg());
         }
 
         // Filter out strictly-zero inactive rows (e.g. LimitDistance inside valid window) for rank analysis
@@ -795,7 +892,7 @@ impl AssemblyDocument {
         let jac_rank = matrix_rank_subset(&jac_final, n_vars, &active_row_indices, 1e-6);
         let total_remaining_dof = n_vars.saturating_sub(jac_rank);
 
-        // Per-mate status (Conflicting / Redundant / Satisfied)
+        // Per-mate status (Conflicting / Redundant / Satisfied) with separate mm & deg residuals
         let mut mate_diagnostics = Vec::with_capacity(active_mates.len());
         let mut basis_rows: Vec<usize> = Vec::new();
         let mut basis_rank = 0usize;
@@ -804,9 +901,15 @@ impl AssemblyDocument {
 
         for (mi, mate) in active_mates.iter().enumerate() {
             let (start, cnt) = mate_spans[mi];
-            let m_res = (start..start + cnt)
-                .map(|idx| r_final[idx].abs())
-                .fold(0.0_f64, f64::max);
+            let mut m_lin_mm = 0.0_f64;
+            let mut m_ang_deg = 0.0_f64;
+            for idx in start..start + cnt {
+                if is_ang_final[idx] {
+                    m_ang_deg = m_ang_deg.max(r_raw_final[idx].abs().to_degrees());
+                } else {
+                    m_lin_mm = m_lin_mm.max(r_raw_final[idx].abs());
+                }
+            }
 
             let mut mate_active_rows = Vec::new();
             for row in start..start + cnt {
@@ -821,11 +924,11 @@ impl AssemblyDocument {
                 }
             }
 
-            let status = if m_res > 1e-2 {
+            let status = if m_lin_mm > 1e-2 || m_ang_deg > 0.1 {
                 any_conflicting = true;
                 diagnostics.push(format!(
-                    "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm",
-                    mate.name, m_res
+                    "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
+                    mate.name, m_lin_mm, m_ang_deg
                 ));
                 MateStatus::Conflicting
             } else if !mate_active_rows.is_empty() {
@@ -853,7 +956,8 @@ impl AssemblyDocument {
                 mate_id: mate.id,
                 name: mate.name.clone(),
                 status,
-                residual_mm: m_res,
+                residual_mm: m_lin_mm,
+                angular_residual_deg: m_ang_deg,
             });
         }
 
@@ -1093,6 +1197,7 @@ impl AssemblyDocument {
             dof_status,
             mate_diagnostics,
             mate_residual_mm,
+            mate_angular_residual_deg,
             compound_solid,
             diagnostics,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1101,6 +1206,213 @@ impl AssemblyDocument {
 }
 
 /// Dense Gaussian elimination with partial pivoting for small N x N normal equations.
+#[derive(Debug, Clone, Copy)]
+struct Pose3D {
+    t: [f64; 3],
+    q: Quat,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Quat {
+    w: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl Quat {
+    const IDENTITY: Self = Self {
+        w: 1.0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    fn normalized(self) -> Self {
+        let n = (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
+        if n < 1e-15 {
+            Self::IDENTITY
+        } else {
+            Self {
+                w: self.w / n,
+                x: self.x / n,
+                y: self.y / n,
+                z: self.z / n,
+            }
+        }
+    }
+
+    fn conjugate(self) -> Self {
+        Self {
+            w: self.w,
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+        }
+    }
+
+    fn mul(self, o: Self) -> Self {
+        Self {
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+        }
+    }
+
+    /// Extrinsic XYZ (`R = Rz(rz) * Ry(ry) * Rx(rx)`) matching OpenCASCADE `transform_shape`.
+    fn from_euler_xyz_deg(deg: [f64; 3]) -> Self {
+        let (hx, hy, hz) = (
+            deg[0].to_radians() * 0.5,
+            deg[1].to_radians() * 0.5,
+            deg[2].to_radians() * 0.5,
+        );
+        let qx = Self { w: hx.cos(), x: hx.sin(), y: 0.0, z: 0.0 };
+        let qy = Self { w: hy.cos(), x: 0.0, y: hy.sin(), z: 0.0 };
+        let qz = Self { w: hz.cos(), x: 0.0, y: 0.0, z: hz.sin() };
+        qz.mul(qy).mul(qx).normalized()
+    }
+
+    /// Extracts extrinsic XYZ degrees (`R = Rz(rz) * Ry(ry) * Rx(rx)`).
+    fn to_euler_xyz_deg(self) -> [f64; 3] {
+        let q = self.normalized();
+        let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
+        let cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+        let rx = sinr_cosp.atan2(cosr_cosp);
+
+        let sinp = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0);
+        let ry = sinp.asin();
+
+        let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
+        let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+        let rz = siny_cosp.atan2(cosy_cosp);
+        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+    }
+
+    fn from_rotvec(w: [f64; 3]) -> Self {
+        let theta = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+        if theta < 1e-12 {
+            Self {
+                w: 1.0,
+                x: 0.5 * w[0],
+                y: 0.5 * w[1],
+                z: 0.5 * w[2],
+            }
+            .normalized()
+        } else {
+            let s = (0.5 * theta).sin() / theta;
+            Self {
+                w: (0.5 * theta).cos(),
+                x: w[0] * s,
+                y: w[1] * s,
+                z: w[2] * s,
+            }
+            .normalized()
+        }
+    }
+
+    fn to_rotvec(self) -> [f64; 3] {
+        let mut q = self.normalized();
+        if q.w < 0.0 {
+            q.w = -q.w;
+            q.x = -q.x;
+            q.y = -q.y;
+            q.z = -q.z;
+        }
+        let vnorm = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+        if vnorm < 1e-12 {
+            [2.0 * q.x, 2.0 * q.y, 2.0 * q.z]
+        } else {
+            let theta = 2.0 * vnorm.atan2(q.w);
+            let k = theta / vnorm;
+            [q.x * k, q.y * k, q.z * k]
+        }
+    }
+
+    fn rot_vec(self, v: [f64; 3]) -> [f64; 3] {
+        let u = [self.x, self.y, self.z];
+        let uv = v3_cross(u, v);
+        let uuv = v3_cross(u, uv);
+        [
+            v[0] + 2.0 * (self.w * uv[0] + uuv[0]),
+            v[1] + 2.0 * (self.w * uv[1] + uuv[1]),
+            v[2] + 2.0 * (self.w * uv[2] + uuv[2]),
+        ]
+    }
+}
+
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let n = v3_dot(a, a).sqrt();
+    if n < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [a[0] / n, a[1] / n, a[2] / n]
+    }
+}
+
+fn ortho_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let helper = if n[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = v3_norm(v3_cross(n, helper));
+    let v = v3_cross(n, u);
+    (u, v)
+}
+
+fn wrap_rad(mut a: f64) -> f64 {
+    while a > std::f64::consts::PI {
+        a -= std::f64::consts::TAU;
+    }
+    while a < -std::f64::consts::PI {
+        a += std::f64::consts::TAU;
+    }
+    a
+}
+
+/// Extracts signed twist angle (radians) of `qb` relative to `qa` around `local_axis`.
+fn twist_angle_around_axis(qa: Quat, qb: Quat, local_axis: [f64; 3]) -> f64 {
+    let ax = v3_norm(local_axis);
+    let q_rel = qa.conjugate().mul(qb).normalized();
+    let proj = q_rel.x * ax[0] + q_rel.y * ax[1] + q_rel.z * ax[2];
+    let mut twist = Quat {
+        w: q_rel.w,
+        x: proj * ax[0],
+        y: proj * ax[1],
+        z: proj * ax[2],
+    }
+    .normalized();
+    if twist.w < 0.0 {
+        twist.w = -twist.w;
+        twist.x = -twist.x;
+        twist.y = -twist.y;
+        twist.z = -twist.z;
+    }
+    let sin_half = twist.x * ax[0] + twist.y * ax[1] + twist.z * ax[2];
+    2.0 * sin_half.atan2(twist.w)
+}
+
 fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
     for col in 0..n {
         let mut pivot_row = col;
@@ -1339,5 +1651,39 @@ mod tests {
         assert_eq!(out_conf.solve_status, AssemblySolveStatus::Inconsistent);
         assert!(out_conf.mate_residual_mm > 15.0);
         assert!(out_conf.mate_diagnostics.iter().all(|d| d.status == MateStatus::Conflicting));
+    }
+
+    #[test]
+    fn geometric_3d_local_frame_mates_align_rotated_anchors_and_separate_residuals() {
+        let base_part = PartDocument::sample_hainbuch_flange();
+        let mut asm = AssemblyDocument::empty("Rotated3DMateTest");
+        let rot_a = [30.0, 10.0, 45.0];
+        let a = asm.add_part_component("TiltedBase", "A", base_part.clone(), [15.0, -5.0, 8.0], rot_a, true, [0.7; 3]);
+        let b = asm.add_part_component("FreeSpindle", "B", base_part, [80.0, -40.0, 50.0], [20.0, -35.0, 15.0], false, [0.8; 3]);
+
+        let anc_a = MateAnchor::new([10.0, 20.0, 5.0], [0.0, 1.0, 0.0]);
+        let anc_b = MateAnchor::new([0.0, -15.0, 0.0], [0.0, 1.0, 0.0]);
+        asm.add_geometric_mate("GeoConcentric", a, b, MateKind::Concentric { axis: MateAxis::Y }, Some(anc_a), Some(anc_b));
+        asm.add_geometric_mate("GeoDist12", a, b, MateKind::Distance { axis: MateAxis::Y, distance_mm: 12.0 }, Some(anc_a), Some(anc_b));
+
+        let out = asm.solve_and_build(0.4);
+        assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
+        assert_eq!(out.total_remaining_dof, 1, "expected 1 spin DOF around tilted 3D axis");
+        assert!(out.mate_residual_mm < 1e-4, "linear residual too high: {} mm", out.mate_residual_mm);
+        assert!(out.mate_angular_residual_deg < 1e-3, "angular residual too high: {} deg", out.mate_angular_residual_deg);
+
+        // Verify exact 3D world-space alignment of the two local anchors
+        let qa = Quat::from_euler_xyz_deg(rot_a);
+        let qb = Quat::from_euler_xyz_deg(out.components[1].rotation_deg);
+        let wa_n = qa.rot_vec(anc_a.axis);
+        let wb_n = qb.rot_vec(anc_b.axis);
+        assert!((v3_dot(wa_n, wb_n) - 1.0).abs() < 1e-5, "3D axes not aligned");
+
+        let wa_p = v3_add([15.0, -5.0, 8.0], qa.rot_vec(anc_a.origin_mm));
+        let wb_p = v3_add(out.components[1].translation_mm, qb.rot_vec(anc_b.origin_mm));
+        let sep = v3_sub(wb_p, wa_p);
+        let expected_sep = [wa_n[0] * 12.0, wa_n[1] * 12.0, wa_n[2] * 12.0];
+        let pos_err = v3_dot(v3_sub(sep, expected_sep), v3_sub(sep, expected_sep)).sqrt();
+        assert!(pos_err < 1e-3, "3D anchor offset error: {} mm", pos_err);
     }
 }

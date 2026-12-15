@@ -82,6 +82,33 @@ pub struct GdtCallout {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DrawingApprovalChecklist {
+    pub dimensions_verified: bool,
+    pub tolerances_verified: bool,
+    pub material_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingRevisionEntry {
+    pub revision: String,
+    pub approver: String,
+    pub date_iso: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingSignOff {
+    pub revision: String,
+    pub approver: String,
+    pub date_iso: String,
+    pub checklist: DrawingApprovalChecklist,
+}
+
+fn default_revision() -> String {
+    "A".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrawingDocument {
     #[serde(default = "default_drw_version")]
@@ -90,6 +117,8 @@ pub struct DrawingDocument {
     pub title: String,
     #[serde(default)]
     pub part_number: String,
+    #[serde(default = "default_revision")]
+    pub revision: String,
     #[serde(default = "default_author")]
     pub author: String,
     #[serde(default = "default_sheet_size")]
@@ -107,7 +136,9 @@ pub struct DrawingDocument {
     #[serde(default)]
     pub gdt_callouts: Vec<GdtCallout>,
     #[serde(default)]
-    pub approved_for_manufacturing: bool,
+    pub approval: Option<DrawingSignOff>,
+    #[serde(default)]
+    pub revision_history: Vec<DrawingRevisionEntry>,
 }
 
 fn default_surface_finish() -> String {
@@ -140,6 +171,7 @@ impl Default for DrawingDocument {
             schema_version: DRAWING_SCHEMA_VERSION,
             title: "HAINBUCH Technische Zeichnung".into(),
             part_number: "HB-DRW-001".into(),
+            revision: default_revision(),
             author: "Hainbuch CAD".into(),
             sheet_size: SheetSize::A4Landscape,
             show_hidden_lines: true,
@@ -148,12 +180,95 @@ impl Default for DrawingDocument {
             general_tolerance: default_general_tol(),
             bom_items: Vec::new(),
             gdt_callouts: Vec::new(),
-            approved_for_manufacturing: false,
+            approval: None,
+            revision_history: Vec::new(),
         }
     }
 }
 
 impl DrawingDocument {
+    /// Returns true ONLY when a complete, validated sign-off record is present.
+    pub fn is_approved_for_manufacturing(&self) -> bool {
+        let Some(ref sign) = self.approval else {
+            return false;
+        };
+        !self.title.trim().is_empty()
+            && !self.part_number.trim().is_empty()
+            && !self.general_tolerance.trim().is_empty()
+            && !self.surface_finish.trim().is_empty()
+            && !sign.revision.trim().is_empty()
+            && sign.approver.trim().len() >= 2
+            && sign.date_iso.trim().len() >= 8
+            && sign.checklist.dimensions_verified
+            && sign.checklist.tolerances_verified
+            && sign.checklist.material_verified
+    }
+
+    /// Validates all manufacturing-release prerequisites before recording an auditable sign-off.
+    pub fn approve_for_manufacturing(
+        &mut self,
+        approver: &str,
+        date_iso: &str,
+        note: &str,
+        checklist: DrawingApprovalChecklist,
+    ) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.title.trim().is_empty() {
+            errs.push("Zeichnungstitel fehlt".into());
+        }
+        if self.part_number.trim().is_empty() {
+            errs.push("Artikelnummer fehlt".into());
+        }
+        if self.revision.trim().is_empty() {
+            errs.push("Revisionsstand fehlt".into());
+        }
+        if self.general_tolerance.trim().is_empty() {
+            errs.push("Allgemeintoleranz (z.B. ISO 2768-mK) fehlt".into());
+        }
+        if self.surface_finish.trim().is_empty() {
+            errs.push("Oberflaechenangabe (z.B. Ra 1.6) fehlt".into());
+        }
+        if approver.trim().len() < 2 {
+            errs.push("Pruefer/Freigeber-Name fehlt (mind. 2 Zeichen)".into());
+        }
+        if date_iso.trim().len() < 8 {
+            errs.push("Freigabedatum (YYYY-MM-DD) fehlt".into());
+        }
+        if !checklist.dimensions_verified {
+            errs.push("Checkliste: Masse nicht geprueft".into());
+        }
+        if !checklist.tolerances_verified {
+            errs.push("Checkliste: Toleranzen & GD&T nicht geprueft".into());
+        }
+        if !checklist.material_verified {
+            errs.push("Checkliste: Werkstoff & Oberflaeche nicht geprueft".into());
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        let sign = DrawingSignOff {
+            revision: self.revision.trim().to_string(),
+            approver: approver.trim().to_string(),
+            date_iso: date_iso.trim().to_string(),
+            checklist,
+        };
+        self.revision_history.push(DrawingRevisionEntry {
+            revision: sign.revision.clone(),
+            approver: sign.approver.clone(),
+            date_iso: sign.date_iso.clone(),
+            note: if note.trim().is_empty() {
+                "Fertigungsfreigabe erteilt".into()
+            } else {
+                note.trim().to_string()
+            },
+        });
+        self.approval = Some(sign);
+        Ok(())
+    }
+
+    pub fn revoke_approval(&mut self) {
+        self.approval = None;
+    }
     pub fn for_part(doc: &PartDocument) -> Self {
         let mut drw = Self::default();
         drw.title = doc.name.clone();
@@ -667,8 +782,8 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         }
     }
 
-    // Unverified draft banner & subtle watermark when not explicitly approved for manufacturing
-    if !drw.config.approved_for_manufacturing {
+    // Unverified draft banner & subtle watermark when not formally signed off for manufacturing
+    if !drw.config.is_approved_for_manufacturing() {
         let _ = writeln!(
             svg,
             r##"<rect x="{:.1}" y="{:.1}" width="118" height="6.2" fill="#fef2f2" stroke="#c8102e" stroke-width="0.4"/>"##,
@@ -688,6 +803,22 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             sh * 0.52,
             sw * 0.5,
             sh * 0.52
+        );
+    } else if let Some(ref sign) = drw.config.approval {
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{:.1}" y="{:.1}" width="128" height="6.2" fill="#f0fdf4" stroke="#15803d" stroke-width="0.4"/>"##,
+            bx + 3.0,
+            by + 2.2
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#15803d">FERTIGUNGSFREIGABE REV. {} | {} | {}</text>"##,
+            bx + 5.2,
+            by + 6.1,
+            escape_xml(&sign.revision),
+            escape_xml(&sign.approver),
+            escape_xml(&sign.date_iso)
         );
     }
 
@@ -902,13 +1033,23 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         );
     }
 
-    // Unverified draft header note in PDF
-    if !drw.config.approved_for_manufacturing {
+    // Unverified draft header note in PDF (or auditable sign-off stamp when approved)
+    if !drw.config.is_approved_for_manufacturing() {
         let _ = writeln!(
             content,
             "BT /F1 8.5 Tf 0.78 0.06 0.18 rg {:.2} {:.2} Td (ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE - ALLE AUTOMASSE SIND REF) Tj ET",
             x_pdf(bx + 3.0),
             y_pdf(by + 5.5)
+        );
+    } else if let Some(ref sign) = drw.config.approval {
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.08 0.50 0.24 rg {:.2} {:.2} Td (FERTIGUNGSFREIGABE REV. {} | {} | {}) Tj ET",
+            x_pdf(bx + 3.0),
+            y_pdf(by + 5.5),
+            pdf_escape(&sign.revision),
+            pdf_escape(&sign.approver),
+            pdf_escape(&sign.date_iso)
         );
     }
 
@@ -1100,13 +1241,13 @@ mod tests {
     }
 
     #[test]
-    fn drawing_starts_clean_with_zero_default_gdt_ref_dims_and_draft_stamp() {
+    fn drawing_starts_clean_with_zero_default_gdt_ref_dims_and_controlled_signoff() {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
         let solid = out.solid.as_ref().unwrap();
         let mut cfg = DrawingDocument::for_part(&doc);
         assert!(cfg.gdt_callouts.is_empty(), "must not fabricate default GD&T callouts");
-        assert!(!cfg.approved_for_manufacturing);
+        assert!(!cfg.is_approved_for_manufacturing());
 
         let drw_draft = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
         assert!(drw_draft.config.gdt_callouts.is_empty());
@@ -1114,9 +1255,37 @@ mod tests {
         assert!(drw_draft.svg.contains("ENTWURF / UNVERIFIZIERT"));
         assert!(drw_draft.svg.contains("REF"));
 
-        // Approving for manufacturing removes the ENTWURF watermark
-        cfg.approved_for_manufacturing = true;
+        // Incomplete sign-off MUST be rejected
+        let bad = cfg.approve_for_manufacturing(
+            "",
+            "2026-12-15",
+            "",
+            DrawingApprovalChecklist {
+                dimensions_verified: true,
+                tolerances_verified: false,
+                material_verified: true,
+            },
+        );
+        assert!(bad.is_err());
+        assert!(!cfg.is_approved_for_manufacturing());
+
+        // Complete auditable sign-off removes ENTWURF and stamps revision/approver/date
+        let ok = cfg.approve_for_manufacturing(
+            "L. Konstruktion",
+            "2026-12-15",
+            "Erstfreigabe Serie",
+            DrawingApprovalChecklist {
+                dimensions_verified: true,
+                tolerances_verified: true,
+                material_verified: true,
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(cfg.is_approved_for_manufacturing());
+        assert_eq!(cfg.revision_history.len(), 1);
         let drw_approved = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
         assert!(!drw_approved.svg.contains("ENTWURF / UNVERIFIZIERT"));
+        assert!(drw_approved.svg.contains("FERTIGUNGSFREIGABE REV. A"));
+        assert!(drw_approved.svg.contains("L. Konstruktion"));
     }
 }

@@ -3998,7 +3998,7 @@ async function generateDrawingLive() {
     show_hidden_lines: document.getElementById('drw-hidden').checked,
     include_section_view: document.getElementById('drw-section').checked,
     gdt_callouts: [],
-    approved_for_manufacturing: false,
+    approval: null,
   };
   const r = await fetch('/api/drawing/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
   if (!r.ok) {

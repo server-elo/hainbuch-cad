@@ -743,6 +743,55 @@ impl PartDocument {
         Ok(())
     }
 
+    /// Authoritative suppression toggle: suppressing a parent automatically cascade-suppresses
+    /// dependent downstream children (returning their IDs); unsuppressing verifies parent prerequisites.
+    pub fn set_feature_suppressed_checked(
+        &mut self,
+        id: FeatureId,
+        suppressed: bool,
+    ) -> Result<Vec<FeatureId>, String> {
+        if !self.features.iter().any(|f| f.id == id) {
+            return Err(format!("Feature #{id} nicht gefunden"));
+        }
+        if suppressed {
+            let cascade = DependencyGraph::suppression_cascade(&self.features, id);
+            for f in &mut self.features {
+                if f.id == id || cascade.contains(&f.id) {
+                    f.suppressed = true;
+                }
+            }
+            Ok(cascade)
+        } else {
+            // Check direct sketch/axis parents aren't suppressed
+            let dag = self.dependency_graph();
+            for &pid in dag.parents_of(id) {
+                if let Some(p) = self.feature(pid) {
+                    let is_direct_ref = match &self.feature(id).unwrap().kind {
+                        FeatureKind::ExtrudeBoss { sketch_id, .. }
+                        | FeatureKind::ExtrudeCut { sketch_id, .. }
+                        | FeatureKind::RevolveBoss { sketch_id, .. } => *sketch_id == pid,
+                        FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.contains(&pid),
+                        FeatureKind::BooleanCombine { secondary_sketch_id, .. } => {
+                            *secondary_sketch_id == pid
+                        }
+                        FeatureKind::CircularBodyPattern { axis_ref, .. } => *axis_ref == Some(pid),
+                        _ => false,
+                    };
+                    if is_direct_ref && p.suppressed {
+                        return Err(format!(
+                            "Aktivieren blockiert: Eltern-Feature '{}' (#{}) ist unterdrückt",
+                            p.name, p.id
+                        ));
+                    }
+                }
+            }
+            if let Some(f) = self.feature_mut(id) {
+                f.suppressed = false;
+            }
+            Ok(Vec::new())
+        }
+    }
+
     pub fn set_parameter(&mut self, name: impl Into<String>, expr: impl Into<String>, unit: impl Into<String>, comment: impl Into<String>) {
         let name = name.into();
         if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
@@ -3645,5 +3694,53 @@ mod tests {
         // Deleting leaf features in reverse order succeeds cleanly
         assert!(doc.delete_feature_checked(ext2_id).is_ok());
         assert!(doc.delete_feature_checked(sk2_id).is_ok());
+    }
+
+    #[test]
+    fn dag_enforces_body_history_move_and_suppression_cascade() {
+        let mut doc = PartDocument::empty("DagAuthorityTest");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let s1 = doc.push_feature(
+            "Sk1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk1,
+            },
+        );
+        let e1 = doc.push_feature(
+            "Boss1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let f1 = doc.push_feature(
+            "Fillet1",
+            FeatureKind::Fillet {
+                edge_ids: Vec::new(),
+                edge_signatures: Vec::new(),
+                radius_mm: 1.5,
+            },
+        );
+
+        // Moving Fillet before the sole ExtrudeBoss MUST be blocked by body-history DAG check!
+        assert!(doc.move_feature_checked(f1, 0).is_err());
+        assert!(doc.move_feature_checked(f1, 1).is_err());
+
+        // Suppressing Sk1 MUST cascade-suppress Boss1 and Fillet1 cleanly!
+        let cascaded = doc.set_feature_suppressed_checked(s1, true).expect("suppress cascade");
+        assert!(cascaded.contains(&e1));
+        assert!(cascaded.contains(&f1));
+        assert!(doc.feature(e1).unwrap().suppressed);
+        assert!(doc.feature(f1).unwrap().suppressed);
+
+        // Unsuppressing Boss1 while its sketch Sk1 is still suppressed MUST be blocked!
+        assert!(doc.set_feature_suppressed_checked(e1, false).is_err());
+        assert!(doc.set_feature_suppressed_checked(s1, false).is_ok());
+        assert!(doc.set_feature_suppressed_checked(e1, false).is_ok());
+        assert!(doc.set_feature_suppressed_checked(f1, false).is_ok());
     }
 }

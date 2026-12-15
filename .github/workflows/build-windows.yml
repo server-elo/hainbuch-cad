@@ -134,12 +134,12 @@ jobs:
             ## Hainbuch CAD ${{ github.ref_name }} — Windows 64-Bit (Native OpenCASCADE + Rust)
             - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
             - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (`HainbuchCAD.exe` + alle OpenCASCADE-DLLs)
-            - **Neu in v2.1.0 (Engineering Reliability & Conformal FEM):**
-              - **FEM:** Konforme 3D-Tetraedervernetzung (`Tet4`) via integriertem **Gmsh** + strikte Fail-Safe-Validierung (kein Durchlauf bei Kraft=0, fehlender Lagerung `< 3` Knoten oder identischer Lager-/Lastfläche).
-              - **Parametrik:** Broken-Reference-Schutz für `SketchOnFace` (behält letzten gültigen Körper statt stillem Fallback) + Eltern-Löschschutz (`delete_feature_checked`).
-              - **Baugruppen:** Numerischer 6-DOF Levenberg-Marquardt Jacobian-Solver mit Rang-basierter DOF-Berechnung (`FullyConstrained`, `UnderConstrained`, `OverConstrained`, `Inconsistent`) & Konflikt-/Redundanz-Diagnose pro Mate.
-              - **Technische Zeichnungen:** 0 erfundene Standard-GD&T, alle Automaße als `(REF)` markiert, `ENTWURF / UNVERIFIZIERT`-Stempel bis zur manuellen Fertigungsfreigabe.
-              - **CAM:** Ehrlicher `ENTWURF / NICHT MASCHINENGEPRÜFT`-Header + Bestätigungs-Checkbox, Zwischenpunkt-Kollisionsprüfung auf Eilgängen (`G0`) sowie echte Bohrungstiefen/-koordinaten in Siemens Sinumerik 840D (`CYCLE83`) & Heidenhain TNC 640 (`CYCL DEF 200`).
+            - **Neu in v2.2.0 (Engineering Verification & 3D Geometric Mates):**
+              - **FEM:** Skaleninvariantes Gmsh `clmax` & relative Randtoleranzen (kein Panic bei Bauteilen < 6 mm; getestet von `0,5 mm` bis `100 mm`), flächengewichtete Tet4-Knotenlasten, exakter **Tet4-Patch-Test**, strenge Netzkonvergenz (`>= 3` Stufen, getrennte Spannungs-/Verformungstoleranzen `10 %` / `5 %`) & obligatorische Gmsh-Ausführung in der CI (`HAINBUCH_REQUIRE_GMSH=1`).
+              - **Baugruppen:** Echte 3D-Geometrie-Referenzen (`MateAnchor` in lokalen Bauteilkoordinaten), `SE(3)`-Quaternion-Kinematik (`Rz*Ry*Rx` deckungsgleich mit OCCT), entkoppelte Skalierung & getrennte Restfehler (`residual_mm` vs. `angular_residual_deg`).
+              - **Zeichnungen:** Kontrollierter Fertigungsfreigabe-Workflow mit Pflicht-Checkliste (Maße, Toleranzen/GD&T, Werkstoff), Prüfername, Datum & Revisionshistorie statt einfacher Checkbox.
+              - **Parametrik-DAG:** Autoritative Prüfung der Körper-Historie bei `can_move`/`can_delete` + Kaskaden-Unterdrückung (`set_feature_suppressed_checked`).
+              - **CAM:** 2,5D-Höhenfeld-Materialabtragssimulation (`48×48`), Werkzeugdurchmesser- & Werkzeughalter-Kollisionsprüfung gegen Restmaterial + Postprozessor-Syntaxvalidierung (mit ehrlichem `ENTWURF`-Status).
           files: |
             dist/Hainbuch-CAD-Setup.exe
             dist/Hainbuch-CAD-Portable-Win64.zip

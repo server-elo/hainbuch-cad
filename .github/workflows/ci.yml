@@ -15,24 +15,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install OpenCASCADE (macOS)
+      - name: Install OpenCASCADE & Gmsh (macOS)
         if: runner.os == 'macOS'
-        run: brew install opencascade
+        run: brew install opencascade gmsh
 
-      - name: Install OpenCASCADE (Linux)
+      - name: Install OpenCASCADE & Gmsh (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libocct-data-exchange-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev libgtk-3-dev
+          sudo apt-get install -y libocct-data-exchange-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev libgtk-3-dev gmsh
 
-      - name: Install OpenCASCADE (Windows)
+      - name: Install OpenCASCADE & Gmsh (Windows)
+        if: runner.os == 'Windows'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: occt-env
+          create-args: >-
+            -c conda-forge
+            occt
+            tbb-devel
+            gmsh
+
+      - name: Configure Windows OCCT & Gmsh PATH
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install opencascade:x64-windows
-          echo "OCCT_ROOT=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+          $occtRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library"
+          echo "OCCT_ROOT=$occtRoot" >> $env:GITHUB_ENV
+          echo "$occtRoot\bin" >> $env:GITHUB_PATH
 
-      - name: Run Workspace Tests
+      - name: Run Workspace Tests (with mandatory Gmsh Tet4 verification)
+        env:
+          HAINBUCH_REQUIRE_GMSH: "1"
         run: cargo test --workspace
 
       - name: Build Release Binary
