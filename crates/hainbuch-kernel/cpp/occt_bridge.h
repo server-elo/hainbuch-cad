@@ -178,6 +178,11 @@ HlrProjectionResult section_slice_2d(
     double nx, double ny, double nz,
     double deflection);
 
+std::unique_ptr<ShapeHandle> section_half_space(
+    const ShapeHandle& shape,
+    double nx, double ny, double nz,
+    double offset);
+
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,
     double linear_deflection,

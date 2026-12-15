@@ -1,0 +1,333 @@
+//! Interactive PropertyManager Feature Command with Live 3D Ghost Preview & Atomic OK/Cancel.
+//! Eliminates silent hardcoded default creation: every 3D modeling feature opens in the
+//! PropertyManager first, renders a live translucent preview, and only commits 1 Undo step on OK.
+
+use hainbuch_core::{BasePlane, BooleanOp, FeatureId, FeatureKind, PartDocument, PlaneRef};
+use hainbuch_kernel::RenderMesh;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingFeatureType {
+    ExtrudeBoss,
+    ExtrudeCut,
+    RevolveBoss,
+    HoleWizard,
+    BoltCircle,
+    Fillet,
+    Chamfer,
+    AsymmetricChamfer,
+    Shell,
+    LoftConic,
+    MirrorBody,
+    Draft,
+    LinearPattern,
+    CircularBodyPattern,
+    BooleanCombine,
+    RefPlane,
+}
+
+impl PendingFeatureType {
+    pub fn title_de(self) -> &'static str {
+        match self {
+            PendingFeatureType::ExtrudeBoss => "LINEAR AUSTRAGEN (BOSS)",
+            PendingFeatureType::ExtrudeCut => "LINEAR AUSGESCHNITTEN (CUT)",
+            PendingFeatureType::RevolveBoss => "ROTATION (REVOLVE)",
+            PendingFeatureType::HoleWizard => "BOHRUNGSASSISTENT (ISO)",
+            PendingFeatureType::BoltCircle => "LOCHKREIS-MUSTER",
+            PendingFeatureType::Fillet => "VERRUNDUNG (FILLET)",
+            PendingFeatureType::Chamfer => "FASE (CHAMFER)",
+            PendingFeatureType::AsymmetricChamfer => "ASYMMETRISCHE FASE",
+            PendingFeatureType::Shell => "WANDUNG (SHELL)",
+            PendingFeatureType::LoftConic => "AUSFORMUNG (LOFT)",
+            PendingFeatureType::MirrorBody => "KOERPER SPIEGELN",
+            PendingFeatureType::Draft => "FORMSCHRAEGE (DRAFT)",
+            PendingFeatureType::LinearPattern => "LINEARES MUSTER",
+            PendingFeatureType::CircularBodyPattern => "KREISMUSTER (KOERPER)",
+            PendingFeatureType::BooleanCombine => "BOOLESCHE OPERATION",
+            PendingFeatureType::RefPlane => "REFERENZEBENE",
+        }
+    }
+
+    pub fn is_subtractive(self) -> bool {
+        matches!(
+            self,
+            PendingFeatureType::ExtrudeCut
+                | PendingFeatureType::HoleWizard
+                | PendingFeatureType::BoltCircle
+                | PendingFeatureType::Shell
+        )
+    }
+
+    pub fn wants_edges(self) -> bool {
+        matches!(
+            self,
+            PendingFeatureType::Fillet
+                | PendingFeatureType::Chamfer
+                | PendingFeatureType::AsymmetricChamfer
+        )
+    }
+
+    pub fn wants_faces(self) -> bool {
+        matches!(self, PendingFeatureType::Shell)
+    }
+}
+
+pub struct PendingFeatureCmd {
+    pub cmd_type: PendingFeatureType,
+    pub name: String,
+    pub kind: FeatureKind,
+    pub preview_enabled: bool,
+    pub preview_dirty: bool,
+    pub preview_mesh: Option<Arc<RenderMesh>>,
+    pub preview_revision: u64,
+    pub preview_error: Option<String>,
+}
+
+impl PendingFeatureCmd {
+    pub fn start(
+        cmd_type: PendingFeatureType,
+        sketch_id: Option<FeatureId>,
+        selected_edges: &[u32],
+        selected_faces: &[u32],
+    ) -> Self {
+        let sk_id = sketch_id.unwrap_or(1);
+        let (name, kind) = match cmd_type {
+            PendingFeatureType::ExtrudeBoss => (
+                "Austragen".into(),
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sk_id,
+                    depth_mm: 20.0,
+                    symmetric: false,
+                    reverse: false,
+                },
+            ),
+            PendingFeatureType::ExtrudeCut => (
+                "Schnitt".into(),
+                FeatureKind::ExtrudeCut {
+                    sketch_id: sk_id,
+                    depth_mm: 20.0,
+                    through_all: true,
+                    symmetric: false,
+                    reverse: false,
+                },
+            ),
+            PendingFeatureType::RevolveBoss => (
+                "Rotation".into(),
+                FeatureKind::RevolveBoss {
+                    sketch_id: sk_id,
+                    angle_deg: 360.0,
+                },
+            ),
+            PendingFeatureType::HoleWizard => (
+                "ISO-Bohrung M10".into(),
+                FeatureKind::HoleWizard {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    diameter_mm: 10.5,
+                    depth_mm: 30.0,
+                    through_all: true,
+                    counterbore_dia_mm: 18.0,
+                    counterbore_depth_mm: 10.0,
+                },
+            ),
+            PendingFeatureType::BoltCircle => (
+                "Lochkreis".into(),
+                FeatureKind::CircularHolePattern {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    bolt_circle_dia_mm: 80.0,
+                    hole_dia_mm: 8.5,
+                    count: 6,
+                    start_angle_deg: 0.0,
+                    depth_mm: 25.0,
+                    through_all: true,
+                },
+            ),
+            PendingFeatureType::Fillet => (
+                "Verrundung".into(),
+                FeatureKind::Fillet {
+                    edge_ids: selected_edges.to_vec(),
+                    edge_signatures: Vec::new(),
+                    radius_mm: 1.5,
+                },
+            ),
+            PendingFeatureType::Chamfer => (
+                "Fase".into(),
+                FeatureKind::Chamfer {
+                    edge_ids: selected_edges.to_vec(),
+                    edge_signatures: Vec::new(),
+                    distance_mm: 1.5,
+                },
+            ),
+            PendingFeatureType::AsymmetricChamfer => (
+                "Asym. Fase".into(),
+                FeatureKind::AsymmetricChamfer {
+                    edge_ids: selected_edges.to_vec(),
+                    edge_signatures: Vec::new(),
+                    dist1_mm: 1.5,
+                    dist2_mm: 3.0,
+                },
+            ),
+            PendingFeatureType::Shell => (
+                "Wandung".into(),
+                FeatureKind::Shell {
+                    remove_face_ids: if selected_faces.is_empty() {
+                        vec![1]
+                    } else {
+                        selected_faces.to_vec()
+                    },
+                    face_signatures: Vec::new(),
+                    thickness_mm: 3.0,
+                },
+            ),
+            PendingFeatureType::LoftConic => (
+                "Ausformung".into(),
+                FeatureKind::LoftConic {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    bottom_dia_mm: 80.0,
+                    mid_dia_mm: 65.0,
+                    top_dia_mm: 45.0,
+                    height_mm: 40.0,
+                    ruled: false,
+                },
+            ),
+            PendingFeatureType::MirrorBody => (
+                "Spiegeln".into(),
+                FeatureKind::MirrorBody {
+                    plane: PlaneRef::new(BasePlane::Right, 0.0),
+                    fuse: true,
+                },
+            ),
+            PendingFeatureType::Draft => (
+                "Formschraege".into(),
+                FeatureKind::Draft {
+                    neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    angle_deg: 3.0,
+                },
+            ),
+            PendingFeatureType::LinearPattern => (
+                "Lineares Muster".into(),
+                FeatureKind::LinearPattern {
+                    count_x: 2,
+                    spacing_x_mm: 130.0,
+                    count_z: 1,
+                    spacing_z_mm: 130.0,
+                },
+            ),
+            PendingFeatureType::CircularBodyPattern => (
+                "Kreismuster".into(),
+                FeatureKind::CircularBodyPattern {
+                    axis_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    axis_ref: None,
+                    count: 4,
+                    total_angle_deg: 360.0,
+                },
+            ),
+            PendingFeatureType::BooleanCombine => (
+                "Boolesche Kombination".into(),
+                FeatureKind::BooleanCombine {
+                    op: BooleanOp::Fuse,
+                    secondary_sketch_id: sk_id,
+                    depth_mm: 20.0,
+                    symmetric: false,
+                },
+            ),
+            PendingFeatureType::RefPlane => (
+                "Referenzebene".into(),
+                FeatureKind::RefPlane {
+                    plane: PlaneRef::new(BasePlane::Top, 30.0),
+                },
+            ),
+        };
+
+        Self {
+            cmd_type,
+            name,
+            kind,
+            preview_enabled: true,
+            preview_dirty: true,
+            preview_mesh: None,
+            preview_revision: 500_000,
+            preview_error: None,
+        }
+    }
+
+    pub fn ghost_color(&self) -> [f32; 4] {
+        if self.cmd_type.is_subtractive() {
+            [0.92, 0.24, 0.22, 0.42]
+        } else {
+            [0.14, 0.72, 0.46, 0.42]
+        }
+    }
+
+    /// Synchronizes viewport multi-selection (edges or faces) into edge/face-based commands.
+    pub fn sync_viewport_selection(&mut self, edges: &[u32], faces: &[u32]) {
+        match &mut self.kind {
+            FeatureKind::Fillet { edge_ids, .. }
+            | FeatureKind::Chamfer { edge_ids, .. }
+            | FeatureKind::AsymmetricChamfer { edge_ids, .. } => {
+                if *edge_ids != edges {
+                    *edge_ids = edges.to_vec();
+                    self.preview_dirty = true;
+                }
+            }
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } => {
+                if !faces.is_empty() && *remove_face_ids != faces {
+                    *remove_face_ids = faces.to_vec();
+                    self.preview_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Recomputes live 3D Ghost Preview mesh from a scratch clone of `doc` (never mutates `doc`).
+    pub fn update_preview_if_needed(&mut self, doc: &PartDocument) {
+        if !self.preview_enabled {
+            self.preview_mesh = None;
+            return;
+        }
+        if !self.preview_dirty {
+            return;
+        }
+        self.preview_dirty = false;
+        self.preview_error = None;
+
+        if matches!(self.kind, FeatureKind::RefPlane { .. }) {
+            self.preview_mesh = None;
+            return;
+        }
+
+        let mut scratch = doc.clone();
+        scratch.rollback_count = None;
+        let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
+        let out = scratch.rebuild(0.28);
+        if let Some(diag) = out.diagnostics.iter().find(|d| d.feature_id == fid) {
+            self.preview_error = Some(diag.message.clone());
+            self.preview_mesh = None;
+        } else if !out.mesh.positions.is_empty() {
+            self.preview_mesh = Some(Arc::new(out.mesh));
+            self.preview_revision = self.preview_revision.wrapping_add(1);
+        } else {
+            self.preview_mesh = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_feature_preview_computes_ghost_without_mutating_document() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let orig_len = doc.features.len();
+        let mut cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        cmd.update_preview_if_needed(&doc);
+        assert_eq!(doc.features.len(), orig_len, "preview must never mutate real document");
+        assert!(cmd.preview_error.is_none());
+        assert!(cmd.preview_mesh.is_some());
+    }
+}

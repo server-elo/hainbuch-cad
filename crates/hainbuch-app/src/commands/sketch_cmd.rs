@@ -1,0 +1,618 @@
+//! Interactive Mouse-Driven 2D Sketch Tool State Machine & Intelligent Snap Engine.
+//! Supports Line (chain), Centerline, 2-Click Rectangle, Center+Radius Circle, 3-Point Arc,
+//! Slot, Smart Dimension, Power Trim, Extend, Split, Drag-Solve, and automatic H/V inference.
+
+use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchTool {
+    SelectDrag,
+    Line,
+    Centerline,
+    Rectangle2Pt,
+    CircleCenterRadius,
+    Arc3Pt,
+    Slot,
+    SmartDimension,
+    PowerTrim,
+    Extend,
+    Split,
+}
+
+impl SketchTool {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            SketchTool::SelectDrag => "Auswahl/Ziehen",
+            SketchTool::Line => "Linie",
+            SketchTool::Centerline => "Mittellinie",
+            SketchTool::Rectangle2Pt => "Rechteck (2P)",
+            SketchTool::CircleCenterRadius => "Kreis (M+R)",
+            SketchTool::Arc3Pt => "Bogen (3P)",
+            SketchTool::Slot => "Langloch",
+            SketchTool::SmartDimension => "Intell. Bemassung",
+            SketchTool::PowerTrim => "Trimmen",
+            SketchTool::Extend => "Verlaengern",
+            SketchTool::Split => "Teilen",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapKind {
+    None,
+    Origin,
+    Point,
+    Midpoint,
+    Grid,
+    HorizontalInfer,
+    VerticalInfer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SnapResult {
+    pub x: f64,
+    pub y: f64,
+    pub kind: SnapKind,
+    pub point_id: Option<EntityId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartDimPrompt {
+    pub title: String,
+    pub entity_a: EntityId,
+    pub entity_b: Option<EntityId>,
+    pub is_radius: bool,
+    pub value_mm: f64,
+}
+
+pub struct SketchEditorState {
+    pub tool: SketchTool,
+    pub grid_snap_enabled: bool,
+    pub grid_step_mm: f64,
+    pub auto_relations: bool,
+
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+
+    /// Pending click points `[x, y]` and optional snapped `EntityId` for multi-click creation tools.
+    pub draft_pts: Vec<([f64; 2], Option<EntityId>)>,
+
+    /// Selected entity IDs (single or Shift/Ctrl multi-select for applying constraints).
+    pub selected_entities: Vec<EntityId>,
+    pub hover_entity: Option<EntityId>,
+
+    /// Active drag target in `SelectDrag` mode.
+    pub dragging_entity: Option<EntityId>,
+    pub drag_last_mm: Option<[f64; 2]>,
+
+    /// Optional inline numeric popup for Smart Dimension entry.
+    pub dim_prompt: Option<SmartDimPrompt>,
+
+    /// Parameters for quick polygon/offset/fillet/chamfer ops.
+    pub poly_sides: usize,
+    pub poly_radius_mm: f64,
+    pub fillet_r_mm: f64,
+    pub chamfer_d_mm: f64,
+    pub offset_mm: f64,
+}
+
+impl Default for SketchEditorState {
+    fn default() -> Self {
+        Self {
+            tool: SketchTool::SelectDrag,
+            grid_snap_enabled: true,
+            grid_step_mm: 2.0,
+            auto_relations: true,
+            zoom: 3.4,
+            pan: egui::Vec2::ZERO,
+            draft_pts: Vec::new(),
+            selected_entities: Vec::new(),
+            hover_entity: None,
+            dragging_entity: None,
+            drag_last_mm: None,
+            dim_prompt: None,
+            poly_sides: 6,
+            poly_radius_mm: 25.0,
+            fillet_r_mm: 4.0,
+            chamfer_d_mm: 3.0,
+            offset_mm: 2.0,
+        }
+    }
+}
+
+impl SketchEditorState {
+    pub fn set_tool(&mut self, tool: SketchTool) {
+        self.tool = tool;
+        self.draft_pts.clear();
+        self.dragging_entity = None;
+        self.drag_last_mm = None;
+    }
+
+    pub fn cancel_draft(&mut self) {
+        self.draft_pts.clear();
+        self.dragging_entity = None;
+        self.drag_last_mm = None;
+        self.dim_prompt = None;
+    }
+
+    /// Intelligent CAD Snap Engine: Origin > Existing Point/Center > Line Midpoint > H/V Inference > Grid.
+    pub fn find_snap(&self, sk: &Sketch2D, raw_x: f64, raw_y: f64, snap_radius_mm: f64) -> SnapResult {
+        // 1. Origin snap (0, 0)
+        if raw_x.hypot(raw_y) <= snap_radius_mm {
+            // Reuse an existing point at (0,0) if present
+            let origin_pt = sk.entities.iter().find_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } if x.hypot(y) < 1e-4 => Some(id),
+                _ => None,
+            });
+            return SnapResult {
+                x: 0.0,
+                y: 0.0,
+                kind: SnapKind::Origin,
+                point_id: origin_pt,
+            };
+        }
+
+        // 2. Existing points (endpoints & circle/arc centers)
+        let mut best_pt: Option<(f64, EntityId, [f64; 2])> = None;
+        for e in &sk.entities {
+            if let SketchEntity::Point { id, x, y, .. } = *e {
+                let d = (x - raw_x).hypot(y - raw_y);
+                if d <= snap_radius_mm && best_pt.map(|b| d < b.0).unwrap_or(true) {
+                    best_pt = Some((d, id, [x, y]));
+                }
+            }
+        }
+        if let Some((_, pid, [x, y])) = best_pt {
+            return SnapResult {
+                x,
+                y,
+                kind: SnapKind::Point,
+                point_id: Some(pid),
+            };
+        }
+
+        // 3. Line midpoints
+        for e in &sk.entities {
+            if let SketchEntity::Line { start, end, .. } = *e {
+                if let (Some(a), Some(b)) = (sk.point_coords(start), sk.point_coords(end)) {
+                    let mx = 0.5 * (a[0] + b[0]);
+                    let my = 0.5 * (a[1] + b[1]);
+                    if (mx - raw_x).hypot(my - raw_y) <= snap_radius_mm * 0.9 {
+                        return SnapResult {
+                            x: mx,
+                            y: my,
+                            kind: SnapKind::Midpoint,
+                            point_id: None,
+                        };
+                    }
+                }
+            }
+        }
+
+        // 4. Horizontal / Vertical inference from previous draft click point
+        if let Some(&(prev_xy, _)) = self.draft_pts.last() {
+            let dx = (raw_x - prev_xy[0]).abs();
+            let dy = (raw_y - prev_xy[1]).abs();
+            let tol = snap_radius_mm * 0.85;
+            if dy < tol && dx > tol {
+                let sx = self.apply_grid(raw_x);
+                return SnapResult {
+                    x: sx,
+                    y: prev_xy[1],
+                    kind: SnapKind::HorizontalInfer,
+                    point_id: None,
+                };
+            }
+            if dx < tol && dy > tol {
+                let sy = self.apply_grid(raw_y);
+                return SnapResult {
+                    x: prev_xy[0],
+                    y: sy,
+                    kind: SnapKind::VerticalInfer,
+                    point_id: None,
+                };
+            }
+        }
+
+        // 5. Optional Grid snap
+        if self.grid_snap_enabled && self.grid_step_mm > 1e-4 {
+            let gx = self.apply_grid(raw_x);
+            let gy = self.apply_grid(raw_y);
+            return SnapResult {
+                x: gx,
+                y: gy,
+                kind: SnapKind::Grid,
+                point_id: None,
+            };
+        }
+
+        SnapResult {
+            x: raw_x,
+            y: raw_y,
+            kind: SnapKind::None,
+            point_id: None,
+        }
+    }
+
+    fn apply_grid(&self, v: f64) -> f64 {
+        if self.grid_snap_enabled && self.grid_step_mm > 1e-4 {
+            (v / self.grid_step_mm).round() * self.grid_step_mm
+        } else {
+            v
+        }
+    }
+
+    /// Hit-tests sketch entities near `(x, y)` in mm (Points have highest priority so endpoints are easy to drag).
+    pub fn hit_test_entity(&self, sk: &Sketch2D, x: f64, y: f64, tol_mm: f64) -> Option<EntityId> {
+        // Points first
+        let mut best_pt: Option<(f64, EntityId)> = None;
+        for e in &sk.entities {
+            if let SketchEntity::Point { id, x: px, y: py, .. } = *e {
+                let d = (px - x).hypot(py - y);
+                if d <= tol_mm * 1.15 && best_pt.map(|b| d < b.0).unwrap_or(true) {
+                    best_pt = Some((d, id));
+                }
+            }
+        }
+        if let Some((_, pid)) = best_pt {
+            return Some(pid);
+        }
+
+        // Curves / shapes next
+        let mut best: Option<(f64, EntityId)> = None;
+        for e in &sk.entities {
+            let d = match *e {
+                SketchEntity::Line { start, end, .. } => {
+                    match (sk.point_coords(start), sk.point_coords(end)) {
+                        (Some(a), Some(b)) => dist_pt_seg([x, y], a, b),
+                        _ => f64::INFINITY,
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => match sk.point_coords(center) {
+                    Some(c) => ((x - c[0]).hypot(y - c[1]) - radius).abs(),
+                    None => f64::INFINITY,
+                },
+                SketchEntity::Arc { center, start, .. } => {
+                    match (sk.point_coords(center), sk.point_coords(start)) {
+                        (Some(c), Some(a)) => {
+                            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                            ((x - c[0]).hypot(y - c[1]) - r).abs()
+                        }
+                        _ => f64::INFINITY,
+                    }
+                }
+                SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+                    let hw = width * 0.5;
+                    let hh = height * 0.5;
+                    let corners = [
+                        [cx - hw, cy - hh],
+                        [cx + hw, cy - hh],
+                        [cx + hw, cy + hh],
+                        [cx - hw, cy + hh],
+                    ];
+                    (0..4)
+                        .map(|k| dist_pt_seg([x, y], corners[k], corners[(k + 1) % 4]))
+                        .fold(f64::INFINITY, f64::min)
+                }
+                SketchEntity::Slot { x1, y1, x2, y2, width, .. } => {
+                    let d_axis = dist_pt_seg([x, y], [x1, y1], [x2, y2]);
+                    (d_axis - width * 0.5).abs()
+                }
+                SketchEntity::Point { .. } => f64::INFINITY,
+            };
+            if d <= tol_mm && best.map(|b| d < b.0).unwrap_or(true) {
+                best = Some((d, e.id()));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Processes a primary click at `(raw_x, raw_y)` in sketch mm coordinates.
+    /// Returns `true` if `sk` was modified.
+    pub fn handle_click(
+        &mut self,
+        sk: &mut Sketch2D,
+        raw_x: f64,
+        raw_y: f64,
+        hit_tol_mm: f64,
+        additive: bool,
+    ) -> bool {
+        let snap = self.find_snap(sk, raw_x, raw_y, hit_tol_mm);
+
+        match self.tool {
+            SketchTool::SelectDrag => {
+                if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm) {
+                    if additive {
+                        if let Some(pos) = self.selected_entities.iter().position(|&id| id == eid) {
+                            self.selected_entities.remove(pos);
+                        } else {
+                            self.selected_entities.push(eid);
+                        }
+                    } else {
+                        self.selected_entities = vec![eid];
+                    }
+                } else if !additive {
+                    self.selected_entities.clear();
+                }
+                false
+            }
+            SketchTool::Line | SketchTool::Centerline => {
+                let is_const = self.tool == SketchTool::Centerline;
+                if let Some(&(p0_xy, p0_id)) = self.draft_pts.last() {
+                    if (snap.x - p0_xy[0]).hypot(snap.y - p0_xy[1]) < 0.2 {
+                        return false;
+                    }
+                    let start_id = p0_id.unwrap_or_else(|| {
+                        sk.add_point(p0_xy[0], p0_xy[1], p0_xy[0].hypot(p0_xy[1]) < 1e-4)
+                    });
+                    let end_id = snap.point_id.unwrap_or_else(|| {
+                        sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin)
+                    });
+                    let lid = sk.add_line(start_id, end_id, is_const);
+                    if self.auto_relations {
+                        if snap.kind == SnapKind::HorizontalInfer {
+                            sk.add_constraint(SketchConstraint::Horizontal {
+                                id: 0,
+                                a: start_id,
+                                b: end_id,
+                            });
+                        } else if snap.kind == SnapKind::VerticalInfer {
+                            sk.add_constraint(SketchConstraint::Vertical {
+                                id: 0,
+                                a: start_id,
+                                b: end_id,
+                            });
+                        }
+                    }
+                    self.selected_entities = vec![lid];
+                    // If user closed loop back onto an existing vertex, end the chain cleanly
+                    if snap.point_id.is_some() {
+                        self.draft_pts.clear();
+                    } else {
+                        self.draft_pts = vec![([snap.x, snap.y], Some(end_id))];
+                    }
+                    true
+                } else {
+                    let start_id = snap.point_id.or_else(|| {
+                        Some(sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin))
+                    });
+                    self.draft_pts = vec![([snap.x, snap.y], start_id)];
+                    false
+                }
+            }
+            SketchTool::Rectangle2Pt => {
+                if let Some(&(p0_xy, _)) = self.draft_pts.first() {
+                    let w = (snap.x - p0_xy[0]).abs();
+                    let h = (snap.y - p0_xy[1]).abs();
+                    if w > 0.3 && h > 0.3 {
+                        let x0 = p0_xy[0].min(snap.x);
+                        let y0 = p0_xy[1].min(snap.y);
+                        // Build 4 connected points + 4 lines + H/V relations so Smart Dimensions & Trim work seamlessly!
+                        let pa = sk.add_point(x0, y0, x0.hypot(y0) < 1e-4);
+                        let pb = sk.add_point(x0 + w, y0, false);
+                        let pc = sk.add_point(x0 + w, y0 + h, false);
+                        let pd = sk.add_point(x0, y0 + h, false);
+                        let l0 = sk.add_line(pa, pb, false);
+                        sk.add_line(pb, pc, false);
+                        sk.add_line(pc, pd, false);
+                        sk.add_line(pd, pa, false);
+                        if self.auto_relations {
+                            sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: pa, b: pb });
+                            sk.add_constraint(SketchConstraint::Vertical { id: 0, a: pb, b: pc });
+                            sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: pc, b: pd });
+                            sk.add_constraint(SketchConstraint::Vertical { id: 0, a: pd, b: pa });
+                        }
+                        self.selected_entities = vec![l0];
+                        self.draft_pts.clear();
+                        return true;
+                    }
+                    self.draft_pts.clear();
+                    false
+                } else {
+                    self.draft_pts = vec![([snap.x, snap.y], snap.point_id)];
+                    false
+                }
+            }
+            SketchTool::CircleCenterRadius => {
+                if let Some(&(c_xy, _)) = self.draft_pts.first() {
+                    let r = (snap.x - c_xy[0]).hypot(snap.y - c_xy[1]);
+                    if r > 0.25 {
+                        let cid = sk.add_circle(c_xy[0], c_xy[1], r, false);
+                        if c_xy[0].hypot(c_xy[1]) < 1e-4 {
+                            if let Some(SketchEntity::Circle { center, .. }) =
+                                sk.entities.iter().find(|e| e.id() == cid)
+                            {
+                                let center_id = *center;
+                                sk.set_point_fixed(center_id, true);
+                            }
+                        }
+                        self.selected_entities = vec![cid];
+                        self.draft_pts.clear();
+                        return true;
+                    }
+                    self.draft_pts.clear();
+                    false
+                } else {
+                    self.draft_pts = vec![([snap.x, snap.y], snap.point_id)];
+                    false
+                }
+            }
+            SketchTool::Arc3Pt => {
+                if self.draft_pts.len() < 2 {
+                    self.draft_pts.push(([snap.x, snap.y], snap.point_id));
+                    false
+                } else {
+                    let p1 = self.draft_pts[0].0;
+                    let p2 = self.draft_pts[1].0;
+                    let pm = [snap.x, snap.y];
+                    self.draft_pts.clear();
+                    if let Some(aid) = sk.add_arc_3pt(p1[0], p1[1], pm[0], pm[1], p2[0], p2[1], false) {
+                        self.selected_entities = vec![aid];
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            SketchTool::Slot => {
+                if let Some(&(p0_xy, _)) = self.draft_pts.first() {
+                    if (snap.x - p0_xy[0]).hypot(snap.y - p0_xy[1]) > 0.5 {
+                        let sid = sk.add_slot(p0_xy[0], p0_xy[1], snap.x, snap.y, 10.0, false);
+                        self.selected_entities = vec![sid];
+                        self.draft_pts.clear();
+                        return true;
+                    }
+                    self.draft_pts.clear();
+                    false
+                } else {
+                    self.draft_pts = vec![([snap.x, snap.y], snap.point_id)];
+                    false
+                }
+            }
+            SketchTool::SmartDimension => {
+                if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.25) {
+                    if let Some(ent) = sk.entities.iter().find(|e| e.id() == eid).cloned() {
+                        match ent {
+                            SketchEntity::Line { start, end, .. } => {
+                                if let (Some(a), Some(b)) =
+                                    (sk.point_coords(start), sk.point_coords(end))
+                                {
+                                    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                                    self.dim_prompt = Some(SmartDimPrompt {
+                                        title: format!("Laenge Linie #{eid} (mm)"),
+                                        entity_a: start,
+                                        entity_b: Some(end),
+                                        is_radius: false,
+                                        value_mm: (len * 100.0).round() / 100.0,
+                                    });
+                                }
+                            }
+                            SketchEntity::Circle { radius, .. } => {
+                                self.dim_prompt = Some(SmartDimPrompt {
+                                    title: format!("Durchmesser Kreis #{eid} (mm)"),
+                                    entity_a: eid,
+                                    entity_b: None,
+                                    is_radius: true,
+                                    value_mm: (radius * 2.0 * 100.0).round() / 100.0,
+                                });
+                            }
+                            SketchEntity::Point { id, .. } => {
+                                if let Some(&prev_pt) = self.selected_entities.first() {
+                                    if prev_pt != id {
+                                        if let (Some(a), Some(b)) =
+                                            (sk.point_coords(prev_pt), sk.point_coords(id))
+                                        {
+                                            let dist = (b[0] - a[0]).hypot(b[1] - a[1]);
+                                            self.dim_prompt = Some(SmartDimPrompt {
+                                                title: format!("Abstand P#{prev_pt} - P#{id} (mm)"),
+                                                entity_a: prev_pt,
+                                                entity_b: Some(id),
+                                                is_radius: false,
+                                                value_mm: (dist * 100.0).round() / 100.0,
+                                            });
+                                            self.selected_entities.clear();
+                                        }
+                                    }
+                                } else {
+                                    self.selected_entities = vec![id];
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
+            SketchTool::PowerTrim => {
+                if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.2) {
+                    return sk.trim_segment_at(eid, raw_x, raw_y);
+                }
+                false
+            }
+            SketchTool::Extend => {
+                if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.2) {
+                    return sk.extend_line_to_nearest(eid, raw_x, raw_y);
+                }
+                false
+            }
+            SketchTool::Split => {
+                if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.2) {
+                    return sk.split_line_at(eid, raw_x, raw_y).is_some();
+                }
+                false
+            }
+        }
+    }
+
+    /// Commits the open Smart Dimension prompt into a real `SketchConstraint` and solves.
+    pub fn apply_dim_prompt(&mut self, sk: &mut Sketch2D) -> bool {
+        let Some(p) = self.dim_prompt.take() else {
+            return false;
+        };
+        if p.value_mm <= 0.05 {
+            return false;
+        }
+        if p.is_radius {
+            sk.add_constraint(SketchConstraint::Radius {
+                id: 0,
+                circle: p.entity_a,
+                value: p.value_mm * 0.5,
+            });
+        } else if let Some(eb) = p.entity_b {
+            sk.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: p.entity_a,
+                b: eb,
+                value: p.value_mm,
+            });
+        }
+        sk.solve();
+        true
+    }
+}
+
+fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    if len2 < 1e-10 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+    let proj = [a[0] + t * ab[0], a[1] + t * ab[1]];
+    (p[0] - proj[0]).hypot(p[1] - proj[1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hainbuch_sketch::SolveStatus;
+
+    #[test]
+    fn interactive_2click_rect_smart_dim_achieves_fully_defined_sketch() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState::default();
+        ed.set_tool(SketchTool::Rectangle2Pt);
+
+        // Click 1 at origin (0,0) -> snaps to Origin & fixes corner!
+        assert!(!ed.handle_click(&mut sk, 0.2, -0.1, 2.0, false));
+        // Click 2 at (60, 40) -> creates 4 lines + H/V relations
+        assert!(ed.handle_click(&mut sk, 60.0, 40.0, 2.0, false));
+        assert_eq!(sk.extract_profiles().len(), 1);
+
+        // Apply Smart Dimension on bottom line (60 mm) and right line (40 mm)
+        ed.set_tool(SketchTool::SmartDimension);
+        ed.handle_click(&mut sk, 30.0, 0.0, 2.5, false);
+        assert!(ed.dim_prompt.is_some());
+        ed.dim_prompt.as_mut().unwrap().value_mm = 75.0;
+        assert!(ed.apply_dim_prompt(&mut sk));
+
+        ed.handle_click(&mut sk, 75.0, 20.0, 2.5, false);
+        assert!(ed.dim_prompt.is_some());
+        ed.dim_prompt.as_mut().unwrap().value_mm = 45.0;
+        assert!(ed.apply_dim_prompt(&mut sk));
+
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert_eq!(rep.degrees_of_freedom, 0);
+    }
+}

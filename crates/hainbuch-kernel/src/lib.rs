@@ -381,6 +381,14 @@ mod ffi {
             deflection: f64,
         ) -> HlrProjectionResult;
 
+        fn section_half_space(
+            shape: &ShapeHandle,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            offset: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn tessellate_shape(
             shape: &ShapeHandle,
             linear_deflection: f64,
@@ -1185,6 +1193,24 @@ impl BrepSolid {
         }
     }
 
+    /// Cuts the solid with a half-space (`dot(p, normal) > offset` removed), producing a
+    /// watertight closed B-Rep solid with true triangulable planar section cap faces and hollow bores.
+    pub fn section_half_space(
+        &self,
+        normal: [f64; 3],
+        offset: f64,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::section_half_space(
+                &self.inner,
+                normal[0],
+                normal[1],
+                normal[2],
+                offset,
+            )?,
+        })
+    }
+
     /// Returns deterministic analytical OpenCASCADE BREP ASCII representation (triangulations stripped)
     /// for cryptographic geometry fingerprinting and integrity verification.
     pub fn brep_ascii(&self) -> Result<String, KernelError> {
@@ -1359,5 +1385,45 @@ mod tests {
         let slice = bx.section_slice_2d(PlaneFrame::front().offset(15.0), 0.2);
         assert!(!slice.visible.is_empty(), "section slice should produce edges");
         assert!((slice.max_x - slice.min_x - 40.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn section_half_space_creates_watertight_capped_half_and_quarter_solids() {
+        let outer = BrepSolid::make_cylinder(40.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let bore = BrepSolid::make_cylinder(15.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let ring = outer.cut(&bore).unwrap();
+        let v_full = ring.mass_properties().volume_mm3;
+
+        // Half section along Z = 0
+        let half = ring.section_half_space([0.0, 0.0, 1.0], 0.0).expect("half section");
+        let v_half = half.mass_properties().volume_mm3;
+        assert!(
+            ((v_half / v_full) - 0.5).abs() < 1e-3,
+            "half section volume ratio should be 0.5, got {}",
+            v_half / v_full
+        );
+        // Verify two separate planar cap faces exist on Z=0 (left & right of the hollow bore!)
+        let half_mesh = half.tessellate(0.2, 0.25);
+        let cap_faces: Vec<_> = half_mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_planar && f.normal[2] > 0.99 && f.centroid[2].abs() < 0.05)
+            .collect();
+        assert_eq!(
+            cap_faces.len(),
+            2,
+            "ring half-section must create 2 disjoint closed cap faces across the hollow bore"
+        );
+
+        // Multi-plane quarter section (Z <= 0 AND X <= 0)
+        let quarter = half
+            .section_half_space([1.0, 0.0, 0.0], 0.0)
+            .expect("quarter section");
+        let v_q = quarter.mass_properties().volume_mm3;
+        assert!(
+            ((v_q / v_full) - 0.25).abs() < 1e-3,
+            "quarter section volume ratio should be 0.25, got {}",
+            v_q / v_full
+        );
     }
 }

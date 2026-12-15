@@ -1,0 +1,814 @@
+//! Full Interactive Mouse-Driven 2D CAD Sketcher:
+//! - Mouse-click drawing: Line (chain), Centerline, 2-Click Rect, Center+Radius Circle, 3-Point Arc, Slot
+//! - Intelligent Snap Engine (Origin, Endpoint/Center, Midpoint, H/V Inference, Grid)
+//! - Direct mouse dragging of points/entities with real-time constraint solving
+//! - Power Trim, Extend, Split, Fillet, Chamfer, Offset, Mirror, Smart Dimension & Click Constraints
+//! - SOLIDWORKS Color Coding: Black=Fully Defined, Blue=Under-Defined, Red=Over/Conflict, Dashed=Construction
+
+use crate::commands::{SketchEditorState, SketchTool, SnapKind};
+use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use hainbuch_core::{FeatureId, FeatureKind, PartDocument};
+use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity, SolveStatus};
+
+pub fn ui_sketch_canvas(
+    state: &mut SketchEditorState,
+    ui: &mut egui::Ui,
+    doc: &mut PartDocument,
+    selected_feature: Option<FeatureId>,
+) -> bool {
+    let mut changed = false;
+    let target_id = selected_feature
+        .filter(|fid| {
+            doc.feature(*fid)
+                .map(|f| {
+                    matches!(
+                        f.kind,
+                        FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                    )
+                })
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            doc.features
+                .iter()
+                .rev()
+                .find(|f| {
+                    matches!(
+                        f.kind,
+                        FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                    )
+                })
+                .map(|f| f.id)
+        });
+
+    let Some(fid) = target_id else {
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.heading("Keine aktive Skizze");
+            ui.label("Waehle oben im Reiter 'Skizze' eine Ebene (Vorne, Oben, Rechts) oder 'Skizze auf Flaeche'.");
+        });
+        return false;
+    };
+
+    let Some(node) = doc.feature_mut(fid) else {
+        return false;
+    };
+    let sketch_name = node.name.clone();
+    let sk: &mut Sketch2D = match &mut node.kind {
+        FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => sketch,
+        _ => return false,
+    };
+
+    let report = sk.solve();
+
+    // Row 1: Status & Interactive Tool Bar
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(RichText::new(format!("2D-Skizze: {sketch_name}")).color(CAD_NAVY));
+        let (st_lbl, st_col) = match report.status {
+            SolveStatus::FullyDefined => ("Voll bestimmt (0 DOF)", CAD_GREEN),
+            SolveStatus::UnderDefined => ("Unterbestimmt", CAD_BLUE),
+            SolveStatus::OverDefined => ("Ueberbestimmt", CAD_AMBER),
+            SolveStatus::Inconsistent => ("Widerspruechlich!", HAINBUCH_RED),
+            SolveStatus::NotConverged => ("Nicht konvergiert", HAINBUCH_RED),
+        };
+        ui.colored_label(
+            st_col,
+            RichText::new(format!("{st_lbl} | DOF: {}", report.degrees_of_freedom)).strong(),
+        );
+        ui.separator();
+
+        for t in [
+            SketchTool::SelectDrag,
+            SketchTool::Line,
+            SketchTool::Centerline,
+            SketchTool::Rectangle2Pt,
+            SketchTool::CircleCenterRadius,
+            SketchTool::Arc3Pt,
+            SketchTool::Slot,
+            SketchTool::SmartDimension,
+            SketchTool::PowerTrim,
+            SketchTool::Extend,
+            SketchTool::Split,
+        ] {
+            if ui.selectable_label(state.tool == t, t.label_de()).clicked() {
+                state.set_tool(t);
+            }
+        }
+        ui.separator();
+        ui.checkbox(&mut state.grid_snap_enabled, "Rasterfang");
+        ui.checkbox(&mut state.auto_relations, "Auto-Rel.");
+    });
+
+    // Row 2: Mouse-Selection Constraints & Quick Sketch Modifications
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Auswahl ({}):", state.selected_entities.len()))
+                .small()
+                .strong(),
+        );
+        let sel = state.selected_entities.clone();
+
+        if ui
+            .add_enabled(!sel.is_empty(), egui::Button::new("Fix").small())
+            .on_hover_text("Ausgewaehlten Punkt oder Linien-Startpunkt fixieren")
+            .clicked()
+        {
+            for &eid in &sel {
+                if let Some((a, _)) = sk.line_endpoints(eid) {
+                    sk.set_point_fixed(a, true);
+                    changed = true;
+                } else if sk.set_point_fixed(eid, true) {
+                    changed = true;
+                }
+            }
+        }
+        if ui
+            .add_enabled(!sel.is_empty(), egui::Button::new("H").small())
+            .on_hover_text("Horizontal (Linie oder 2 Punkte)")
+            .clicked()
+        {
+            if let Some((a, b)) = resolve_point_pair(sk, &sel) {
+                sk.add_constraint(SketchConstraint::Horizontal { id: 0, a, b });
+                changed = true;
+            }
+        }
+        if ui
+            .add_enabled(!sel.is_empty(), egui::Button::new("V").small())
+            .on_hover_text("Vertikal (Linie oder 2 Punkte)")
+            .clicked()
+        {
+            if let Some((a, b)) = resolve_point_pair(sk, &sel) {
+                sk.add_constraint(SketchConstraint::Vertical { id: 0, a, b });
+                changed = true;
+            }
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Koinzident").small())
+            .clicked()
+        {
+            sk.add_constraint(SketchConstraint::Coincident {
+                id: 0,
+                a: sel[0],
+                b: sel[1],
+            });
+            changed = true;
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Parallel").small())
+            .clicked()
+        {
+            sk.add_constraint(SketchConstraint::Parallel {
+                id: 0,
+                line_a: sel[0],
+                line_b: sel[1],
+            });
+            changed = true;
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Senkrecht").small())
+            .clicked()
+        {
+            sk.add_constraint(SketchConstraint::Perpendicular {
+                id: 0,
+                line_a: sel[0],
+                line_b: sel[1],
+            });
+            changed = true;
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Gleich").small())
+            .clicked()
+        {
+            let a_is_circle = matches!(
+                sk.entities.iter().find(|e| e.id() == sel[0]),
+                Some(SketchEntity::Circle { .. })
+            );
+            if a_is_circle {
+                sk.add_constraint(SketchConstraint::EqualRadius {
+                    id: 0,
+                    circle_a: sel[0],
+                    circle_b: sel[1],
+                });
+            } else {
+                sk.add_constraint(SketchConstraint::EqualLength {
+                    id: 0,
+                    line_a: sel[0],
+                    line_b: sel[1],
+                });
+            }
+            changed = true;
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Konzentrisch").small())
+            .clicked()
+        {
+            sk.add_constraint(SketchConstraint::Concentric {
+                id: 0,
+                circle_a: sel[0],
+                circle_b: sel[1],
+            });
+            changed = true;
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Tangential").small())
+            .clicked()
+        {
+            sk.add_constraint(SketchConstraint::TangentLineCircle {
+                id: 0,
+                line: sel[0],
+                circle: sel[1],
+            });
+            changed = true;
+        }
+        if ui
+            .add_enabled(!sel.is_empty(), egui::Button::new("Konstruktion").small())
+            .clicked()
+        {
+            for &eid in &sel {
+                if sk.toggle_construction(eid).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        ui.separator();
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Ecke verrunden").small())
+            .clicked()
+        {
+            if sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some() {
+                changed = true;
+            }
+        }
+        if ui
+            .add_enabled(sel.len() >= 2, egui::Button::new("Ecke fasen").small())
+            .clicked()
+        {
+            if sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some() {
+                changed = true;
+            }
+        }
+        if ui.small_button("Auto-Relationen").clicked() {
+            if sk.infer_relations(1.0, 3.0) > 0 {
+                changed = true;
+            }
+        }
+        if ui.small_button("Spiegeln Y").clicked() {
+            if sk.mirror_all(true) > 0 {
+                changed = true;
+            }
+        }
+        if ui.small_button("Offset +2mm").clicked() {
+            if sk.offset_all(state.offset_mm) > 0 {
+                changed = true;
+            }
+        }
+        if ui.small_button("+ Sechskant").clicked() {
+            sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
+            changed = true;
+        }
+        if ui
+            .add_enabled(!sel.is_empty(), egui::Button::new("✕ Entf.").small())
+            .clicked()
+        {
+            for eid in sel {
+                changed |= sk.trim_entity(eid);
+            }
+            state.selected_entities.clear();
+        }
+    });
+
+    // Smart Dimension inline edit prompt bar (when user clicked an entity with SmartDimension)
+    if state.dim_prompt.is_some() {
+        let mut commit_dim = false;
+        let mut cancel_dim = false;
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(240, 247, 255))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(ref mut p) = state.dim_prompt {
+                        ui.strong(&p.title);
+                        ui.add(
+                            egui::DragValue::new(&mut p.value_mm)
+                                .speed(0.5)
+                                .range(0.1..=2000.0)
+                                .suffix(" mm"),
+                        );
+                    }
+                    if ui.button(RichText::new("✓ Uebernehmen").color(CAD_GREEN)).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        commit_dim = true;
+                    }
+                    if ui.button("Abbrechen").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        cancel_dim = true;
+                    }
+                });
+            });
+        if commit_dim {
+            changed |= state.apply_dim_prompt(sk);
+        } else if cancel_dim {
+            state.dim_prompt = None;
+        }
+    }
+
+    // Active constraints compact bar (allows live editing & deleting existing dimensions)
+    if !sk.constraints.is_empty() {
+        let mut rm_cid = None;
+        let mut upd_dim: Option<(u32, f64)> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Masse/Rel.:").small().color(CAD_MUTED));
+            for c in &sk.constraints {
+                match *c {
+                    SketchConstraint::Distance { id, value, .. }
+                    | SketchConstraint::HorizontalDistance { id, value, .. }
+                    | SketchConstraint::VerticalDistance { id, value, .. } => {
+                        let mut v = value;
+                        let r = ui.add(
+                            egui::DragValue::new(&mut v)
+                                .prefix(format!("D#{id}="))
+                                .suffix("mm")
+                                .speed(0.5)
+                                .range(0.1..=2000.0),
+                        );
+                        if r.changed() {
+                            upd_dim = Some((id, v));
+                        }
+                        if ui.small_button("×").on_hover_text("Constraint entfernen").clicked() {
+                            rm_cid = Some(id);
+                        }
+                    }
+                    SketchConstraint::Radius { id, value, .. } => {
+                        let mut dia = value * 2.0;
+                        let r = ui.add(
+                            egui::DragValue::new(&mut dia)
+                                .prefix(format!("Ø#{id}="))
+                                .suffix("mm")
+                                .speed(0.5)
+                                .range(0.2..=2000.0),
+                        );
+                        if r.changed() {
+                            upd_dim = Some((id, dia * 0.5));
+                        }
+                        if ui.small_button("×").clicked() {
+                            rm_cid = Some(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if let Some((cid, nv)) = upd_dim {
+            if sk.update_dimension_value(cid, nv) {
+                sk.solve();
+                changed = true;
+            }
+        }
+        if let Some(cid) = rm_cid {
+            if sk.remove_constraint(cid) {
+                sk.solve();
+                changed = true;
+            }
+        }
+    }
+
+    // Interactive 2D Canvas
+    let avail = ui.available_size();
+    let canvas_h = (avail.y - 6.0).max(260.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(avail.x, canvas_h), Sense::click_and_drag());
+
+    // Middle or Right drag = Pan; Scroll = Zoom
+    if resp.dragged_by(egui::PointerButton::Middle)
+        || resp.dragged_by(egui::PointerButton::Secondary)
+    {
+        state.pan += resp.drag_delta();
+    }
+    if resp.clicked_by(egui::PointerButton::Secondary)
+        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        state.cancel_draft();
+    }
+    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+    if resp.hovered() && scroll.abs() > 0.1 {
+        state.zoom = (state.zoom * (1.0 + scroll * 0.002)).clamp(0.4, 30.0);
+    }
+
+    let origin = rect.center() + state.pan;
+    let z = state.zoom;
+    let to_scr = |x: f64, y: f64| -> Pos2 { Pos2::new(origin.x + x as f32 * z, origin.y - y as f32 * z) };
+    let to_mm = |p: Pos2| -> (f64, f64) { ((p.x - origin.x) as f64 / z as f64, (origin.y - p.y) as f64 / z as f64) };
+    let hit_tol_mm = (10.0 / z).clamp(0.4, 8.0) as f64;
+
+    // Hover & Snap calculation
+    let hover_mm = resp.hover_pos().map(to_mm);
+    let snap = hover_mm.map(|(x, y)| state.find_snap(sk, x, y, hit_tol_mm));
+    state.hover_entity = hover_mm.and_then(|(x, y)| state.hit_test_entity(sk, x, y, hit_tol_mm));
+
+    // Primary mouse interactions on canvas
+    if state.tool == SketchTool::SelectDrag {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some((mx, my)) = resp.interact_pointer_pos().map(to_mm) {
+                state.dragging_entity = state.hit_test_entity(sk, mx, my, hit_tol_mm);
+                state.drag_last_mm = Some([mx, my]);
+                if let Some(eid) = state.dragging_entity {
+                    state.selected_entities = vec![eid];
+                }
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            if let (Some(eid), Some(last), Some((mx, my))) = (
+                state.dragging_entity,
+                state.drag_last_mm,
+                resp.interact_pointer_pos().map(to_mm),
+            ) {
+                let dx = mx - last[0];
+                let dy = my - last[1];
+                if dx.hypot(dy) > 1e-4 {
+                    if sk.move_entity_delta(eid, dx, dy) {
+                        sk.solve();
+                        changed = true;
+                    }
+                    state.drag_last_mm = Some([mx, my]);
+                }
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            state.dragging_entity = None;
+            state.drag_last_mm = None;
+        }
+    }
+
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        if let Some((mx, my)) = resp.interact_pointer_pos().map(to_mm) {
+            let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+            if state.handle_click(sk, mx, my, hit_tol_mm, additive) {
+                sk.solve();
+                changed = true;
+            }
+        }
+    }
+
+    // Paint 2D Canvas
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, Color32::from_rgb(250, 251, 253));
+
+    // Adaptive Grid
+    let major_step = 10.0_f64;
+    let minor_step = if z > 4.0 { 2.0_f64 } else { 5.0_f64 };
+    let grid_extent = 300.0_f64;
+    let minor_col = Color32::from_rgb(236, 240, 246);
+    let major_col = Color32::from_rgb(218, 224, 234);
+    let mut g = -grid_extent;
+    while g <= grid_extent {
+        let is_major = (g / major_step).round() * major_step == g;
+        let col = if is_major { major_col } else { minor_col };
+        let w = if is_major { 0.9_f32 } else { 0.5_f32 };
+        painter.line_segment([to_scr(g, -grid_extent), to_scr(g, grid_extent)], Stroke::new(w, col));
+        painter.line_segment([to_scr(-grid_extent, g), to_scr(grid_extent, g)], Stroke::new(w, col));
+        g += minor_step;
+    }
+
+    // Origin axes & origin triad mark
+    painter.line_segment(
+        [to_scr(-grid_extent, 0.0), to_scr(grid_extent, 0.0)],
+        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(209, 18, 26, 140)),
+    );
+    painter.line_segment(
+        [to_scr(0.0, -grid_extent), to_scr(0.0, grid_extent)],
+        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(24, 136, 72, 140)),
+    );
+    painter.circle_stroke(to_scr(0.0, 0.0), 4.5_f32, Stroke::new(1.3_f32, HAINBUCH_RED));
+
+    // Recompute solver status after any interactive drag/click for accurate SolidWorks coloring
+    let live_rep = sk.solve();
+
+    // Draw all Sketch Entities with SOLIDWORKS Status Color Coding
+    for ent in &sk.entities {
+        let eid = ent.id();
+        let is_sel = state.selected_entities.contains(&eid);
+        let is_hov = state.hover_entity == Some(eid);
+        let ent_col = if is_sel {
+            CAD_GREEN
+        } else if is_hov {
+            Color32::from_rgb(238, 128, 16)
+        } else if ent.is_construction() {
+            Color32::from_rgb(130, 142, 160)
+        } else {
+            match live_rep.entity_status.get(&eid).copied().unwrap_or(live_rep.status) {
+                SolveStatus::FullyDefined => Color32::from_rgb(16, 22, 32), // Crisp Black
+                SolveStatus::UnderDefined => CAD_BLUE,                      // CAD Blue
+                SolveStatus::OverDefined
+                | SolveStatus::Inconsistent
+                | SolveStatus::NotConverged => HAINBUCH_RED,                // Alert Red
+            }
+        };
+        let stroke_w: f32 = if is_sel || is_hov {
+            2.6
+        } else if ent.is_construction() {
+            1.2
+        } else {
+            2.0
+        };
+        let stroke = Stroke::new(stroke_w, ent_col);
+
+        match *ent {
+            SketchEntity::Point { x, y, fixed, .. } => {
+                let p = to_scr(x, y);
+                let pt_col = if is_sel {
+                    CAD_GREEN
+                } else if fixed {
+                    Color32::from_rgb(16, 22, 32)
+                } else {
+                    HAINBUCH_RED
+                };
+                painter.circle_filled(p, if is_hov || is_sel { 4.2 } else { 3.0 }, pt_col);
+                if fixed {
+                    painter.rect_stroke(
+                        Rect::from_center_size(p, Vec2::splat(8.0)),
+                        0.0_f32,
+                        Stroke::new(1.0_f32, Color32::from_rgb(16, 22, 32)),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
+            SketchEntity::Line { start, end, construction, .. } => {
+                if let (Some(a), Some(b)) = (sk.point_coords(start), sk.point_coords(end)) {
+                    let pa = to_scr(a[0], a[1]);
+                    let pb = to_scr(b[0], b[1]);
+                    if construction {
+                        draw_dashed_line(&painter, pa, pb, stroke, 7.0, 4.0);
+                    } else {
+                        painter.line_segment([pa, pb], stroke);
+                    }
+                }
+            }
+            SketchEntity::Circle { center, radius, .. } => {
+                if let Some(c) = sk.point_coords(center) {
+                    painter.circle_stroke(to_scr(c[0], c[1]), radius as f32 * z, stroke);
+                }
+            }
+            SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+                let p0 = to_scr(cx - width * 0.5, cy + height * 0.5);
+                let p1 = to_scr(cx + width * 0.5, cy - height * 0.5);
+                painter.rect_stroke(Rect::from_min_max(p0, p1), 0.0, stroke, egui::StrokeKind::Middle);
+            }
+            SketchEntity::Slot { x1, y1, x2, y2, width, .. } => {
+                let r = (width * 0.5) as f32 * z;
+                let pa = to_scr(x1, y1);
+                let pb = to_scr(x2, y2);
+                draw_dashed_line(&painter, pa, pb, Stroke::new(1.0_f32, CAD_MUTED), 5.0, 3.0);
+                painter.circle_stroke(pa, r, stroke);
+                painter.circle_stroke(pb, r, stroke);
+            }
+            SketchEntity::Arc { center, start, end, ccw, .. } => {
+                if let (Some(c), Some(a), Some(b)) = (
+                    sk.point_coords(center),
+                    sk.point_coords(start),
+                    sk.point_coords(end),
+                ) {
+                    let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                    let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
+                    let mut a1 = (b[1] - c[1]).atan2(b[0] - c[0]);
+                    if ccw {
+                        while a1 <= a0 {
+                            a1 += std::f64::consts::TAU;
+                        }
+                    } else {
+                        while a1 >= a0 {
+                            a1 -= std::f64::consts::TAU;
+                        }
+                    }
+                    let segs = 32usize;
+                    let mut pts = Vec::with_capacity(segs + 1);
+                    for i in 0..=segs {
+                        let t = i as f64 / segs as f64;
+                        let ang = a0 + (a1 - a0) * t;
+                        pts.push(to_scr(c[0] + r * ang.cos(), c[1] + r * ang.sin()));
+                    }
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+            }
+        }
+    }
+
+    // Draw Constraint Badges (H, V, Dimensions) right on the canvas
+    for c in &sk.constraints {
+        match *c {
+            SketchConstraint::Horizontal { a, b, .. } => {
+                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                    let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
+                    draw_rel_badge(&painter, mid + Vec2::new(0.0, -10.0), "H", CAD_GREEN);
+                }
+            }
+            SketchConstraint::Vertical { a, b, .. } => {
+                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                    let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
+                    draw_rel_badge(&painter, mid + Vec2::new(11.0, 0.0), "V", CAD_GREEN);
+                }
+            }
+            SketchConstraint::Distance { a, b, value, .. }
+            | SketchConstraint::HorizontalDistance { a, b, value, .. }
+            | SketchConstraint::VerticalDistance { a, b, value, .. } => {
+                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                    let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
+                    painter.text(
+                        mid + Vec2::new(0.0, -14.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{value:.1} mm"),
+                        FontId::proportional(11.0),
+                        CAD_NAVY,
+                    );
+                }
+            }
+            SketchConstraint::Radius { circle, value, .. } => {
+                if let Some(SketchEntity::Circle { center, .. }) =
+                    sk.entities.iter().find(|e| e.id() == circle)
+                {
+                    if let Some(c) = sk.point_coords(*center) {
+                        let p = to_scr(c[0] + value * 0.72, c[1] + value * 0.72);
+                        painter.text(
+                            p + Vec2::new(12.0, -8.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("Ø {:.1}", value * 2.0),
+                            FontId::proportional(11.0),
+                            CAD_NAVY,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Live Rubberband Preview & Snap Visuals while drawing with Mouse!
+    if let Some(sn) = snap {
+        let sp = to_scr(sn.x, sn.y);
+        let preview_stroke = Stroke::new(1.6_f32, HAINBUCH_RED);
+
+        match state.tool {
+            SketchTool::Line | SketchTool::Centerline => {
+                if let Some(&(p0, _)) = state.draft_pts.last() {
+                    let a = to_scr(p0[0], p0[1]);
+                    if state.tool == SketchTool::Centerline {
+                        draw_dashed_line(&painter, a, sp, preview_stroke, 6.0, 4.0);
+                    } else {
+                        painter.line_segment([a, sp], preview_stroke);
+                    }
+                    let len = (sn.x - p0[0]).hypot(sn.y - p0[1]);
+                    let ang = (sn.y - p0[1]).atan2(sn.x - p0[0]).to_degrees();
+                    painter.text(
+                        sp + Vec2::new(12.0, -12.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("L={len:.1} mm  {ang:.1}°"),
+                        FontId::proportional(11.0),
+                        HAINBUCH_RED,
+                    );
+                }
+            }
+            SketchTool::Rectangle2Pt => {
+                if let Some(&(p0, _)) = state.draft_pts.first() {
+                    let a = to_scr(p0[0], p0[1]);
+                    let r = Rect::from_two_pos(a, sp);
+                    painter.rect_stroke(r, 0.0, preview_stroke, egui::StrokeKind::Middle);
+                    let w = (sn.x - p0[0]).abs();
+                    let h = (sn.y - p0[1]).abs();
+                    painter.text(
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{w:.1} × {h:.1} mm"),
+                        FontId::proportional(11.0),
+                        HAINBUCH_RED,
+                    );
+                }
+            }
+            SketchTool::CircleCenterRadius => {
+                if let Some(&(c0, _)) = state.draft_pts.first() {
+                    let c = to_scr(c0[0], c0[1]);
+                    let rad = (sn.x - c0[0]).hypot(sn.y - c0[1]);
+                    painter.circle_stroke(c, rad as f32 * z, preview_stroke);
+                    painter.line_segment([c, sp], Stroke::new(1.0_f32, CAD_MUTED));
+                    painter.text(
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("Ø {:.1} mm (R{:.1})", rad * 2.0, rad),
+                        FontId::proportional(11.0),
+                        HAINBUCH_RED,
+                    );
+                }
+            }
+            SketchTool::Arc3Pt => {
+                if state.draft_pts.len() == 1 {
+                    let a = to_scr(state.draft_pts[0].0[0], state.draft_pts[0].0[1]);
+                    draw_dashed_line(&painter, a, sp, preview_stroke, 5.0, 4.0);
+                } else if state.draft_pts.len() == 2 {
+                    let p1 = to_scr(state.draft_pts[0].0[0], state.draft_pts[0].0[1]);
+                    let p2 = to_scr(state.draft_pts[1].0[0], state.draft_pts[1].0[1]);
+                    painter.line_segment([p1, sp], preview_stroke);
+                    painter.line_segment([sp, p2], preview_stroke);
+                }
+            }
+            SketchTool::Slot => {
+                if let Some(&(p0, _)) = state.draft_pts.first() {
+                    let a = to_scr(p0[0], p0[1]);
+                    painter.line_segment([a, sp], preview_stroke);
+                    painter.circle_stroke(a, 5.0 * z, preview_stroke);
+                    painter.circle_stroke(sp, 5.0 * z, preview_stroke);
+                }
+            }
+            _ => {}
+        }
+
+        // Snap indicator badge
+        match sn.kind {
+            SnapKind::Origin => {
+                painter.circle_stroke(sp, 6.5_f32, Stroke::new(1.8_f32, HAINBUCH_RED));
+                draw_rel_badge(&painter, sp + Vec2::new(14.0, 12.0), "0,0", HAINBUCH_RED);
+            }
+            SnapKind::Point => {
+                painter.circle_stroke(sp, 6.0_f32, Stroke::new(1.8_f32, CAD_AMBER));
+            }
+            SnapKind::Midpoint => {
+                painter.rect_stroke(
+                    Rect::from_center_size(sp, Vec2::splat(9.0)),
+                    0.0_f32,
+                    Stroke::new(1.6_f32, CAD_BLUE),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            SnapKind::HorizontalInfer => {
+                draw_rel_badge(&painter, sp + Vec2::new(14.0, 12.0), "H", CAD_AMBER);
+            }
+            SnapKind::VerticalInfer => {
+                draw_rel_badge(&painter, sp + Vec2::new(14.0, 12.0), "V", CAD_AMBER);
+            }
+            SnapKind::Grid => {
+                painter.circle_filled(sp, 2.5, CAD_MUTED);
+            }
+            SnapKind::None => {}
+        }
+
+        // Live cursor coordinates HUD (bottom-left of sketch canvas)
+        painter.text(
+            rect.left_bottom() + Vec2::new(10.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!(
+                "X: {:.2} mm   Y: {:.2} mm  |  Werkzeug: {}  |  Rechtsklick/Esc: Kette beenden",
+                sn.x,
+                sn.y,
+                state.tool.label_de()
+            ),
+            FontId::proportional(11.0),
+            CAD_NAVY,
+        );
+    }
+
+    changed
+}
+
+fn resolve_point_pair(sk: &Sketch2D, sel: &[EntityId]) -> Option<(EntityId, EntityId)> {
+    if sel.len() == 1 {
+        return sk.line_endpoints(sel[0]);
+    }
+    if sel.len() >= 2 {
+        return Some((sel[0], sel[1]));
+    }
+    None
+}
+
+fn draw_rel_badge(painter: &egui::Painter, center: Pos2, txt: &str, col: Color32) {
+    let r = Rect::from_center_size(center, Vec2::new(18.0, 13.0));
+    painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+    painter.rect_stroke(r, 2.0_f32, Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        txt,
+        FontId::proportional(9.5),
+        col,
+    );
+}
+
+fn draw_dashed_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = d / len;
+    let mut t = 0.0_f32;
+    while t < len {
+        let t_end = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
+        t += dash + gap;
+    }
+}

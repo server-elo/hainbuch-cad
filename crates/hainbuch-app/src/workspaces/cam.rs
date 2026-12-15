@@ -1,0 +1,310 @@
+//! Interactive CAM / CNC Workspace:
+//! - Interactive Stock Allowance & Fixture Clamping Box (`FixtureBox`) editor
+//! - Toolpath Operations Tree, Tool Library overview & 3D Interactive Toolpath Preview
+//! - Continuous Swept-Capsule Cutter/Holder/Fixture Safety Diagnostics + Unverified Draft Guard
+
+use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_NAVY, HAINBUCH_RED};
+use crate::viewport::OrbitCamera;
+use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
+use glam::Vec4;
+use hainbuch_core::cam::{
+    generate_cam_program, CamConfig, CamResult, FixtureBox, PostProcessor,
+};
+use hainbuch_core::PartDocument;
+use hainbuch_kernel::{MassProperties, RenderMesh};
+
+pub struct CamWorkspaceState {
+    pub cam_cfg: CamConfig,
+    pub cam_out: Option<CamResult>,
+    pub cam_draft_ack: bool,
+    pub preview_camera: OrbitCamera,
+}
+
+impl Default for CamWorkspaceState {
+    fn default() -> Self {
+        let mut cam = OrbitCamera::default();
+        cam.distance = 220.0;
+        Self {
+            cam_cfg: CamConfig::default(),
+            cam_out: None,
+            cam_draft_ack: false,
+            preview_camera: cam,
+        }
+    }
+}
+
+pub fn ui_cam(
+    state: &mut CamWorkspaceState,
+    ui: &mut egui::Ui,
+    doc: &PartDocument,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    status_toast: &mut String,
+) {
+    ui.heading(RichText::new("CAM / CNC-Fertigung, Spannmittel & Werkzeugweg-Vorschau").color(HAINBUCH_RED));
+
+    // Row 1: Postprocessor, Stock, Operations & Export
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Postprozessor:");
+        egui::ComboBox::from_id_salt("cam_post_cb_v3")
+            .selected_text(state.cam_cfg.post_processor.label())
+            .show_ui(ui, |ui| {
+                for p in [
+                    PostProcessor::IsoFanuc,
+                    PostProcessor::Siemens840D,
+                    PostProcessor::HeidenhainTnc,
+                ] {
+                    ui.selectable_value(&mut state.cam_cfg.post_processor, p, p.label());
+                }
+            });
+        ui.add(egui::DragValue::new(&mut state.cam_cfg.stock_allowance_mm).prefix("Rohteil +").suffix(" mm").speed(0.2).range(0.0..=50.0));
+        ui.add(egui::DragValue::new(&mut state.cam_cfg.stepdown_mm).prefix("ap ").suffix(" mm").speed(0.5).range(0.5..=30.0));
+        ui.add(egui::DragValue::new(&mut state.cam_cfg.safe_z_mm).prefix("Sicherheits-Z ").suffix(" mm").speed(1.0).range(2.0..=100.0));
+        ui.checkbox(&mut state.cam_cfg.enable_facing, "Planen");
+        ui.checkbox(&mut state.cam_cfg.enable_contour_25d, "2.5D Kontur");
+        ui.checkbox(&mut state.cam_cfg.enable_drilling, "Bohren");
+        ui.checkbox(&mut state.cam_cfg.enable_3axis_surface, "3-Achs");
+        ui.checkbox(&mut state.cam_cfg.enable_5axis_indexed, "5-Achs 3+2");
+
+        if ui.button("NC-Programm & Vorschau erzeugen").clicked() {
+            state.cam_out = Some(generate_cam_program(doc, mesh, mass_props, &state.cam_cfg));
+            state.cam_draft_ack = false;
+            *status_toast = format!(
+                "NC-Entwurf ({}) erzeugt — NICHT maschinengeprueft!",
+                state.cam_cfg.post_processor.label()
+            );
+        }
+        if let Some(ref cam) = state.cam_out {
+            let ext = cam.post_processor.file_ext();
+            ui.checkbox(&mut state.cam_draft_ack, "Bestaetige: ENTWURF / nicht maschinengeprueft");
+            if ui
+                .add_enabled(state.cam_draft_ack, egui::Button::new(format!("Export .{ext}")))
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}_ENTWURF.{ext}", doc.name))
+                    .add_filter("CNC Programm", &[ext])
+                    .save_file()
+                {
+                    let _ = std::fs::write(&p, &cam.gcode);
+                    *status_toast = format!("CNC-Entwurf exportiert: {}", p.display());
+                }
+            }
+        }
+    });
+
+    // Interactive Fixture / Clamping Jaw Editor (FixtureBox collision testing!)
+    egui::CollapsingHeader::new(format!(
+        "Spannmittel / Schraubstock-Backen ({} aktiv — Kollisionspruefung)",
+        state.cam_cfg.fixtures.len()
+    ))
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Spannbacke links hinzufuegen").clicked() {
+                let x_edge = mass_props.bbox_min[0] - state.cam_cfg.stock_allowance_mm - 2.0;
+                state.cam_cfg.fixtures.push(FixtureBox {
+                    name: format!("Spannbacke #{}", state.cam_cfg.fixtures.len() + 1),
+                    min_cad: [x_edge - 25.0, mass_props.bbox_min[1], mass_props.bbox_min[2] - 10.0],
+                    max_cad: [x_edge, mass_props.bbox_max[1] + 5.0, mass_props.bbox_max[2] + 10.0],
+                });
+            }
+            if !state.cam_cfg.fixtures.is_empty() && ui.small_button("Alle entfernen").clicked() {
+                state.cam_cfg.fixtures.clear();
+            }
+        });
+        let mut del_fix = None;
+        for (i, f) in state.cam_cfg.fixtures.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(110.0));
+                ui.label("Min:");
+                ui.add(egui::DragValue::new(&mut f.min_cad[0]).prefix("X").speed(1.0));
+                ui.add(egui::DragValue::new(&mut f.min_cad[1]).prefix("Y").speed(1.0));
+                ui.add(egui::DragValue::new(&mut f.min_cad[2]).prefix("Z").speed(1.0));
+                ui.label("Max:");
+                ui.add(egui::DragValue::new(&mut f.max_cad[0]).prefix("X").speed(1.0));
+                ui.add(egui::DragValue::new(&mut f.max_cad[1]).prefix("Y").speed(1.0));
+                ui.add(egui::DragValue::new(&mut f.max_cad[2]).prefix("Z").speed(1.0));
+                if ui.small_button("×").clicked() {
+                    del_fix = Some(i);
+                }
+            });
+        }
+        if let Some(i) = del_fix {
+            state.cam_cfg.fixtures.remove(i);
+        }
+    });
+
+    ui.separator();
+
+    if let Some(ref cam) = state.cam_out {
+        ui.colored_label(CAD_AMBER, RichText::new(&cam.safety.disclaimer).strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Laufzeit: {:.1} min", cam.estimated_time_min)).strong());
+            ui.separator();
+            ui.label(format!("Schnittweg: {:.0} mm", cam.total_cut_length_mm));
+            ui.separator();
+            ui.label(format!("Bohrungen: {}", cam.detected_holes.len()));
+            ui.separator();
+            ui.label(format!("Abtrag (2.5D): {:.1} cm³", cam.safety.removed_volume_cm3));
+            ui.separator();
+            if cam.safety.envelope_checks_passed {
+                ui.colored_label(
+                    CAD_GREEN,
+                    "Vorpruefung (Swept-Capsule + Halter + Spannmittel): OK (keine vollst. 5-Achs-Kinematik!)",
+                );
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    format!(
+                        "⚠ {} Verfahrweg- / {} Eilgang- / {} Halter- / {} Spannmittel-Konflikte!",
+                        cam.safety.travel_violations.len(),
+                        cam.safety.rapid_collisions.len(),
+                        cam.safety.holder_collisions.len(),
+                        cam.safety.fixture_collisions.len()
+                    ),
+                );
+            }
+        });
+
+        // Interactive 3D Toolpath + Stock + Fixture Preview Canvas
+        draw_cam_toolpath_preview(ui, cam, &state.cam_cfg.fixtures, &mut state.preview_camera);
+
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            cols[0].strong("Werkzeugbibliothek & Halter");
+            egui::Grid::new("cam_tools_v3").striped(true).show(&mut cols[0], |ui| {
+                ui.strong("T");
+                ui.strong("Werkzeug");
+                ui.strong("Ø");
+                ui.strong("Halter-Ø");
+                ui.strong("n (U/min)");
+                ui.end_row();
+                for t in &cam.tools {
+                    ui.label(format!("T{}", t.number));
+                    ui.label(&t.name);
+                    ui.label(format!("{:.1}", t.diameter_mm));
+                    ui.label(format!("{:.0}", t.holder_diameter_mm));
+                    ui.label(format!("{}", t.rpm));
+                    ui.end_row();
+                }
+            });
+
+            cols[1].strong("NC-Programm Vorschau (ENTWURF)");
+            let mut preview = cam.gcode.clone();
+            egui::ScrollArea::vertical().max_height(210.0).show(&mut cols[1], |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut preview)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+    }
+}
+
+fn draw_cam_toolpath_preview(
+    ui: &mut egui::Ui,
+    cam: &CamResult,
+    fixtures: &[FixtureBox],
+    camera: &mut OrbitCamera,
+) {
+    let w = (ui.available_width() - 4.0).max(320.0);
+    let h = 210.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        camera.orbit(d.x, d.y);
+    }
+    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+    if resp.hovered() && scroll.abs() > 0.1 {
+        camera.zoom(scroll);
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0_f32, Color32::from_rgb(245, 248, 252));
+    painter.rect_stroke(rect, 4.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(205, 212, 224)), egui::StrokeKind::Inside);
+
+    let aspect = rect.width() / rect.height().max(1.0);
+    let vp = camera.view_proj(aspect);
+    let project = |p: [f32; 3]| -> Option<Pos2> {
+        let c = vp * Vec4::new(p[0], p[1], p[2], 1.0);
+        if c.w <= 1e-4 {
+            return None;
+        }
+        let ndc = c.truncate() / c.w;
+        Some(Pos2::new(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+        ))
+    };
+
+    // Draw Stock Box wireframe (gray)
+    draw_wire_box(
+        &painter,
+        &project,
+        [cam.stock_min[0] as f32, cam.stock_min[1] as f32, cam.stock_min[2] as f32],
+        [cam.stock_max[0] as f32, cam.stock_max[1] as f32, cam.stock_max[2] as f32],
+        Stroke::new(1.0_f32, Color32::from_rgb(130, 140, 155)),
+    );
+
+    // Draw Fixture Clamps (Alert Red)
+    for f in fixtures {
+        draw_wire_box(
+            &painter,
+            &project,
+            [f.min_cad[0] as f32, f.min_cad[1] as f32, f.min_cad[2] as f32],
+            [f.max_cad[0] as f32, f.max_cad[1] as f32, f.max_cad[2] as f32],
+            Stroke::new(1.5_f32, HAINBUCH_RED),
+        );
+    }
+
+    // Draw Toolpath Segments (G0 Rapid = Amber, G1 Cut = CAD Blue)
+    for seg in &cam.segments {
+        if let (Some(a), Some(b)) = (project(seg.from_cad), project(seg.to_cad)) {
+            let stroke = if seg.rapid {
+                Stroke::new(0.8_f32, CAD_AMBER)
+            } else {
+                Stroke::new(1.3_f32, CAD_BLUE)
+            };
+            painter.line_segment([a, b], stroke);
+        }
+    }
+
+    painter.text(
+        rect.left_bottom() + Vec2::new(8.0, -6.0),
+        egui::Align2::LEFT_BOTTOM,
+        "3D Werkzeugweg-Vorschau: Blau = Schnitt G1 | Gelb = Eilgang G0 | Rot = Spannmittel | Ziehen = Orbit",
+        FontId::proportional(10.0),
+        CAD_NAVY,
+    );
+}
+
+fn draw_wire_box(
+    painter: &egui::Painter,
+    project: &impl Fn([f32; 3]) -> Option<Pos2>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    stroke: Stroke,
+) {
+    let corners = [
+        [lo[0], lo[1], lo[2]],
+        [hi[0], lo[1], lo[2]],
+        [hi[0], hi[1], lo[2]],
+        [lo[0], hi[1], lo[2]],
+        [lo[0], lo[1], hi[2]],
+        [hi[0], lo[1], hi[2]],
+        [hi[0], hi[1], hi[2]],
+        [lo[0], hi[1], hi[2]],
+    ];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    for (i, j) in edges {
+        if let (Some(a), Some(b)) = (project(corners[i]), project(corners[j])) {
+            painter.line_segment([a, b], stroke);
+        }
+    }
+}

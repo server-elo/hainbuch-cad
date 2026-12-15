@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod autosave;
-mod camera;
-mod picking;
-mod renderer;
+mod commands;
+mod document;
+mod ui;
+mod viewport;
 mod workspaces;
 
 use app::HainbuchCadApp;
@@ -16,9 +16,9 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Hainbuch CAD 2.4 - Parametric 3D Mechanical CAD")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_title("Hainbuch CAD 3.0 - Parametric 3D Mechanical CAD")
+            .with_inner_size([1480.0, 920.0])
+            .with_min_inner_size([1024.0, 640.0]),
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 32,
         wgpu_options: WgpuConfiguration::default(),

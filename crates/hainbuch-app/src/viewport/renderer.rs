@@ -1,14 +1,43 @@
+//! Native wgpu 3D CAD Renderer:
+//! - Multi-selection highlighting (up to 64 B-Rep faces + 64 B-Rep edges simultaneously)
+//! - Machined cross-hatch shading for true OpenCASCADE section-cap faces
+//! - Semi-transparent live Ghost Preview pass for pending PropertyManager features
+//! - Display modes: ShadedWithEdges, Shaded, Transparent, Wireframe
+
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::Mat4;
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
 
+pub const MAX_HIGHLIGHT_IDS: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
     ShadedWithEdges,
     Shaded,
+    Transparent,
     Wireframe,
+}
+
+impl DisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayMode::ShadedWithEdges => "Schattiert+Kanten",
+            DisplayMode::Shaded => "Schattiert",
+            DisplayMode::Transparent => "Transparent",
+            DisplayMode::Wireframe => "Drahtgitter",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DisplayMode::ShadedWithEdges => DisplayMode::Shaded,
+            DisplayMode::Shaded => DisplayMode::Transparent,
+            DisplayMode::Transparent => DisplayMode::Wireframe,
+            DisplayMode::Wireframe => DisplayMode::ShadedWithEdges,
+        }
+    }
 }
 
 #[repr(C)]
@@ -34,10 +63,22 @@ struct LineVertex {
 struct CadUniforms {
     view_proj: [[f32; 4]; 4],
     eye_pos: [f32; 4],
-    base_color: [f32; 4],
-    section_plane: [f32; 4], // xyz = normal, w = offset (active if flags.x > 0.5)
-    highlight_ids: [u32; 4], // x=hover_face, y=sel_face, z=hover_edge, w=sel_edge
-    flags: [f32; 4],         // x=section_enabled, y=0, z=0, w=0
+    base_color: [f32; 4],       // rgb + alpha
+    cap_color: [f32; 4],        // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
+    hover_counts: [u32; 4],     // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
+    cap_body_flags: [u32; 4],   // x=num_cap_faces, y=body_selected (0/1), z=0, w=0
+    sel_faces: [[u32; 4]; 16],  // 64 selected face IDs (packed as 16 x vec4<u32>)
+    sel_edges: [[u32; 4]; 16],  // 64 selected edge IDs (packed as 16 x vec4<u32>)
+    cap_faces: [[u32; 4]; 16],  // 64 section-cap face IDs (packed as 16 x vec4<u32>)
+}
+
+fn pack_u32_64(ids: &[u32]) -> ([[u32; 4]; 16], u32) {
+    let mut arr = [[0u32; 4]; 16];
+    let n = ids.len().min(MAX_HIGHLIGHT_IDS);
+    for (i, &id) in ids.iter().take(n).enumerate() {
+        arr[i / 4][i % 4] = id;
+    }
+    (arr, n as u32)
 }
 
 const MESH_SHADER: &str = r#"
@@ -45,13 +86,37 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     base_color: vec4<f32>,
-    section_plane: vec4<f32>,
-    highlight_ids: vec4<u32>,
-    flags: vec4<f32>,
+    cap_color: vec4<f32>,
+    hover_counts: vec4<u32>,
+    cap_body_flags: vec4<u32>,
+    sel_faces: array<vec4<u32>, 16>,
+    sel_edges: array<vec4<u32>, 16>,
+    cap_faces: array<vec4<u32>, 16>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
+
+fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
+    if (target == 0u || count == 0u) {
+        return false;
+    }
+    for (var i: u32 = 0u; i < 64u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        let v = arr[i / 4u];
+        let lane = i % 4u;
+        var val: u32 = v.x;
+        if (lane == 1u) { val = v.y; }
+        else if (lane == 2u) { val = v.z; }
+        else if (lane == 3u) { val = v.w; }
+        if (val == target) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -78,20 +143,13 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    if (u.flags.x > 0.5) {
-        let d = dot(in.world_pos, u.section_plane.xyz) - u.section_plane.w;
-        if (d > 0.0) {
-            discard;
-        }
-    }
-
     var n = normalize(in.world_norm);
     if (!front_facing) {
         n = -n;
     }
     let v = normalize(u.eye_pos.xyz - in.world_pos);
 
-    // SolidWorks-inspired 3-point CAD studio lighting
+    // 3-point CAD studio lighting
     let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.45));
     let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.50));
     let rim_dir = normalize(vec3<f32>(0.10, -0.50, -0.85));
@@ -101,22 +159,40 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let diff_rim = max(dot(n, rim_dir), 0.0);
 
     let h_key = normalize(key_dir + v);
-    let spec = pow(max(dot(n, h_key), 0.0), 42.0) * 0.34;
-    let hemi = mix(vec3<f32>(0.24, 0.27, 0.31), vec3<f32>(0.42, 0.46, 0.52), n.y * 0.5 + 0.5);
+    let spec = pow(max(dot(n, h_key), 0.0), 48.0) * 0.38;
+    let hemi = mix(vec3<f32>(0.26, 0.29, 0.34), vec3<f32>(0.44, 0.48, 0.54), n.y * 0.5 + 0.5);
 
     var albedo = u.base_color.rgb;
-    if (!front_facing) {
-        // Section interior tint
-        albedo = vec3<f32>(0.38, 0.52, 0.68);
+    var alpha = u.base_color.a;
+
+    if (u.cap_color.w > 0.5) {
+        // Live PropertyManager ghost preview mesh
+        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.0);
+        let ghost_lit = mix(albedo * (hemi + diff_key * 0.6), vec3<f32>(1.0, 0.96, 0.75), fresnel * 0.35);
+        return vec4<f32>(clamp(ghost_lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
-    if (in.face_id != 0u && in.face_id == u.highlight_ids.y) {
-        albedo = mix(albedo, vec3<f32>(0.15, 0.56, 0.96), 0.58);
-    } else if (in.face_id != 0u && in.face_id == u.highlight_ids.x) {
-        albedo = mix(albedo, vec3<f32>(0.98, 0.58, 0.14), 0.48);
+
+    let is_cap = contains_id(u.cap_faces, u.cap_body_flags.x, in.face_id);
+    if (is_cap) {
+        // True OpenCASCADE section cap face with subtle ISO 45-deg cross-hatch shading
+        let hatch_coord = (in.world_pos.x + in.world_pos.y + in.world_pos.z) * 0.85;
+        let stripe = smoothstep(0.42, 0.55, abs(fract(hatch_coord) - 0.5));
+        albedo = mix(u.cap_color.rgb * 0.78, u.cap_color.rgb * 1.12, stripe);
+    } else if (!front_facing) {
+        albedo = vec3<f32>(0.36, 0.48, 0.62);
+    }
+
+    if (u.cap_body_flags.y != 0u) {
+        albedo = mix(albedo, vec3<f32>(0.12, 0.55, 0.96), 0.35);
+    }
+    if (contains_id(u.sel_faces, u.hover_counts.z, in.face_id)) {
+        albedo = mix(albedo, vec3<f32>(0.14, 0.54, 0.96), 0.60);
+    } else if (in.face_id != 0u && in.face_id == u.hover_counts.x) {
+        albedo = mix(albedo, vec3<f32>(0.98, 0.56, 0.12), 0.48);
     }
 
     let lit = albedo * (hemi + diff_key * 0.68 + diff_fill * 0.28 + diff_rim * 0.14) + vec3<f32>(spec);
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
 "#;
 
@@ -125,13 +201,37 @@ struct Uniforms {
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     base_color: vec4<f32>,
-    section_plane: vec4<f32>,
-    highlight_ids: vec4<u32>,
-    flags: vec4<f32>,
+    cap_color: vec4<f32>,
+    hover_counts: vec4<u32>,
+    cap_body_flags: vec4<u32>,
+    sel_faces: array<vec4<u32>, 16>,
+    sel_edges: array<vec4<u32>, 16>,
+    cap_faces: array<vec4<u32>, 16>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: Uniforms;
+
+fn contains_id(arr: array<vec4<u32>, 16>, count: u32, target: u32) -> bool {
+    if (target == 0u || count == 0u) {
+        return false;
+    }
+    for (var i: u32 = 0u; i < 64u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        let v = arr[i / 4u];
+        let lane = i % 4u;
+        var val: u32 = v.x;
+        if (lane == 1u) { val = v.y; }
+        else if (lane == 2u) { val = v.z; }
+        else if (lane == 3u) { val = v.w; }
+        if (val == target) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -141,19 +241,16 @@ struct VsIn {
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) edge_id: u32,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(flat) edge_id: u32,
 };
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     var p = u.view_proj * vec4<f32>(in.pos, 1.0);
-    // Slight depth bias so B-Rep edges render cleanly on top of coplanar faces
-    p.z = p.z - 0.00025 * p.w;
+    p.z = p.z - 0.00028 * p.w;
     out.clip_pos = p;
-    out.world_pos = in.pos;
     out.color = in.color;
     out.edge_id = in.edge_id;
     return out;
@@ -161,17 +258,11 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    if (in.edge_id != 0u && u.flags.x > 0.5) {
-        let d = dot(in.world_pos, u.section_plane.xyz) - u.section_plane.w;
-        if (d > 0.02) {
-            discard;
-        }
-    }
     var col = in.color;
     if (in.edge_id != 0u) {
-        if (in.edge_id == u.highlight_ids.w) {
-            col = vec4<f32>(0.10, 0.65, 1.0, 1.0);
-        } else if (in.edge_id == u.highlight_ids.z) {
+        if (contains_id(u.sel_edges, u.hover_counts.w, in.edge_id)) {
+            col = vec4<f32>(0.08, 0.62, 1.0, 1.0);
+        } else if (in.edge_id == u.hover_counts.y) {
             col = vec4<f32>(1.0, 0.56, 0.08, 1.0);
         }
     }
@@ -181,9 +272,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 pub struct CadGpuResources {
     mesh_pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+
+    ghost_uniform_buffer: wgpu::Buffer,
+    ghost_bind_group: wgpu::BindGroup,
 
     mesh_vbuf: Option<wgpu::Buffer>,
     mesh_ibuf: Option<wgpu::Buffer>,
@@ -191,6 +287,11 @@ pub struct CadGpuResources {
 
     edge_vbuf: Option<wgpu::Buffer>,
     edge_vert_count: u32,
+
+    ghost_vbuf: Option<wgpu::Buffer>,
+    ghost_ibuf: Option<wgpu::Buffer>,
+    ghost_index_count: u32,
+    uploaded_ghost_revision: u64,
 
     grid_vbuf: wgpu::Buffer,
     grid_vert_count: u32,
@@ -207,9 +308,16 @@ impl CadGpuResources {
         target_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
+        let uniform_size = std::mem::size_of::<CadUniforms>() as u64;
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cad_uniforms"),
-            size: std::mem::size_of::<CadUniforms>() as u64,
+            size: uniform_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ghost_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cad_ghost_uniforms"),
+            size: uniform_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -236,6 +344,14 @@ impl CadGpuResources {
                 resource: uniform_buffer.as_entire_binding(),
             }],
         });
+        let ghost_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cad_ghost_bg"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ghost_uniform_buffer.as_entire_binding(),
+            }],
+        });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cad_pl"),
@@ -248,61 +364,66 @@ impl CadGpuResources {
             source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
         });
 
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cad_mesh_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &mesh_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 12,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Uint32,
-                            offset: 24,
-                            shader_location: 2,
-                        },
-                    ],
-                }],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &mesh_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make_mesh_pipeline = |label: &str, depth_write: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &mesh_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint32,
+                                offset: 24,
+                                shader_location: 2,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &mesh_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: depth_write,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let mesh_pipeline = make_mesh_pipeline("cad_mesh_pipeline", true);
+        let transparent_pipeline = make_mesh_pipeline("cad_transparent_pipeline", false);
 
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cad_line_shader"),
@@ -376,14 +497,21 @@ impl CadGpuResources {
 
         Self {
             mesh_pipeline,
+            transparent_pipeline,
             line_pipeline,
             uniform_buffer,
             bind_group,
+            ghost_uniform_buffer,
+            ghost_bind_group,
             mesh_vbuf: None,
             mesh_ibuf: None,
             mesh_index_count: 0,
             edge_vbuf: None,
             edge_vert_count: 0,
+            ghost_vbuf: None,
+            ghost_ibuf: None,
+            ghost_index_count: 0,
+            uploaded_ghost_revision: 0,
             grid_vbuf,
             grid_vert_count: grid_verts.len() as u32,
             planes_vbuf,
@@ -445,7 +573,7 @@ impl CadGpuResources {
                 .zip(mesh.edge_segment_ids.iter())
                 .map(|(&pos, &edge_id)| LineVertex {
                     pos,
-                    color: [0.08, 0.10, 0.13, 0.95],
+                    color: [0.08, 0.10, 0.14, 0.95],
                     edge_id,
                     _pad: [0; 3],
                 })
@@ -459,23 +587,77 @@ impl CadGpuResources {
             self.edge_vert_count = edges.len() as u32;
         }
     }
+
+    pub fn upload_ghost_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        ghost_mesh: Option<&RenderMesh>,
+        revision: u64,
+    ) {
+        let Some(mesh) = ghost_mesh else {
+            self.ghost_vbuf = None;
+            self.ghost_ibuf = None;
+            self.ghost_index_count = 0;
+            self.uploaded_ghost_revision = 0;
+            return;
+        };
+        if self.uploaded_ghost_revision == revision && self.ghost_vbuf.is_some() {
+            return;
+        }
+        self.uploaded_ghost_revision = revision;
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            self.ghost_vbuf = None;
+            self.ghost_ibuf = None;
+            self.ghost_index_count = 0;
+            return;
+        }
+        let verts: Vec<MeshVertex> = mesh
+            .positions
+            .iter()
+            .zip(mesh.normals.iter())
+            .zip(mesh.vert_face_ids.iter())
+            .map(|((&pos, &normal), &face_id)| MeshVertex {
+                pos,
+                normal,
+                face_id,
+                _pad: 0,
+            })
+            .collect();
+        self.ghost_vbuf = Some(create_buf(
+            device,
+            "cad_ghost_vb",
+            &verts,
+            wgpu::BufferUsages::VERTEX,
+        ));
+        self.ghost_ibuf = Some(create_buf(
+            device,
+            "cad_ghost_ib",
+            &mesh.indices,
+            wgpu::BufferUsages::INDEX,
+        ));
+        self.ghost_index_count = mesh.indices.len() as u32;
+    }
 }
 
 pub struct CadViewportCallback {
     pub mesh: Arc<RenderMesh>,
     pub revision: u64,
+    pub ghost_mesh: Option<Arc<RenderMesh>>,
+    pub ghost_revision: u64,
+    pub ghost_color: [f32; 4],
     pub view_proj: Mat4,
     pub eye_pos: [f32; 3],
     pub base_color: [f32; 3],
+    pub cap_color: [f32; 3],
     pub display_mode: DisplayMode,
     pub show_grid: bool,
     pub show_planes: bool,
-    pub section_enabled: bool,
-    pub section_offset: f32,
     pub hover_face: u32,
-    pub selected_face: u32,
     pub hover_edge: u32,
-    pub selected_edge: u32,
+    pub selected_faces: Vec<u32>,
+    pub selected_edges: Vec<u32>,
+    pub cap_faces: Vec<u32>,
+    pub body_selected: bool,
 }
 
 impl egui_wgpu::CallbackTrait for CadViewportCallback {
@@ -491,6 +673,16 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             return Vec::new();
         };
         res.upload_mesh_if_needed(device, &self.mesh, self.revision);
+        res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
+
+        let (sel_f, n_sf) = pack_u32_64(&self.selected_faces);
+        let (sel_e, n_se) = pack_u32_64(&self.selected_edges);
+        let (cap_f, n_cf) = pack_u32_64(&self.cap_faces);
+        let alpha = if self.display_mode == DisplayMode::Transparent {
+            0.38
+        } else {
+            1.0
+        };
 
         let uniforms = CadUniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
@@ -499,18 +691,36 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 self.base_color[0],
                 self.base_color[1],
                 self.base_color[2],
-                1.0,
+                alpha,
             ],
-            section_plane: [0.0, 0.0, 1.0, self.section_offset],
-            highlight_ids: [
-                self.hover_face,
-                self.selected_face,
-                self.hover_edge,
-                self.selected_edge,
+            cap_color: [
+                self.cap_color[0],
+                self.cap_color[1],
+                self.cap_color[2],
+                0.0,
             ],
-            flags: [if self.section_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            hover_counts: [self.hover_face, self.hover_edge, n_sf, n_se],
+            cap_body_flags: [n_cf, u32::from(self.body_selected), 0, 0],
+            sel_faces: sel_f,
+            sel_edges: sel_e,
+            cap_faces: cap_f,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        if self.ghost_mesh.is_some() {
+            let ghost_u = CadUniforms {
+                view_proj: self.view_proj.to_cols_array_2d(),
+                eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
+                base_color: self.ghost_color,
+                cap_color: [1.0, 0.85, 0.25, 1.0],
+                hover_counts: [0; 4],
+                cap_body_flags: [0; 4],
+                sel_faces: [[0; 4]; 16],
+                sel_edges: [[0; 4]; 16],
+                cap_faces: [[0; 4]; 16],
+            };
+            queue.write_buffer(&res.ghost_uniform_buffer, 0, bytemuck::bytes_of(&ghost_u));
+        }
         Vec::new()
     }
 
@@ -541,7 +751,12 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         if self.display_mode != DisplayMode::Wireframe {
             if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
                 if res.mesh_index_count > 0 {
-                    render_pass.set_pipeline(&res.mesh_pipeline);
+                    let pipe = if self.display_mode == DisplayMode::Transparent {
+                        &res.transparent_pipeline
+                    } else {
+                        &res.mesh_pipeline
+                    };
+                    render_pass.set_pipeline(pipe);
                     render_pass.set_bind_group(0, &res.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, vb.slice(..));
                     render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -557,6 +772,19 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                     render_pass.set_bind_group(0, &res.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, evb.slice(..));
                     render_pass.draw(0..res.edge_vert_count, 0..1);
+                }
+            }
+        }
+
+        // Live PropertyManager 3D Ghost Preview Overlay
+        if self.ghost_mesh.is_some() {
+            if let (Some(gvb), Some(gib)) = (&res.ghost_vbuf, &res.ghost_ibuf) {
+                if res.ghost_index_count > 0 {
+                    render_pass.set_pipeline(&res.transparent_pipeline);
+                    render_pass.set_bind_group(0, &res.ghost_bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, gvb.slice(..));
+                    render_pass.set_index_buffer(gib.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..res.ghost_index_count, 0, 0..1);
                 }
             }
         }
@@ -609,7 +837,6 @@ fn build_grid_and_triad() -> Vec<LineVertex> {
         push_line(&mut v, [p, 0.0, -half], [p, 0.0, half], col);
     }
 
-    // Origin triad (X=Red, Y=Green, Z=Blue)
     let ax = 35.0;
     push_line(&mut v, [0.0, 0.05, 0.0], [ax, 0.05, 0.0], [0.92, 0.22, 0.22, 1.0]);
     push_line(&mut v, [0.0, 0.05, 0.0], [0.0, ax, 0.0], [0.18, 0.76, 0.28, 1.0]);
@@ -620,19 +847,16 @@ fn build_grid_and_triad() -> Vec<LineVertex> {
 fn build_ref_planes() -> Vec<LineVertex> {
     let mut v = Vec::new();
     let s = 70.0_f32;
-    // Front Plane (XY) - Blue outline
     let c_front = [0.20, 0.55, 0.95, 0.65];
     push_line(&mut v, [-s, -s, 0.0], [s, -s, 0.0], c_front);
     push_line(&mut v, [s, -s, 0.0], [s, s, 0.0], c_front);
     push_line(&mut v, [s, s, 0.0], [-s, s, 0.0], c_front);
     push_line(&mut v, [-s, s, 0.0], [-s, -s, 0.0], c_front);
-    // Top Plane (XZ) - Green outline
     let c_top = [0.20, 0.75, 0.45, 0.65];
     push_line(&mut v, [-s, 0.0, -s], [s, 0.0, -s], c_top);
     push_line(&mut v, [s, 0.0, -s], [s, 0.0, s], c_top);
     push_line(&mut v, [s, 0.0, s], [-s, 0.0, s], c_top);
     push_line(&mut v, [-s, 0.0, s], [-s, 0.0, -s], c_top);
-    // Right Plane (YZ) - Orange outline
     let c_right = [0.95, 0.55, 0.20, 0.65];
     push_line(&mut v, [0.0, -s, -s], [0.0, s, -s], c_right);
     push_line(&mut v, [0.0, s, -s], [0.0, s, s], c_right);

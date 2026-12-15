@@ -6,6 +6,7 @@ pub mod dag;
 pub mod drawing;
 pub mod fem;
 pub mod params;
+pub mod project;
 
 pub use dag::DependencyGraph;
 pub use params::{

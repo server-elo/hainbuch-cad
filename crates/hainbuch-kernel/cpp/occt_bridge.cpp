@@ -1574,4 +1574,78 @@ HlrProjectionResult section_slice_2d(
     return out;
 }
 
+std::unique_ptr<ShapeHandle> section_half_space(
+    const ShapeHandle& shape,
+    double nx, double ny, double nz,
+    double offset) {
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Leerer Koerper fuer Schnittansicht");
+    }
+    gp_Vec nv(nx, ny, nz);
+    double nlen = nv.Magnitude();
+    if (nlen < 1e-9) {
+        throw std::runtime_error("E_INVALID_PARAM|Ungueltige Schnittebenen-Normale");
+    }
+    nv.Scale(1.0 / nlen);
+    gp_Dir ndir(nv);
+
+    Bnd_Box box;
+    BRepBndLib::Add(shape.shape, box);
+    if (box.IsVoid()) {
+        throw std::runtime_error("E_NULL_SHAPE|Leere Bounding-Box fuer Schnittansicht");
+    }
+    double xmin, ymin, zmin, xmax, ymax, zmax;
+    box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+
+    double min_dot = 1e30;
+    double max_dot = -1e30;
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                double px = ix ? xmax : xmin;
+                double py = iy ? ymax : ymin;
+                double pz = iz ? zmax : zmin;
+                double d = px * nv.X() + py * nv.Y() + pz * nv.Z();
+                min_dot = std::min(min_dot, d);
+                max_dot = std::max(max_dot, d);
+            }
+        }
+    }
+    if (max_dot <= offset + 1e-4) {
+        return copy_shape(shape);
+    }
+    if (min_dot >= offset - 1e-4) {
+        throw std::runtime_error("E_NO_SOLID|Schnittebene liegt hinter gesamtem Koerper");
+    }
+
+    double cx = 0.5 * (xmin + xmax);
+    double cy = 0.5 * (ymin + ymax);
+    double cz = 0.5 * (zmin + zmax);
+    double max_dim = std::max({xmax - xmin, ymax - ymin, zmax - zmin, 10.0});
+    double span = max_dim * 4.0 + 100.0;
+
+    gp_Vec ref_up = std::abs(ndir.Y()) < 0.9 ? gp_Vec(0, 1, 0) : gp_Vec(1, 0, 0);
+    gp_Vec uvec = ref_up.Crossed(nv);
+    uvec.Normalize();
+    gp_Vec vvec = nv.Crossed(uvec);
+    vvec.Normalize();
+
+    double c_dot = cx * nv.X() + cy * nv.Y() + cz * nv.Z();
+    gp_Vec p0 = gp_Vec(cx, cy, cz) + nv * (offset - c_dot);
+    gp_Vec box_origin = p0 - uvec * span - vvec * span;
+
+    gp_Ax2 ax2(gp_Pnt(box_origin.X(), box_origin.Y(), box_origin.Z()), ndir, gp_Dir(uvec));
+    TopoDS_Shape clip_box = BRepPrimAPI_MakeBox(ax2, 2.0 * span, 2.0 * span, span).Shape();
+
+    try {
+        BRepAlgoAPI_Cut cut(shape.shape, clip_box);
+        if (!cut.IsDone() || cut.Shape().IsNull()) {
+            throw std::runtime_error("E_OP_FAILED|OpenCASCADE Schnittoperation fehlgeschlagen");
+        }
+        return finalize_solid(cut.Shape(), "section_half_space");
+    } catch (const Standard_Failure& e) {
+        throw std::runtime_error(std::string("E_OP_FAILED|") + e.GetMessageString());
+    }
+}
+
 } // namespace hainbuch

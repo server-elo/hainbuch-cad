@@ -1,0 +1,497 @@
+//! Portable `.hcproj` CAD Project Package (standard PKWARE ZIP container with SHA-256 integrity).
+//!
+//! Layout inside `<name>.hcproj`:
+//! - `manifest.json`         – project metadata, format version, embedded STEP mapping & SHA-256 inventory
+//! - `parts/<name>.hcad`     – parametric PartDocument with portable relative `imports/...` paths
+//! - `imports/<step_file>`   – embedded copy of EVERY external STEP file referenced by `ImportedStep`
+//! - `drawings/drawing.hcdrw`– technical drawing configuration, manual dimensions & audit history
+//! - `assembly/assembly.hcasm` – optional 6-DOF assembly document
+//! - `history/revisions.json`– consolidated revision audit trail
+
+use crate::assembly::AssemblyDocument;
+use crate::drawing::{sha256_hex, DrawingDocument, DrawingRevisionEntry};
+use crate::{CoreError, FeatureKind, PartDocument};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const PROJECT_PACKAGE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    pub schema_version: u32,
+    pub project_name: String,
+    pub created_utc_epoch_s: u64,
+    pub active_part_entry: String,
+    pub drawing_entry: Option<String>,
+    pub assembly_entry: Option<String>,
+    /// Map of archive path (e.g. `"imports/flansch.step"`) -> SHA-256 hex digest.
+    pub sha256_inventory: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectPackage {
+    pub project_name: String,
+    pub part: PartDocument,
+    pub drawing: Option<DrawingDocument>,
+    pub assembly: Option<AssemblyDocument>,
+    pub revisions: Vec<DrawingRevisionEntry>,
+    /// Workspace directory where embedded external imports were extracted (if opened from `.hcproj`).
+    pub extracted_dir: Option<PathBuf>,
+}
+
+impl ProjectPackage {
+    pub fn from_part(
+        part: PartDocument,
+        drawing: Option<DrawingDocument>,
+        assembly: Option<AssemblyDocument>,
+    ) -> Self {
+        let revisions = drawing
+            .as_ref()
+            .map(|d| d.revision_history.clone())
+            .unwrap_or_default();
+        Self {
+            project_name: part.name.clone(),
+            part,
+            drawing,
+            assembly,
+            revisions,
+            extracted_dir: None,
+        }
+    }
+
+    /// Saves a self-contained portable `.hcproj` ZIP archive, embedding raw bytes of every
+    /// referenced `ImportedStep` file under `imports/` so moving/deleting source files or opening
+    /// on another Windows/macOS/Linux PC never breaks external geometry references.
+    pub fn save_hcproj(&self, path: &Path) -> Result<ProjectManifest, CoreError> {
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut inventory: BTreeMap<String, String> = BTreeMap::new();
+
+        let mut portable_part = self.part.clone();
+        let mut used_import_names: BTreeMap<String, usize> = BTreeMap::new();
+
+        for feat in &mut portable_part.features {
+            if let FeatureKind::ImportedStep { path: src_path } = &mut feat.kind {
+                let raw_bytes = std::fs::read(&*src_path).map_err(|e| {
+                    CoreError::InvalidDocument(format!(
+                        "Externes STEP '{}' konnte fuer Projektpaket nicht gelesen werden: {e}",
+                        src_path.display()
+                    ))
+                })?;
+                let base_name = src_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("import_{}.step", feat.id));
+                let cnt = used_import_names.entry(base_name.clone()).or_insert(0);
+                let unique_name = if *cnt == 0 {
+                    base_name.clone()
+                } else {
+                    format!("{}_{}", *cnt, base_name)
+                };
+                *cnt += 1;
+
+                let rel_entry = format!("imports/{unique_name}");
+                inventory.insert(rel_entry.clone(), sha256_hex(&raw_bytes));
+                entries.push((rel_entry.clone(), raw_bytes));
+                *src_path = PathBuf::from(rel_entry);
+            }
+        }
+
+        let safe_part_name: String = self
+            .project_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let part_entry = format!(
+            "parts/{}.hcad",
+            if safe_part_name.is_empty() {
+                "Part1"
+            } else {
+                &safe_part_name
+            }
+        );
+        let part_bytes = serde_json::to_vec_pretty(&portable_part)?;
+        inventory.insert(part_entry.clone(), sha256_hex(&part_bytes));
+        entries.push((part_entry.clone(), part_bytes));
+
+        let drawing_entry = if let Some(ref drw) = self.drawing {
+            let e = "drawings/drawing.hcdrw".to_string();
+            let bytes = serde_json::to_vec_pretty(drw)?;
+            inventory.insert(e.clone(), sha256_hex(&bytes));
+            entries.push((e.clone(), bytes));
+            Some(e)
+        } else {
+            None
+        };
+
+        let assembly_entry = if let Some(ref asm) = self.assembly {
+            let e = "assembly/assembly.hcasm".to_string();
+            let bytes = serde_json::to_vec_pretty(asm)?;
+            inventory.insert(e.clone(), sha256_hex(&bytes));
+            entries.push((e.clone(), bytes));
+            Some(e)
+        } else {
+            None
+        };
+
+        let rev_entry = "history/revisions.json".to_string();
+        let rev_bytes = serde_json::to_vec_pretty(&self.revisions)?;
+        inventory.insert(rev_entry.clone(), sha256_hex(&rev_bytes));
+        entries.push((rev_entry, rev_bytes));
+
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let manifest = ProjectManifest {
+            schema_version: PROJECT_PACKAGE_VERSION,
+            project_name: self.project_name.clone(),
+            created_utc_epoch_s: now_s,
+            active_part_entry: part_entry,
+            drawing_entry,
+            assembly_entry,
+            sha256_inventory: inventory,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+        let mut all_entries = Vec::with_capacity(entries.len() + 1);
+        all_entries.push(("manifest.json".to_string(), manifest_bytes));
+        all_entries.extend(entries);
+
+        let zip_bytes = write_zip_store(&all_entries);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_path = path.with_extension("hcproj.tmp");
+        std::fs::write(&tmp_path, &zip_bytes)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(manifest)
+    }
+
+    /// Opens a `.hcproj` archive, verifies every file's SHA-256 digest against `manifest.json`,
+    /// extracts embedded STEP imports into `extract_dir`, and remaps `ImportedStep` paths so the
+    /// project rebuilds cleanly with zero dependency on the original author's filesystem.
+    pub fn open_hcproj(path: &Path, extract_dir: &Path) -> Result<Self, CoreError> {
+        let raw = std::fs::read(path)?;
+        let files = read_zip_store(&raw).map_err(CoreError::InvalidDocument)?;
+
+        let manifest_bytes = files
+            .get("manifest.json")
+            .ok_or_else(|| CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into()))?;
+        let manifest: ProjectManifest = serde_json::from_slice(manifest_bytes)?;
+        if manifest.schema_version > PROJECT_PACKAGE_VERSION {
+            return Err(CoreError::UnsupportedVersion {
+                found: manifest.schema_version,
+                supported: PROJECT_PACKAGE_VERSION,
+            });
+        }
+
+        // Verify SHA-256 integrity of every archived asset
+        for (entry_name, expected_sha) in &manifest.sha256_inventory {
+            let bytes = files.get(entry_name).ok_or_else(|| {
+                CoreError::InvalidDocument(format!("Fehlender Paket-Eintrag: {entry_name}"))
+            })?;
+            let actual_sha = sha256_hex(bytes);
+            if actual_sha != *expected_sha {
+                return Err(CoreError::InvalidDocument(format!(
+                    "SHA-256 Pruefsummenfehler fuer '{entry_name}' (erwartet {expected_sha}, erhalten {actual_sha})"
+                )));
+            }
+        }
+
+        // Extract embedded imports safely (preventing path traversal)
+        std::fs::create_dir_all(extract_dir)?;
+        for (entry_name, bytes) in &files {
+            if let Some(fname) = entry_name.strip_prefix("imports/") {
+                if fname.is_empty() || fname.contains("..") || fname.contains('/') || fname.contains('\\') {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Ungueltiger Import-Pfad im Paket: {entry_name}"
+                    )));
+                }
+                let imp_dir = extract_dir.join("imports");
+                std::fs::create_dir_all(&imp_dir)?;
+                std::fs::write(imp_dir.join(fname), bytes)?;
+            }
+        }
+
+        let part_bytes = files.get(&manifest.active_part_entry).ok_or_else(|| {
+            CoreError::InvalidDocument(format!(
+                "Aktives Teil '{}' fehlt im Paket",
+                manifest.active_part_entry
+            ))
+        })?;
+        let mut part = PartDocument::from_json_str(
+            std::str::from_utf8(part_bytes)
+                .map_err(|e| CoreError::InvalidDocument(format!("Ungueltiges UTF-8: {e}")))?,
+        )?;
+
+        // Remap portable `imports/<file>` references to extracted local paths
+        for feat in &mut part.features {
+            if let FeatureKind::ImportedStep { path: step_path } = &mut feat.kind {
+                let s = step_path.to_string_lossy().replace('\\', "/");
+                if let Some(fname) = s.strip_prefix("imports/") {
+                    *step_path = extract_dir.join("imports").join(fname);
+                }
+            }
+        }
+
+        let drawing = if let Some(ref d_entry) = manifest.drawing_entry {
+            if let Some(b) = files.get(d_entry) {
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| CoreError::InvalidDocument(format!("Drawing UTF-8: {e}")))?;
+                Some(DrawingDocument::from_json_str(s)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let assembly = if let Some(ref a_entry) = manifest.assembly_entry {
+            if let Some(b) = files.get(a_entry) {
+                Some(serde_json::from_slice::<AssemblyDocument>(b)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let revisions = files
+            .get("history/revisions.json")
+            .and_then(|b| serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).ok())
+            .unwrap_or_default();
+
+        Ok(Self {
+            project_name: manifest.project_name,
+            part,
+            drawing,
+            assembly,
+            revisions,
+            extracted_dir: Some(extract_dir.to_path_buf()),
+        })
+    }
+}
+
+/// Standard IEEE 802.3 CRC-32 for PKWARE ZIP archive compatibility.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Writes a valid standard PKWARE ZIP (STORE, version 2.0) archive readable by OS tools & ZIP libraries.
+fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let name_b = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let local_offset = out.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(data);
+
+        // Central directory header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: STORE
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x5421u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_b);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (PK\x05\x06)
+    let count = entries.len() as u16;
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> Result<u16, String> {
+    let slice = b
+        .get(off..off + 2)
+        .ok_or_else(|| "Unerwartetes Dateiende im ZIP-Header".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
+    let slice = b
+        .get(off..off + 4)
+        .ok_or_else(|| "Unerwartetes Dateiende im ZIP-Header".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if raw.len() < 22 {
+        return Err("Datei ist zu kurz fuer ein .hcproj ZIP-Archiv".into());
+    }
+    // Locate EOCD signature 0x06054B50
+    let search_start = raw.len().saturating_sub(65_557);
+    let mut eocd_off = None;
+    for i in (search_start..=raw.len() - 22).rev() {
+        if read_u32_le(raw, i).ok() == Some(0x0605_4B50) {
+            eocd_off = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_off.ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
+    let total_entries = read_u16_le(raw, eocd + 10)? as usize;
+    let cd_offset = read_u32_le(raw, eocd + 16)? as usize;
+
+    let mut out = BTreeMap::new();
+    let mut pos = cd_offset;
+    for _ in 0..total_entries {
+        if read_u32_le(raw, pos)? != 0x0201_4B50 {
+            return Err("Ungueltige Central-Directory-Signatur".into());
+        }
+        let method = read_u16_le(raw, pos + 10)?;
+        if method != 0 {
+            return Err(format!("Nicht unterstuetzte ZIP-Kompressionsmethode {method} (erwartet STORE=0)"));
+        }
+        let expected_crc = read_u32_le(raw, pos + 16)?;
+        let comp_size = read_u32_le(raw, pos + 20)? as usize;
+        let name_len = read_u16_le(raw, pos + 28)? as usize;
+        let extra_len = read_u16_le(raw, pos + 30)? as usize;
+        let comment_len = read_u16_le(raw, pos + 32)? as usize;
+        let local_off = read_u32_le(raw, pos + 42)? as usize;
+
+        let name_bytes = raw
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or_else(|| "Ungueltige Dateinamenlaenge".to_string())?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|e| format!("Ungueltiger UTF-8 Dateiname im Archiv: {e}"))?
+            .to_string();
+
+        if read_u32_le(raw, local_off)? != 0x0403_4B50 {
+            return Err(format!("Ungueltiger Local-Header fuer '{name}'"));
+        }
+        let l_name_len = read_u16_le(raw, local_off + 26)? as usize;
+        let l_extra_len = read_u16_le(raw, local_off + 28)? as usize;
+        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "Groessenueberlauf im ZIP-Archiv".to_string())?;
+        let data = raw
+            .get(data_start..data_end)
+            .ok_or_else(|| format!("Abgeschnittene Daten fuer '{name}'"))?;
+        let actual_crc = crc32_ieee(data);
+        if actual_crc != expected_crc {
+            return Err(format!("CRC-32 Fehler fuer '{name}'"));
+        }
+        out.insert(name, data.to_vec());
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hainbuch_kernel::BrepSolid;
+
+    #[test]
+    fn hcproj_bundles_imported_step_and_rebuilds_after_source_deleted() {
+        let tmp_root = std::env::temp_dir().join("hainbuch_hcproj_roundtrip_test");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        // 1. Create an external STEP file on disk
+        let ext_step = tmp_root.join("lieferant_flansch.step");
+        let solid = BrepSolid::make_box([60.0, 20.0, 40.0], [0.0, 0.0, 0.0]).unwrap();
+        solid.export_step(&ext_step).unwrap();
+        let orig_vol = solid.mass_properties().volume_mm3;
+
+        // 2. Build a PartDocument referencing that external STEP file
+        let mut doc = PartDocument::empty("Projekt_Spannflansch");
+        doc.push_feature(
+            "Lieferantenteil.step",
+            FeatureKind::ImportedStep {
+                path: ext_step.clone(),
+            },
+        );
+        let drw = DrawingDocument::for_part(&doc);
+        let pkg = ProjectPackage::from_part(doc, Some(drw), None);
+
+        // 3. Save portable .hcproj archive
+        let hcproj_path = tmp_root.join("Projekt_Spannflansch.hcproj");
+        let manifest = pkg.save_hcproj(&hcproj_path).expect("save .hcproj");
+        assert!(manifest.sha256_inventory.contains_key("imports/lieferant_flansch.step"));
+        assert!(hcproj_path.exists());
+
+        // 4. DELETE original external STEP file completely!
+        std::fs::remove_file(&ext_step).unwrap();
+        assert!(!ext_step.exists());
+
+        // 5. Open .hcproj into a fresh directory and rebuild geometry -> must match 100%!
+        let extract_dir = tmp_root.join("extracted_pc2");
+        let loaded = ProjectPackage::open_hcproj(&hcproj_path, &extract_dir).expect("open .hcproj");
+        assert_eq!(loaded.project_name, "Projekt_Spannflansch");
+        assert!(loaded.drawing.is_some());
+
+        let out = loaded.part.rebuild(0.2);
+        assert!(out.diagnostics.is_empty(), "diags: {:?}", out.diagnostics);
+        assert!(
+            (out.mass_props.volume_mm3 - orig_vol).abs() < 1.0,
+            "volume mismatch after opening portable .hcproj without original STEP: {} vs {}",
+            out.mass_props.volume_mm3,
+            orig_vol
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}

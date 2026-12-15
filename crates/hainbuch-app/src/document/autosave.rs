@@ -1,4 +1,4 @@
-//! Crash-safe autosave and recovery for Hainbuch CAD desktop documents.
+//! Crash-safe atomic autosave and recovery for Hainbuch CAD desktop documents.
 
 use hainbuch_core::PartDocument;
 use std::path::PathBuf;
@@ -21,6 +21,14 @@ pub fn autosave_path() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
 
     base.join("HainbuchCAD").join("autosave.hcpart")
+}
+
+pub fn has_recovery_autosave() -> bool {
+    autosave_path().exists()
+}
+
+pub fn clear_autosave() {
+    let _ = std::fs::remove_file(autosave_path());
 }
 
 pub fn save_autosave(doc: &PartDocument) -> Result<PathBuf, String> {
@@ -54,12 +62,16 @@ mod tests {
 
     #[test]
     fn autosave_atomic_write_and_recovery_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("hainbuch_autosave_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hainbuch_autosave_test_{}", std::process::id()));
         let path = dir.join("autosave.hcpart");
         let doc = PartDocument::sample_hainbuch_flange();
         save_autosave_to(&doc, &path).expect("atomic autosave write");
         assert!(path.exists());
-        assert!(!path.with_extension("hcpart.tmp").exists(), "temp file must be atomically renamed");
+        assert!(
+            !path.with_extension("hcpart.tmp").exists(),
+            "temp file must be atomically renamed"
+        );
         let recovered = load_autosave_from(&path).expect("recovery load");
         assert_eq!(recovered.name, doc.name);
         assert_eq!(recovered.features.len(), doc.features.len());

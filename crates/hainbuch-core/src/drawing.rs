@@ -74,6 +74,58 @@ impl GdtSymbol {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManualDimensionKind {
+    Linear,
+    Diameter,
+    Radius,
+    Angle,
+}
+
+impl ManualDimensionKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            ManualDimensionKind::Linear => "",
+            ManualDimensionKind::Diameter => "Ø",
+            ManualDimensionKind::Radius => "R",
+            ManualDimensionKind::Angle => "∠",
+        }
+    }
+
+    pub fn label_de(self) -> &'static str {
+        match self {
+            ManualDimensionKind::Linear => "Linear",
+            ManualDimensionKind::Diameter => "Durchmesser (Ø)",
+            ManualDimensionKind::Radius => "Radius (R)",
+            ManualDimensionKind::Angle => "Winkel (°)",
+        }
+    }
+}
+
+/// User-placed verified manufacturing dimension on the 2D drawing sheet (distinct from `(REF)` auto-dimensions).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualDimension {
+    pub id: u32,
+    pub kind: ManualDimensionKind,
+    pub x1_mm: f64,
+    pub y1_mm: f64,
+    pub x2_mm: f64,
+    pub y2_mm: f64,
+    pub text_x_mm: f64,
+    pub text_y_mm: f64,
+    pub value_text: String,
+    #[serde(default)]
+    pub tolerance_fit: String,
+}
+
+/// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatumTag {
+    pub letter: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GdtCallout {
     pub symbol: GdtSymbol,
@@ -404,6 +456,29 @@ pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &st
             b.item_no, b.part_number, b.name, b.quantity, b.unit_mass_grams
         );
     }
+    for m in &cfg.manual_dimensions {
+        let _ = write!(
+            payload,
+            "|mdim:{}:{:?}:{:.2},{:.2}->{:.2},{:.2}:{}:{}",
+            m.id,
+            m.kind,
+            m.x1_mm,
+            m.y1_mm,
+            m.x2_mm,
+            m.y2_mm,
+            m.value_text.trim(),
+            m.tolerance_fit.trim()
+        );
+    }
+    for d in &cfg.datum_tags {
+        let _ = write!(
+            payload,
+            "|datum:{}:{:.2},{:.2}",
+            d.letter.trim(),
+            d.x_mm,
+            d.y_mm
+        );
+    }
     sha256_hex(payload.as_bytes())
 }
 
@@ -437,6 +512,13 @@ pub struct DrawingDocument {
     pub bom_items: Vec<BomItem>,
     #[serde(default)]
     pub gdt_callouts: Vec<GdtCallout>,
+    #[serde(default)]
+    pub manual_dimensions: Vec<ManualDimension>,
+    #[serde(default)]
+    pub datum_tags: Vec<DatumTag>,
+    /// Optional user drag offsets `[dx_mm, dy_mm]` per view name (`"front"`, `"right"`, `"top"`, `"section"`, `"iso"`).
+    #[serde(default)]
+    pub view_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
     #[serde(default)]
     pub approval: Option<DrawingSignOff>,
     #[serde(default)]
@@ -482,6 +564,9 @@ impl Default for DrawingDocument {
             general_tolerance: default_general_tol(),
             bom_items: Vec::new(),
             gdt_callouts: Vec::new(),
+            manual_dimensions: Vec::new(),
+            datum_tags: Vec::new(),
+            view_offsets_mm: std::collections::BTreeMap::new(),
             approval: None,
             revision_history: Vec::new(),
         }
@@ -787,11 +872,21 @@ pub fn generate_drawing(
     let raw_scale = (cell_w.min(cell_h)) / max_span.max(1.0);
     let (scale, scale_label) = pick_iso_scale(raw_scale);
 
-    // Quadrant centers (ISO First-Angle / European projection layout)
-    let c_front = [sw * 0.27, sh * 0.30];
-    let c_right = [sw * 0.70, sh * 0.30];
-    let c_top = [sw * 0.27, sh * 0.72];
-    let c_fourth = [sw * 0.70, sh * 0.65];
+    // Quadrant centers (ISO First-Angle / European projection layout) + user interactive view offsets
+    let shift_view = |name: &str, base: [f64; 2]| -> [f64; 2] {
+        let off = config.view_offsets_mm.get(name).copied().unwrap_or([0.0, 0.0]);
+        [
+            (base[0] + off[0]).clamp(30.0, sw - 30.0),
+            (base[1] + off[1]).clamp(24.0, sh - 44.0),
+        ]
+    };
+    let c_front = shift_view("front", [sw * 0.27, sh * 0.30]);
+    let c_right = shift_view("right", [sw * 0.70, sh * 0.30]);
+    let c_top = shift_view("top", [sw * 0.27, sh * 0.72]);
+    let c_fourth = shift_view(
+        if section_hlr.is_some() { "section" } else { "iso" },
+        [sw * 0.70, sh * 0.65],
+    );
 
     let mut views = vec![
         DrawingViewSheet {
@@ -1112,6 +1207,44 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             r##"<text x="{cx:.2}" y="{lbl_y:.2}" font-size="3.0" font-weight="bold" fill="#374151" text-anchor="middle">{} ({})</text>"##,
             escape_xml(&v.label),
             escape_xml(&drw.scale_label)
+        );
+    }
+
+    // User-placed verified manufacturing dimensions (distinct dark-navy styling, never labeled REF)
+    for m in &drw.config.manual_dimensions {
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-width="0.28"/>"##,
+            m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm
+        );
+        let full_lbl = if m.tolerance_fit.trim().is_empty() {
+            format!("{}{}", m.kind.prefix(), m.value_text)
+        } else {
+            format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+        };
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.1" font-weight="bold" fill="#0f172a" text-anchor="middle">{}</text>"##,
+            m.text_x_mm,
+            m.text_y_mm - 1.0,
+            escape_xml(&full_lbl)
+        );
+    }
+
+    // ISO Datum feature tags (Bezugsbuchstaben)
+    for d in &drw.config.datum_tags {
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{:.2}" y="{:.2}" width="6.0" height="6.0" fill="#ffffff" stroke="#111827" stroke-width="0.35"/>"##,
+            d.x_mm - 3.0,
+            d.y_mm - 3.0
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.6" font-weight="bold" fill="#111827" text-anchor="middle">{}</text>"##,
+            d.x_mm,
+            d.y_mm + 1.3,
+            escape_xml(d.letter.trim())
         );
     }
 

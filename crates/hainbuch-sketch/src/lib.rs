@@ -673,6 +673,380 @@ impl Sketch2D {
         removed
     }
 
+    /// Updates a non-fixed point's coordinates directly (used for interactive mouse dragging).
+    pub fn set_point_coords(&mut self, point_id: EntityId, nx: f64, ny: f64) -> bool {
+        for e in &mut self.entities {
+            if let SketchEntity::Point { id, x, y, fixed, .. } = e {
+                if *id == point_id {
+                    if *fixed {
+                        return false;
+                    }
+                    *x = nx;
+                    *y = ny;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Toggles or sets whether a point is fixed.
+    pub fn set_point_fixed(&mut self, point_id: EntityId, is_fixed: bool) -> bool {
+        for e in &mut self.entities {
+            if let SketchEntity::Point { id, fixed, .. } = e {
+                if *id == point_id {
+                    *fixed = is_fixed;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Translates an entity (and its underlying non-fixed points) by `(dx, dy)` for live mouse dragging.
+    pub fn move_entity_delta(&mut self, entity_id: EntityId, dx: f64, dy: f64) -> bool {
+        let mut pts_to_move: Vec<EntityId> = Vec::new();
+        for e in &mut self.entities {
+            if e.id() != entity_id {
+                continue;
+            }
+            match e {
+                SketchEntity::Point { x, y, fixed, .. } => {
+                    if *fixed {
+                        return false;
+                    }
+                    *x += dx;
+                    *y += dy;
+                    return true;
+                }
+                SketchEntity::Line { start, end, .. } => {
+                    pts_to_move.push(*start);
+                    pts_to_move.push(*end);
+                }
+                SketchEntity::Circle { center, .. } => {
+                    pts_to_move.push(*center);
+                }
+                SketchEntity::Arc { center, start, end, .. } => {
+                    pts_to_move.push(*center);
+                    pts_to_move.push(*start);
+                    pts_to_move.push(*end);
+                }
+                SketchEntity::Rectangle { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                    return true;
+                }
+                SketchEntity::Slot { x1, y1, x2, y2, .. } => {
+                    *x1 += dx;
+                    *y1 += dy;
+                    *x2 += dx;
+                    *y2 += dy;
+                    return true;
+                }
+            }
+        }
+        if pts_to_move.is_empty() {
+            return false;
+        }
+        let mut moved = false;
+        for pid in pts_to_move {
+            if let Some([px, py]) = self.point_coords(pid) {
+                if self.set_point_coords(pid, px + dx, py + dy) {
+                    moved = true;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Adds a construction centerline between `(x1, y1)` and `(x2, y2)`.
+    pub fn add_centerline(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) -> EntityId {
+        let p0 = self.add_point(x1, y1, false);
+        let p1 = self.add_point(x2, y2, false);
+        self.add_line(p0, p1, true)
+    }
+
+    /// Adds an exact analytical 3-point circular arc through `(x1, y1) -> (xm, ym) -> (x2, y2)`.
+    pub fn add_arc_3pt(
+        &mut self,
+        x1: f64,
+        y1: f64,
+        xm: f64,
+        ym: f64,
+        x2: f64,
+        y2: f64,
+        construction: bool,
+    ) -> Option<EntityId> {
+        let d = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym));
+        if d.abs() < 1e-6 {
+            return None;
+        }
+        let s1 = x1 * x1 + y1 * y1;
+        let sm = xm * xm + ym * ym;
+        let s2 = x2 * x2 + y2 * y2;
+        let cx = (s1 * (ym - y2) + sm * (y2 - y1) + s2 * (y1 - ym)) / d;
+        let cy = (s1 * (x2 - xm) + sm * (x1 - x2) + s2 * (xm - x1)) / d;
+        let r = ((x1 - cx).powi(2) + (y1 - cy).powi(2)).sqrt();
+        if !r.is_finite() || r < 0.05 || r > 50_000.0 {
+            return None;
+        }
+        let cross = (xm - x1) * (y2 - y1) - (ym - y1) * (x2 - x1);
+        let ccw = cross > 0.0;
+        let pc = self.add_point(cx, cy, false);
+        let ps = self.add_point(x1, y1, false);
+        let pe = self.add_point(x2, y2, false);
+        Some(self.add_arc(pc, ps, pe, ccw, construction))
+    }
+
+    /// Removes a constraint by its ID.
+    pub fn remove_constraint(&mut self, cid: ConstraintId) -> bool {
+        let before = self.constraints.len();
+        self.constraints.retain(|c| c.id() != cid);
+        self.constraints.len() < before
+    }
+
+    /// Updates a dimensional constraint's target value (Distance, HorizontalDistance, VerticalDistance, Radius, Angle).
+    pub fn update_dimension_value(&mut self, cid: ConstraintId, new_value: f64) -> bool {
+        for c in &mut self.constraints {
+            if c.id() != cid {
+                continue;
+            }
+            match c {
+                SketchConstraint::Distance { value, .. }
+                | SketchConstraint::HorizontalDistance { value, .. }
+                | SketchConstraint::VerticalDistance { value, .. }
+                | SketchConstraint::Radius { value, .. } => {
+                    *value = new_value;
+                    return true;
+                }
+                SketchConstraint::Angle { angle_deg, .. } => {
+                    *angle_deg = new_value;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Splits a line entity into two connected lines at the projection of `(px, py)` onto the segment.
+    /// Returns `(split_point_id, first_line_id, second_line_id)`.
+    pub fn split_line_at(
+        &mut self,
+        line_id: EntityId,
+        px: f64,
+        py: f64,
+    ) -> Option<(EntityId, EntityId, EntityId)> {
+        let (start, end, construction) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, construction } if id == line_id => {
+                Some((start, end, construction))
+            }
+            _ => None,
+        })?;
+        let a = self.point_coords(start)?;
+        let b = self.point_coords(end)?;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-6 {
+            return None;
+        }
+        let t = ((px - a[0]) * dx + (py - a[1]) * dy) / len2;
+        if !(0.05..=0.95).contains(&t) {
+            return None;
+        }
+        let mx = a[0] + t * dx;
+        let my = a[1] + t * dy;
+        let mid_pt = self.add_point(mx, my, false);
+        self.trim_entity(line_id);
+        let l1 = self.add_line(start, mid_pt, construction);
+        let l2 = self.add_line(mid_pt, end, construction);
+        Some((mid_pt, l1, l2))
+    }
+
+    /// Power-trims a line at `(click_x, click_y)`: trims ONLY the sub-segment between the two
+    /// nearest intersections with other sketch entities, or removes the whole line if unobstructed.
+    pub fn trim_segment_at(&mut self, line_id: EntityId, click_x: f64, click_y: f64) -> bool {
+        let Some((start, end, construction)) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, construction } if id == line_id => {
+                Some((start, end, construction))
+            }
+            _ => None,
+        }) else {
+            return self.trim_entity(line_id);
+        };
+        let (Some(a), Some(b)) = (self.point_coords(start), self.point_coords(end)) else {
+            return false;
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-8 {
+            return self.trim_entity(line_id);
+        }
+        let t_click = (((click_x - a[0]) * dx + (click_y - a[1]) * dy) / len2).clamp(0.0, 1.0);
+        let mut ts: Vec<f64> = vec![0.0, 1.0];
+        for ent in &self.entities {
+            if ent.id() == line_id {
+                continue;
+            }
+            match *ent {
+                SketchEntity::Line { start: s2, end: e2, .. } => {
+                    if let (Some(c), Some(d)) = (self.point_coords(s2), self.point_coords(e2)) {
+                        if let Some((t, u)) = seg_seg_intersection(a, b, c, d) {
+                            if t > 0.005 && t < 0.995 && (-0.005..=1.005).contains(&u) {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => {
+                    if let Some(c) = self.point_coords(center) {
+                        for t in seg_circle_intersections(a, b, c, radius) {
+                            if t > 0.005 && t < 0.995 {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+                    let hw = width * 0.5;
+                    let hh = height * 0.5;
+                    let corners = [
+                        [cx - hw, cy - hh],
+                        [cx + hw, cy - hh],
+                        [cx + hw, cy + hh],
+                        [cx - hw, cy + hh],
+                    ];
+                    for k in 0..4 {
+                        if let Some((t, u)) = seg_seg_intersection(a, b, corners[k], corners[(k + 1) % 4]) {
+                            if t > 0.005 && t < 0.995 && (-0.005..=1.005).contains(&u) {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
+
+        if ts.len() <= 2 {
+            return self.trim_entity(line_id);
+        }
+
+        // Find sub-interval [ts[k], ts[k+1]] containing t_click
+        let mut cut_idx = 0usize;
+        for k in 0..ts.len() - 1 {
+            if t_click >= ts[k] - 1e-6 && t_click <= ts[k + 1] + 1e-6 {
+                cut_idx = k;
+                break;
+            }
+        }
+        let t_lo = ts[cut_idx];
+        let t_hi = ts[cut_idx + 1];
+
+        self.trim_entity(line_id);
+        if t_lo > 0.005 {
+            let p_lo = self.add_point(a[0] + t_lo * dx, a[1] + t_lo * dy, false);
+            self.add_line(start, p_lo, construction);
+        }
+        if t_hi < 0.995 {
+            let p_hi = self.add_point(a[0] + t_hi * dx, a[1] + t_hi * dy, false);
+            self.add_line(p_hi, end, construction);
+        }
+        true
+    }
+
+    /// Extends the endpoint of `line_id` nearest to `(near_x, near_y)` until it meets the closest
+    /// intersecting line, circle, or rectangle edge in the sketch.
+    pub fn extend_line_to_nearest(&mut self, line_id: EntityId, near_x: f64, near_y: f64) -> bool {
+        let Some((start, end)) = self.line_endpoints(line_id) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (self.point_coords(start), self.point_coords(end)) else {
+            return false;
+        };
+        let da = (a[0] - near_x).hypot(a[1] - near_y);
+        let db = (b[0] - near_x).hypot(b[1] - near_y);
+        let (extend_pt_id, origin, dir) = if db <= da {
+            let v = [b[0] - a[0], b[1] - a[1]];
+            let l = v[0].hypot(v[1]);
+            if l < 1e-8 {
+                return false;
+            }
+            (end, b, [v[0] / l, v[1] / l])
+        } else {
+            let v = [a[0] - b[0], a[1] - b[1]];
+            let l = v[0].hypot(v[1]);
+            if l < 1e-8 {
+                return false;
+            }
+            (start, a, [v[0] / l, v[1] / l])
+        };
+
+        let far = [origin[0] + dir[0] * 10_000.0, origin[1] + dir[1] * 10_000.0];
+        let mut best_dist = f64::INFINITY;
+        let mut best_xy: Option<[f64; 2]> = None;
+
+        for ent in &self.entities {
+            if ent.id() == line_id {
+                continue;
+            }
+            match *ent {
+                SketchEntity::Line { start: s2, end: e2, .. } => {
+                    if let (Some(c), Some(d)) = (self.point_coords(s2), self.point_coords(e2)) {
+                        if let Some((t, u)) = seg_seg_intersection(origin, far, c, d) {
+                            let dist = t * 10_000.0;
+                            if dist > 1e-3 && (-1e-4..=1.0 + 1e-4).contains(&u) && dist < best_dist {
+                                best_dist = dist;
+                                best_xy = Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => {
+                    if let Some(c) = self.point_coords(center) {
+                        for t in seg_circle_intersections(origin, far, c, radius) {
+                            let dist = t * 10_000.0;
+                            if dist > 1e-3 && dist < best_dist {
+                                best_dist = dist;
+                                best_xy = Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+                    let hw = width * 0.5;
+                    let hh = height * 0.5;
+                    let corners = [
+                        [cx - hw, cy - hh],
+                        [cx + hw, cy - hh],
+                        [cx + hw, cy + hh],
+                        [cx - hw, cy + hh],
+                    ];
+                    for k in 0..4 {
+                        if let Some((t, u)) = seg_seg_intersection(origin, far, corners[k], corners[(k + 1) % 4]) {
+                            let dist = t * 10_000.0;
+                            if dist > 1e-3 && (-1e-4..=1.0 + 1e-4).contains(&u) && dist < best_dist {
+                                best_dist = dist;
+                                best_xy = Some([origin[0] + dir[0] * dist, origin[1] + dir[1] * dist]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some([nx, ny]) = best_xy {
+            self.set_point_coords(extend_pt_id, nx, ny)
+        } else {
+            false
+        }
+    }
+
     /// Toggles construction/centerline flag on an entity (construction geometry is excluded from solid profiles).
     pub fn toggle_construction(&mut self, entity_id: EntityId) -> Option<bool> {
         for e in &mut self.entities {
@@ -3049,4 +3423,97 @@ mod tests {
         assert_eq!(sk_lin.linear_pattern_all(3, 15.0, 2, 15.0), 5);
         assert_eq!(sk_lin.extract_profiles().len(), 6);
     }
+
+    #[test]
+    fn interactive_trim_split_extend_arc3pt_and_drag_work() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, false);
+        let p1 = sk.add_point(40.0, 0.0, false);
+        let l_horiz = sk.add_line(p0, p1, false);
+        let p2 = sk.add_point(20.0, -10.0, false);
+        let p3 = sk.add_point(20.0, 10.0, false);
+        let _l_cut = sk.add_line(p2, p3, false);
+
+        // Trim right half of l_horiz at (30, 0): leaves [0..20] intact
+        assert!(sk.trim_segment_at(l_horiz, 30.0, 0.0));
+        let remaining_horiz: Vec<_> = sk
+            .entities
+            .iter()
+            .filter_map(|e| match *e {
+                SketchEntity::Line { id, start, end, .. } => {
+                    let a = sk.point_coords(start)?;
+                    let b = sk.point_coords(end)?;
+                    if (a[1]).abs() < 1e-4 && (b[1]).abs() < 1e-4 {
+                        Some((id, a, b))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining_horiz.len(), 1);
+        assert!((remaining_horiz[0].2[0] - 20.0).abs() < 1e-3);
+
+        // Split remaining line at midpoint (10, 0)
+        let (mid_pt, _l1, l2) = sk.split_line_at(remaining_horiz[0].0, 10.0, 0.0).expect("split");
+        assert!((sk.point_coords(mid_pt).unwrap()[0] - 10.0).abs() < 1e-3);
+
+        // Add vertical boundary at x=50 and extend l2 toward it
+        let pb0 = sk.add_point(50.0, -20.0, true);
+        let pb1 = sk.add_point(50.0, 20.0, true);
+        sk.add_line(pb0, pb1, false);
+        // Move l2's right endpoint back to x=15 so extending past x=20 hits x=20 first
+        assert!(sk.extend_line_to_nearest(l2, 20.0, 0.0));
+        let (_, end2) = sk.line_endpoints(l2).unwrap();
+        assert!((sk.point_coords(end2).unwrap()[0] - 50.0).abs() < 1e-3);
+
+        // 3-point arc through (0,10) -> (10,20) -> (20,10) has center (10,10), R=10
+        let arc_id = sk.add_arc_3pt(0.0, 10.0, 10.0, 20.0, 20.0, 10.0, false).expect("arc3pt");
+        let arc_center = sk.entities.iter().find_map(|e| match *e {
+            SketchEntity::Arc { id, center, .. } if id == arc_id => sk.point_coords(center),
+            _ => None,
+        }).unwrap();
+        assert!((arc_center[0] - 10.0).abs() < 1e-6 && (arc_center[1] - 10.0).abs() < 1e-6);
+
+        // Centerline is construction geometry
+        let cl = sk.add_centerline(0.0, 0.0, 0.0, 50.0);
+        assert!(sk.entities.iter().find(|e| e.id() == cl).unwrap().is_construction());
+    }
+}
+
+fn seg_seg_intersection(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Option<(f64, f64)> {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let denom = r[0] * s[1] - r[1] * s[0];
+    if denom.abs() < 1e-10 {
+        return None;
+    }
+    let qmp = [c[0] - a[0], c[1] - a[1]];
+    let t = (qmp[0] * s[1] - qmp[1] * s[0]) / denom;
+    let u = (qmp[0] * r[1] - qmp[1] * r[0]) / denom;
+    Some((t, u))
+}
+
+fn seg_circle_intersections(a: [f64; 2], b: [f64; 2], c: [f64; 2], r: f64) -> Vec<f64> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let f = [a[0] - c[0], a[1] - c[1]];
+    let qa = d[0] * d[0] + d[1] * d[1];
+    if qa < 1e-12 {
+        return Vec::new();
+    }
+    let qb = 2.0 * (f[0] * d[0] + f[1] * d[1]);
+    let qc = f[0] * f[0] + f[1] * f[1] - r * r;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < 0.0 {
+        return Vec::new();
+    }
+    let s = disc.sqrt();
+    let mut out = Vec::new();
+    for t in [(-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa)] {
+        if (0.0..=1.0).contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }

@@ -1,93 +1,51 @@
-use crate::autosave;
-use crate::camera::{OrbitCamera, StandardView};
-use crate::picking::pick_mesh;
-use crate::renderer::{CadGpuResources, CadViewportCallback, DisplayMode};
-use crate::workspaces::EngineeringWorkspaces;
-use egui::{Color32, FontId, RichText, Sense, Vec2};
-use glam::Vec3;
-use hainbuch_core::{
-    BasePlane, BooleanOp, DependencyGraph, FaceSignature, FeatureDiagnostic, FeatureId,
-    FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, UndoHistory,
+//! Thin Desktop Application Coordinator for Hainbuch CAD 3.0.
+//! Delegates cleanly to modular subsystems: `document`, `viewport`, `commands`, `ui`, and `workspaces`.
+
+use crate::commands::{PendingFeatureCmd, PendingFeatureType};
+use crate::document::{autosave, DocumentController};
+use crate::ui::dialogs::{draw_dialogs, DialogAction, MeasurePick};
+use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
+use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction};
+use crate::ui::ribbon::{draw_command_ribbon, RibbonAction};
+use crate::ui::status_bar::draw_status_bar;
+use crate::ui::theme::{apply_hainbuch_theme, CAD_BLUE, CAD_GREEN, CAD_NAVY};
+use crate::ui::{CenterMode, RibbonTab, ViewportTool};
+use crate::viewport::{
+    draw_view_cube, pick_marquee, pick_mesh_bvh, CadGpuResources, CadViewportCallback, DisplayMode,
+    MarqueeMode, MeshBvh, OrbitCamera, SectionViewManager, SelectionEngine, StandardView,
 };
-use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
-use hainbuch_sketch::{Sketch2D, SketchEntity};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RibbonTab {
-    Features,
-    Sketch,
-    Parameters,
-    Assembly,
-    Drawing,
-    Fem,
-    Cam,
-    Evaluate,
-    File,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CenterMode {
-    Viewport3D,
-    Sketch2D,
-    Parameters,
-    Assembly,
-    Drawing,
-    Fem,
-    Cam,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewportTool {
-    Select,
-    Measure,
-}
-
-#[derive(Debug, Clone)]
-struct MeasurePick {
-    label: String,
-    point: Vec3,
-    extra: String,
-}
+use crate::workspaces::EngineeringWorkspaces;
+use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use glam::Vec3;
+use hainbuch_core::project::ProjectPackage;
+use hainbuch_core::{BasePlane, FaceSignature, FeatureKind, PartDocument, PlaneRef};
+use hainbuch_sketch::Sketch2D;
 
 pub struct HainbuchCadApp {
-    doc: PartDocument,
-    undo: UndoHistory,
-    rebuild_cache: RebuildCache,
-    current_file: Option<PathBuf>,
-
-    solid: Option<BrepSolid>,
-    mesh: Arc<RenderMesh>,
-    mesh_revision: u64,
-    mass_props: MassProperties,
-    mass_grams: f64,
-    diagnostics: Vec<FeatureDiagnostic>,
-    resolved_parameters: HashMap<String, f64>,
-    dag: DependencyGraph,
-    rebuild_ms: f64,
-
+    ctrl: DocumentController,
     camera: OrbitCamera,
+    bvh: MeshBvh,
+    selection: SelectionEngine,
+    section: SectionViewManager,
     display_mode: DisplayMode,
     show_grid: bool,
     show_planes: bool,
-    section_enabled: bool,
-    section_offset: f32,
 
     ribbon_tab: RibbonTab,
     center_mode: CenterMode,
-    workspaces: EngineeringWorkspaces,
     tool: ViewportTool,
-    selected_feature: Option<FeatureId>,
-    hover_face: u32,
-    selected_face: u32,
-    hover_edge: u32,
-    selected_edge: u32,
+    tree_state: FeatureManagerState,
+    pending_cmd: Option<PendingFeatureCmd>,
+    workspaces: EngineeringWorkspaces,
+
+    // Interactive marquee drag state in 3D viewport
+    marquee_start: Option<Pos2>,
+    marquee_current: Option<Pos2>,
 
     measure_picks: Vec<MeasurePick>,
     show_mass_modal: bool,
     show_view_popup: bool,
+    show_recovery_prompt: bool,
     status_toast: String,
     gpu_backend_name: String,
 }
@@ -107,1605 +65,456 @@ impl HainbuchCadApp {
                 .insert(resources);
         }
 
-        // Clean White & Hainbuch Red theme
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = Color32::from_rgb(255, 255, 255);
-        visuals.window_fill = Color32::from_rgb(252, 252, 253);
-        visuals.selection.bg_fill = Color32::from_rgb(209, 18, 26);
-        cc.egui_ctx.set_visuals(visuals);
+        apply_hainbuch_theme(&cc.egui_ctx);
 
-        let doc = PartDocument::sample_hainbuch_flange();
-        let mut app = Self {
-            doc,
-            undo: UndoHistory::default(),
-            rebuild_cache: RebuildCache::default(),
-            current_file: None,
-            solid: None,
-            mesh: Arc::new(RenderMesh::default()),
-            mesh_revision: 0,
-            mass_props: MassProperties::default(),
-            mass_grams: 0.0,
-            diagnostics: Vec::new(),
-            resolved_parameters: HashMap::new(),
-            dag: DependencyGraph::default(),
-            rebuild_ms: 0.0,
-            camera: OrbitCamera::default(),
+        let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let bvh = MeshBvh::build(&ctrl.mesh, ctrl.mesh_revision);
+        let mut camera = OrbitCamera::default();
+        camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+
+        Self {
+            ctrl,
+            camera,
+            bvh,
+            selection: SelectionEngine::default(),
+            section: SectionViewManager::default(),
             display_mode: DisplayMode::ShadedWithEdges,
             show_grid: true,
             show_planes: true,
-            section_enabled: false,
-            section_offset: 0.0,
             ribbon_tab: RibbonTab::Features,
             center_mode: CenterMode::Viewport3D,
-            workspaces: EngineeringWorkspaces::default(),
             tool: ViewportTool::Select,
-            selected_feature: None,
-            hover_face: 0,
-            selected_face: 0,
-            hover_edge: 0,
-            selected_edge: 0,
+            tree_state: FeatureManagerState::default(),
+            pending_cmd: None,
+            workspaces: EngineeringWorkspaces::default(),
+            marquee_start: None,
+            marquee_current: None,
             measure_picks: Vec::new(),
             show_mass_modal: false,
             show_view_popup: false,
-            status_toast: "Hainbuch Spannflansch DN110 geladen".into(),
+            show_recovery_prompt: autosave::has_recovery_autosave(),
+            status_toast: "Hainbuch CAD 3.0 bereit (Spannflansch DN110 geladen)".into(),
             gpu_backend_name,
-        };
-        app.rebuild();
-        app.camera
-            .fit_bbox(app.mass_props.bbox_min, app.mass_props.bbox_max);
-        app
+        }
     }
 
-    fn push_undo(&mut self) {
-        self.undo.push(self.doc.clone());
-    }
-
-    fn rebuild(&mut self) {
-        let out = self.doc.rebuild_incremental(&mut self.rebuild_cache, 0.15);
-        self.solid = out.solid;
-        self.mesh = Arc::new(out.mesh);
-        self.mesh_revision = self.mesh_revision.wrapping_add(1);
-        self.mass_props = out.mass_props;
-        self.mass_grams = out.mass_grams;
-        self.diagnostics = out.diagnostics;
-        self.resolved_parameters = out.resolved_parameters;
-        self.dag = out.dag;
-        self.rebuild_ms = out.elapsed_ms;
-        let _ = autosave::save_autosave(&self.doc);
-    }
-
-    fn is_editing_edge_feature(&self) -> bool {
-        self.selected_feature
-            .and_then(|id| self.doc.feature(id))
-            .map(|f| {
-                matches!(
-                    f.kind,
-                    FeatureKind::Fillet { .. }
-                        | FeatureKind::Chamfer { .. }
-                        | FeatureKind::AsymmetricChamfer { .. }
-                )
-            })
-            .unwrap_or(false)
-    }
-
-    fn last_sketch_id(&self) -> Option<FeatureId> {
-        self.doc
+    fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
+        self.ctrl.push_undo_atomic();
+        let n = self
+            .ctrl
+            .doc
             .features
             .iter()
-            .rev()
-            .find(|f| {
+            .filter(|f| {
                 matches!(
                     f.kind,
                     FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
                 )
             })
-            .map(|f| f.id)
-    }
-
-    fn add_new_sketch(&mut self, plane: BasePlane) {
-        self.push_undo();
-        let mut sk = Sketch2D::new();
-        sk.add_circle(0.0, 0.0, 25.0, false);
-        let n = self
-            .doc
-            .features
-            .iter()
-            .filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
             .count()
             + 1;
-        let id = self.doc.push_feature(
-            format!("Sketch{n} ({})", plane.label()),
+        let id = self.ctrl.doc.push_feature(
+            format!("Skizze{n} ({})", plane.label()),
             FeatureKind::Sketch {
                 plane: PlaneRef::new(plane, 0.0),
-                sketch: sk,
+                sketch: Sketch2D::new(),
             },
         );
-        self.selected_feature = Some(id);
-        self.status_toast = format!("Created Sketch{n} on {}", plane.label());
-        self.rebuild();
+        self.tree_state.selected_feature = Some(id);
+        self.pending_cmd = None;
+        self.center_mode = CenterMode::Sketch2D;
+        self.ribbon_tab = RibbonTab::Sketch;
+        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.ctrl.rebuild();
+        self.status_toast = format!(
+            "Neue leere Skizze{n} auf {} geoeffnet — direkt mit der Maus zeichnen",
+            plane.label()
+        );
     }
 
-    fn draw_command_ribbon(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("command_manager")
-            .exact_height(84.0)
-            .show(ctx, |ui| {
-                // Row 1: App title + Ribbon Tabs + Quick Undo/Redo/Rebuild
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("HAINBUCH CAD")
-                            .strong()
-                            .size(14.0)
-                            .color(Color32::from_rgb(209, 18, 26)),
-                    );
-                    ui.separator();
+    fn create_sketch_on_selected_face(&mut self) {
+        let primary_f = self.selection.primary_face();
+        let target_face = self
+            .ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id == primary_f && f.is_planar)
+            .or_else(|| {
+                self.ctrl
+                    .mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.is_planar && f.normal[1] > 0.9)
+            })
+            .or_else(|| self.ctrl.mesh.faces.iter().find(|f| f.is_planar));
 
-                    for (tab, label, mode) in [
-                        (RibbonTab::Features, "Features", CenterMode::Viewport3D),
-                        (RibbonTab::Sketch, "Skizze", CenterMode::Sketch2D),
-                        (RibbonTab::Parameters, "Parameter", CenterMode::Parameters),
-                        (RibbonTab::Assembly, "Baugruppe", CenterMode::Assembly),
-                        (RibbonTab::Drawing, "Zeichnung", CenterMode::Drawing),
-                        (RibbonTab::Fem, "FEM", CenterMode::Fem),
-                        (RibbonTab::Cam, "CAM", CenterMode::Cam),
-                        (RibbonTab::Evaluate, "Evaluieren", CenterMode::Viewport3D),
-                        (RibbonTab::File, "Datei", CenterMode::Viewport3D),
-                    ] {
-                        if ui.selectable_label(self.ribbon_tab == tab, label).clicked() {
-                            self.ribbon_tab = tab;
-                            self.center_mode = mode;
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Rebuild (Ctrl+B)").clicked() {
-                            self.rebuild();
-                            self.status_toast = format!("Rebuilt in {:.1} ms", self.rebuild_ms);
-                        }
-                        if ui
-                            .add_enabled(self.undo.can_redo(), egui::Button::new("Redo"))
-                            .clicked()
-                        {
-                            if let Some(next) = self.undo.redo(self.doc.clone()) {
-                                self.doc = next;
-                                self.rebuild();
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.undo.can_undo(), egui::Button::new("Undo"))
-                            .clicked()
-                        {
-                            if let Some(prev) = self.undo.undo(self.doc.clone()) {
-                                self.doc = prev;
-                                self.rebuild();
-                            }
-                        }
-                    });
-                });
-
-                ui.separator();
-
-                // Row 2: Active Tab Commands
-                ui.horizontal_wrapped(|ui| match self.ribbon_tab {
-                    RibbonTab::Features => {
-                        if ui.button("Extruded Boss").clicked() {
-                            let sk_id = self.last_sketch_id().unwrap_or_else(|| {
-                                self.add_new_sketch(BasePlane::Top);
-                                self.last_sketch_id().unwrap()
-                            });
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Boss-Extrude",
-                                FeatureKind::ExtrudeBoss {
-                                    sketch_id: sk_id,
-                                    depth_mm: 20.0,
-                                    symmetric: false,
-                                    reverse: false,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Extruded Cut").clicked() {
-                            let sk_id = self.last_sketch_id().unwrap_or_else(|| {
-                                self.add_new_sketch(BasePlane::Top);
-                                self.last_sketch_id().unwrap()
-                            });
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Cut-Extrude",
-                                FeatureKind::ExtrudeCut {
-                                    sketch_id: sk_id,
-                                    depth_mm: 20.0,
-                                    through_all: true,
-                                    symmetric: false,
-                                    reverse: false,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Hole Wizard (ISO)").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "M10 Counterbore Hole",
-                                FeatureKind::HoleWizard {
-                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    x_mm: 0.0,
-                                    y_mm: 0.0,
-                                    diameter_mm: 10.5,
-                                    depth_mm: 30.0,
-                                    through_all: true,
-                                    counterbore_dia_mm: 18.0,
-                                    counterbore_depth_mm: 10.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Bolt Circle").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Bolt-Circle Pattern",
-                                FeatureKind::CircularHolePattern {
-                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    bolt_circle_dia_mm: 80.0,
-                                    hole_dia_mm: 8.5,
-                                    count: 6,
-                                    start_angle_deg: 0.0,
-                                    depth_mm: 25.0,
-                                    through_all: true,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        ui.separator();
-                        if ui.button("Fillet").clicked() {
-                            self.push_undo();
-                            let edge_ids = if self.selected_edge != 0 {
-                                vec![self.selected_edge]
-                            } else {
-                                Vec::new()
-                            };
-                            let id = self.doc.push_feature(
-                                "Fillet",
-                                FeatureKind::Fillet {
-                                    edge_ids,
-                                    edge_signatures: Vec::new(),
-                                    radius_mm: 1.5,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Chamfer").clicked() {
-                            self.push_undo();
-                            let edge_ids = if self.selected_edge != 0 {
-                                vec![self.selected_edge]
-                            } else {
-                                Vec::new()
-                            };
-                            let id = self.doc.push_feature(
-                                "Fase",
-                                FeatureKind::Chamfer {
-                                    edge_ids,
-                                    edge_signatures: Vec::new(),
-                                    distance_mm: 1.5,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Asym. Fase").clicked() {
-                            self.push_undo();
-                            let edge_ids = if self.selected_edge != 0 {
-                                vec![self.selected_edge]
-                            } else {
-                                Vec::new()
-                            };
-                            let id = self.doc.push_feature(
-                                "Asym. Fase 1.5x3",
-                                FeatureKind::AsymmetricChamfer {
-                                    edge_ids,
-                                    edge_signatures: Vec::new(),
-                                    dist1_mm: 1.5,
-                                    dist2_mm: 3.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Wandung").clicked() {
-                            self.push_undo();
-                            let face_ids = if self.selected_face != 0 {
-                                vec![self.selected_face]
-                            } else {
-                                vec![1]
-                            };
-                            let id = self.doc.push_feature(
-                                "Wandung 3mm",
-                                FeatureKind::Shell {
-                                    remove_face_ids: face_ids,
-                                    face_signatures: Vec::new(),
-                                    thickness_mm: 3.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Rotation").clicked() {
-                            let sk_id = self.last_sketch_id().unwrap_or_else(|| {
-                                self.add_new_sketch(BasePlane::Front);
-                                self.last_sketch_id().unwrap()
-                            });
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Rotation 360",
-                                FeatureKind::RevolveBoss {
-                                    sketch_id: sk_id,
-                                    angle_deg: 360.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Ausformung").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Konus-Ausformung",
-                                FeatureKind::LoftConic {
-                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    bottom_dia_mm: 80.0,
-                                    mid_dia_mm: 65.0,
-                                    top_dia_mm: 45.0,
-                                    height_mm: 40.0,
-                                    ruled: false,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Spiegeln").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Koerper spiegeln",
-                                FeatureKind::MirrorBody {
-                                    plane: PlaneRef::new(BasePlane::Right, 0.0),
-                                    fuse: true,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Formschraege").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Formschraege 3 deg",
-                                FeatureKind::Draft {
-                                    neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    angle_deg: 3.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Lin. Muster").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Lineares Muster",
-                                FeatureKind::LinearPattern {
-                                    count_x: 2,
-                                    spacing_x_mm: 130.0,
-                                    count_z: 1,
-                                    spacing_z_mm: 130.0,
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Ref-Ebene").clicked() {
-                            self.push_undo();
-                            let id = self.doc.push_feature(
-                                "Ref-Ebene +30mm",
-                                FeatureKind::RefPlane {
-                                    plane: PlaneRef::new(BasePlane::Top, 30.0),
-                                },
-                            );
-                            self.selected_feature = Some(id);
-                            self.rebuild();
-                        }
-                        if ui.button("Boolesch").clicked() {
-                            if let Some(sk_id) = self.last_sketch_id() {
-                                self.push_undo();
-                                let id = self.doc.push_feature(
-                                    "Boolesche Kombination",
-                                    FeatureKind::BooleanCombine {
-                                        op: BooleanOp::Fuse,
-                                        secondary_sketch_id: sk_id,
-                                        depth_mm: 20.0,
-                                        symmetric: false,
-                                    },
-                                );
-                                self.selected_feature = Some(id);
-                                self.rebuild();
-                            }
-                        }
-                    }
-                    RibbonTab::Parameters => {
-                        ui.label("Globale Parameter & Gleichungen aktiv - bearbeiten im Hauptbereich.");
-                        if ui.button("Zurueck zu 3D").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.ribbon_tab = RibbonTab::Features;
-                        }
-                    }
-                    RibbonTab::Assembly => {
-                        ui.label("Baugruppen-Workspace aktiv (6-DOF Mates, Kollision, Abstand, Schwerpunkt, BOM).");
-                        if ui.button("Zurueck zu 3D").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.ribbon_tab = RibbonTab::Features;
-                        }
-                    }
-                    RibbonTab::Drawing => {
-                        ui.label("2D-Zeichnungs-Workspace aktiv (OpenCASCADE HLR, Schnitt A-A, SVG/PDF/DXF).");
-                        if ui.button("Zurueck zu 3D").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.ribbon_tab = RibbonTab::Features;
-                        }
-                    }
-                    RibbonTab::Fem => {
-                        ui.label("Struktur-FEM-Workspace aktiv (Hex8-PCG Solver + 3-Stufen Netzkonvergenz).");
-                        if ui.button("Zurueck zu 3D").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.ribbon_tab = RibbonTab::Features;
-                        }
-                    }
-                    RibbonTab::Cam => {
-                        ui.label("CAM/CNC-Workspace aktiv (Fanuc/ISO, Siemens 840D, Heidenhain TNC + DMU 50 Safety).");
-                        if ui.button("Zurueck zu 3D").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.ribbon_tab = RibbonTab::Features;
-                        }
-                    }
-                    RibbonTab::Sketch => {
-                        if ui.button("Sketch on Front (XY)").clicked() {
-                            self.add_new_sketch(BasePlane::Front);
-                        }
-                        if ui.button("Sketch on Top (XZ)").clicked() {
-                            self.add_new_sketch(BasePlane::Top);
-                        }
-                        if ui.button("Sketch on Right (YZ)").clicked() {
-                            self.add_new_sketch(BasePlane::Right);
-                        }
-                        if ui.button("Skizze auf Flaeche").clicked() {
-                            let target_face = self
-                                .mesh
-                                .faces
-                                .iter()
-                                .find(|f| f.id == self.selected_face && f.is_planar)
-                                .or_else(|| self.mesh.faces.iter().find(|f| f.is_planar && f.normal[1] > 0.9))
-                                .or_else(|| self.mesh.faces.iter().find(|f| f.is_planar));
-                            if let Some(fmeta) = target_face {
-                                let sig = FaceSignature::from(fmeta);
-                                let fid_num = fmeta.id;
-                                self.push_undo();
-                                let mut sk = Sketch2D::new();
-                                sk.add_circle(0.0, 0.0, 15.0, false);
-                                let id = self.doc.push_feature(
-                                    format!("Skizze auf Flaeche #{fid_num}"),
-                                    FeatureKind::SketchOnFace {
-                                        face_id: fid_num,
-                                        face_signature: sig,
-                                        fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                        sketch: sk,
-                                    },
-                                );
-                                self.selected_feature = Some(id);
-                                self.center_mode = CenterMode::Sketch2D;
-                                self.rebuild();
-                                self.status_toast = format!("Skizze auf planarer Flaeche #{fid_num} erstellt");
-                            } else {
-                                self.status_toast = "Keine planare Flaeche am Grundkoerper gefunden".into();
-                            }
-                        }
-                        if ui.button("3D Ansicht").clicked() {
-                            self.center_mode = CenterMode::Viewport3D;
-                        }
-                        ui.separator();
-                        let active_sketch_id = self.selected_feature.filter(|id| {
-                            self.doc
-                                .feature(*id)
-                                .map(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
-                                .unwrap_or(false)
-                        });
-                        if ui
-                            .add_enabled(active_sketch_id.is_some(), egui::Button::new("+ Circle"))
-                            .clicked()
-                        {
-                            if let Some(id) = active_sketch_id {
-                                self.push_undo();
-                                if let Some(node) = self.doc.feature_mut(id) {
-                                    if let FeatureKind::Sketch { sketch, .. } = &mut node.kind {
-                                        sketch.add_circle(0.0, 0.0, 20.0, false);
-                                    }
-                                }
-                                self.rebuild();
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                active_sketch_id.is_some(),
-                                egui::Button::new("+ Center Rectangle"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(id) = active_sketch_id {
-                                self.push_undo();
-                                if let Some(node) = self.doc.feature_mut(id) {
-                                    if let FeatureKind::Sketch { sketch, .. } = &mut node.kind {
-                                        sketch.add_rectangle(0.0, 0.0, 50.0, 30.0, false);
-                                    }
-                                }
-                                self.rebuild();
-                            }
-                        }
-                    }
-                    RibbonTab::Evaluate => {
-                        let measuring = self.tool == ViewportTool::Measure;
-                        if ui.selectable_label(measuring, "Measure Tool").clicked() {
-                            self.tool = if measuring {
-                                ViewportTool::Select
-                            } else {
-                                self.measure_picks.clear();
-                                ViewportTool::Measure
-                            };
-                        }
-                        if ui.button("Mass Properties").clicked() {
-                            self.show_mass_modal = !self.show_mass_modal;
-                        }
-                        if ui
-                            .selectable_label(self.section_enabled, "Section View")
-                            .clicked()
-                        {
-                            self.section_enabled = !self.section_enabled;
-                        }
-                        if self.section_enabled {
-                            ui.add(
-                                egui::Slider::new(&mut self.section_offset, -120.0..=120.0)
-                                    .text("Z cut (mm)"),
-                            );
-                        }
-                        ui.separator();
-                        ui.label("Material:");
-                        egui::ComboBox::from_id_salt("material_combo")
-                            .selected_text(self.doc.material.name())
-                            .show_ui(ui, |ui| {
-                                for mat in MaterialKind::ALL {
-                                    if ui
-                                        .selectable_value(&mut self.doc.material, mat, mat.name())
-                                        .clicked()
-                                    {
-                                        self.mass_grams = (self.mass_props.volume_mm3 / 1000.0)
-                                            * self.doc.material.density_g_cm3();
-                                    }
-                                }
-                            });
-                    }
-                    RibbonTab::File => {
-                        if ui.button("New Empty Part").clicked() {
-                            self.push_undo();
-                            self.doc = PartDocument::empty("Part1");
-                            self.selected_feature = None;
-                            self.current_file = None;
-                            self.rebuild();
-                            self.status_toast = "Created new empty part".into();
-                        }
-                        if ui.button("Hainbuch Flange Sample").clicked() {
-                            self.push_undo();
-                            self.doc = PartDocument::sample_hainbuch_flange();
-                            self.selected_feature = None;
-                            self.rebuild();
-                            self.camera
-                                .fit_bbox(self.mass_props.bbox_min, self.mass_props.bbox_max);
-                            self.status_toast = "Loaded Hainbuch Spannflansch sample".into();
-                        }
-                        ui.separator();
-                        if ui.button("Open .hcad").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Hainbuch CAD", &["hcad", "json"])
-                                .pick_file()
-                            {
-                                match PartDocument::load_from_file(&p) {
-                                    Ok(loaded) => {
-                                        self.push_undo();
-                                        self.doc = loaded;
-                                        self.current_file = Some(p.clone());
-                                        self.selected_feature = None;
-                                        self.rebuild();
-                                        self.camera.fit_bbox(
-                                            self.mass_props.bbox_min,
-                                            self.mass_props.bbox_max,
-                                        );
-                                        self.status_toast = format!("Opened {}", p.display());
-                                    }
-                                    Err(e) => self.status_toast = format!("Open error: {e}"),
-                                }
-                            }
-                        }
-                        if ui.button("Save .hcad").clicked() {
-                            let target = self.current_file.clone().or_else(|| {
-                                rfd::FileDialog::new()
-                                    .set_file_name(format!("{}.hcad", self.doc.name))
-                                    .add_filter("Hainbuch CAD", &["hcad"])
-                                    .save_file()
-                            });
-                            if let Some(p) = target {
-                                match self.doc.save_to_file(&p) {
-                                    Ok(()) => {
-                                        self.current_file = Some(p.clone());
-                                        self.status_toast = format!("Saved {}", p.display());
-                                    }
-                                    Err(e) => self.status_toast = format!("Save error: {e}"),
-                                }
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Import .STEP").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("STEP CAD", &["step", "stp", "STEP", "STP"])
-                                .pick_file()
-                            {
-                                self.push_undo();
-                                let fname = p
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "Imported.step".into());
-                                let id = self
-                                    .doc
-                                    .push_feature(fname, FeatureKind::ImportedStep { path: p });
-                                self.selected_feature = Some(id);
-                                self.rebuild();
-                                self.camera
-                                    .fit_bbox(self.mass_props.bbox_min, self.mass_props.bbox_max);
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.solid.is_some(), egui::Button::new("Export .STEP"))
-                            .clicked()
-                        {
-                            if let (Some(solid), Some(p)) = (
-                                &self.solid,
-                                rfd::FileDialog::new()
-                                    .set_file_name(format!("{}.step", self.doc.name))
-                                    .add_filter("STEP AP214", &["step", "stp"])
-                                    .save_file(),
-                            ) {
-                                match solid.export_step(&p) {
-                                    Ok(()) => {
-                                        self.status_toast = format!("Exported STEP: {}", p.display())
-                                    }
-                                    Err(e) => {
-                                        self.status_toast = format!("STEP export failed: {e}")
-                                    }
-                                }
-                            }
-                        }
-                        if ui.button("Autosave wiederherstellen").clicked() {
-                            if let Some(rec) = autosave::load_autosave() {
-                                self.push_undo();
-                                self.doc = rec;
-                                self.selected_feature = None;
-                                self.rebuild();
-                                self.status_toast = "Autosave wiederhergestellt".into();
-                            } else {
-                                self.status_toast = "Keine Autosave-Datei vorhanden".into();
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.solid.is_some(), egui::Button::new("Export .STL"))
-                            .clicked()
-                        {
-                            if let (Some(solid), Some(p)) = (
-                                &self.solid,
-                                rfd::FileDialog::new()
-                                    .set_file_name(format!("{}.stl", self.doc.name))
-                                    .add_filter("STL Mesh", &["stl"])
-                                    .save_file(),
-                            ) {
-                                match solid.export_stl(&p, 0.08) {
-                                    Ok(()) => {
-                                        self.status_toast = format!("Exported STL: {}", p.display())
-                                    }
-                                    Err(e) => {
-                                        self.status_toast = format!("STL export failed: {e}")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            });
+        if let Some(fmeta) = target_face {
+            let sig = FaceSignature::from(fmeta);
+            let fid_num = fmeta.id;
+            self.ctrl.push_undo_atomic();
+            let id = self.ctrl.doc.push_feature(
+                format!("Skizze auf Flaeche #{fid_num}"),
+                FeatureKind::SketchOnFace {
+                    face_id: fid_num,
+                    face_signature: sig,
+                    fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    sketch: Sketch2D::new(),
+                },
+            );
+            self.tree_state.selected_feature = Some(id);
+            self.pending_cmd = None;
+            self.center_mode = CenterMode::Sketch2D;
+            self.ribbon_tab = RibbonTab::Sketch;
+            self.ctrl.rebuild();
+            self.status_toast = format!("Leere Skizze auf planarer Flaeche #{fid_num} erstellt");
+        } else {
+            self.status_toast = "Keine planare Flaeche am Grundkoerper gefunden".into();
+        }
     }
 
-    fn draw_feature_manager(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("feature_manager")
-            .resizable(true)
-            .default_width(295.0)
-            .min_width(240.0)
-            .show(ctx, |ui| {
-                ui.heading(RichText::new("FeatureManager").size(15.0));
-                ui.horizontal(|ui| {
-                    ui.label("Part:");
-                    ui.text_edit_singleline(&mut self.doc.name);
-                });
-                ui.label(
-                    RichText::new(format!("Material: {}", self.doc.material.name()))
-                        .small()
-                        .color(Color32::from_gray(90)),
-                );
-                ui.separator();
+    fn start_feature_command(&mut self, cmd_type: PendingFeatureType) {
+        // Commit any open existing-feature edit transaction cleanly before starting a new command
+        self.ctrl.commit_transaction();
+        let sk_id = self
+            .tree_state
+            .selected_feature
+            .filter(|id| {
+                self.ctrl
+                    .doc
+                    .feature(*id)
+                    .map(|f| {
+                        matches!(
+                            f.kind,
+                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+            .or_else(|| self.ctrl.last_sketch_id());
 
-                // Reference Geometry
-                egui::CollapsingHeader::new("Reference Geometry")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for plane in [BasePlane::Front, BasePlane::Top, BasePlane::Right] {
-                            ui.horizontal(|ui| {
-                                ui.label(plane.label());
-                                if ui.small_button("Sketch").clicked() {
-                                    self.add_new_sketch(plane);
-                                }
-                            });
-                        }
-                    });
+        let needs_sketch = matches!(
+            cmd_type,
+            PendingFeatureType::ExtrudeBoss
+                | PendingFeatureType::ExtrudeCut
+                | PendingFeatureType::RevolveBoss
+                | PendingFeatureType::BooleanCombine
+        );
+        if needs_sketch && sk_id.is_none() {
+            self.status_toast =
+                "Bitte zuerst eine Skizze erstellen (Reiter 'Skizze' -> Neue Skizze)".into();
+            return;
+        }
 
-                ui.separator();
-
-                // Rollback Bar Controls
-                let total = self.doc.features.len();
-                let current_limit = self.doc.rollback_count.unwrap_or(total).min(total);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Rollback:").strong().small());
-                    if ui
-                        .add_enabled(current_limit > 0, egui::Button::new("Up").small())
-                        .clicked()
-                    {
-                        self.doc.rollback_count = Some(current_limit - 1);
-                        self.rebuild();
-                    }
-                    if ui
-                        .add_enabled(current_limit < total, egui::Button::new("Down").small())
-                        .clicked()
-                    {
-                        let next = current_limit + 1;
-                        self.doc.rollback_count = if next >= total { None } else { Some(next) };
-                        self.rebuild();
-                    }
-                    if ui
-                        .add_enabled(current_limit < total, egui::Button::new("End").small())
-                        .clicked()
-                    {
-                        self.doc.rollback_count = None;
-                        self.rebuild();
-                    }
-                    ui.label(RichText::new(format!("{current_limit}/{total}")).small());
-                });
-
-                ui.separator();
-
-                // Feature Tree List
-                let mut need_rebuild = false;
-                let mut delete_id: Option<FeatureId> = None;
-                let mut move_op: Option<(FeatureId, usize)> = None;
-
-                // Configurations bar
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Konfig:").small());
-                    let active_label = self
-                        .doc
-                        .active_configuration
-                        .clone()
-                        .unwrap_or_else(|| "Standard".to_string());
-                    let cfg_names: Vec<String> = self
-                        .doc
-                        .configurations
-                        .iter()
-                        .map(|c| c.name.clone())
-                        .collect();
-                    let mut chosen: Option<String> = None;
-                    egui::ComboBox::from_id_salt("cfg_combo")
-                        .selected_text(&active_label)
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for name in &cfg_names {
-                                let sel = self.doc.active_configuration.as_deref() == Some(name);
-                                if ui.selectable_label(sel, name).clicked() {
-                                    chosen = Some(name.clone());
-                                }
-                            }
-                        });
-                    if let Some(cname) = chosen {
-                        self.push_undo();
-                        if self.doc.activate_configuration(&cname) {
-                            need_rebuild = true;
-                        }
-                    }
-                    if ui.small_button("+ Konfig").clicked() {
-                        self.push_undo();
-                        let next_n = self.doc.configurations.len() + 1;
-                        self.doc.save_configuration(format!("Konfig {next_n}"));
-                    }
-                });
-
-                ui.separator();
-
-                let feat_count = self.doc.features.len();
-                egui::ScrollArea::vertical()
-                    .id_salt("feature_tree_scroll")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for idx in 0..self.doc.features.len() {
-                            if idx == current_limit {
-                                ui.colored_label(
-                                    Color32::from_rgb(200, 140, 10),
-                                    "---------- Rollback Bar ----------",
-                                );
-                            }
-                            let rolled_back = idx >= current_limit;
-                            let feat_id = self.doc.features[idx].id;
-                            let icon = self.doc.features[idx].icon();
-                            let name = self.doc.features[idx].name.clone();
-                            let folder = self.doc.features[idx].folder.clone();
-                            let mut suppressed = self.doc.features[idx].suppressed;
-                            let has_err =
-                                self.diagnostics.iter().any(|d| d.feature_id == feat_id);
-                            let selected = self.selected_feature == Some(feat_id);
-                            let n_parents = self.dag.parents_of(feat_id).len();
-                            let n_children = self.dag.children_of(feat_id).len();
-
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut suppressed, "").changed() {
-                                    self.push_undo();
-                                    self.doc.features[idx].suppressed = suppressed;
-                                    need_rebuild = true;
-                                }
-                                if let Some(fld) = &folder {
-                                    ui.label(
-                                        RichText::new(format!("[{fld}]"))
-                                            .small()
-                                            .color(Color32::from_gray(120)),
-                                    );
-                                }
-                                let mut text = RichText::new(format!("{icon} {name}"));
-                                if suppressed || rolled_back {
-                                    text = text.strikethrough().color(Color32::from_gray(140));
-                                } else if has_err {
-                                    text = text.color(Color32::from_rgb(200, 40, 40));
-                                }
-                                let resp = ui
-                                    .selectable_label(selected, text)
-                                    .on_hover_text(format!(
-                                        "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children} (Rechtsklick fuer Menue)"
-                                    ));
-                                if resp.clicked() {
-                                    self.selected_feature = Some(feat_id);
-                                }
-                                resp.context_menu(|ui| {
-                                    ui.label(RichText::new(format!("#{feat_id} {name}")).strong());
-                                    ui.separator();
-                                    if ui.button("Bearbeiten").clicked() {
-                                        self.selected_feature = Some(feat_id);
-                                        if matches!(
-                                            self.doc.features[idx].kind,
-                                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                                        ) {
-                                            self.center_mode = CenterMode::Sketch2D;
-                                            self.ribbon_tab = RibbonTab::Sketch;
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .button(if suppressed { "Aktivieren" } else { "Unterdruecken" })
-                                        .clicked()
-                                    {
-                                        self.push_undo();
-                                        match self.doc.set_feature_suppressed_checked(feat_id, !suppressed) {
-                                            Ok(cascaded) => {
-                                                if !cascaded.is_empty() {
-                                                    self.status_toast = format!(
-                                                        "Feature #{feat_id} + {} abhaengige Kinder unterdrueckt",
-                                                        cascaded.len()
-                                                    );
-                                                }
-                                                need_rebuild = true;
-                                            }
-                                            Err(msg) => self.status_toast = msg,
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Rollback bis hier").clicked() {
-                                        self.doc.rollback_count = Some(idx + 1);
-                                        need_rebuild = true;
-                                        ui.close_menu();
-                                    }
-                                    if idx > 0 && ui.button("Nach oben").clicked() {
-                                        move_op = Some((feat_id, idx - 1));
-                                        ui.close_menu();
-                                    }
-                                    if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
-                                        move_op = Some((feat_id, idx + 1));
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Loeschen").clicked() {
-                                        delete_id = Some(feat_id);
-                                        ui.close_menu();
-                                    }
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("x").clicked() {
-                                            delete_id = Some(feat_id);
-                                        }
-                                        if ui
-                                            .add_enabled(idx + 1 < feat_count, egui::Button::new("v").small())
-                                            .clicked()
-                                        {
-                                            move_op = Some((feat_id, idx + 1));
-                                        }
-                                        if ui
-                                            .add_enabled(idx > 0, egui::Button::new("^").small())
-                                            .clicked()
-                                        {
-                                            move_op = Some((feat_id, idx - 1));
-                                        }
-                                    },
-                                );
-                            });
-                        }
-                        if current_limit == total {
-                            ui.colored_label(
-                                Color32::from_rgb(200, 140, 10),
-                                "---------- Rollback Bar ----------",
-                            );
-                        }
-                    });
-
-                if let Some((mid, target)) = move_op {
-                    self.push_undo();
-                    match self.doc.move_feature_checked(mid, target) {
-                        Ok(()) => need_rebuild = true,
-                        Err(msg) => self.status_toast = msg,
-                    }
-                }
-
-                if let Some(did) = delete_id {
-                    self.push_undo();
-                    match self.doc.delete_feature_checked(did) {
-                        Ok(()) => {
-                            if self.selected_feature == Some(did) {
-                                self.selected_feature = None;
-                            }
-                            need_rebuild = true;
-                        }
-                        Err(msg) => {
-                            self.status_toast = msg;
-                        }
-                    }
-                }
-
-                ui.separator();
-
-                // PropertyManager for selected feature
-                ui.heading(RichText::new("PropertyManager").size(14.0));
-                if let Some(fid) = self.selected_feature {
-                    if self.draw_property_manager(ui, fid) {
-                        need_rebuild = true;
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("Click any feature in the tree to edit its parameters live.")
-                            .small()
-                            .color(Color32::from_gray(100)),
-                    );
-                }
-
-                // Diagnostics banner
-                if !self.diagnostics.is_empty() {
-                    ui.separator();
-                    for diag in &self.diagnostics {
-                        ui.colored_label(
-                            Color32::from_rgb(195, 35, 35),
-                            format!("Feature #{}: {}", diag.feature_id, diag.message),
-                        );
-                    }
-                }
-
-                if need_rebuild {
-                    self.rebuild();
-                }
-            });
+        let mut cmd = PendingFeatureCmd::start(
+            cmd_type,
+            sk_id,
+            &self.selection.selected_edges,
+            &self.selection.selected_faces,
+        );
+        cmd.update_preview_if_needed(&self.ctrl.doc);
+        self.status_toast = format!(
+            "{} im PropertyManager geoeffnet — Vorschau pruefen & mit OK bestaetigen",
+            cmd_type.title_de()
+        );
+        self.pending_cmd = Some(cmd);
     }
 
-    fn draw_property_manager(&mut self, ui: &mut egui::Ui, feat_id: FeatureId) -> bool {
-        let mut changed = false;
-        let selected_edge_now = self.selected_edge;
-        let Some(node) = self.doc.feature_mut(feat_id) else {
-            return false;
+    fn commit_pending_feature(&mut self) {
+        let Some(cmd) = self.pending_cmd.take() else {
+            return;
         };
-
-        egui::ScrollArea::vertical()
-            .id_salt("prop_mgr_scroll")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Name:");
-                    ui.text_edit_singleline(&mut node.name);
-                });
-                ui.add_space(4.0);
-
-                match &mut node.kind {
-                    FeatureKind::Sketch { plane, sketch } => {
-                        changed |= draw_plane_editor(ui, plane);
-                        ui.separator();
-                        ui.label(RichText::new("Sketch Entities (mm):").strong());
-                        for ent in &mut sketch.entities {
-                            match ent {
-                                SketchEntity::Circle { id, radius, .. } => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("Circle #{id} R:"));
-                                        let mut dia = *radius * 2.0;
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut dia)
-                                                    .speed(0.5)
-                                                    .range(0.5..=1000.0)
-                                                    .prefix("Ø ")
-                                                    .suffix(" mm"),
-                                            )
-                                            .changed()
-                                        {
-                                            *radius = (dia * 0.5).max(0.25);
-                                            changed = true;
-                                        }
-                                    });
-                                }
-                                SketchEntity::Rectangle {
-                                    id,
-                                    cx,
-                                    cy,
-                                    width,
-                                    height,
-                                    ..
-                                } => {
-                                    ui.label(RichText::new(format!("Rect #{id}")).strong());
-                                    ui.horizontal(|ui| {
-                                        ui.label("W:");
-                                        changed |= ui
-                                            .add(
-                                                egui::DragValue::new(width)
-                                                    .speed(0.5)
-                                                    .range(0.5..=1000.0),
-                                            )
-                                            .changed();
-                                        ui.label("H:");
-                                        changed |= ui
-                                            .add(
-                                                egui::DragValue::new(height)
-                                                    .speed(0.5)
-                                                    .range(0.5..=1000.0),
-                                            )
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("X:");
-                                        changed |=
-                                            ui.add(egui::DragValue::new(cx).speed(0.5)).changed();
-                                        ui.label("Y:");
-                                        changed |=
-                                            ui.add(egui::DragValue::new(cy).speed(0.5)).changed();
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    FeatureKind::ExtrudeBoss {
-                        depth_mm,
-                        symmetric,
-                        reverse,
-                        ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Depth:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(depth_mm)
-                                        .speed(0.5)
-                                        .range(0.5..=1000.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        changed |= ui.checkbox(symmetric, "Mid Plane (Symmetric)").changed();
-                        changed |= ui.checkbox(reverse, "Reverse Direction").changed();
-                    }
-                    FeatureKind::ExtrudeCut {
-                        depth_mm,
-                        through_all,
-                        symmetric,
-                        reverse,
-                        ..
-                    } => {
-                        changed |= ui.checkbox(through_all, "Through All").changed();
-                        if !*through_all {
-                            ui.horizontal(|ui| {
-                                ui.label("Depth:");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(depth_mm)
-                                            .speed(0.5)
-                                            .range(0.5..=1000.0)
-                                            .suffix(" mm"),
-                                    )
-                                    .changed();
-                            });
-                            changed |= ui.checkbox(symmetric, "Mid Plane").changed();
-                        }
-                        changed |= ui.checkbox(reverse, "Reverse Direction").changed();
-                    }
-                    FeatureKind::HoleWizard {
-                        plane,
-                        x_mm,
-                        y_mm,
-                        diameter_mm,
-                        depth_mm,
-                        through_all,
-                        counterbore_dia_mm,
-                        counterbore_depth_mm,
-                    } => {
-                        changed |= draw_plane_editor(ui, plane);
-                        ui.horizontal(|ui| {
-                            ui.label("ISO Preset:");
-                            for (lbl, d, cb_d, cb_h) in [
-                                ("M6", 6.6, 11.0, 6.4),
-                                ("M8", 9.0, 15.0, 8.6),
-                                ("M10", 11.0, 18.0, 10.6),
-                                ("M12", 13.5, 20.0, 12.6),
-                            ] {
-                                if ui.small_button(lbl).clicked() {
-                                    *diameter_mm = d;
-                                    *counterbore_dia_mm = cb_d;
-                                    *counterbore_depth_mm = cb_h;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Pos X/Y:");
-                            changed |= ui.add(egui::DragValue::new(x_mm).speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(y_mm).speed(0.5)).changed();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Diameter:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(diameter_mm)
-                                        .speed(0.2)
-                                        .range(1.0..=200.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        changed |= ui.checkbox(through_all, "Through All").changed();
-                        if !*through_all {
-                            ui.horizontal(|ui| {
-                                ui.label("Depth:");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(depth_mm)
-                                            .speed(0.5)
-                                            .range(1.0..=500.0)
-                                            .suffix(" mm"),
-                                    )
-                                    .changed();
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("C'bore Ø/H:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(counterbore_dia_mm)
-                                        .speed(0.2)
-                                        .range(0.0..=250.0),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(counterbore_depth_mm)
-                                        .speed(0.2)
-                                        .range(0.0..=100.0),
-                                )
-                                .changed();
-                        });
-                    }
-                    FeatureKind::CircularHolePattern {
-                        plane,
-                        bolt_circle_dia_mm,
-                        hole_dia_mm,
-                        count,
-                        start_angle_deg,
-                        depth_mm,
-                        through_all,
-                    } => {
-                        changed |= draw_plane_editor(ui, plane);
-                        ui.horizontal(|ui| {
-                            ui.label("Bolt Circle Ø:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(bolt_circle_dia_mm)
-                                        .speed(0.5)
-                                        .range(5.0..=1000.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Hole Ø:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(hole_dia_mm)
-                                        .speed(0.2)
-                                        .range(1.0..=100.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Count:");
-                            changed |= ui
-                                .add(egui::DragValue::new(count).range(1..=48))
-                                .changed();
-                            ui.label("Angle:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(start_angle_deg)
-                                        .speed(1.0)
-                                        .suffix("°"),
-                                )
-                                .changed();
-                        });
-                        changed |= ui.checkbox(through_all, "Through All").changed();
-                        if !*through_all {
-                            ui.horizontal(|ui| {
-                                ui.label("Depth:");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(depth_mm)
-                                            .speed(0.5)
-                                            .range(1.0..=500.0)
-                                            .suffix(" mm"),
-                                    )
-                                    .changed();
-                            });
-                        }
-                    }
-                    FeatureKind::Fillet {
-                        edge_ids,
-                        radius_mm,
-                        ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Radius:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(radius_mm)
-                                        .speed(0.1)
-                                        .range(0.1..=25.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        ui.label(
-                            RichText::new(if edge_ids.is_empty() {
-                                "Edges: ALL valid edges (click an edge in 3D to target specific edges)".into()
-                            } else {
-                                format!("Selected edges ({}): {:?}", edge_ids.len(), edge_ids)
-                            })
-                            .small(),
-                        );
-                        ui.horizontal(|ui| {
-                            if selected_edge_now != 0
-                                && ui
-                                    .small_button(format!("+ Add Edge #{selected_edge_now}"))
-                                    .clicked()
-                                && !edge_ids.contains(&selected_edge_now)
-                            {
-                                edge_ids.push(selected_edge_now);
-                                changed = true;
-                            }
-                            if !edge_ids.is_empty() && ui.small_button("Use All Edges").clicked() {
-                                edge_ids.clear();
-                                changed = true;
-                            }
-                        });
-                    }
-                    FeatureKind::Chamfer {
-                        edge_ids,
-                        distance_mm,
-                        ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Distance (45°):");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(distance_mm)
-                                        .speed(0.1)
-                                        .range(0.1..=25.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                        ui.label(
-                            RichText::new(if edge_ids.is_empty() {
-                                "Edges: ALL valid edges".into()
-                            } else {
-                                format!("Selected edges ({}): {:?}", edge_ids.len(), edge_ids)
-                            })
-                            .small(),
-                        );
-                        ui.horizontal(|ui| {
-                            if selected_edge_now != 0
-                                && ui
-                                    .small_button(format!("+ Add Edge #{selected_edge_now}"))
-                                    .clicked()
-                                && !edge_ids.contains(&selected_edge_now)
-                            {
-                                edge_ids.push(selected_edge_now);
-                                changed = true;
-                            }
-                            if !edge_ids.is_empty() && ui.small_button("Use All Edges").clicked() {
-                                edge_ids.clear();
-                                changed = true;
-                            }
-                        });
-                    }
-                    FeatureKind::Shell { thickness_mm, .. } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Wandstärke:");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(thickness_mm)
-                                        .speed(0.2)
-                                        .range(0.5..=25.0)
-                                        .suffix(" mm"),
-                                )
-                                .changed();
-                        });
-                    }
-                    FeatureKind::LoftConic {
-                        bottom_dia_mm,
-                        mid_dia_mm,
-                        top_dia_mm,
-                        height_mm,
-                        ruled,
-                        ..
-                    } => {
-                        changed |= ui
-                            .add(egui::DragValue::new(bottom_dia_mm).prefix("Unten Ø ").suffix(" mm"))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(mid_dia_mm).prefix("Mitte Ø ").suffix(" mm"))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(top_dia_mm).prefix("Oben Ø ").suffix(" mm"))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(height_mm).prefix("Höhe ").suffix(" mm"))
-                            .changed();
-                        changed |= ui.checkbox(ruled, "Regelfläche (gerade)").changed();
-                    }
-                    FeatureKind::RevolveBoss { angle_deg, .. } => {
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(angle_deg)
-                                    .speed(5.0)
-                                    .range(10.0..=360.0)
-                                    .suffix("°"),
-                            )
-                            .changed();
-                    }
-                    FeatureKind::MirrorBody { plane, fuse } => {
-                        changed |= draw_plane_editor(ui, plane);
-                        changed |= ui.checkbox(fuse, "Mit Original verschmelzen").changed();
-                    }
-                    FeatureKind::SweepPipe {
-                        outer_dia_mm,
-                        wall_mm,
-                        cut,
-                        ..
-                    } => {
-                        changed |= ui
-                            .add(egui::DragValue::new(outer_dia_mm).prefix("Außen-Ø ").suffix(" mm"))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(wall_mm).prefix("Wand ").suffix(" mm"))
-                            .changed();
-                        changed |= ui.checkbox(cut, "Als Kanal ausschneiden").changed();
-                    }
-                    FeatureKind::Draft {
-                        neutral_plane,
-                        angle_deg,
-                    } => {
-                        changed |= draw_plane_editor(ui, neutral_plane);
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(angle_deg)
-                                    .speed(0.5)
-                                    .range(-25.0..=25.0)
-                                    .suffix("°"),
-                            )
-                            .changed();
-                    }
-                    FeatureKind::LinearPattern {
-                        count_x,
-                        spacing_x_mm,
-                        count_z,
-                        spacing_z_mm,
-                    } => {
-                        changed |= ui.add(egui::DragValue::new(count_x).prefix("X Anz. ").range(1..=10)).changed();
-                        changed |= ui.add(egui::DragValue::new(spacing_x_mm).prefix("dX ").suffix(" mm")).changed();
-                        changed |= ui.add(egui::DragValue::new(count_z).prefix("Z Anz. ").range(1..=10)).changed();
-                        changed |= ui.add(egui::DragValue::new(spacing_z_mm).prefix("dZ ").suffix(" mm")).changed();
-                    }
-                    FeatureKind::CircularBodyPattern {
-                        count,
-                        total_angle_deg,
-                        ..
-                    } => {
-                        changed |= ui.add(egui::DragValue::new(count).prefix("Anz. ").range(1..=24)).changed();
-                        changed |= ui.add(egui::DragValue::new(total_angle_deg).prefix("Winkel ").suffix("°")).changed();
-                    }
-                    FeatureKind::Rib {
-                        thickness_mm,
-                        height_mm,
-                        ..
-                    } => {
-                        changed |= ui.add(egui::DragValue::new(thickness_mm).prefix("Dicke ").suffix(" mm")).changed();
-                        changed |= ui.add(egui::DragValue::new(height_mm).prefix("Höhe ").suffix(" mm")).changed();
-                    }
-                    FeatureKind::MultiSketchLoft { ruled, .. } => {
-                        changed |= ui.checkbox(ruled, "Regelfläche (gerade)").changed();
-                    }
-                    FeatureKind::ImportedStep { path } => {
-                        ui.label(format!("Source: {}", path.display()));
-                    }
-                    FeatureKind::RefPlane { plane } => {
-                        changed |= draw_plane_editor(ui, plane);
-                    }
-                    FeatureKind::RefAxis { origin, direction } => {
-                        ui.label("Ursprung (mm):");
-                        ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut origin[0]).prefix("X ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut origin[1]).prefix("Y ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut origin[2]).prefix("Z ").speed(0.5)).changed();
-                        });
-                        ui.label("Richtung:");
-                        ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut direction[0]).prefix("X ").speed(0.05)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut direction[1]).prefix("Y ").speed(0.05)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut direction[2]).prefix("Z ").speed(0.05)).changed();
-                        });
-                    }
-                    FeatureKind::RefPoint { position } => {
-                        ui.label("Position (mm):");
-                        ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(&mut position[0]).prefix("X ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut position[1]).prefix("Y ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut position[2]).prefix("Z ").speed(0.5)).changed();
-                        });
-                    }
-                    FeatureKind::SketchOnFace {
-                        face_id,
-                        fallback_plane,
-                        sketch,
-                        ..
-                    } => {
-                        ui.label(format!("Skizze auf B-Rep Flaeche #{face_id} ({} Elemente)", sketch.entities.len()));
-                        changed |= draw_plane_editor(ui, fallback_plane);
-                    }
-                    FeatureKind::AsymmetricChamfer {
-                        dist1_mm,
-                        dist2_mm,
-                        ..
-                    } => {
-                        changed |= ui
-                            .add(egui::DragValue::new(dist1_mm).prefix("Abstand 1: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(dist2_mm).prefix("Abstand 2: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
-                            .changed();
-                    }
-                    FeatureKind::BooleanCombine {
-                        op,
-                        depth_mm,
-                        symmetric,
-                        ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            changed |= ui.selectable_value(op, BooleanOp::Fuse, "Vereinen").changed();
-                            changed |= ui.selectable_value(op, BooleanOp::Cut, "Abziehen").changed();
-                            changed |= ui.selectable_value(op, BooleanOp::Common, "Schnittmenge").changed();
-                        });
-                        changed |= ui
-                            .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").range(0.5..=500.0).speed(0.5))
-                            .changed();
-                        changed |= ui.checkbox(symmetric, "Symmetrisch").changed();
-                    }
-                }
-            });
-
-        changed
+        self.ctrl.push_undo_atomic();
+        let fid = self.ctrl.doc.push_feature(cmd.name.clone(), cmd.kind);
+        self.tree_state.selected_feature = Some(fid);
+        self.ctrl.rebuild();
+        self.status_toast = format!(
+            "Feature '{}' (#{fid}) uebernommen ({:.1} ms)",
+            cmd.name, self.ctrl.rebuild_ms
+        );
     }
 
-    fn draw_status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(26.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let mode = match self.tool {
-                        ViewportTool::Select => "Part Mode",
-                        ViewportTool::Measure => "MEASURE MODE (click 2 entities)",
-                    };
-                    ui.label(RichText::new(mode).strong().small());
-                    ui.separator();
-                    ui.label(RichText::new(&self.status_toast).small());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("GPU: {}", self.gpu_backend_name))
-                                .small()
-                                .color(Color32::from_rgb(20, 95, 175)),
-                        );
-                        ui.separator();
-                        ui.label(RichText::new("MMGS").strong().small());
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "Mass: {:.3} kg | Vol: {:.1} cm³ | {}F / {}E | {:.1} ms",
-                                self.mass_grams / 1000.0,
-                                self.mass_props.volume_mm3 / 1000.0,
-                                self.mass_props.num_faces,
-                                self.mass_props.num_edges,
-                                self.rebuild_ms,
-                            ))
-                            .small(),
-                        );
-                    });
+    fn handle_ribbon_action(&mut self, act: RibbonAction) {
+        match act {
+            RibbonAction::None => {}
+            RibbonAction::StartFeatureCmd(t) => self.start_feature_command(t),
+            RibbonAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
+            RibbonAction::NewEmptyPart => {
+                self.pending_cmd = None;
+                self.tree_state.selected_feature = None;
+                self.selection.clear();
+                self.ctrl
+                    .replace_document(PartDocument::empty("Neues_Teil"), None, None, true);
+                self.status_toast = "Neues leeres Teil erstellt — beginne mit einer 2D-Skizze".into();
+            }
+            RibbonAction::LoadSampleFlange => {
+                self.pending_cmd = None;
+                self.tree_state.selected_feature = None;
+                self.selection.clear();
+                self.ctrl.replace_document(
+                    PartDocument::sample_hainbuch_flange(),
+                    None,
+                    None,
+                    true,
+                );
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                self.status_toast = "HAINBUCH Spannflansch DN110 geladen".into();
+            }
+            RibbonAction::OpenHcad => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Hainbuch CAD", &["hcad", "json"])
+                    .pick_file()
+                {
+                    match PartDocument::load_from_file(&p) {
+                        Ok(loaded) => {
+                            self.pending_cmd = None;
+                            self.tree_state.selected_feature = None;
+                            self.selection.clear();
+                            self.ctrl
+                                .replace_document(loaded, Some(p.clone()), None, true);
+                            self.camera.fit_bbox(
+                                self.ctrl.mass_props.bbox_min,
+                                self.ctrl.mass_props.bbox_max,
+                            );
+                            self.status_toast = format!("Geoeffnet: {}", p.display());
+                        }
+                        Err(e) => self.status_toast = format!("Oeffnen fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::SaveHcad => {
+                self.ctrl.commit_transaction();
+                let target = self.ctrl.current_file.clone().or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
+                        .add_filter("Hainbuch CAD", &["hcad"])
+                        .save_file()
                 });
-            });
+                if let Some(p) = target {
+                    match self.ctrl.doc.save_to_file(&p) {
+                        Ok(()) => {
+                            self.ctrl.current_file = Some(p.clone());
+                            self.ctrl.dirty = false;
+                            autosave::clear_autosave();
+                            self.status_toast = format!("Gespeichert: {}", p.display());
+                        }
+                        Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
+                    }
+                }
+            }
+            RibbonAction::SaveAsHcad => {
+                self.ctrl.commit_transaction();
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.hcad", self.ctrl.doc.name))
+                    .add_filter("Hainbuch CAD", &["hcad"])
+                    .save_file()
+                {
+                    match self.ctrl.doc.save_to_file(&p) {
+                        Ok(()) => {
+                            self.ctrl.current_file = Some(p.clone());
+                            self.ctrl.dirty = false;
+                            autosave::clear_autosave();
+                            self.status_toast = format!("Gespeichert unter: {}", p.display());
+                        }
+                        Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
+                    }
+                }
+            }
+            RibbonAction::OpenProjectPackage => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                    .pick_file()
+                {
+                    let extract_dir = std::env::temp_dir().join(format!(
+                        "hainbuch_proj_{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    ));
+                    match ProjectPackage::open_hcproj(&p, &extract_dir) {
+                        Ok(pkg) => {
+                            self.pending_cmd = None;
+                            self.tree_state.selected_feature = None;
+                            self.selection.clear();
+                            if let Some(drw) = pkg.drawing {
+                                self.workspaces.drawing.drawing_cfg = drw;
+                                self.workspaces.drawing.drawing_out = None;
+                            }
+                            if let Some(asm) = pkg.assembly {
+                                self.workspaces.assembly.assembly = asm;
+                                self.workspaces.assembly.assembly_out = None;
+                            }
+                            self.ctrl
+                                .replace_document(pkg.part, None, Some(p.clone()), true);
+                            self.camera.fit_bbox(
+                                self.ctrl.mass_props.bbox_min,
+                                self.ctrl.mass_props.bbox_max,
+                            );
+                            self.status_toast =
+                                format!("Projektpaket '{}' (SHA-256 geprueft) geladen", p.display());
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Projektpaket-Fehler: {e}");
+                        }
+                    }
+                }
+            }
+            RibbonAction::SaveProjectPackage => {
+                self.ctrl.commit_transaction();
+                let default_name = format!("{}.hcproj", self.ctrl.doc.name);
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                    .save_file()
+                {
+                    let pkg = ProjectPackage::from_part(
+                        self.ctrl.doc.clone(),
+                        Some(self.workspaces.drawing.drawing_cfg.clone()),
+                        Some(self.workspaces.assembly.assembly.clone()),
+                    );
+                    match pkg.save_hcproj(&p) {
+                        Ok(manifest) => {
+                            self.ctrl.current_project_file = Some(p.clone());
+                            self.ctrl.dirty = false;
+                            autosave::clear_autosave();
+                            self.status_toast = format!(
+                                "Projektpaket gespeichert ({} SHA-256 Eintraege): {}",
+                                manifest.sha256_inventory.len(),
+                                p.display()
+                            );
+                        }
+                        Err(e) => self.status_toast = format!("Projektpaket-Fehler: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ImportStep => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("STEP CAD", &["step", "stp", "STEP", "STP"])
+                    .pick_file()
+                {
+                    self.ctrl.push_undo_atomic();
+                    let fname = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Import.step".into());
+                    let id = self
+                        .ctrl
+                        .doc
+                        .push_feature(fname, FeatureKind::ImportedStep { path: p });
+                    self.tree_state.selected_feature = Some(id);
+                    self.ctrl.rebuild();
+                    self.camera
+                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                    self.status_toast = "STEP-Modell importiert (Tipp: als .hcproj speichern fuer portable Einbettung)".into();
+                }
+            }
+            RibbonAction::ExportStep => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.step", self.ctrl.doc.name))
+                        .add_filter("STEP AP214", &["step", "stp"])
+                        .save_file(),
+                ) {
+                    match solid.export_step(&p) {
+                        Ok(()) => self.status_toast = format!("STEP exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("STEP-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ExportStl => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.stl", self.ctrl.doc.name))
+                        .add_filter("STL Mesh", &["stl"])
+                        .save_file(),
+                ) {
+                    match solid.export_stl(&p, 0.08) {
+                        Ok(()) => self.status_toast = format!("STL exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("STL-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::RestoreAutosave => {
+                if let Some(rec) = autosave::load_autosave() {
+                    self.pending_cmd = None;
+                    self.tree_state.selected_feature = None;
+                    self.ctrl.replace_document(rec, None, None, true);
+                    self.status_toast = "Autosave wiederhergestellt".into();
+                } else {
+                    self.status_toast = "Keine Autosave-Datei vorhanden".into();
+                }
+            }
+            RibbonAction::ToggleMeasure => {
+                self.tool = if self.tool == ViewportTool::Measure {
+                    ViewportTool::Select
+                } else {
+                    self.measure_picks.clear();
+                    ViewportTool::Measure
+                };
+            }
+            RibbonAction::ToggleMassModal => self.show_mass_modal = !self.show_mass_modal,
+            RibbonAction::Undo => {
+                if self.ctrl.undo_step() {
+                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                }
+            }
+            RibbonAction::Redo => {
+                if self.ctrl.redo_step() {
+                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                }
+            }
+            RibbonAction::Rebuild => {
+                self.ctrl.rebuild();
+                self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
+            }
+        }
     }
 
     fn draw_viewport(&mut self, ctx: &egui::Context) {
+        // Resolve active mesh (full part OR true watertight OpenCASCADE section solid with cap faces)
+        let (display_mesh, display_rev, cap_faces) = self.section.resolve_display_mesh(
+            self.ctrl.solid.as_ref(),
+            &self.ctrl.mesh,
+            self.ctrl.mesh_revision,
+        );
+
+        // Keep BVH synchronized with displayed mesh
+        if self.bvh.revision != display_rev {
+            self.bvh = MeshBvh::build(&display_mesh, display_rev);
+        }
+
+        // Update live Ghost Preview mesh if a PropertyManager feature command is open
+        if let Some(ref mut cmd) = self.pending_cmd {
+            cmd.update_preview_if_needed(&self.ctrl.doc);
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
 
-                // SolidWorks-inspired light studio vertical gradient backdrop
-                let mut mesh = egui::Mesh::default();
-                let top_col = Color32::from_rgb(236, 239, 243);
+                // Industrial light studio vertical gradient backdrop
+                let mut bg = egui::Mesh::default();
+                let top_col = Color32::from_rgb(235, 239, 245);
                 let bot_col = Color32::from_rgb(255, 255, 255);
-                mesh.colored_vertex(rect.left_top(), top_col);
-                mesh.colored_vertex(rect.right_top(), top_col);
-                mesh.colored_vertex(rect.right_bottom(), bot_col);
-                mesh.colored_vertex(rect.left_bottom(), bot_col);
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(0, 2, 3);
-                ui.painter().add(egui::Shape::mesh(mesh));
+                bg.colored_vertex(rect.left_top(), top_col);
+                bg.colored_vertex(rect.right_top(), top_col);
+                bg.colored_vertex(rect.right_bottom(), bot_col);
+                bg.colored_vertex(rect.left_bottom(), bot_col);
+                bg.add_triangle(0, 1, 2);
+                bg.add_triangle(0, 2, 3);
+                ui.painter().add(egui::Shape::mesh(bg));
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
                 // Camera navigation: Middle or Right drag = Orbit, Shift+drag = Pan, Scroll = Zoom
                 let shift = ui.input(|i| i.modifiers.shift);
+                let ctrl_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                 if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
@@ -1723,142 +532,231 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Live hover & click picking against exact B-Rep faces and edges
+                // Left-drag Window (Blue, L->R) & Crossing (Green, R->L) Marquee Box Selection
+                if self.tool == ViewportTool::Select {
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        self.marquee_start = response.interact_pointer_pos();
+                        self.marquee_current = self.marquee_start;
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        if self.marquee_start.is_some() {
+                            self.marquee_current = response.interact_pointer_pos();
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let (Some(p0), Some(p1)) = (self.marquee_start.take(), self.marquee_current.take()) {
+                            if p0.distance(p1) > 8.0 {
+                                let mode = if p1.x >= p0.x {
+                                    MarqueeMode::Window
+                                } else {
+                                    MarqueeMode::Crossing
+                                };
+                                let bmin = glam::Vec2::new(
+                                    p0.x.min(p1.x) - rect.left(),
+                                    p0.y.min(p1.y) - rect.top(),
+                                );
+                                let bmax = glam::Vec2::new(
+                                    p0.x.max(p1.x) - rect.left(),
+                                    p0.y.max(p1.y) - rect.top(),
+                                );
+                                let (faces, edges) = pick_marquee(
+                                    &display_mesh,
+                                    &self.camera,
+                                    rect.width(),
+                                    rect.height(),
+                                    bmin,
+                                    bmax,
+                                    mode,
+                                );
+                                self.selection.apply_marquee(faces, edges, ctrl_mod || shift);
+                            }
+                        }
+                    }
+                }
+
+                // BVH-accelerated hover & click picking
+                let prefer_edges = self
+                    .pending_cmd
+                    .as_ref()
+                    .map(|c| c.cmd_type.wants_edges())
+                    .unwrap_or(false)
+                    || self.tool == ViewportTool::Measure;
+
                 if let Some(pos) = response.hover_pos() {
-                    if rect.contains(pos) {
+                    if rect.contains(pos) && self.marquee_start.is_none() {
                         let u = (pos.x - rect.left()) / rect.width().max(1.0);
                         let v = (pos.y - rect.top()) / rect.height().max(1.0);
-                        let prefer_edges =
-                            self.is_editing_edge_feature() || self.tool == ViewportTool::Measure;
-                        if let Some(hit) = pick_mesh(
-                            &self.mesh,
+                        if let Some(hit) = pick_mesh_bvh(
+                            &display_mesh,
+                            &self.bvh,
                             &self.camera,
                             u,
                             v,
                             rect.width(),
                             rect.height(),
                             prefer_edges,
+                            self.selection.filter,
                         ) {
-                            self.hover_face = hit.face_id.unwrap_or(0);
-                            self.hover_edge = hit.edge_id.unwrap_or(0);
+                            self.selection.hover_face = hit.face_id.unwrap_or(0);
+                            self.selection.hover_edge = hit.edge_id.unwrap_or(0);
 
                             if response.clicked_by(egui::PointerButton::Primary) {
-                                self.selected_face = self.hover_face;
-                                self.selected_edge = self.hover_edge;
-
+                                self.selection.apply_click(
+                                    hit.face_id,
+                                    hit.edge_id,
+                                    ctrl_mod,
+                                    shift,
+                                    prefer_edges,
+                                );
                                 if self.tool == ViewportTool::Measure {
-                                    self.record_measure_pick(hit.face_id, hit.edge_id, hit.hit_point);
+                                    self.record_measure_pick(
+                                        &display_mesh,
+                                        hit.face_id,
+                                        hit.edge_id,
+                                        hit.hit_point,
+                                    );
                                 }
                             }
                         } else {
-                            self.hover_face = 0;
-                            self.hover_edge = 0;
+                            self.selection.hover_face = 0;
+                            self.selection.hover_edge = 0;
                             if response.clicked_by(egui::PointerButton::Primary) {
-                                self.selected_face = 0;
-                                self.selected_edge = 0;
+                                self.selection.apply_click(None, None, ctrl_mod, shift, false);
                             }
                         }
                     }
                 }
 
-                // Render 3D B-Rep scene via native wgpu callback
+                // Render 3D scene + live Ghost Preview via native wgpu callback
                 let aspect = rect.width() / rect.height().max(1.0);
+                let (ghost_mesh, ghost_rev, ghost_color) = match &self.pending_cmd {
+                    Some(cmd) if cmd.preview_enabled => (
+                        cmd.preview_mesh.clone(),
+                        cmd.preview_revision,
+                        cmd.ghost_color(),
+                    ),
+                    _ => (None, 0, [0.14, 0.72, 0.46, 0.42]),
+                };
                 let cb = CadViewportCallback {
-                    mesh: self.mesh.clone(),
-                    revision: self.mesh_revision,
+                    mesh: display_mesh.clone(),
+                    revision: display_rev,
+                    ghost_mesh,
+                    ghost_revision: ghost_rev,
+                    ghost_color,
                     view_proj: self.camera.view_proj(aspect),
                     eye_pos: self.camera.eye().to_array(),
-                    base_color: self.doc.material.base_color(),
+                    base_color: self.ctrl.doc.material.base_color(),
+                    cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,
                     show_planes: self.show_planes,
-                    section_enabled: self.section_enabled,
-                    section_offset: self.section_offset,
-                    hover_face: self.hover_face,
-                    selected_face: self.selected_face,
-                    hover_edge: self.hover_edge,
-                    selected_edge: self.selected_edge,
+                    hover_face: self.selection.hover_face,
+                    hover_edge: self.selection.hover_edge,
+                    selected_faces: self.selection.selected_faces.clone(),
+                    selected_edges: self.selection.selected_edges.clone(),
+                    cap_faces,
+                    body_selected: self.selection.body_selected,
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
 
+                // Draw Marquee Box overlay when dragging
+                if let (Some(p0), Some(p1)) = (self.marquee_start, self.marquee_current) {
+                    if p0.distance(p1) > 4.0 {
+                        let mrect = Rect::from_two_pos(p0, p1);
+                        let is_window = p1.x >= p0.x;
+                        let (fill, stroke_col) = if is_window {
+                            (Color32::from_rgba_unmultiplied(22, 101, 216, 36), CAD_BLUE)
+                        } else {
+                            (Color32::from_rgba_unmultiplied(16, 124, 65, 36), CAD_GREEN)
+                        };
+                        ui.painter().rect_filled(mrect, 0.0, fill);
+                        ui.painter().rect_stroke(
+                            mrect,
+                            0.0_f32,
+                            Stroke::new(1.3_f32, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+
+                // Interactive 3D View Cube + XYZ Triad (top-right corner)
+                draw_view_cube(ui, rect, &mut self.camera);
+
                 // Floating SolidWorks Heads-Up View Toolbar
-                egui::Area::new(egui::Id::new("heads_up_toolbar"))
-                    .fixed_pos(rect.center_top() + Vec2::new(-235.0, 10.0))
+                egui::Area::new(egui::Id::new("heads_up_toolbar_v3"))
+                    .fixed_pos(rect.center_top() + Vec2::new(-250.0, 10.0))
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 232))
+                            .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 236))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Fit (F)").clicked() {
                                         self.camera.fit_bbox(
-                                            self.mass_props.bbox_min,
-                                            self.mass_props.bbox_max,
+                                            self.ctrl.mass_props.bbox_min,
+                                            self.ctrl.mass_props.bbox_max,
                                         );
                                     }
                                     if ui.small_button("Iso").clicked() {
                                         self.camera.set_standard_view(StandardView::Isometric);
                                     }
-                                    if ui.small_button("Front").clicked() {
+                                    if ui.small_button("Vorne").clicked() {
                                         self.camera.set_standard_view(StandardView::Front);
                                     }
-                                    if ui.small_button("Top").clicked() {
+                                    if ui.small_button("Oben").clicked() {
                                         self.camera.set_standard_view(StandardView::Top);
                                     }
-                                    if ui.small_button("Right").clicked() {
+                                    if ui.small_button("Rechts").clicked() {
                                         self.camera.set_standard_view(StandardView::Right);
                                     }
                                     ui.separator();
-                                    let mode_lbl = match self.display_mode {
-                                        DisplayMode::ShadedWithEdges => "Shaded+Edges",
-                                        DisplayMode::Shaded => "Shaded",
-                                        DisplayMode::Wireframe => "Wireframe",
-                                    };
-                                    if ui.small_button(mode_lbl).clicked() {
-                                        self.display_mode = match self.display_mode {
-                                            DisplayMode::ShadedWithEdges => DisplayMode::Shaded,
-                                            DisplayMode::Shaded => DisplayMode::Wireframe,
-                                            DisplayMode::Wireframe => DisplayMode::ShadedWithEdges,
-                                        };
+                                    if ui.small_button(self.display_mode.label()).clicked() {
+                                        self.display_mode = self.display_mode.next();
                                     }
-                                    ui.toggle_value(&mut self.section_enabled, "Section");
-                                    ui.toggle_value(&mut self.show_planes, "Planes");
-                                    ui.toggle_value(&mut self.show_grid, "Grid");
+                                    ui.toggle_value(&mut self.section.enabled, "Schnitt");
+                                    ui.toggle_value(&mut self.show_planes, "Ebenen");
+                                    ui.toggle_value(&mut self.show_grid, "Raster");
                                 });
                             });
                     });
 
-                // Hover/selection inspector chip (bottom-left of viewport)
-                if let Some(info) = self.selection_summary() {
+                // Hover/selection geometry summary chip (bottom-left of viewport)
+                if let Some(info) = self.selection_summary(&display_mesh) {
                     ui.painter().text(
-                        rect.left_bottom() + Vec2::new(12.0, -14.0),
+                        rect.left_bottom() + Vec2::new(12.0, -12.0),
                         egui::Align2::LEFT_BOTTOM,
                         info,
-                        FontId::proportional(12.5),
-                        Color32::from_rgb(24, 38, 58),
+                        FontId::proportional(12.0),
+                        CAD_NAVY,
                     );
                 }
             });
     }
 
-    fn record_measure_pick(&mut self, face_id: Option<u32>, edge_id: Option<u32>, pt: Vec3) {
+    fn record_measure_pick(
+        &mut self,
+        mesh: &hainbuch_kernel::RenderMesh,
+        face_id: Option<u32>,
+        edge_id: Option<u32>,
+        pt: Vec3,
+    ) {
         if self.measure_picks.len() >= 2 {
             self.measure_picks.clear();
         }
         if let Some(eid) = edge_id {
-            if let Some(e) = self.mesh.edges.iter().find(|e| e.id == eid) {
+            if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
                 let extra = if e.is_circular {
                     format!(
-                        "Circle Ø{:.2} mm (R{:.2} mm) · L={:.2} mm",
+                        "Kreis Ø{:.2} mm (R{:.2} mm) · L={:.2} mm",
                         e.radius_mm * 2.0,
                         e.radius_mm,
                         e.length_mm
                     )
                 } else {
-                    format!("Length {:.2} mm", e.length_mm)
+                    format!("Laenge {:.2} mm", e.length_mm)
                 };
                 self.measure_picks.push(MeasurePick {
-                    label: format!("Edge #{eid}"),
+                    label: format!("Kante #{eid}"),
                     point: Vec3::from_array(e.midpoint),
                     extra,
                 });
@@ -1866,16 +764,20 @@ impl HainbuchCadApp {
             }
         }
         if let Some(fid) = face_id {
-            if let Some(f) = self.mesh.faces.iter().find(|f| f.id == fid) {
+            if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
                 let extra = if f.is_cylindrical {
-                    format!("Cylinder Ø{:.2} mm · Area {:.1} mm²", f.radius_mm * 2.0, f.area_mm2)
+                    format!(
+                        "Zylinder Ø{:.2} mm · Flaeche {:.1} mm²",
+                        f.radius_mm * 2.0,
+                        f.area_mm2
+                    )
                 } else if f.is_planar {
-                    format!("Planar Face · Area {:.1} mm²", f.area_mm2)
+                    format!("Planflaeche · {:.1} mm²", f.area_mm2)
                 } else {
-                    format!("Curved Face · Area {:.1} mm²", f.area_mm2)
+                    format!("B-Rep Flaeche · {:.1} mm²", f.area_mm2)
                 };
                 self.measure_picks.push(MeasurePick {
-                    label: format!("Face #{fid}"),
+                    label: format!("Flaeche #{fid}"),
                     point: pt,
                     extra,
                 });
@@ -1883,331 +785,270 @@ impl HainbuchCadApp {
         }
     }
 
-    fn selection_summary(&self) -> Option<String> {
-        let eid = if self.hover_edge != 0 {
-            self.hover_edge
+    fn selection_summary(&self, mesh: &hainbuch_kernel::RenderMesh) -> Option<String> {
+        let eid = if self.selection.hover_edge != 0 {
+            self.selection.hover_edge
         } else {
-            self.selected_edge
+            self.selection.primary_edge()
         };
         if eid != 0 {
-            if let Some(e) = self.mesh.edges.iter().find(|e| e.id == eid) {
+            if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
                 return Some(if e.is_circular {
                     format!(
-                        "Edge #{} · Circle Ø{:.2} mm (R{:.2} mm) · Length {:.2} mm",
+                        "Kante #{} · Kreis Ø{:.2} mm (R{:.2} mm) · L={:.2} mm",
                         e.id,
                         e.radius_mm * 2.0,
                         e.radius_mm,
                         e.length_mm
                     )
                 } else {
-                    format!("Edge #{} · Length {:.2} mm", e.id, e.length_mm)
+                    format!("Kante #{} · Laenge {:.2} mm", e.id, e.length_mm)
                 });
             }
         }
-        let fid = if self.hover_face != 0 {
-            self.hover_face
+        let fid = if self.selection.hover_face != 0 {
+            self.selection.hover_face
         } else {
-            self.selected_face
+            self.selection.primary_face()
         };
         if fid != 0 {
-            if let Some(f) = self.mesh.faces.iter().find(|f| f.id == fid) {
+            if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
                 return Some(if f.is_cylindrical {
                     format!(
-                        "Face #{} · Cylindrical Ø{:.2} mm · Area {:.1} mm²",
+                        "Flaeche #{} · Zylindrisch Ø{:.2} mm · {:.1} mm²",
                         f.id,
                         f.radius_mm * 2.0,
                         f.area_mm2
                     )
                 } else if f.is_planar {
-                    format!("Face #{} · Planar · Area {:.1} mm²", f.id, f.area_mm2)
+                    format!("Flaeche #{} · Planar · {:.1} mm²", f.id, f.area_mm2)
                 } else {
-                    format!("Face #{} · B-Rep Surface · Area {:.1} mm²", f.id, f.area_mm2)
+                    format!("Flaeche #{} · B-Rep · {:.1} mm²", f.id, f.area_mm2)
                 });
             }
         }
         None
     }
 
-    fn draw_modals(&mut self, ctx: &egui::Context) {
-        if self.tool == ViewportTool::Measure {
-            egui::Window::new("Measure (MMGS)")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 96.0))
-                .show(ctx, |ui| {
-                    if self.measure_picks.is_empty() {
-                        ui.label("Click 1 or 2 faces/edges in the 3D viewport.");
-                    } else {
-                        for (i, pick) in self.measure_picks.iter().enumerate() {
-                            ui.label(
-                                RichText::new(format!("{}. {} - {}", i + 1, pick.label, pick.extra))
-                                    .strong(),
-                            );
-                        }
-                        if self.measure_picks.len() == 2 {
-                            let a = self.measure_picks[0].point;
-                            let b = self.measure_picks[1].point;
-                            let delta = b - a;
-                            ui.separator();
-                            ui.label(
-                                RichText::new(format!("Distance: {:.3} mm", delta.length()))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(18, 95, 185)),
-                            );
-                            ui.label(format!(
-                                "dX: {:.2} mm   dY: {:.2} mm   dZ: {:.2} mm",
-                                delta.x.abs(),
-                                delta.y.abs(),
-                                delta.z.abs()
-                            ));
-                        }
-                        if ui.small_button("Clear").clicked() {
-                            self.measure_picks.clear();
-                        }
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_save = false;
+        let mut do_delete = false;
+        let mut do_esc = false;
+
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Space) && self.center_mode == CenterMode::Viewport3D {
+                self.show_view_popup = !self.show_view_popup;
+            }
+            if i.key_pressed(egui::Key::F) && self.center_mode == CenterMode::Viewport3D {
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+            }
+            if i.key_pressed(egui::Key::Num1) {
+                self.camera.set_standard_view(StandardView::Front);
+            }
+            if i.key_pressed(egui::Key::Num2) {
+                self.camera.set_standard_view(StandardView::Top);
+            }
+            if i.key_pressed(egui::Key::Num3) {
+                self.camera.set_standard_view(StandardView::Right);
+            }
+            if i.key_pressed(egui::Key::Num7) {
+                self.camera.set_standard_view(StandardView::Isometric);
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                do_esc = true;
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::B) {
+                self.ctrl.rebuild();
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                if i.modifiers.shift {
+                    do_redo = true;
+                } else {
+                    do_undo = true;
+                }
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                do_redo = true;
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::S) {
+                do_save = true;
+            }
+            if i.key_pressed(egui::Key::Delete) && self.center_mode == CenterMode::Viewport3D {
+                do_delete = true;
+            }
+        });
+
+        if do_esc {
+            if self.pending_cmd.is_some() {
+                self.pending_cmd = None;
+                self.status_toast = "Befehl abgebrochen".into();
+            } else {
+                self.tool = ViewportTool::Select;
+                self.show_view_popup = false;
+                self.selection.clear();
+            }
+        }
+        if do_undo && self.ctrl.undo_step() {
+            self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+        }
+        if do_redo && self.ctrl.redo_step() {
+            self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+        }
+        if do_save {
+            self.handle_ribbon_action(RibbonAction::SaveHcad);
+        }
+        if do_delete {
+            if let Some(did) = self.tree_state.selected_feature {
+                self.ctrl.push_undo_atomic();
+                match self.ctrl.doc.delete_feature_checked(did) {
+                    Ok(()) => {
+                        self.tree_state.selected_feature = None;
+                        self.ctrl.rebuild();
+                        self.status_toast = format!("Feature #{did} geloescht");
                     }
-                });
-        }
-
-        if self.show_mass_modal {
-            let mut open = self.show_mass_modal;
-            egui::Window::new("Mass Properties")
-                .open(&mut open)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    let mp = self.mass_props;
-                    ui.label(RichText::new(self.doc.material.name()).strong());
-                    ui.separator();
-                    ui.label(format!(
-                        "Mass: {:.2} g ({:.4} kg)",
-                        self.mass_grams,
-                        self.mass_grams / 1000.0
-                    ));
-                    ui.label(format!(
-                        "Volume: {:.2} mm³ ({:.2} cm³)",
-                        mp.volume_mm3,
-                        mp.volume_mm3 / 1000.0
-                    ));
-                    ui.label(format!("Surface Area: {:.2} mm²", mp.surface_area_mm2));
-                    ui.label(format!(
-                        "Center of Mass: ({:.2}, {:.2}, {:.2}) mm",
-                        mp.center_of_mass[0], mp.center_of_mass[1], mp.center_of_mass[2]
-                    ));
-                    ui.label(format!(
-                        "Bounding Box: {:.1} × {:.1} × {:.1} mm",
-                        mp.bbox_max[0] - mp.bbox_min[0],
-                        mp.bbox_max[1] - mp.bbox_min[1],
-                        mp.bbox_max[2] - mp.bbox_min[2],
-                    ));
-                    ui.label(format!(
-                        "Topology: {} solids, {} faces, {} edges",
-                        mp.num_solids, mp.num_faces, mp.num_edges
-                    ));
-                });
-            self.show_mass_modal = open;
-        }
-
-        if self.show_view_popup {
-            let mut open = self.show_view_popup;
-            egui::Window::new("Orientation (Space)")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        for (lbl, v) in [
-                            ("Front", StandardView::Front),
-                            ("Back", StandardView::Back),
-                            ("Top", StandardView::Top),
-                            ("Bottom", StandardView::Bottom),
-                            ("Left", StandardView::Left),
-                            ("Right", StandardView::Right),
-                            ("Isometric", StandardView::Isometric),
-                        ] {
-                            if ui.button(lbl).clicked() {
-                                self.camera.set_standard_view(v);
-                                self.show_view_popup = false;
-                            }
-                        }
-                    });
-                });
-            self.show_view_popup &= open;
+                    Err(msg) => self.status_toast = msg,
+                }
+            }
         }
     }
 }
 
-fn draw_plane_editor(ui: &mut egui::Ui, plane: &mut PlaneRef) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("Plane:");
-        for b in [BasePlane::Front, BasePlane::Top, BasePlane::Right] {
-            if ui
-                .selectable_label(plane.base == b, b.label().trim_end_matches(" Plane"))
-                .clicked()
-            {
-                plane.base = b;
-                changed = true;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Offset:");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut plane.offset_mm)
-                    .speed(0.5)
-                    .suffix(" mm"),
-            )
-            .changed();
-        ui.label("Winkel:");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut plane.angle_deg)
-                    .speed(0.5)
-                    .range(-89.0..=89.0)
-                    .suffix("°"),
-            )
-            .changed();
-    });
-    changed
-}
-
 impl eframe::App for HainbuchCadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keyboard shortcuts (SolidWorks muscle memory)
-        if !ctx.wants_keyboard_input() {
-            let mut do_undo = false;
-            let mut do_redo = false;
-            let mut do_save = false;
-            let mut do_delete = false;
-            ctx.input(|i| {
-                if i.key_pressed(egui::Key::Space) {
-                    self.show_view_popup = !self.show_view_popup;
-                }
-                if i.key_pressed(egui::Key::F) {
-                    self.camera
-                        .fit_bbox(self.mass_props.bbox_min, self.mass_props.bbox_max);
-                }
-                if i.key_pressed(egui::Key::Num1) {
-                    self.camera.set_standard_view(StandardView::Front);
-                }
-                if i.key_pressed(egui::Key::Num2) {
-                    self.camera.set_standard_view(StandardView::Top);
-                }
-                if i.key_pressed(egui::Key::Num3) {
-                    self.camera.set_standard_view(StandardView::Right);
-                }
-                if i.key_pressed(egui::Key::Num7) {
-                    self.camera.set_standard_view(StandardView::Isometric);
-                }
-                if i.key_pressed(egui::Key::Escape) {
-                    self.tool = ViewportTool::Select;
-                    self.show_view_popup = false;
-                }
-                if i.modifiers.command && i.key_pressed(egui::Key::B) {
-                    self.rebuild();
-                }
-                if i.modifiers.command && i.key_pressed(egui::Key::Z) {
-                    if i.modifiers.shift {
-                        do_redo = true;
-                    } else {
-                        do_undo = true;
-                    }
-                }
-                if i.modifiers.command && i.key_pressed(egui::Key::Y) {
-                    do_redo = true;
-                }
-                if i.modifiers.command && i.key_pressed(egui::Key::S) {
-                    do_save = true;
-                }
-                if i.key_pressed(egui::Key::Delete) {
-                    do_delete = true;
-                }
-            });
-            if do_undo {
-                if let Some(prev) = self.undo.undo(self.doc.clone()) {
-                    self.doc = prev;
-                    self.rebuild();
-                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
-                }
+        self.handle_shortcuts(ctx);
+
+        // 1. Top CommandManager Ribbon
+        let rib_act = draw_command_ribbon(
+            ctx,
+            &mut self.ctrl,
+            &mut self.ribbon_tab,
+            &mut self.center_mode,
+            self.tool,
+            &mut self.selection,
+            &mut self.section,
+        );
+        self.handle_ribbon_action(rib_act);
+
+        // 2. Bottom Status Bar
+        draw_status_bar(
+            ctx,
+            &self.ctrl,
+            self.pending_cmd.as_ref(),
+            self.tool,
+            &self.selection,
+            &self.bvh,
+            &self.status_toast,
+            &self.gpu_backend_name,
+        );
+
+        // 3. Left Hierarchical FeatureManager
+        let tree_act = draw_feature_manager(ctx, &mut self.ctrl, &mut self.tree_state);
+        match tree_act {
+            FeatureTreeAction::None => {}
+            FeatureTreeAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            FeatureTreeAction::OpenSketchEditor(fid) => {
+                self.tree_state.selected_feature = Some(fid);
+                self.center_mode = CenterMode::Sketch2D;
+                self.ribbon_tab = RibbonTab::Sketch;
             }
-            if do_redo {
-                if let Some(next) = self.undo.redo(self.doc.clone()) {
-                    self.doc = next;
-                    self.rebuild();
-                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
-                }
+            FeatureTreeAction::SelectBody => {
+                self.selection.clear();
+                self.selection.body_selected = true;
             }
-            if do_save {
-                match autosave::save_autosave(&self.doc) {
-                    Ok(p) => self.status_toast = format!("Gespeichert: {}", p.display()),
-                    Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
+            FeatureTreeAction::Toast(msg) => self.status_toast = msg,
+        }
+
+        // 4. Right Dedicated PropertyManager (when in 3D or Sketch mode)
+        if matches!(self.center_mode, CenterMode::Viewport3D | CenterMode::Sketch2D) {
+            let prop_act = draw_property_manager_panel(
+                ctx,
+                &mut self.ctrl,
+                &mut self.pending_cmd,
+                self.tree_state.selected_feature,
+                &self.selection,
+                &mut self.section,
+            );
+            match prop_act {
+                PropertyAction::None => {}
+                PropertyAction::CommitPendingFeature => self.commit_pending_feature(),
+                PropertyAction::CancelPendingFeature => {
+                    self.pending_cmd = None;
+                    self.status_toast = "Feature-Erstellung abgebrochen".into();
                 }
-            }
-            if do_delete {
-                if let Some(did) = self.selected_feature {
-                    self.push_undo();
-                    match self.doc.delete_feature_checked(did) {
-                        Ok(()) => {
-                            self.selected_feature = None;
-                            self.rebuild();
-                            self.status_toast = format!("Feature #{did} geloescht");
-                        }
-                        Err(msg) => {
-                            self.status_toast = msg;
-                        }
-                    }
+                PropertyAction::OpenSketchEditor(fid) => {
+                    self.tree_state.selected_feature = Some(fid);
+                    self.center_mode = CenterMode::Sketch2D;
+                    self.ribbon_tab = RibbonTab::Sketch;
                 }
+                PropertyAction::Toast(msg) => self.status_toast = msg,
             }
         }
 
-        self.draw_command_ribbon(ctx);
-        self.draw_status_bar(ctx);
-        self.draw_feature_manager(ctx);
+        // 5. Center Workspace / 3D Viewport
         match self.center_mode {
             CenterMode::Viewport3D => self.draw_viewport(ctx),
             CenterMode::Sketch2D => {
                 let mut changed = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    changed = self.workspaces.ui_sketch_canvas(ui, &mut self.doc, self.selected_feature);
+                    changed = crate::workspaces::sketch_2d::ui_sketch_canvas(
+                        &mut self.workspaces.sketch,
+                        ui,
+                        &mut self.ctrl.doc,
+                        self.tree_state.selected_feature,
+                    );
                 });
                 if changed {
-                    self.rebuild();
+                    self.ctrl.dirty = true;
+                    self.ctrl.rebuild();
                 }
             }
             CenterMode::Parameters => {
                 let mut changed = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        changed = self.workspaces.ui_parameters(
+                        changed = crate::workspaces::parameters::ui_parameters(
+                            &mut self.workspaces.parameters,
                             ui,
-                            &mut self.doc,
-                            &self.resolved_parameters,
-                            self.selected_feature,
+                            &mut self.ctrl.doc,
+                            &self.ctrl.resolved_parameters,
+                            self.tree_state.selected_feature,
                         );
                     });
                 });
                 if changed {
-                    self.rebuild();
+                    self.ctrl.push_undo_atomic();
+                    self.ctrl.rebuild();
                 }
             }
             CenterMode::Assembly => {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.workspaces.ui_assembly(ui, &mut self.status_toast);
+                        crate::workspaces::assembly::ui_assembly(
+                            &mut self.workspaces.assembly,
+                            ui,
+                            &self.ctrl.doc,
+                            &mut self.status_toast,
+                        );
                     });
                 });
             }
             CenterMode::Drawing => {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    self.workspaces.ui_drawing(
+                    crate::workspaces::drawing::ui_drawing(
+                        &mut self.workspaces.drawing,
                         ui,
-                        &self.doc,
-                        self.solid.as_ref(),
-                        &self.mesh,
-                        &self.mass_props,
-                        self.mass_grams,
+                        &self.ctrl.doc,
+                        self.ctrl.solid.as_ref(),
+                        &self.ctrl.mesh,
+                        self.ctrl.mesh_revision,
+                        &self.ctrl.mass_props,
+                        self.ctrl.mass_grams,
                         &mut self.status_toast,
                     );
                 });
@@ -2215,12 +1056,14 @@ impl eframe::App for HainbuchCadApp {
             CenterMode::Fem => {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.workspaces.ui_fem(
+                        crate::workspaces::fem::ui_fem(
+                            &mut self.workspaces.fem,
                             ui,
-                            &self.doc,
-                            self.solid.as_ref(),
-                            &self.mesh,
-                            &self.mass_props,
+                            &self.ctrl.doc,
+                            self.ctrl.solid.as_ref(),
+                            &self.ctrl.mesh,
+                            &self.ctrl.mass_props,
+                            &self.selection,
                             &mut self.status_toast,
                         );
                     });
@@ -2229,17 +1072,140 @@ impl eframe::App for HainbuchCadApp {
             CenterMode::Cam => {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.workspaces.ui_cam(
+                        crate::workspaces::cam::ui_cam(
+                            &mut self.workspaces.cam,
                             ui,
-                            &self.doc,
-                            &self.mesh,
-                            &self.mass_props,
+                            &self.ctrl.doc,
+                            &self.ctrl.mesh,
+                            &self.ctrl.mass_props,
                             &mut self.status_toast,
                         );
                     });
                 });
             }
         }
-        self.draw_modals(ctx);
+
+        // 6. Floating CAD Dialogs & Startup Crash Recovery
+        let dlg_act = draw_dialogs(
+            ctx,
+            &self.ctrl,
+            &mut self.camera,
+            self.tool,
+            &mut self.measure_picks,
+            &mut self.show_mass_modal,
+            &mut self.show_view_popup,
+            &mut self.show_recovery_prompt,
+        );
+        match dlg_act {
+            DialogAction::None => {}
+            DialogAction::RecoverAutosave => {
+                self.handle_ribbon_action(RibbonAction::RestoreAutosave);
+            }
+            DialogAction::DiscardAutosave => {
+                autosave::clear_autosave();
+                self.status_toast = "Fruehere Autosave-Sicherung verworfen".into();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{SketchEditorState, SketchTool};
+    use hainbuch_sketch::SolveStatus;
+
+    /// End-to-end professional CAD workflow regression test:
+    /// New Part -> Interactive 2D Sketch -> Smart Dimensions -> Fully Defined (0 DOF) ->
+    /// PropertyManager ExtrudeBoss (Preview + OK) -> HoleWizard (Preview + OK) ->
+    /// Fillet (Preview + OK) -> Save .hcproj -> Reopen .hcproj -> Exact identical B-Rep volume!
+    #[test]
+    fn e2e_new_part_sketch_constrain_extrude_hole_fillet_hcproj_roundtrip() {
+        // 1. New Empty Part
+        let mut ctrl = DocumentController::new(PartDocument::empty("E2E_Spannplatte"));
+        assert!(ctrl.solid.is_none());
+
+        // 2. Create empty 2D sketch on Top plane and draw a 80x50 mm rectangle interactively
+        let sk_id = ctrl.doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: Sketch2D::new(),
+            },
+        );
+        let mut sk_ed = SketchEditorState::default();
+        sk_ed.set_tool(SketchTool::Rectangle2Pt);
+        if let FeatureKind::Sketch { sketch, .. } = &mut ctrl.doc.feature_mut(sk_id).unwrap().kind {
+            sk_ed.handle_click(sketch, 0.0, 0.0, 2.0, false);
+            assert!(sk_ed.handle_click(sketch, 60.0, 40.0, 2.0, false));
+
+            // Smart Dimension bottom -> 80 mm, right -> 50 mm -> Fully Defined!
+            sk_ed.set_tool(SketchTool::SmartDimension);
+            sk_ed.handle_click(sketch, 30.0, 0.0, 2.5, false);
+            sk_ed.dim_prompt.as_mut().unwrap().value_mm = 80.0;
+            sk_ed.apply_dim_prompt(sketch);
+
+            sk_ed.handle_click(sketch, 80.0, 20.0, 2.5, false);
+            sk_ed.dim_prompt.as_mut().unwrap().value_mm = 50.0;
+            sk_ed.apply_dim_prompt(sketch);
+
+            let rep = sketch.solve();
+            assert_eq!(rep.status, SolveStatus::FullyDefined);
+            assert_eq!(rep.degrees_of_freedom, 0);
+        }
+
+        // 3. Interactive PropertyManager ExtrudeBoss (Depth = 20 mm) -> Live Preview -> OK!
+        let mut boss_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk_id), &[], &[]);
+        boss_cmd.update_preview_if_needed(&ctrl.doc);
+        assert!(boss_cmd.preview_error.is_none());
+        assert!(boss_cmd.preview_mesh.is_some());
+        ctrl.push_undo_atomic();
+        ctrl.doc.push_feature(boss_cmd.name, boss_cmd.kind);
+        ctrl.rebuild_no_autosave();
+        assert!((ctrl.mass_props.volume_mm3 - 80_000.0).abs() < 10.0);
+
+        // 4. Interactive PropertyManager HoleWizard at center (40, 25) -> Preview -> OK!
+        let mut hole_cmd =
+            PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        if let FeatureKind::HoleWizard { x_mm, y_mm, counterbore_dia_mm, .. } = &mut hole_cmd.kind {
+            *x_mm = 40.0;
+            *y_mm = 25.0;
+            *counterbore_dia_mm = 0.0;
+        }
+        hole_cmd.preview_dirty = true;
+        hole_cmd.update_preview_if_needed(&ctrl.doc);
+        assert!(hole_cmd.preview_error.is_none());
+        ctrl.push_undo_atomic();
+        ctrl.doc.push_feature(hole_cmd.name, hole_cmd.kind);
+        ctrl.rebuild_no_autosave();
+        assert!(ctrl.mass_props.volume_mm3 < 79_000.0);
+
+        // 5. Interactive PropertyManager Fillet R=1.5 mm -> Preview -> OK!
+        let mut fil_cmd = PendingFeatureCmd::start(PendingFeatureType::Fillet, None, &[], &[]);
+        fil_cmd.update_preview_if_needed(&ctrl.doc);
+        assert!(fil_cmd.preview_error.is_none());
+        ctrl.push_undo_atomic();
+        ctrl.doc.push_feature(fil_cmd.name, fil_cmd.kind);
+        ctrl.rebuild_no_autosave();
+        let final_vol = ctrl.mass_props.volume_mm3;
+        let final_faces = ctrl.mass_props.num_faces;
+        assert!(ctrl.diagnostics.is_empty());
+
+        // 6. Save portable .hcproj & reopen -> Exact identical B-Rep geometry!
+        let tmp = std::env::temp_dir().join("hainbuch_e2e_v3_workflow");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let hcproj = tmp.join("E2E_Spannplatte.hcproj");
+        let pkg = ProjectPackage::from_part(ctrl.doc.clone(), None, None);
+        pkg.save_hcproj(&hcproj).expect("save hcproj");
+
+        let reopened = ProjectPackage::open_hcproj(&hcproj, &tmp.join("ext")).expect("open hcproj");
+        let out = reopened.part.rebuild(0.15);
+        assert!(out.diagnostics.is_empty());
+        assert!((out.mass_props.volume_mm3 - final_vol).abs() < 1e-2);
+        assert_eq!(out.mass_props.num_faces, final_faces);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
