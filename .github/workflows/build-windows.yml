@@ -91,7 +91,12 @@ jobs:
       - name: Build Windows Setup Installer (NSIS)
         shell: pwsh
         run: |
-          & "C:\Program Files (x86)\NSIS\makensis.exe" installer\hainbuch-cad.nsi
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          & $makensis installer\hainbuch-cad.nsi
           Get-ChildItem dist\
 
       - name: Upload workflow artifacts
