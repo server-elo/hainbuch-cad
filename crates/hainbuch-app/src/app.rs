@@ -1071,11 +1071,17 @@ impl HainbuchCadApp {
 
                 if let Some(did) = delete_id {
                     self.push_undo();
-                    self.doc.features.retain(|f| f.id != did);
-                    if self.selected_feature == Some(did) {
-                        self.selected_feature = None;
+                    match self.doc.delete_feature_checked(did) {
+                        Ok(()) => {
+                            if self.selected_feature == Some(did) {
+                                self.selected_feature = None;
+                            }
+                            need_rebuild = true;
+                        }
+                        Err(msg) => {
+                            self.status_toast = msg;
+                        }
                     }
-                    need_rebuild = true;
                 }
 
                 ui.separator();
@@ -2130,11 +2136,18 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             if do_delete {
-                if let Some(did) = self.selected_feature.take() {
+                if let Some(did) = self.selected_feature {
                     self.push_undo();
-                    self.doc.features.retain(|f| f.id != did);
-                    self.rebuild();
-                    self.status_toast = format!("Feature #{did} geloescht");
+                    match self.doc.delete_feature_checked(did) {
+                        Ok(()) => {
+                            self.selected_feature = None;
+                            self.rebuild();
+                            self.status_toast = format!("Feature #{did} geloescht");
+                        }
+                        Err(msg) => {
+                            self.status_toast = msg;
+                        }
+                    }
                 }
             }
         }

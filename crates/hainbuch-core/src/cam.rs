@@ -126,11 +126,86 @@ impl Default for MachineEnvelope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CamVerificationStatus {
+    UnverifiedDraft,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CamSafetyReport {
     pub travel_violations: Vec<String>,
     pub rapid_collisions: Vec<String>,
-    pub is_safe: bool,
+    pub envelope_checks_passed: bool,
+    pub verification_status: CamVerificationStatus,
+    pub disclaimer: String,
+}
+
+pub const CAM_DRAFT_DISCLAIMER: &str =
+    "ENTWURF / NICHT MASCHINENGEPRÜFT — Keine vollständige Werkzeug-, Halter-, Spannmittel- oder Maschinenkollisionsprüfung. Vor Maschinenlauf extern prüfen & simulieren!";
+
+/// Checks machine envelope travel limits and samples 10 intermediate points along every rapid G0
+/// segment to catch mid-segment plunges into the stock bounding volume.
+pub fn validate_toolpath_safety(
+    segments: &[ToolpathSegment],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    env: MachineEnvelope,
+) -> CamSafetyReport {
+    let mut travel_violations = Vec::new();
+    let mut rapid_collisions = Vec::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        for pt in [seg.from_cad, seg.to_cad] {
+            let cx = pt[0] as f64;
+            let cy = -(pt[2] as f64);
+            let cz = pt[1] as f64;
+            if cx < env.x_min
+                || cx > env.x_max
+                || cy < env.y_min
+                || cy > env.y_max
+                || cz < env.z_min
+                || cz > env.z_max
+            {
+                if travel_violations.len() < 12 {
+                    travel_violations.push(format!(
+                        "Seg #{idx}: Verfahrweg überschritten (X={cx:.1}, Y={cy:.1}, Z={cz:.1})"
+                    ));
+                }
+            }
+        }
+        if seg.rapid {
+            let hdist = ((seg.to_cad[0] - seg.from_cad[0]).powi(2)
+                + (seg.to_cad[2] - seg.from_cad[2]).powi(2))
+            .sqrt() as f64;
+            if hdist > 0.5 && rapid_collisions.len() < 12 {
+                // Sample 10 intermediate points along the rapid segment to catch mid-segment stock plunges
+                const SAMPLES: usize = 10;
+                for s in 0..=SAMPLES {
+                    let t = (s as f64) / (SAMPLES as f64);
+                    let px = seg.from_cad[0] as f64 + (seg.to_cad[0] as f64 - seg.from_cad[0] as f64) * t;
+                    let py = seg.from_cad[1] as f64 + (seg.to_cad[1] as f64 - seg.from_cad[1] as f64) * t;
+                    let pz = seg.from_cad[2] as f64 + (seg.to_cad[2] as f64 - seg.from_cad[2] as f64) * t;
+                    let inside_xz = px >= stock_min[0]
+                        && px <= stock_max[0]
+                        && pz >= stock_min[2]
+                        && pz <= stock_max[2];
+                    if inside_xz && py < stock_max[1] - 0.5 {
+                        rapid_collisions.push(format!(
+                            "Seg #{idx} (t={t:.1}): Eilgang G0 durchdringt Rohteil (Z={py:.1} < {:.1})",
+                            stock_max[1]
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    CamSafetyReport {
+        envelope_checks_passed: travel_violations.is_empty() && rapid_collisions.is_empty(),
+        verification_status: CamVerificationStatus::UnverifiedDraft,
+        disclaimer: CAM_DRAFT_DISCLAIMER.to_string(),
+        travel_violations,
+        rapid_collisions,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +460,10 @@ pub fn generate_cam_program(
 
     let _ = writeln!(em.gcode, "%");
     let _ = writeln!(em.gcode, "O1001 ({} - HAINBUCH CAM)", part_doc.name.to_uppercase());
+    let _ = writeln!(
+        em.gcode,
+        "(*** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***)"
+    );
     let _ = writeln!(em.gcode, "(WERKSTOFF: {})", part_doc.material.name());
     let _ = writeln!(
         em.gcode,
@@ -588,48 +667,15 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
-    // Safety validation: check machine travel limits & rapid collisions against stock envelope
-    let env = config.machine_envelope;
-    let mut travel_violations = Vec::new();
-    let mut rapid_collisions = Vec::new();
-    for (idx, seg) in em.segments.iter().enumerate() {
-        for pt in [seg.from_cad, seg.to_cad] {
-            let cx = pt[0] as f64;
-            let cy = -(pt[2] as f64);
-            let cz = pt[1] as f64;
-            if cx < env.x_min || cx > env.x_max || cy < env.y_min || cy > env.y_max || cz < env.z_min || cz > env.z_max {
-                if travel_violations.len() < 12 {
-                    travel_violations.push(format!(
-                        "Seg #{idx}: Verfahrweg überschritten (X={cx:.1}, Y={cy:.1}, Z={cz:.1})"
-                    ));
-                }
-            }
-        }
-        if seg.rapid {
-            let hdist = ((seg.to_cad[0] - seg.from_cad[0]).powi(2)
-                + (seg.to_cad[2] - seg.from_cad[2]).powi(2))
-            .sqrt() as f64;
-            let min_y = (seg.from_cad[1].min(seg.to_cad[1])) as f64;
-            let inside_xz = (seg.from_cad[0] as f64 >= stock_min[0] && seg.from_cad[0] as f64 <= stock_max[0])
-                && (seg.from_cad[2] as f64 >= stock_min[2] && seg.from_cad[2] as f64 <= stock_max[2]);
-            if hdist > 2.0 && min_y < stock_max[1] - 0.5 && inside_xz && rapid_collisions.len() < 12 {
-                rapid_collisions.push(format!(
-                    "Seg #{idx}: Eilgang G0 unterhalb Rohteiloberkante (Z={min_y:.1} < {:.1})",
-                    stock_max[1]
-                ));
-            }
-        }
-    }
-    let safety = CamSafetyReport {
-        is_safe: travel_violations.is_empty() && rapid_collisions.is_empty(),
-        travel_violations,
-        rapid_collisions,
-    };
+    // Safety validation: check machine travel limits & mid-segment rapid collisions against stock envelope
+    let safety = validate_toolpath_safety(&em.segments, stock_min, stock_max, config.machine_envelope);
 
     let final_gcode = postprocess_gcode(
         &em.gcode,
         &part_doc.name,
         &tools,
+        &detected_holes,
+        safe_y,
         stock_min,
         stock_max,
         config.post_processor,
@@ -655,6 +701,8 @@ fn postprocess_gcode(
     iso: &str,
     part_name: &str,
     tools: &[CamTool],
+    detected_holes: &[DetectedHole],
+    safe_y: f64,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
     post: PostProcessor,
@@ -664,19 +712,39 @@ fn postprocess_gcode(
         PostProcessor::Siemens840D => {
             let mut out = String::with_capacity(iso.len() + 256);
             let _ = writeln!(out, "; HAINBUCH CAD - SIEMENS SINUMERIK 840D POST");
+            let _ = writeln!(
+                out,
+                "; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***"
+            );
             let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
             let _ = writeln!(out, "G54 G90 G17 G71");
+            let mut hole_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
-                if t == "%" || t.starts_with("O") {
+                if t == "%" || t.starts_with('O') {
                     continue;
                 }
                 if t.starts_with('(') && t.ends_with(')') {
                     let _ = writeln!(out, "; {}", &t[1..t.len() - 1]);
                 } else if t.starts_with("G83 ") {
-                    let _ = writeln!(out, "; Sinumerik Tiefbohrzyklus\nCYCLE83(15,0,2,-18,,6,,0.2,1,0,1,0) ; {t}");
+                    if let Some(h) = detected_holes.get(hole_idx) {
+                        let rtp = safe_y;
+                        let rfp = h.top_y;
+                        let dp = h.top_y - h.depth_mm;
+                        let dpr = (h.depth_mm / 3.0).clamp(2.0, 6.0);
+                        let _ = writeln!(out, "G00 X{:.3} Y{:.3}", h.cx, -h.cz);
+                        let _ = writeln!(
+                            out,
+                            "CYCLE83({rtp:.2},{rfp:.2},2.00,{dp:.2},,{dpr:.2},,0.20,1,0,1,0) ; BOHRUNG {} D{:.1} TIEFE {:.1}",
+                            hole_idx + 1,
+                            h.diameter_mm,
+                            h.depth_mm
+                        );
+                    }
+                    hole_idx += 1;
                 } else if t.starts_with("G68.2 ") {
-                    let _ = writeln!(out, "CYCLE800(1,\"DMU50\",100000,57,0,0,0,0,0,0,0,0,0,1) ; {t}");
+                    let _ = writeln!(out, "; 3+2 Anstellung (Parameter vor Einsatz verifizieren): {t}");
+                    let _ = writeln!(out, "CYCLE800(1,\"DMU50\",100000,57,0,0,0,0,0,0,0,0,0,1)");
                 } else if t.starts_with("G69") {
                     let _ = writeln!(out, "CYCLE800()");
                 } else {
@@ -699,6 +767,7 @@ fn postprocess_gcode(
                 n += 1;
             };
             emit(&format!("BEGIN PGM {pgm} MM"));
+            emit("; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***");
             emit(&format!(
                 "BLK FORM 0.1 Z X{:.2} Y{:.2} Z{:.2}",
                 stock_min[0], -stock_max[2], stock_min[1]
@@ -708,9 +777,14 @@ fn postprocess_gcode(
                 stock_max[0], -stock_min[2], stock_max[1]
             ));
             let mut cur_rpm = tools.first().map(|t| t.rpm).unwrap_or(4000);
+            let drill_feed = tools
+                .get(3)
+                .map(|t| (t.feed_mm_min * 0.7).round())
+                .unwrap_or(200.0);
+            let mut hole_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
-                if t.is_empty() || t == "%" || t.starts_with("O") || t.starts_with("G90") || t.starts_with("G80") {
+                if t.is_empty() || t == "%" || t.starts_with('O') || t.starts_with("G90") || t.starts_with("G80") {
                     continue;
                 }
                 if t.starts_with('(') && t.ends_with(')') {
@@ -719,7 +793,7 @@ fn postprocess_gcode(
                     let tnum: u32 = t[1..3].trim().parse().unwrap_or(1);
                     cur_rpm = tools.iter().find(|tl| tl.number == tnum).map(|tl| tl.rpm).unwrap_or(cur_rpm);
                     emit(&format!("TOOL CALL {tnum} Z S{cur_rpm}"));
-                } else if t.starts_with("S") && t.contains("M03") {
+                } else if t.starts_with('S') && t.contains("M03") {
                     emit("M3");
                 } else if t.starts_with("G00 ") {
                     let coords = t.trim_start_matches("G00 ").trim();
@@ -728,12 +802,19 @@ fn postprocess_gcode(
                     let coords = t.trim_start_matches("G01 ").trim();
                     emit(&format!("L {coords} R0"));
                 } else if t.starts_with("G83 ") {
-                    emit("CYCL DEF 200 BOHREN ~");
-                    emit("  Q200=+2 ;SICHERHEITS-ABST.");
-                    emit("  Q201=-18 ;TIEFE");
-                    emit("  Q206=+250 ;VORSCHUB TIEFENZ.");
-                    emit("  Q202=+5 ;ZUSTELL-TIEFE");
-                    emit(&format!("L {} R0 FMAX M99", t.trim_start_matches("G83 ")));
+                    if let Some(h) = detected_holes.get(hole_idx) {
+                        let peck = (h.depth_mm / 3.0).clamp(2.0, 6.0);
+                        let retract = (safe_y - h.top_y).max(5.0);
+                        emit("CYCL DEF 200 BOHREN ~");
+                        emit("  Q200=+2.00 ;SICHERHEITS-ABST. ~");
+                        emit(&format!("  Q201=-{:.2} ;TIEFE ~", h.depth_mm));
+                        emit(&format!("  Q206=+{:.0} ;VORSCHUB TIEFENZ. ~", drill_feed));
+                        emit(&format!("  Q202=+{:.2} ;ZUSTELL-TIEFE ~", peck));
+                        emit(&format!("  Q203=+{:.2} ;KOOR. OBERFLAECHE ~", h.top_y));
+                        emit(&format!("  Q204=+{:.2} ;2. SICHERHEITS-ABST.", retract));
+                        emit(&format!("L X{:.3} Y{:.3} R0 FMAX M99", h.cx, -h.cz));
+                    }
+                    hole_idx += 1;
                 } else if t == "M09" || t == "M05" {
                     emit(t);
                 } else if t == "M30" {
@@ -764,11 +845,17 @@ mod tests {
         assert!(cam.gcode.contains("G90 G17"));
         assert!(cam.gcode.contains("G83 "));
         assert!(cam.gcode.contains("M30"));
-        assert!(cam.safety.is_safe, "expected safe DMU50 envelope: {:?}", cam.safety);
+        assert!(cam.gcode.contains("NICHT MASCHINENGEPRUEFT"));
+        assert_eq!(cam.safety.verification_status, CamVerificationStatus::UnverifiedDraft);
+        assert!(
+            cam.safety.envelope_checks_passed,
+            "expected safe DMU50 envelope: {:?}",
+            cam.safety
+        );
     }
 
     #[test]
-    fn siemens_and_heidenhain_postprocessors_and_travel_limit_safety() {
+    fn siemens_and_heidenhain_postprocessors_use_real_hole_depths_and_detect_midsegment_plunge() {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
 
@@ -776,9 +863,19 @@ mod tests {
         cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
         let cam_hh = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_hh);
         assert!(cam_hh.gcode.contains("BEGIN PGM "));
+        assert!(cam_hh.gcode.contains("NICHT MASCHINENGEPRUEFT"));
         assert!(cam_hh.gcode.contains("BLK FORM 0.1"));
         assert!(cam_hh.gcode.contains("TOOL CALL "));
         assert!(cam_hh.gcode.contains("CYCL DEF 200 BOHREN"));
+        assert!(cam_hh.gcode.contains("R0 FMAX M99"));
+        assert!(!cam_hh.gcode.contains("Q4.0"), "Heidenhain must not leak ISO G83 Q4.0 tokens");
+        // Must emit the ACTUAL detected hole depth in Q201 (not a hardcoded constant!)
+        let expected_q201 = format!("Q201=-{:.2}", cam_hh.detected_holes[0].depth_mm);
+        assert!(
+            cam_hh.gcode.contains(&expected_q201),
+            "expected actual hole depth {} in Heidenhain Q201",
+            expected_q201
+        );
         assert!(cam_hh.gcode.contains("END PGM "));
 
         let mut cfg_s = CamConfig::default();
@@ -793,8 +890,32 @@ mod tests {
         };
         let cam_s = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_s);
         assert!(cam_s.gcode.contains("SINUMERIK 840D"));
+        assert!(cam_s.gcode.contains("NICHT MASCHINENGEPRUEFT"));
         assert!(cam_s.gcode.contains("CYCLE83("));
-        assert!(!cam_s.safety.is_safe, "tiny envelope must flag travel violations");
+        assert!(
+            !cam_s.safety.envelope_checks_passed,
+            "tiny envelope must flag travel violations"
+        );
         assert!(!cam_s.safety.travel_violations.is_empty());
+
+        // Mid-segment rapid collision test: both endpoints are OUTSIDE stock XZ,
+        // but midpoint passes straight through stock below stock_max[1]!
+        let bad_seg = vec![ToolpathSegment {
+            from_cad: [-80.0, 5.0, 0.0],
+            to_cad: [80.0, 5.0, 0.0],
+            rapid: true,
+            op_index: 1,
+        }];
+        let rep = validate_toolpath_safety(
+            &bad_seg,
+            [-50.0, 0.0, -50.0],
+            [50.0, 40.0, 50.0],
+            MachineEnvelope::default(),
+        );
+        assert!(!rep.envelope_checks_passed);
+        assert!(
+            !rep.rapid_collisions.is_empty(),
+            "mid-segment rapid move cutting through stock must be caught"
+        );
     }
 }

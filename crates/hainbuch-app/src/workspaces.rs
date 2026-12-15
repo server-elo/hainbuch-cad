@@ -7,15 +7,18 @@
 //! - CAM / CNC Toolpaths (ISO/Fanuc, Siemens 840D, Heidenhain TNC 640 + Safety Check)
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use hainbuch_core::assembly::{bom_to_csv, AssemblyBuildOutput, AssemblyDocument, ComponentDofStatus};
+use hainbuch_core::assembly::{
+    bom_to_csv, AssemblyBuildOutput, AssemblyDocument, AssemblySolveStatus, ComponentDofStatus,
+    MateStatus,
+};
 use hainbuch_core::cam::{generate_cam_program, CamConfig, CamResult, PostProcessor};
 use hainbuch_core::drawing::{
     export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
-    SheetSize,
+    GdtCallout, GdtSymbol, SheetSize,
 };
 use hainbuch_core::fem::{
-    run_fem_analysis, run_mesh_convergence, BoundarySide, FemConfig, FemResult,
-    MeshConvergenceReport,
+    find_gmsh_binary, run_fem_analysis, run_mesh_convergence, BoundarySide, FemConfig,
+    FemMesherKind, FemResult, FemStatus, MeshConvergenceReport,
 };
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument};
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
@@ -37,6 +40,10 @@ pub struct EngineeringWorkspaces {
     // Drawing
     pub drawing_cfg: DrawingDocument,
     pub drawing_out: Option<DrawingOutput>,
+    pub new_gdt_sym: GdtSymbol,
+    pub new_gdt_tol: f64,
+    pub new_gdt_datum: String,
+    pub new_gdt_note: String,
 
     // FEM
     pub fem_cfg: FemConfig,
@@ -46,6 +53,7 @@ pub struct EngineeringWorkspaces {
     // CAM
     pub cam_cfg: CamConfig,
     pub cam_out: Option<CamResult>,
+    pub cam_draft_ack: bool,
 
     // 2D Sketch Canvas
     pub sketch_zoom: f32,
@@ -66,11 +74,16 @@ impl Default for EngineeringWorkspaces {
             assembly_out: None,
             drawing_cfg: DrawingDocument::default(),
             drawing_out: None,
+            new_gdt_sym: GdtSymbol::Flatness,
+            new_gdt_tol: 0.01,
+            new_gdt_datum: "A".into(),
+            new_gdt_note: "Planflaeche".into(),
             fem_cfg: FemConfig::default(),
             fem_out: None,
             fem_conv: None,
             cam_cfg: CamConfig::default(),
             cam_out: None,
+            cam_draft_ack: false,
             sketch_zoom: 3.2,
             sketch_pan: Vec2::ZERO,
             sketch_poly_sides: 6,
@@ -282,6 +295,26 @@ impl EngineeringWorkspaces {
                 }
                 ui.label(format!("Mate-Restfehler: {:.5} mm", out.mate_residual_mm));
                 ui.separator();
+                let (st_txt, st_col) = match out.solve_status {
+                    AssemblySolveStatus::FullyConstrained => (
+                        "Solver: Voll bestimmt (0 DOF)".to_string(),
+                        Color32::from_rgb(16, 124, 65),
+                    ),
+                    AssemblySolveStatus::UnderConstrained => (
+                        format!("Solver: Unterbestimmt ({} DOF)", out.total_remaining_dof),
+                        Color32::from_rgb(180, 120, 10),
+                    ),
+                    AssemblySolveStatus::OverConstrained => (
+                        format!("Solver: Ueberbestimmt ({} DOF)", out.total_remaining_dof),
+                        Color32::from_rgb(200, 100, 20),
+                    ),
+                    AssemblySolveStatus::Inconsistent => (
+                        "Solver: INKONSISTENT / KONFLIKT!".to_string(),
+                        Color32::from_rgb(200, 30, 30),
+                    ),
+                };
+                ui.colored_label(st_col, st_txt);
+                ui.separator();
                 if hits == 0 {
                     ui.colored_label(Color32::from_rgb(16, 124, 65), "0 Kollisionen (OK)");
                 } else {
@@ -294,7 +327,7 @@ impl EngineeringWorkspaces {
 
             ui.separator();
             ui.columns(2, |cols| {
-                cols[0].strong("Komponenten & Freiheitsgrade (DOF)");
+                cols[0].strong("Komponenten & Freiheitsgrade (Jacobian-Rang)");
                 egui::Grid::new("asm_comps").striped(true).show(&mut cols[0], |ui| {
                     ui.strong("Komponente");
                     ui.strong("Masse");
@@ -310,6 +343,26 @@ impl EngineeringWorkspaces {
                             None => "-".to_string(),
                         };
                         ui.label(st);
+                        ui.end_row();
+                    }
+                });
+
+                cols[0].add_space(8.0);
+                cols[0].strong("Verknuepfungen (Mates)");
+                egui::Grid::new("asm_mates_diag").striped(true).show(&mut cols[0], |ui| {
+                    ui.strong("Verknuepfung");
+                    ui.strong("Status");
+                    ui.strong("Restfehler");
+                    ui.end_row();
+                    for md in &out.mate_diagnostics {
+                        ui.label(&md.name);
+                        let (ms, mc) = match md.status {
+                            MateStatus::Satisfied => ("OK", Color32::from_rgb(16, 124, 65)),
+                            MateStatus::Redundant => ("Redundant", Color32::from_rgb(200, 100, 20)),
+                            MateStatus::Conflicting => ("Konflikt!", Color32::from_rgb(200, 30, 30)),
+                        };
+                        ui.colored_label(mc, ms);
+                        ui.label(format!("{:.4} mm", md.residual_mm));
                         ui.end_row();
                     }
                 });
@@ -360,6 +413,10 @@ impl EngineeringWorkspaces {
             ui.add(egui::TextEdit::singleline(&mut self.drawing_cfg.surface_finish).desired_width(60.0));
             ui.label("Toleranz:");
             ui.add(egui::TextEdit::singleline(&mut self.drawing_cfg.general_tolerance).desired_width(90.0));
+            ui.checkbox(
+                &mut self.drawing_cfg.approved_for_manufacturing,
+                "Fertigungsfreigabe (ENTWURF-Stempel entfernen)",
+            );
 
             if ui.button("Zeichnung ableiten (HLR)").clicked() {
                 if let Some(s) = solid {
@@ -407,6 +464,46 @@ impl EngineeringWorkspaces {
                     }
                 }
             }
+        });
+        // Explicit user-authored GD&T bar (0 fabricated defaults)
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("GD&T (manuell):");
+            egui::ComboBox::from_id_salt("gdt_sym_cb")
+                .selected_text(self.new_gdt_sym.ascii_code())
+                .show_ui(ui, |ui| {
+                    for s in [
+                        GdtSymbol::Flatness,
+                        GdtSymbol::Parallelism,
+                        GdtSymbol::Perpendicularity,
+                        GdtSymbol::Concentricity,
+                        GdtSymbol::Runout,
+                        GdtSymbol::Position,
+                    ] {
+                        ui.selectable_value(&mut self.new_gdt_sym, s, s.label_de());
+                    }
+                });
+            ui.add(egui::DragValue::new(&mut self.new_gdt_tol).range(0.001..=5.0).speed(0.005).prefix("t=").suffix(" mm"));
+            ui.add(egui::TextEdit::singleline(&mut self.new_gdt_datum).desired_width(30.0).hint_text("Bezug"));
+            ui.add(egui::TextEdit::singleline(&mut self.new_gdt_note).desired_width(110.0).hint_text("Hinweis"));
+            if ui.small_button("+ GD&T").clicked() {
+                self.drawing_cfg.gdt_callouts.push(GdtCallout {
+                    symbol: self.new_gdt_sym,
+                    tolerance_mm: self.new_gdt_tol,
+                    datum: self.new_gdt_datum.clone(),
+                    note: self.new_gdt_note.clone(),
+                });
+            }
+            if !self.drawing_cfg.gdt_callouts.is_empty() && ui.small_button("Letztes entfernen").clicked() {
+                self.drawing_cfg.gdt_callouts.pop();
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} GD&T aktiv | Automasse sind (REF)",
+                    self.drawing_cfg.gdt_callouts.len()
+                ))
+                .small()
+                .color(Color32::from_gray(95)),
+            );
         });
         ui.separator();
 
@@ -476,6 +573,23 @@ impl EngineeringWorkspaces {
                 );
             }
 
+            // Draft warning badge on live preview sheet when unapproved
+            if !drw.config.approved_for_manufacturing {
+                let badge = Rect::from_min_max(
+                    mm_to_px(21.0, 10.5),
+                    mm_to_px(142.0, 17.5),
+                );
+                painter.rect_filled(badge, 2.0_f32, Color32::from_rgb(254, 242, 242));
+                painter.rect_stroke(badge, 2.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(209, 18, 26)), egui::StrokeKind::Inside);
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE (REF)",
+                    egui::FontId::proportional(9.5),
+                    Color32::from_rgb(200, 16, 46),
+                );
+            }
+
             // Title block badge
             let tb = Rect::from_min_max(
                 mm_to_px(drw.sheet_width_mm - 126.0, drw.sheet_height_mm - 36.0),
@@ -506,9 +620,28 @@ impl EngineeringWorkspaces {
         mass_props: &MassProperties,
         status_toast: &mut String,
     ) {
-        ui.heading(RichText::new("Struktur-Simulation (3D FEM + Netzkonvergenz)").color(Color32::from_rgb(209, 18, 26)));
+        ui.heading(RichText::new("Struktur-Simulation (3D FEM: Conformal Tet4 Gmsh / Voxel Hex8)").color(Color32::from_rgb(209, 18, 26)));
         self.fem_cfg.material = doc.material;
+        let gmsh_found = find_gmsh_binary().is_some();
         ui.horizontal_wrapped(|ui| {
+            ui.label("Vernetzer:");
+            egui::ComboBox::from_id_salt("fem_mesher_cb")
+                .selected_text(match self.fem_cfg.mesher {
+                    FemMesherKind::AutoConformalTet4 => "Auto: Tet4 (Gmsh) -> Hex8",
+                    FemMesherKind::ConformalTet4Gmsh => "Conformal Tet4 (Gmsh)",
+                    FemMesherKind::VoxelHex8 => "Voxel Hex8 (Naeherung)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.fem_cfg.mesher, FemMesherKind::AutoConformalTet4, "Auto: Tet4 (Gmsh) -> Hex8");
+                    ui.selectable_value(&mut self.fem_cfg.mesher, FemMesherKind::ConformalTet4Gmsh, "Conformal Tet4 (Gmsh)");
+                    ui.selectable_value(&mut self.fem_cfg.mesher, FemMesherKind::VoxelHex8, "Voxel Hex8 (Naeherung)");
+                });
+            if gmsh_found {
+                ui.colored_label(Color32::from_rgb(16, 124, 65), "Gmsh erkannt");
+            } else {
+                ui.colored_label(Color32::from_rgb(180, 110, 10), "Gmsh nicht gefunden (Voxel-Fallback)");
+            }
+            ui.separator();
             ui.label("Aufloesung:");
             ui.add(egui::Slider::new(&mut self.fem_cfg.grid_resolution, 6..=16));
             ui.label("Fixiert:");
@@ -569,28 +702,41 @@ impl EngineeringWorkspaces {
         ui.separator();
 
         if let Some(ref r) = self.fem_out {
-            egui::Grid::new("fem_res_grid").striped(true).show(ui, |ui| {
-                ui.strong("Max. Von-Mises-Spannung:");
-                ui.label(format!("{:.2} MPa (Streckgrenze: {:.0} MPa)", r.max_von_mises_mpa, r.yield_strength_mpa));
-                ui.end_row();
-                ui.strong("Max. Verformung:");
-                ui.label(format!("{:.5} mm", r.max_displacement_mm));
-                ui.end_row();
-                ui.strong("Min. Sicherheitsfaktor:");
-                let col = if r.min_safety_factor >= 2.0 {
-                    Color32::from_rgb(16, 124, 65)
-                } else {
-                    Color32::from_rgb(200, 30, 30)
-                };
-                ui.colored_label(col, format!("{:.2}x", r.min_safety_factor));
-                ui.end_row();
-                ui.strong("Netz / Solver:");
-                ui.label(format!(
-                    "{} Hex8-Elemente, {} Knoten, {} DOFs, {} PCG-Iterationen ({:.1} ms)",
-                    r.num_elements, r.num_nodes, r.num_dofs, r.cg_iterations, r.elapsed_ms
-                ));
-                ui.end_row();
-            });
+            if r.status != FemStatus::Valid {
+                ui.colored_label(
+                    Color32::from_rgb(200, 30, 30),
+                    RichText::new(format!("FEM-ABBRUCH ({:?}): {}", r.status, r.errors.join(" | "))).strong(),
+                );
+            } else {
+                egui::Grid::new("fem_res_grid").striped(true).show(ui, |ui| {
+                    ui.strong("Vernetzer:");
+                    ui.label(&r.mesher_used);
+                    ui.end_row();
+                    ui.strong("Max. Von-Mises-Spannung:");
+                    ui.label(format!("{:.2} MPa (Streckgrenze: {:.0} MPa)", r.max_von_mises_mpa, r.yield_strength_mpa));
+                    ui.end_row();
+                    ui.strong("Max. Verformung:");
+                    ui.label(format!("{:.5} mm", r.max_displacement_mm));
+                    ui.end_row();
+                    ui.strong("Min. Sicherheitsfaktor:");
+                    let col = if r.min_safety_factor >= 2.0 {
+                        Color32::from_rgb(16, 124, 65)
+                    } else {
+                        Color32::from_rgb(200, 30, 30)
+                    };
+                    ui.colored_label(col, format!("{:.2}x", r.min_safety_factor));
+                    ui.end_row();
+                    ui.strong("Netz / Solver:");
+                    ui.label(format!(
+                        "{} Elemente, {} Knoten, {} DOFs, {} PCG-Iterationen ({:.1} ms) | Fallback-Vertices: {}",
+                        r.num_elements, r.num_nodes, r.num_dofs, r.cg_iterations, r.elapsed_ms, r.fallback_vertex_count
+                    ));
+                    ui.end_row();
+                });
+            }
+            for w in &r.warnings {
+                ui.colored_label(Color32::from_rgb(180, 110, 10), format!("Hinweis: {w}"));
+            }
         }
 
         if let Some(ref c) = self.fem_conv {
@@ -655,18 +801,26 @@ impl EngineeringWorkspaces {
 
             if ui.button("NC-Programm erzeugen").clicked() {
                 self.cam_out = Some(generate_cam_program(doc, mesh, mass_props, &self.cam_cfg));
-                *status_toast = format!("NC-Programm ({}) erzeugt", self.cam_cfg.post_processor.label());
+                self.cam_draft_ack = false;
+                *status_toast = format!("NC-Entwurf ({}) erzeugt - NICHT maschinengeprueft!", self.cam_cfg.post_processor.label());
             }
             if let Some(ref cam) = self.cam_out {
                 let ext = cam.post_processor.file_ext();
-                if ui.button(format!("Export .{ext}")).clicked() {
+                ui.checkbox(
+                    &mut self.cam_draft_ack,
+                    "Bestaetige: ENTWURF / nicht maschinengeprueft",
+                );
+                if ui
+                    .add_enabled(self.cam_draft_ack, egui::Button::new(format!("Entwurf exportieren .{ext}")))
+                    .clicked()
+                {
                     if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}.{ext}", doc.name))
+                        .set_file_name(format!("{}_ENTWURF.{ext}", doc.name))
                         .add_filter("CNC Programm", &[ext])
                         .save_file()
                     {
                         let _ = std::fs::write(&p, &cam.gcode);
-                        *status_toast = format!("CNC-Programm exportiert: {}", p.display());
+                        *status_toast = format!("CNC-Entwurf exportiert: {}", p.display());
                     }
                 }
             }
@@ -674,6 +828,10 @@ impl EngineeringWorkspaces {
         ui.separator();
 
         if let Some(ref cam) = self.cam_out {
+            ui.colored_label(
+                Color32::from_rgb(185, 95, 10),
+                RichText::new(&cam.safety.disclaimer).strong(),
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Laufzeit: {:.1} min", cam.estimated_time_min)).strong());
                 ui.separator();
@@ -681,10 +839,10 @@ impl EngineeringWorkspaces {
                 ui.separator();
                 ui.label(format!("Bohrungen: {}", cam.detected_holes.len()));
                 ui.separator();
-                if cam.safety.is_safe {
+                if cam.safety.envelope_checks_passed {
                     ui.colored_label(
                         Color32::from_rgb(16, 124, 65),
-                        "DMU 50 Sicherheitspruefung: OK (Verfahrweg & Eilgang kollisionsfrei)",
+                        "Huellkurven-Vorpruefung (DMU 50): OK (keine vollst. Kollisionspruefung!)",
                     );
                 } else {
                     ui.colored_label(

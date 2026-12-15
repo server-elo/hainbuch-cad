@@ -201,4 +201,40 @@ impl DependencyGraph {
         }
         Ok(())
     }
+
+    /// Check whether deleting `id` would break active child features that directly depend on it
+    /// (e.g., an Extrude referencing a Sketch, a CircularBodyPattern referencing a RefAxis, or a
+    /// SketchOnFace directly anchored on the solid produced by `id`).
+    pub fn can_delete(features: &[FeatureNode], id: FeatureId) -> Result<(), Vec<(FeatureId, String)>> {
+        let mut dependents: Vec<(FeatureId, String)> = Vec::new();
+        let dag = Self::build(features);
+
+        for f in features {
+            if f.id == id {
+                continue;
+            }
+            let explicit_ref = match &f.kind {
+                FeatureKind::ExtrudeBoss { sketch_id, .. }
+                | FeatureKind::ExtrudeCut { sketch_id, .. }
+                | FeatureKind::RevolveBoss { sketch_id, .. } => *sketch_id == id,
+                FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.contains(&id),
+                FeatureKind::BooleanCombine {
+                    secondary_sketch_id,
+                    ..
+                } => *secondary_sketch_id == id,
+                FeatureKind::CircularBodyPattern { axis_ref, .. } => *axis_ref == Some(id),
+                FeatureKind::SketchOnFace { .. } => dag.parents_of(f.id).contains(&id),
+                _ => false,
+            };
+            if explicit_ref {
+                dependents.push((f.id, f.name.clone()));
+            }
+        }
+
+        if dependents.is_empty() {
+            Ok(())
+        } else {
+            Err(dependents)
+        }
+    }
 }

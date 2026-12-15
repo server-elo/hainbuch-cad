@@ -3997,11 +3997,8 @@ async function generateDrawingLive() {
     sheet_size: document.getElementById('drw-sheet').value,
     show_hidden_lines: document.getElementById('drw-hidden').checked,
     include_section_view: document.getElementById('drw-section').checked,
-    gdt_callouts: [
-      { symbol: 'Flatness', tolerance_mm: 0.01, datum: 'A', note: 'Planfläche' },
-      { symbol: 'Runout', tolerance_mm: 0.015, datum: 'A', note: 'Spannbohrung' },
-      { symbol: 'Perpendicularity', tolerance_mm: 0.02, datum: 'A', note: 'Stirnfläche' },
-    ],
+    gdt_callouts: [],
+    approved_for_manufacturing: false,
   };
   const r = await fetch('/api/drawing/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
   if (!r.ok) {
@@ -4071,12 +4068,18 @@ document.getElementById('btn-fem-run').onclick = async () => {
   const r = await fetch('/api/fem/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
   if (!r.ok) { sumEl.textContent = 'FEM-Fehler: kein 3D-Bauteil.'; return; }
   currentFem = await r.json();
+  if (currentFem.status && currentFem.status !== 'Valid') {
+    clearFemOverlay();
+    const errMsg = (currentFem.errors && currentFem.errors[0]) || currentFem.status;
+    sumEl.innerHTML = `<span style="font-size:11px;font-weight:700;color:var(--red)">FEM-Abbruch: ${errMsg}</span>`;
+    return;
+  }
   applyFemOverlay();
   const sfColor = currentFem.min_safety_factor < 1.5 ? 'var(--red)' : '#15803d';
   sumEl.innerHTML = `<span class="tnum" style="font-size:11px;font-weight:600">Max σ<sub>vM</sub>: <b>${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa</b> · Max u: <b>${fmtDe(currentFem.max_displacement_mm, 4)} mm</b> · SF: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b> (${Math.round(currentFem.elapsed_ms)} ms)</span>`;
   document.getElementById('fem-max-lbl').textContent = `${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa`;
   document.getElementById('fem-legend-stats').innerHTML =
-    `Elemente: <b>${currentFem.num_elements}</b> (H8)<br>Freiheitsgrade: <b>${currentFem.num_dofs}</b><br>Streckgrenze R<sub>p0,2</sub>: <b>${fmtDe(currentFem.yield_strength_mpa, 0)} MPa</b><br>Sicherheit: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b>`;
+    `Netz: <b>${currentFem.mesher_used || 'FEM'}</b><br>Elemente: <b>${currentFem.num_elements}</b><br>Freiheitsgrade: <b>${currentFem.num_dofs}</b><br>Streckgrenze R<sub>p0,2</sub>: <b>${fmtDe(currentFem.yield_strength_mpa, 0)} MPa</b><br>Sicherheit: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b>`;
   document.getElementById('fem-legend').classList.add('visible');
 };
 document.getElementById('btn-fem-clear').onclick = clearFemOverlay;

@@ -106,6 +106,8 @@ pub struct DrawingDocument {
     pub bom_items: Vec<BomItem>,
     #[serde(default)]
     pub gdt_callouts: Vec<GdtCallout>,
+    #[serde(default)]
+    pub approved_for_manufacturing: bool,
 }
 
 fn default_surface_finish() -> String {
@@ -145,26 +147,8 @@ impl Default for DrawingDocument {
             surface_finish: default_surface_finish(),
             general_tolerance: default_general_tol(),
             bom_items: Vec::new(),
-            gdt_callouts: vec![
-                GdtCallout {
-                    symbol: GdtSymbol::Flatness,
-                    tolerance_mm: 0.01,
-                    datum: "A".into(),
-                    note: "Planfläche".into(),
-                },
-                GdtCallout {
-                    symbol: GdtSymbol::Runout,
-                    tolerance_mm: 0.015,
-                    datum: "A".into(),
-                    note: "Spannbohrung".into(),
-                },
-                GdtCallout {
-                    symbol: GdtSymbol::Perpendicularity,
-                    tolerance_mm: 0.02,
-                    datum: "A".into(),
-                    note: "Stirnfläche".into(),
-                },
-            ],
+            gdt_callouts: Vec::new(),
+            approved_for_manufacturing: false,
         }
     }
 }
@@ -212,11 +196,17 @@ pub struct DrawingViewSheet {
     pub hlr: HlrView2D,
 }
 
+fn default_ref_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoDimension {
     pub label: String,
     pub value_mm: f64,
     pub view_name: String,
+    #[serde(default = "default_ref_true")]
+    pub is_reference: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,25 +339,28 @@ pub fn generate_drawing(
         });
     }
 
-    // Extract automatic ISO dimensions
+    // Extract automatic ISO reference dimensions — explicitly marked as (REF) / non-binding
     let dx = (mass_props.bbox_max[0] - mass_props.bbox_min[0]).abs();
     let dy = (mass_props.bbox_max[1] - mass_props.bbox_min[1]).abs();
     let dz = (mass_props.bbox_max[2] - mass_props.bbox_min[2]).abs();
     let mut dimensions = vec![
         AutoDimension {
-            label: "Gesamtbreite X".into(),
+            label: "Gesamtbreite X (REF)".into(),
             value_mm: dx,
             view_name: "front".into(),
+            is_reference: true,
         },
         AutoDimension {
-            label: "Gesamthöhe Y".into(),
+            label: "Gesamthöhe Y (REF)".into(),
             value_mm: dy,
             view_name: "front".into(),
+            is_reference: true,
         },
         AutoDimension {
-            label: "Gesamttiefe Z".into(),
+            label: "Gesamttiefe Z (REF)".into(),
             value_mm: dz,
             view_name: "top".into(),
+            is_reference: true,
         },
     ];
 
@@ -381,17 +374,19 @@ pub fn generate_drawing(
     cyl_diams.dedup_by(|a, b| (*a - *b).abs() < 0.2);
     if let Some(&outer_d) = cyl_diams.first() {
         dimensions.push(AutoDimension {
-            label: "Haupt-Ø außen".into(),
+            label: "Haupt-Ø außen (REF)".into(),
             value_mm: outer_d,
             view_name: "top".into(),
+            is_reference: true,
         });
     }
     if cyl_diams.len() >= 2 {
         let inner_d = cyl_diams[cyl_diams.len() - 1];
         dimensions.push(AutoDimension {
-            label: "Bohrungs-Ø".into(),
+            label: "Bohrungs-Ø (REF)".into(),
             value_mm: inner_d,
             view_name: "top".into(),
+            is_reference: true,
         });
     }
 
@@ -401,9 +396,6 @@ pub fn generate_drawing(
     }
     if cfg.part_number.trim().is_empty() {
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
-    }
-    if cfg.gdt_callouts.is_empty() && config.title.trim().is_empty() {
-        cfg.gdt_callouts = DrawingDocument::default().gdt_callouts;
     }
 
     let mut out = DrawingOutput {
@@ -574,7 +566,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{cx:.2}" y="{:.2}" font-size="3.0" font-weight="bold" fill="#155ec2" text-anchor="middle">{:.1}</text>"##,
+                r##"<text x="{cx:.2}" y="{:.2}" font-size="2.8" font-weight="bold" fill="#155ec2" text-anchor="middle">({:.1}) REF</text>"##,
                 y_dim - 1.2,
                 val_w
             );
@@ -602,7 +594,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.2}" y="{cy:.2}" font-size="3.0" font-weight="bold" fill="#155ec2" text-anchor="start">{:.1}</text>"##,
+                r##"<text x="{:.2}" y="{cy:.2}" font-size="2.8" font-weight="bold" fill="#155ec2" text-anchor="start">({:.1}) REF</text>"##,
                 x_dim + 1.4,
                 val_h
             );
@@ -673,6 +665,30 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             );
             gy += 6.2;
         }
+    }
+
+    // Unverified draft banner & subtle watermark when not explicitly approved for manufacturing
+    if !drw.config.approved_for_manufacturing {
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{:.1}" y="{:.1}" width="118" height="6.2" fill="#fef2f2" stroke="#c8102e" stroke-width="0.4"/>"##,
+            bx + 3.0,
+            by + 2.2
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#c8102e">ENTWURF / UNVERIFIZIERT (KEINE FERTIGUNGSFREIGABE)</text>"##,
+            bx + 5.2,
+            by + 6.2
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="18" font-weight="bold" fill="#c8102e" fill-opacity="0.09" text-anchor="middle" transform="rotate(-24 {:.1} {:.1})">ENTWURF / UNVERIFIZIERT</text>"##,
+            sw * 0.5,
+            sh * 0.52,
+            sw * 0.5,
+            sh * 0.52
+        );
     }
 
     // ISO Title Block (Bottom Right)
@@ -886,6 +902,16 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         );
     }
 
+    // Unverified draft header note in PDF
+    if !drw.config.approved_for_manufacturing {
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.78 0.06 0.18 rg {:.2} {:.2} Td (ENTWURF / UNVERIFIZIERT - KEINE FERTIGUNGSFREIGABE - ALLE AUTOMASSE SIND REF) Tj ET",
+            x_pdf(bx + 3.0),
+            y_pdf(by + 5.5)
+        );
+    }
+
     // Title block
     let tb_w = 122.0;
     let tb_h = 30.0;
@@ -1071,5 +1097,26 @@ mod tests {
         assert_eq!(drw.config.bom_items.len(), 4);
         assert!(drw.svg.contains("HB-1001-DN110"));
         assert!(drw.svg.contains("<circle"));
+    }
+
+    #[test]
+    fn drawing_starts_clean_with_zero_default_gdt_ref_dims_and_draft_stamp() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        let solid = out.solid.as_ref().unwrap();
+        let mut cfg = DrawingDocument::for_part(&doc);
+        assert!(cfg.gdt_callouts.is_empty(), "must not fabricate default GD&T callouts");
+        assert!(!cfg.approved_for_manufacturing);
+
+        let drw_draft = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        assert!(drw_draft.config.gdt_callouts.is_empty());
+        assert!(drw_draft.dimensions.iter().all(|d| d.is_reference && d.label.contains("(REF)")));
+        assert!(drw_draft.svg.contains("ENTWURF / UNVERIFIZIERT"));
+        assert!(drw_draft.svg.contains("REF"));
+
+        // Approving for manufacturing removes the ENTWURF watermark
+        cfg.approved_for_manufacturing = true;
+        let drw_approved = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        assert!(!drw_approved.svg.contains("ENTWURF / UNVERIFIZIERT"));
     }
 }

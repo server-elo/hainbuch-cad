@@ -722,6 +722,27 @@ impl PartDocument {
         Ok(())
     }
 
+    /// Safely deletes a feature only if no downstream feature explicitly depends on it.
+    pub fn delete_feature_checked(&mut self, id: FeatureId) -> Result<(), String> {
+        if !self.features.iter().any(|f| f.id == id) {
+            return Err(format!("Feature #{id} nicht gefunden"));
+        }
+        if let Err(deps) = DependencyGraph::can_delete(&self.features, id) {
+            let names: Vec<String> = deps
+                .iter()
+                .map(|(did, name)| format!("'{}' (#{})", name, did))
+                .collect();
+            return Err(format!(
+                "Löschen blockiert: Feature #{} wird direkt referenziert von {}",
+                id,
+                names.join(", ")
+            ));
+        }
+        self.features.retain(|f| f.id != id);
+        self.parameter_bindings.retain(|b| b.feature_id != id);
+        Ok(())
+    }
+
     pub fn set_parameter(&mut self, name: impl Into<String>, expr: impl Into<String>, unit: impl Into<String>, comment: impl Into<String>) {
         let name = name.into();
         if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
@@ -2189,30 +2210,56 @@ impl EvalState {
             FeatureKind::SketchOnFace {
                 face_id,
                 face_signature,
-                fallback_plane,
+                fallback_plane: _,
                 sketch,
             } => {
-                let frame = if let Some(ref base) = self.current_solid {
-                    let mesh = base.tessellate(0.5, 0.5);
-                    let res = resolve_faces(&mesh, &[*face_id], std::slice::from_ref(face_signature));
-                    let resolved_id = res.ids.first().copied().unwrap_or(*face_id);
-                    if let Some(ff) = base.planar_face_frame(resolved_id) {
-                        ff
-                    } else {
-                        self.diagnostics.push(FeatureDiagnostic::warning(
-                            feat.id,
-                            DiagCode::ReferenceUncertain,
-                            "Referenzfläche nicht planar oder nicht gefunden – Fallback-Ebene verwendet",
-                        ));
-                        fallback_plane.to_frame()
-                    }
-                } else {
-                    self.diagnostics.push(FeatureDiagnostic::warning(
+                // SOLIDWORKS-style broken-reference policy: NEVER silently fall back to an arbitrary plane.
+                // Mark this sketch as failed so downstream features skip while the last valid solid stays intact.
+                let Some(ref base) = self.current_solid else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::NoBaseBody,
-                        "Kein Grundkörper für Skizze auf Fläche – Fallback-Ebene verwendet",
+                        "Kein Grundkörper für Skizze auf Fläche – Referenz unterbrochen",
                     ));
-                    fallback_plane.to_frame()
+                    self.failed_sketches.insert(feat.id);
+                    return;
+                };
+                let mesh = base.tessellate(0.5, 0.5);
+                let res = resolve_faces(&mesh, &[*face_id], std::slice::from_ref(face_signature));
+                if let Some(&idx) = res.ambiguous.first() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::AmbiguousReference,
+                        format!("Flächenreferenz #{idx} mehrdeutig – Skizze auf Fläche abgebrochen (bitte Fläche neu wählen)"),
+                    ));
+                    self.failed_sketches.insert(feat.id);
+                    return;
+                }
+                if !res.missing.is_empty() || res.ids.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::MissingReference,
+                        "Referenzierte Fläche nicht mehr vorhanden – Skizze auf Fläche abgebrochen (letzter gültiger Körper bleibt erhalten)",
+                    ));
+                    self.failed_sketches.insert(feat.id);
+                    return;
+                }
+                for (idx, diff) in res.uncertain {
+                    self.diagnostics.push(FeatureDiagnostic::warning(
+                        feat.id,
+                        DiagCode::ReferenceUncertain,
+                        format!("Flächenreferenz #{idx} verschoben/unsicher (Abweichung {diff:.1})"),
+                    ));
+                }
+                let resolved_id = res.ids[0];
+                let Some(frame) = base.planar_face_frame(resolved_id) else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::MissingReference,
+                        "Aufgelöste Referenzfläche ist nicht planar oder ungültig – Skizze auf Fläche abgebrochen",
+                    ));
+                    self.failed_sketches.insert(feat.id);
+                    return;
                 };
 
                 let mut sk = sketch.clone();
@@ -2251,7 +2298,26 @@ impl EvalState {
                         edge_ids.clone()
                     } else {
                         let mesh = base.tessellate(0.5, 0.5);
-                        resolve_edges(&mesh, edge_ids, edge_signatures).ids
+                        let res = resolve_edges(&mesh, edge_ids, edge_signatures);
+                        if let Some(&idx) = res.ambiguous.first() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                format!("Kantenreferenz #{idx} mehrdeutig – bitte neu auswählen"),
+                            ));
+                            self.current_solid = Some(base);
+                            return;
+                        }
+                        if let Some(&idx) = res.missing.first() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Kantenreferenz #{idx} nicht mehr gefunden"),
+                            ));
+                            self.current_solid = Some(base);
+                            return;
+                        }
+                        res.ids
                     };
                     match base.chamfer_two_dist(&target_ids, *dist1_mm, *dist2_mm) {
                         Ok(res) => self.current_solid = Some(res),
@@ -2279,6 +2345,12 @@ impl EvalState {
                         feat.id,
                         DiagCode::InvalidParameter,
                         "Tiefe für Boolesche Operation muss > 0,001 mm sein",
+                    ));
+                } else if self.failed_sketches.contains(secondary_sketch_id) {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::MissingReference,
+                        format!("Referenzierte Skizze #{secondary_sketch_id} ist fehlerhaft – Boolesche Operation übersprungen"),
                     ));
                 } else if let Some((frame, profiles)) = self.sketches.get(secondary_sketch_id) {
                     if let Some(prof) = profiles.first() {
@@ -2479,6 +2551,9 @@ fn resolve_faces(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[FaceSignature]) -> 
             }
 
             let ndot = vec3_dot(f.normal, sig.normal);
+            if is_planar_sig && ndot < 0.90 {
+                continue;
+            }
             let d = if is_planar_sig {
                 ndot.min(1.0)
             } else {
@@ -3491,5 +3566,84 @@ mod tests {
         assert!(!out.has_errors(), "errors: {:?}", out.diagnostics);
         assert!(out.mass_props.volume_mm3 > 10_000.0 && out.mass_props.volume_mm3 < 22_000.0);
         assert!(out.dag.parents_of(e1).contains(&s1));
+    }
+
+    #[test]
+    fn broken_sketch_on_face_preserves_last_valid_solid_and_blocks_parent_delete() {
+        let mut doc = PartDocument::empty("BrokenRefPart");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(-20.0, -20.0, 20.0, 20.0, false);
+        let sk1_id = doc.push_feature(
+            "Sk1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk1,
+            },
+        );
+        let ext1_id = doc.push_feature(
+            "Block1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Deleting Sk1 while Block1 references it MUST be blocked!
+        assert!(doc.delete_feature_checked(sk1_id).is_err());
+
+        // Attach a SketchOnFace referencing a non-existent diagonal planar face (normal [0.707, 0.707, 0])
+        let broken_sig = FaceSignature {
+            centroid: [0.0, 20.0, 0.0],
+            normal: [0.707, 0.707, 0.0],
+            is_planar: true,
+            is_cylindrical: false,
+            radius_mm: 0.0,
+            surface_type: Some(SurfaceKind::Plane),
+            area_mm2: Some(1600.0),
+            bbox_min: None,
+            bbox_max: None,
+        };
+        let mut sk2 = Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 8.0, false);
+        let sk2_id = doc.push_feature(
+            "SkizzeGebrochen",
+            FeatureKind::SketchOnFace {
+                face_id: 999,
+                face_signature: broken_sig,
+                fallback_plane: PlaneRef::new(BasePlane::Top, 20.0),
+                sketch: sk2,
+            },
+        );
+        let ext2_id = doc.push_feature(
+            "ZapfenGebrochen",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Deleting Block1 while SkizzeGebrochen depends on it must also be blocked!
+        assert!(doc.delete_feature_checked(ext1_id).is_err());
+
+        let out = doc.rebuild(0.2);
+        // Must report MissingReference errors for both the broken SketchOnFace and downstream ExtrudeBoss
+        assert!(out.has_errors());
+        assert!(out.diagnostics.iter().any(|d| d.feature_id == sk2_id && d.code == DiagCode::MissingReference));
+        assert!(out.diagnostics.iter().any(|d| d.feature_id == ext2_id && d.code == DiagCode::MissingReference));
+        // AND last valid solid (20x20x20 = 8,000 mm^3) MUST remain intact — NOT silently extruded on fallback plane!
+        assert!(out.solid.is_some());
+        assert!(
+            (out.mass_props.volume_mm3 - 8_000.0).abs() < 20.0,
+            "expected preserved base block volume 8000 mm^3, got {}",
+            out.mass_props.volume_mm3
+        );
+
+        // Deleting leaf features in reverse order succeeds cleanly
+        assert!(doc.delete_feature_checked(ext2_id).is_ok());
+        assert!(doc.delete_feature_checked(sk2_id).is_ok());
     }
 }
