@@ -33,7 +33,7 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayName" "Hainbuch CAD 3.1"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayIcon" "$INSTDIR\HainbuchCAD.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "Publisher" "Hainbuch"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "3.1.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "3.1.1"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

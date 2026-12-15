@@ -7,6 +7,7 @@ pub enum SelectionFilter {
     All,
     FacesOnly,
     EdgesOnly,
+    PlanesOnly,
     Body,
 }
 
@@ -16,6 +17,7 @@ impl SelectionFilter {
             SelectionFilter::All => "Alle",
             SelectionFilter::FacesOnly => "Flaechen",
             SelectionFilter::EdgesOnly => "Kanten",
+            SelectionFilter::PlanesOnly => "Ebenen",
             SelectionFilter::Body => "Koerper",
         }
     }
@@ -101,6 +103,11 @@ impl SelectionEngine {
                 if let Some(eid) = hit_edge {
                     self.select_edge(eid, ctrl, shift);
                 } else if !ctrl && !shift {
+                    self.clear();
+                }
+            }
+            SelectionFilter::PlanesOnly => {
+                if !ctrl && !shift {
                     self.clear();
                 }
             }

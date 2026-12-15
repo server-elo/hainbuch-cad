@@ -217,6 +217,7 @@ pub fn draw_command_ribbon(
                         SelectionFilter::All,
                         SelectionFilter::FacesOnly,
                         SelectionFilter::EdgesOnly,
+                        SelectionFilter::PlanesOnly,
                         SelectionFilter::Body,
                     ] {
                         ui.selectable_value(&mut selection.filter, f, f.label_de());

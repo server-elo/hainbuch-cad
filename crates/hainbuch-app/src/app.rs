@@ -11,9 +11,10 @@ use crate::ui::status_bar::draw_status_bar;
 use crate::ui::theme::{apply_hainbuch_theme, CAD_BLUE, CAD_GREEN, CAD_NAVY};
 use crate::ui::{CenterMode, RibbonTab, ViewportTool};
 use crate::viewport::{
-    draw_view_cube, pick_marquee, pick_mesh_bvh, pick_ref_plane, project_world_to_viewport,
+    draw_view_cube, pick_marquee, pick_mesh_bvh, pick_ref_planes_all, project_world_to_viewport,
     CadGpuResources, CadViewportCallback, DisplayMode, MarqueeMode, MeshBvh, OrbitCamera,
-    PlaneRenderItem, PlaneTarget, SavedView, SectionViewManager, SelectionEngine, StandardView,
+    PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter,
+    StandardView,
 };
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -31,9 +32,10 @@ pub struct HainbuchCadApp {
     display_mode: DisplayMode,
     show_grid: bool,
     show_planes: bool,
+    show_plane_labels: bool,
     hover_plane: Option<PlaneTarget>,
     selected_plane: Option<PlaneTarget>,
-    saved_views: Vec<SavedView>,
+    plane_cycle_idx: usize,
     new_view_name: String,
 
     ribbon_tab: RibbonTab,
@@ -86,9 +88,10 @@ impl HainbuchCadApp {
             display_mode: DisplayMode::ShadedWithEdges,
             show_grid: true,
             show_planes: true,
+            show_plane_labels: true,
             hover_plane: None,
             selected_plane: None,
-            saved_views: Vec::new(),
+            plane_cycle_idx: 0,
             new_view_name: String::new(),
             ribbon_tab: RibbonTab::Features,
             center_mode: CenterMode::Viewport3D,
@@ -319,7 +322,12 @@ impl HainbuchCadApp {
             &self.selection.selected_edges,
             &self.selection.selected_faces,
         );
-        cmd.update_preview_if_needed(&self.ctrl.doc);
+        cmd.update_preview_if_needed(
+            &self.ctrl.doc,
+            &self.ctrl.resolved_planes,
+            self.ctrl.solid.as_ref(),
+            Some(&self.ctrl.mesh),
+        );
         self.status_toast = format!(
             "{} im PropertyManager geoeffnet — Vorschau pruefen & mit OK bestaetigen",
             cmd_type.title_de()
@@ -626,9 +634,14 @@ impl HainbuchCadApp {
             self.bvh = MeshBvh::build(&display_mesh, display_rev);
         }
 
-        // Update live Ghost Preview mesh if a PropertyManager feature command is open
+        // Update live Ghost Preview mesh OR cached RefPlane preview ONLY when dirty (0 per-frame OCCT work!)
         if let Some(ref mut cmd) = self.pending_cmd {
-            cmd.update_preview_if_needed(&self.ctrl.doc);
+            cmd.update_preview_if_needed(
+                &self.ctrl.doc,
+                &self.ctrl.resolved_planes,
+                self.ctrl.solid.as_ref(),
+                Some(&display_mesh),
+            );
         }
 
         egui::CentralPanel::default()
@@ -721,23 +734,30 @@ impl HainbuchCadApp {
                     || self.tool == ViewportTool::Measure;
 
                 let plane_half_size = self.ctrl.auto_plane_half_size();
+                let planes_only = self.selection.filter == SelectionFilter::PlanesOnly;
+                let tab_cycle = ui.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.wants_keyboard_input();
+
                 if let Some(pos) = response.hover_pos() {
                     if rect.contains(pos) && self.marquee_start.is_none() {
                         let u = (pos.x - rect.left()) / rect.width().max(1.0);
                         let v = (pos.y - rect.top()) / rect.height().max(1.0);
-                        let mesh_hit = pick_mesh_bvh(
-                            &display_mesh,
-                            &self.bvh,
-                            &self.camera,
-                            u,
-                            v,
-                            rect.width(),
-                            rect.height(),
-                            prefer_edges,
-                            self.selection.filter,
-                        );
-                        let plane_hit = if self.show_planes {
-                            pick_ref_plane(
+                        let mesh_hit = if planes_only {
+                            None
+                        } else {
+                            pick_mesh_bvh(
+                                &display_mesh,
+                                &self.bvh,
+                                &self.camera,
+                                u,
+                                v,
+                                rect.width(),
+                                rect.height(),
+                                prefer_edges,
+                                self.selection.filter,
+                            )
+                        };
+                        let plane_hits = if self.show_planes {
+                            pick_ref_planes_all(
                                 &self.ctrl.resolved_planes,
                                 plane_half_size,
                                 &self.camera,
@@ -745,41 +765,72 @@ impl HainbuchCadApp {
                                 v,
                                 rect.width(),
                                 rect.height(),
+                                planes_only,
                             )
                         } else {
-                            None
+                            Vec::new()
                         };
 
-                        // Solid faces/edges win over planes unless pointer missed solid or hits plane border closer
-                        let plane_wins = match (mesh_hit, plane_hit) {
-                            (None, Some(_)) => true,
-                            (Some(mh), Some(ph)) => {
-                                let mesh_t = (mh.hit_point - self.camera.eye()).length();
-                                ph.on_border && ph.t < mesh_t
+                        if tab_cycle && plane_hits.len() > 1 {
+                            self.plane_cycle_idx = (self.plane_cycle_idx + 1) % plane_hits.len();
+                        } else if plane_hits.len() <= 1 {
+                            self.plane_cycle_idx = 0;
+                        }
+                        let plane_hit = plane_hits
+                            .get(self.plane_cycle_idx % plane_hits.len().max(1))
+                            .copied();
+
+                        // In PlanesOnly mode planes ALWAYS win (interior clicks included); otherwise solid wins unless border is closer
+                        let plane_wins = if planes_only {
+                            plane_hit.is_some()
+                        } else {
+                            match (mesh_hit, plane_hit) {
+                                (None, Some(_)) => true,
+                                (Some(mh), Some(ph)) => {
+                                    let mesh_t = (mh.hit_point - self.camera.eye()).length();
+                                    ph.on_border && ph.t < mesh_t
+                                }
+                                _ => false,
                             }
-                            _ => false,
                         };
 
                         if plane_wins {
-                            let ph = plane_hit.unwrap();
+                            let mut ph = plane_hit.unwrap();
                             self.selection.hover_face = 0;
                             self.selection.hover_edge = 0;
                             self.hover_plane = Some(ph.target);
                             if response.clicked_by(egui::PointerButton::Primary) {
+                                // Clicking again on an overlapping stack of planes cycles cleanly through them
+                                if self.selected_plane == Some(ph.target) && plane_hits.len() > 1 {
+                                    self.plane_cycle_idx =
+                                        (self.plane_cycle_idx + 1) % plane_hits.len();
+                                    ph = plane_hits[self.plane_cycle_idx];
+                                }
                                 self.selected_plane = Some(ph.target);
+                                let stack_hint = if plane_hits.len() > 1 {
+                                    format!(
+                                        " ({}/{} ueberlagert - Tab/Klick wechselt)",
+                                        (self.plane_cycle_idx % plane_hits.len()) + 1,
+                                        plane_hits.len()
+                                    )
+                                } else {
+                                    String::new()
+                                };
                                 match ph.target {
                                     PlaneTarget::Standard(bp) => {
                                         self.tree_state.selected_std_plane = Some(bp);
                                         self.tree_state.selected_feature = None;
-                                        self.status_toast =
-                                            format!("{} ausgewaehlt (Rechtsklick fuer Skizze/Versatz)", bp.label());
+                                        self.status_toast = format!(
+                                            "{} ausgewaehlt{stack_hint} (Rechtsklick fuer Skizze/Versatz)",
+                                            bp.label()
+                                        );
                                     }
                                     PlaneTarget::Feature(fid) => {
                                         self.tree_state.selected_std_plane = None;
                                         self.tree_state.selected_feature = Some(fid);
                                         if let Some(f) = self.ctrl.doc.feature(fid) {
                                             self.status_toast = format!(
-                                                "Ref-Ebene '{}' (#{fid}) ausgewaehlt",
+                                                "Ref-Ebene '{}' (#{fid}) ausgewaehlt{stack_hint}",
                                                 f.name
                                             );
                                         }
@@ -977,10 +1028,7 @@ impl HainbuchCadApp {
                         });
                     }
                     if let Some(ref cmd) = self.pending_cmd {
-                        if let Some(pf) = cmd.preview_ref_plane_frame(
-                            &self.ctrl.resolved_planes,
-                            self.ctrl.solid.as_ref(),
-                        ) {
+                        if let Some(pf) = cmd.cached_ref_plane_frame() {
                             plane_items.push(PlaneRenderItem {
                                 frame: pf,
                                 color: [0.96, 0.62, 0.04],
@@ -1028,61 +1076,139 @@ impl HainbuchCadApp {
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
 
-                // Draw crisp 2D projected plane name labels at each visible plane's top-left corner
-                if self.show_planes {
+                // Draw non-overlapping smart 2D plane labels (outermost corner away from model + anti-collision layout)
+                if self.show_planes && self.show_plane_labels {
                     let s64 = plane_half_size as f64;
+                    let safe_rect = Rect::from_min_max(
+                        Pos2::new(rect.left() + 14.0, rect.top() + 48.0),
+                        Pos2::new(rect.right() - 134.0, rect.bottom() - 28.0),
+                    );
+                    let model_center_3d = Vec3::new(
+                        ((self.ctrl.mass_props.bbox_min[0] + self.ctrl.mass_props.bbox_max[0]) * 0.5)
+                            as f32,
+                        ((self.ctrl.mass_props.bbox_min[1] + self.ctrl.mass_props.bbox_max[1]) * 0.5)
+                            as f32,
+                        ((self.ctrl.mass_props.bbox_min[2] + self.ctrl.mass_props.bbox_max[2]) * 0.5)
+                            as f32,
+                    );
+                    let model_center_2d = project_world_to_viewport(
+                        view_proj,
+                        model_center_3d,
+                        rect.width(),
+                        rect.height(),
+                    )
+                    .map(|p| Pos2::new(rect.left() + p.x, rect.top() + p.y))
+                    .unwrap_or(rect.center());
+
+                    let mut placed_pills: Vec<Rect> = Vec::new();
+                    let corners_uv = [
+                        (-s64 * 0.94, s64 * 0.94),
+                        (s64 * 0.94, s64 * 0.94),
+                        (-s64 * 0.94, -s64 * 0.94),
+                        (s64 * 0.94, -s64 * 0.94),
+                    ];
+
                     for rp in &self.ctrl.resolved_planes {
                         if !rp.visible {
                             continue;
                         }
-                        let corner = rp.frame.to_world(-s64 * 0.94, s64 * 0.94);
-                        let wpt = Vec3::new(corner.x as f32, corner.y as f32, corner.z as f32);
-                        if let Some(local_px) =
-                            project_world_to_viewport(view_proj, wpt, rect.width(), rect.height())
-                        {
-                            let screen_p = Pos2::new(rect.left() + local_px.x, rect.top() + local_px.y);
-                            if rect.shrink(18.0).contains(screen_p) {
-                                let tgt = if let Some(fid) = rp.feature_id {
-                                    Some(PlaneTarget::Feature(fid))
-                                } else {
-                                    rp.base_plane.map(PlaneTarget::Standard)
-                                };
-                                let is_sel = tgt.is_some() && tgt == self.selected_plane;
-                                let is_hov = tgt.is_some() && tgt == self.hover_plane;
-                                let text_col = if is_sel {
-                                    Color32::from_rgb(209, 18, 26)
-                                } else if is_hov {
-                                    Color32::from_rgb(220, 108, 12)
-                                } else {
-                                    Color32::from_rgb(
-                                        (rp.color[0] * 175.0) as u8,
-                                        (rp.color[1] * 175.0) as u8,
-                                        (rp.color[2] * 175.0) as u8,
-                                    )
-                                };
-                                let galley = ui.painter().layout_no_wrap(
-                                    rp.name.clone(),
-                                    FontId::proportional(10.0),
-                                    text_col,
-                                );
-                                let pad = Vec2::new(4.0, 1.5);
-                                let pill = Rect::from_min_size(
-                                    screen_p - Vec2::new(2.0, galley.size().y + 3.0),
-                                    galley.size() + pad * 2.0,
-                                );
-                                ui.painter().rect_filled(
-                                    pill,
-                                    3.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 212),
-                                );
-                                ui.painter().rect_stroke(
-                                    pill,
-                                    3.0_f32,
-                                    Stroke::new(0.8_f32, text_col),
-                                    egui::StrokeKind::Inside,
-                                );
-                                ui.painter().galley(pill.min + pad, galley, text_col);
+                        // Pick the visible corner farthest from model center so labels stay cleanly outside the solid
+                        let mut best_anchor: Option<Pos2> = None;
+                        let mut best_dist = -1.0_f32;
+                        for (cu, cv) in corners_uv {
+                            let corner = rp.frame.to_world(cu, cv);
+                            let wpt = Vec3::new(corner.x as f32, corner.y as f32, corner.z as f32);
+                            if let Some(local_px) = project_world_to_viewport(
+                                view_proj,
+                                wpt,
+                                rect.width(),
+                                rect.height(),
+                            ) {
+                                let sp = Pos2::new(rect.left() + local_px.x, rect.top() + local_px.y);
+                                if safe_rect.contains(sp) {
+                                    let d = sp.distance(model_center_2d);
+                                    if d > best_dist {
+                                        best_dist = d;
+                                        best_anchor = Some(sp);
+                                    }
+                                }
                             }
+                        }
+
+                        if let Some(anchor) = best_anchor {
+                            let tgt = if let Some(fid) = rp.feature_id {
+                                Some(PlaneTarget::Feature(fid))
+                            } else {
+                                rp.base_plane.map(PlaneTarget::Standard)
+                            };
+                            let is_sel = tgt.is_some() && tgt == self.selected_plane;
+                            let is_hov = tgt.is_some() && tgt == self.hover_plane;
+                            let display_text = if rp.is_standard {
+                                rp.name.clone()
+                            } else {
+                                format!("[REF] {}", rp.name)
+                            };
+                            let text_col = if is_sel {
+                                Color32::from_rgb(209, 18, 26)
+                            } else if is_hov {
+                                Color32::from_rgb(220, 108, 12)
+                            } else if !rp.is_standard {
+                                Color32::from_rgb(148, 86, 8)
+                            } else {
+                                Color32::from_rgb(
+                                    (rp.color[0] * 175.0) as u8,
+                                    (rp.color[1] * 175.0) as u8,
+                                    (rp.color[2] * 175.0) as u8,
+                                )
+                            };
+                            let fill_col = if !rp.is_standard {
+                                Color32::from_rgba_unmultiplied(255, 249, 232, 232)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 218)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                display_text,
+                                FontId::proportional(9.8),
+                                text_col,
+                            );
+                            let pad = Vec2::new(4.5, 1.5);
+                            let sz = galley.size() + pad * 2.0;
+
+                            // Clamp inside safe_rect & resolve overlaps with previously placed labels
+                            let mut min_x = (anchor.x - sz.x * 0.5)
+                                .clamp(safe_rect.left(), (safe_rect.right() - sz.x).max(safe_rect.left()));
+                            let mut min_y = (anchor.y - sz.y - 3.0)
+                                .clamp(safe_rect.top(), (safe_rect.bottom() - sz.y).max(safe_rect.top()));
+                            let mut pill = Rect::from_min_size(Pos2::new(min_x, min_y), sz);
+                            let mut nudged = false;
+                            for _ in 0..8 {
+                                if !placed_pills.iter().any(|r| r.expand(2.0).intersects(pill)) {
+                                    break;
+                                }
+                                nudged = true;
+                                min_y += sz.y + 4.0;
+                                if min_y + sz.y > safe_rect.bottom() {
+                                    min_y = safe_rect.top();
+                                    min_x = (min_x + sz.x * 0.5).min(safe_rect.right() - sz.x);
+                                }
+                                pill = Rect::from_min_size(Pos2::new(min_x, min_y), sz);
+                            }
+                            placed_pills.push(pill);
+
+                            if nudged {
+                                ui.painter().line_segment(
+                                    [anchor, pill.center()],
+                                    Stroke::new(0.8_f32, text_col),
+                                );
+                            }
+                            ui.painter().rect_filled(pill, 3.0, fill_col);
+                            ui.painter().rect_stroke(
+                                pill,
+                                3.0_f32,
+                                Stroke::new(if is_sel { 1.3_f32 } else { 0.8_f32 }, text_col),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().galley(pill.min + pad, galley, text_col);
                         }
                     }
                 }
@@ -1147,15 +1273,23 @@ impl HainbuchCadApp {
                                         }
                                         ui.separator();
                                         if ui.button("Aktuelle Ansicht speichern").clicked() {
-                                            let n = self.saved_views.len() + 1;
-                                            self.saved_views.push(self.camera.save_view(format!("Ansicht {n}")));
-                                            self.status_toast = format!("Ansicht {n} gespeichert");
+                                            let n = self.ctrl.doc.saved_views.len() + 1;
+                                            self.ctrl.push_undo_atomic();
+                                            self.ctrl
+                                                .doc
+                                                .saved_views
+                                                .push(self.camera.save_view(format!("Ansicht {n}")));
+                                            self.ctrl.dirty = true;
+                                            self.status_toast =
+                                                format!("Ansicht {n} dauerhaft im Dokument gespeichert");
                                             ui.close_menu();
                                         }
-                                        if !self.saved_views.is_empty() {
+                                        if !self.ctrl.doc.saved_views.is_empty() {
                                             ui.separator();
-                                            for sv in &self.saved_views {
-                                                if ui.button(format!("{} [{}]", sv.name, sv.projection.short_label())).clicked() {
+                                            let views = self.ctrl.doc.saved_views.clone();
+                                            for sv in &views {
+                                                let plbl = if sv.orthographic { "Ortho" } else { "Persp" };
+                                                if ui.button(format!("{} [{plbl}]", sv.name)).clicked() {
                                                     self.camera.apply_saved_view(sv);
                                                     ui.close_menu();
                                                 }
@@ -1181,7 +1315,23 @@ impl HainbuchCadApp {
                                         self.display_mode = self.display_mode.next();
                                     }
                                     ui.toggle_value(&mut self.section.enabled, "Schnitt");
-                                    ui.toggle_value(&mut self.show_planes, "Ebenen");
+                                    ui.menu_button("Ebenen", |ui| {
+                                        ui.checkbox(&mut self.show_planes, "Ebenen anzeigen");
+                                        ui.checkbox(&mut self.show_plane_labels, "Beschriftungen anzeigen");
+                                        ui.separator();
+                                        let mut is_po =
+                                            self.selection.filter == SelectionFilter::PlanesOnly;
+                                        if ui
+                                            .checkbox(&mut is_po, "Nur Ebenen auswaehlen (Taste E)")
+                                            .changed()
+                                        {
+                                            self.selection.filter = if is_po {
+                                                SelectionFilter::PlanesOnly
+                                            } else {
+                                                SelectionFilter::All
+                                            };
+                                        }
+                                    });
                                     ui.toggle_value(&mut self.show_grid, "Raster");
                                 });
                             });
@@ -1307,6 +1457,7 @@ impl HainbuchCadApp {
         let mut do_delete = false;
         let mut do_esc = false;
         let mut do_pivot = false;
+        let mut do_toggle_plane_filter = false;
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) && self.center_mode == CenterMode::Viewport3D {
@@ -1321,6 +1472,9 @@ impl HainbuchCadApp {
             }
             if i.key_pressed(egui::Key::P) && self.center_mode == CenterMode::Viewport3D {
                 do_pivot = true;
+            }
+            if i.key_pressed(egui::Key::E) && self.center_mode == CenterMode::Viewport3D {
+                do_toggle_plane_filter = true;
             }
             if i.key_pressed(egui::Key::Num1) {
                 self.camera.set_standard_view(StandardView::Front);
@@ -1367,6 +1521,18 @@ impl HainbuchCadApp {
             }
         });
 
+        if do_toggle_plane_filter {
+            self.selection.filter = if self.selection.filter == SelectionFilter::PlanesOnly {
+                self.status_toast = "Auswahlfilter: Alle (Flaechen/Kanten/Ebenen)".into();
+                SelectionFilter::All
+            } else {
+                self.show_planes = true;
+                self.status_toast =
+                    "Auswahlfilter: Nur Ebenen aktiv (Innenflaeche klickbar, Tab wechselt bei Ueberlagerung)"
+                        .into();
+                SelectionFilter::PlanesOnly
+            };
+        }
         if do_pivot {
             let mesh_arc = self.ctrl.mesh.clone();
             self.focus_pivot_on_selection(&mesh_arc);
@@ -1617,9 +1783,8 @@ impl eframe::App for HainbuchCadApp {
         // 6. Floating CAD Dialogs & Startup Crash Recovery
         let dlg_act = draw_dialogs(
             ctx,
-            &self.ctrl,
+            &mut self.ctrl,
             &mut self.camera,
-            &mut self.saved_views,
             &mut self.new_view_name,
             self.tool,
             &mut self.measure_picks,
@@ -1689,7 +1854,12 @@ mod tests {
         // 3. Interactive PropertyManager ExtrudeBoss (Depth = 20 mm) -> Live Preview -> OK!
         let mut boss_cmd =
             PendingFeatureCmd::start(PendingFeatureType::ExtrudeBoss, Some(sk_id), &[], &[]);
-        boss_cmd.update_preview_if_needed(&ctrl.doc);
+        boss_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
         assert!(boss_cmd.preview_error.is_none());
         assert!(boss_cmd.preview_mesh.is_some());
         ctrl.push_undo_atomic();
@@ -1706,7 +1876,12 @@ mod tests {
             *counterbore_dia_mm = 0.0;
         }
         hole_cmd.preview_dirty = true;
-        hole_cmd.update_preview_if_needed(&ctrl.doc);
+        hole_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
         assert!(hole_cmd.preview_error.is_none());
         ctrl.push_undo_atomic();
         ctrl.doc.push_feature(hole_cmd.name, hole_cmd.kind);
@@ -1715,7 +1890,12 @@ mod tests {
 
         // 5. Interactive PropertyManager Fillet R=1.5 mm -> Preview -> OK!
         let mut fil_cmd = PendingFeatureCmd::start(PendingFeatureType::Fillet, None, &[], &[]);
-        fil_cmd.update_preview_if_needed(&ctrl.doc);
+        fil_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
         assert!(fil_cmd.preview_error.is_none());
         ctrl.push_undo_atomic();
         ctrl.doc.push_feature(fil_cmd.name, fil_cmd.kind);

@@ -127,7 +127,9 @@ impl DependencyGraph {
                                 p.push(*pid);
                             }
                         }
-                        Some(RefPlaneDef::ParallelToFace { .. }) => {
+                        Some(RefPlaneDef::ParallelToFace { .. })
+                        | Some(RefPlaneDef::MidplaneBetweenFaces { .. })
+                        | Some(RefPlaneDef::TangentToCylinder { .. }) => {
                             if let Some(base) = last_solid_id {
                                 p.push(base);
                             }
@@ -207,7 +209,10 @@ impl DependencyGraph {
             | FeatureKind::CircularBodyPattern { .. }
             | FeatureKind::SketchOnFace { .. } => true,
             FeatureKind::RefPlane {
-                definition: Some(RefPlaneDef::ParallelToFace { .. }),
+                definition:
+                    Some(RefPlaneDef::ParallelToFace { .. })
+                    | Some(RefPlaneDef::MidplaneBetweenFaces { .. })
+                    | Some(RefPlaneDef::TangentToCylinder { .. }),
                 ..
             } => true,
             FeatureKind::SweepPipe { cut, .. } => *cut,
@@ -220,7 +225,10 @@ impl DependencyGraph {
         match kind {
             FeatureKind::SketchOnFace { .. } => true,
             FeatureKind::RefPlane {
-                definition: Some(RefPlaneDef::ParallelToFace { .. }),
+                definition:
+                    Some(RefPlaneDef::ParallelToFace { .. })
+                    | Some(RefPlaneDef::MidplaneBetweenFaces { .. })
+                    | Some(RefPlaneDef::TangentToCylinder { .. }),
                 ..
             } => true,
             FeatureKind::Fillet { edge_signatures, .. }

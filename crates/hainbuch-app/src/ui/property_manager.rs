@@ -127,23 +127,22 @@ pub fn draw_property_manager_panel(
 
                         if matches!(cmd.kind, FeatureKind::RefPlane { .. }) {
                             ui.separator();
-                            if cmd
-                                .preview_ref_plane_frame(
-                                    &ctrl.resolved_planes,
-                                    ctrl.solid.as_ref(),
-                                )
-                                .is_some()
-                            {
+                            if cmd.cached_ref_plane_frame().is_some() {
                                 ui.colored_label(
                                     CAD_GREEN,
                                     RichText::new("OK: 3D-Ebenenvorschau aktiv - bereit fuer OK")
                                         .small(),
                                 );
+                            } else if let Some(ref err) = cmd.preview_error {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] {err}")).small(),
+                                );
                             } else {
                                 ui.colored_label(
                                     HAINBUCH_RED,
                                     RichText::new(
-                                        "[!] Ebene nicht aufloesbar (Flaeche/Punkte/Eltern pruefen)",
+                                        "[!] Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)",
                                     )
                                     .small(),
                                 );
@@ -858,12 +857,15 @@ fn draw_feature_kind_editor(
                 base: plane.base,
                 offset_mm: plane.offset_mm,
                 angle_deg: plane.angle_deg,
+                angle_v_deg: 0.0,
             });
 
             let cur_mode: u8 = match def {
                 RefPlaneDef::OffsetAngle { .. } => 0,
                 RefPlaneDef::ParallelToFace { .. } => 1,
-                RefPlaneDef::ThroughThreePoints { .. } => 2,
+                RefPlaneDef::MidplaneBetweenFaces { .. } => 2,
+                RefPlaneDef::TangentToCylinder { .. } => 3,
+                RefPlaneDef::ThroughThreePoints { .. } => 4,
             };
             ui.label(RichText::new("Definitionstyp:").small().strong());
             ui.horizontal_wrapped(|ui| {
@@ -873,6 +875,7 @@ fn draw_feature_kind_editor(
                         base: plane.base,
                         offset_mm: plane.offset_mm,
                         angle_deg: plane.angle_deg,
+                        angle_v_deg: 0.0,
                     };
                     changed = true;
                 }
@@ -893,7 +896,49 @@ fn draw_feature_kind_editor(
                     };
                     changed = true;
                 }
-                if ui.selectable_label(cur_mode == 2, "3 Punkte").clicked() && cur_mode != 2 {
+                if ui.selectable_label(cur_mode == 2, "Mittelebene").clicked() && cur_mode != 2 {
+                    let mut planar: Vec<_> = mesh.faces.iter().filter(|f| f.is_planar).collect();
+                    let f1 = selected_faces
+                        .first()
+                        .and_then(|&id| mesh.faces.iter().find(|f| f.id == id && f.is_planar))
+                        .or_else(|| planar.first().copied());
+                    let f2 = selected_faces
+                        .get(1)
+                        .and_then(|&id| mesh.faces.iter().find(|f| f.id == id && f.is_planar))
+                        .or_else(|| {
+                            planar.retain(|f| f1.map(|a| a.id != f.id).unwrap_or(true));
+                            planar.first().copied()
+                        });
+                    let (id1, sig1) = f1
+                        .map(|f| (f.id, FaceSignature::from(f)))
+                        .unwrap_or((0, FaceSignature::default()));
+                    let (id2, sig2) = f2
+                        .map(|f| (f.id, FaceSignature::from(f)))
+                        .unwrap_or((0, FaceSignature::default()));
+                    *def = RefPlaneDef::MidplaneBetweenFaces {
+                        face1_id: id1,
+                        face1_signature: sig1,
+                        face2_id: id2,
+                        face2_signature: sig2,
+                    };
+                    changed = true;
+                }
+                if ui.selectable_label(cur_mode == 3, "Tangential").clicked() && cur_mode != 3 {
+                    let pick_c = selected_faces
+                        .last()
+                        .and_then(|&fid| mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical))
+                        .or_else(|| mesh.faces.iter().find(|f| f.is_cylindrical));
+                    let (fid, sig) = pick_c
+                        .map(|f| (f.id, FaceSignature::from(f)))
+                        .unwrap_or((0, FaceSignature::default()));
+                    *def = RefPlaneDef::TangentToCylinder {
+                        face_id: fid,
+                        face_signature: sig,
+                        angle_deg: 0.0,
+                    };
+                    changed = true;
+                }
+                if ui.selectable_label(cur_mode == 4, "3 Punkte").clicked() && cur_mode != 4 {
                     *def = RefPlaneDef::ThroughThreePoints {
                         p1: [0.0, 0.0, 0.0],
                         p2: [50.0, 0.0, 0.0],
@@ -910,6 +955,7 @@ fn draw_feature_kind_editor(
                     base,
                     offset_mm,
                     angle_deg,
+                    angle_v_deg,
                 } => {
                     let parent_lbl = match parent_plane_id {
                         None => base.label().to_string(),
@@ -964,7 +1010,7 @@ fn draw_feature_kind_editor(
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Winkel:");
+                        ui.label("Drehung U:");
                         if ui
                             .add(
                                 egui::DragValue::new(angle_deg)
@@ -975,6 +1021,18 @@ fn draw_feature_kind_editor(
                             .changed()
                         {
                             plane.angle_deg = *angle_deg;
+                            changed = true;
+                        }
+                        ui.label("V:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(angle_v_deg)
+                                    .speed(0.5)
+                                    .range(-180.0..=180.0)
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
                             changed = true;
                         }
                     });
@@ -1015,6 +1073,80 @@ fn draw_feature_kind_editor(
                             plane.offset_mm = *offset_mm;
                             changed = true;
                         }
+                    });
+                }
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id,
+                    face1_signature,
+                    face2_id,
+                    face2_signature,
+                } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Flaeche 1: #{face1_id}   |   Flaeche 2: #{face2_id}"
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new("Strg+Klick auf 2 planare Flaechen im 3D-Viewport oder einzeln setzen:")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                    if let Some(&sfid) = selected_faces.last() {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_planar) {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(format!("Als Flaeche 1 (#{sfid})")).clicked() {
+                                    *face1_id = sfid;
+                                    *face1_signature = FaceSignature::from(fm);
+                                    changed = true;
+                                }
+                                if ui.small_button(format!("Als Flaeche 2 (#{sfid})")).clicked() {
+                                    *face2_id = sfid;
+                                    *face2_signature = FaceSignature::from(fm);
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+                }
+                RefPlaneDef::TangentToCylinder {
+                    face_id,
+                    face_signature,
+                    angle_deg,
+                } => {
+                    ui.label(
+                        RichText::new(format!("Zylinderflaeche: #{face_id} (Topologie-Name)"))
+                            .small(),
+                    );
+                    if let Some(&sfid) = selected_faces.last() {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical)
+                        {
+                            if ui
+                                .small_button(format!("Zylinder #{sfid} (Ø{:.1}) uebernehmen", fm.radius_mm * 2.0))
+                                .clicked()
+                            {
+                                *face_id = sfid;
+                                *face_signature = FaceSignature::from(fm);
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Tipp: Klicke eine zylindrische Flaeche im 3D-Viewport.")
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Umfangswinkel:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(angle_deg)
+                                    .speed(1.0)
+                                    .range(-360.0..=360.0)
+                                    .suffix("°"),
+                            )
+                            .changed();
                     });
                 }
                 RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {

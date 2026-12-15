@@ -211,9 +211,10 @@ pub fn pick_marquee(
     (selected_faces, selected_edges)
 }
 
-/// Exact 3D ray-plane intersection against all visible `ResolvedRefPlane`s within `[-half_size, +half_size]`.
-/// Prioritizes hits near a plane border (like SOLIDWORKS) and otherwise selects the closest hit.
-pub fn pick_ref_plane(
+/// Returns ALL visible `ResolvedRefPlane` hits under cursor `(u, v)` ordered by selection priority:
+/// - In `planes_only` mode, interior hits are first-class and sorted strictly by distance `t`.
+/// - In normal mode, hits near a plane border rank ahead of interior hits so overlapping borders are easy to pick.
+pub fn pick_ref_planes_all(
     planes: &[ResolvedRefPlane],
     half_size: f32,
     camera: &OrbitCamera,
@@ -221,11 +222,12 @@ pub fn pick_ref_plane(
     v: f32,
     viewport_w: f32,
     viewport_h: f32,
-) -> Option<PlanePick> {
+    planes_only: bool,
+) -> Vec<PlanePick> {
     let aspect = viewport_w / viewport_h.max(1.0);
     let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
     let border_thresh = half_size * 0.78;
-    let mut best: Option<PlanePick> = None;
+    let mut hits: Vec<PlanePick> = Vec::new();
 
     for plane in planes {
         if !plane.visible {
@@ -275,27 +277,37 @@ pub fn pick_ref_plane(
             continue;
         }
         let on_border = lu.abs() >= border_thresh || lv.abs() >= border_thresh;
-        let candidate = PlanePick {
+        hits.push(PlanePick {
             target,
             t,
             on_border,
-        };
-        let replace = match best {
-            None => true,
-            Some(prev) => {
-                if candidate.on_border != prev.on_border {
-                    candidate.on_border
-                } else {
-                    candidate.t < prev.t
-                }
-            }
-        };
-        if replace {
-            best = Some(candidate);
-        }
+        });
     }
 
-    best
+    hits.sort_by(|a, b| {
+        if !planes_only && a.on_border != b.on_border {
+            b.on_border.cmp(&a.on_border)
+        } else {
+            a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+    hits
+}
+
+/// Convenience helper returning the highest-priority visible reference plane hit under cursor.
+#[cfg(test)]
+pub fn pick_ref_plane(
+    planes: &[ResolvedRefPlane],
+    half_size: f32,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<PlanePick> {
+    pick_ref_planes_all(planes, half_size, camera, u, v, viewport_w, viewport_h, false)
+        .into_iter()
+        .next()
 }
 
 /// Projects a 3D world point to viewport-relative pixel coordinates (returns `None` if behind camera).

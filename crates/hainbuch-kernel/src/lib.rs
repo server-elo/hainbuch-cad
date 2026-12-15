@@ -363,6 +363,12 @@ mod ffi {
 
         fn get_planar_face_frame(shape: &ShapeHandle, face_id: u32) -> FaceFrameResult;
 
+        fn get_cylindrical_face_tangent(
+            shape: &ShapeHandle,
+            face_id: u32,
+            angle_deg: f64,
+        ) -> FaceFrameResult;
+
         #[allow(clippy::too_many_arguments)]
         fn section_slice_2d(
             shape: &ShapeHandle,
@@ -557,6 +563,99 @@ impl PlaneFrame {
             v_axis: new_v.to_array(),
             normal: new_n.to_array(),
         }
+    }
+
+    /// Rotates the plane around its local V-axis by `angle_deg` degrees, preserving orthonormality.
+    pub fn rotated_around_v(&self, angle_deg: f64) -> Self {
+        if !angle_deg.is_finite() || angle_deg.abs() <= 1e-9 {
+            return *self;
+        }
+        let rad = angle_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let u = DVec3::from_array(self.u_axis);
+        let v = DVec3::from_array(self.v_axis).normalize_or_zero();
+        let n = DVec3::from_array(self.normal);
+        let new_u = (u * c - n * s).normalize_or_zero();
+        let new_n = new_u.cross(v).normalize_or_zero();
+        if new_u.length_squared() < 0.5 || new_n.length_squared() < 0.5 {
+            return *self;
+        }
+        Self {
+            origin: self.origin,
+            u_axis: new_u.to_array(),
+            v_axis: v.to_array(),
+            normal: new_n.to_array(),
+        }
+    }
+
+    /// Rotates the plane around both local U and local V axes (full 2-axis spatial orientation).
+    pub fn rotated_uv(&self, angle_u_deg: f64, angle_v_deg: f64) -> Self {
+        self.rotated_around_u(angle_u_deg).rotated_around_v(angle_v_deg)
+    }
+
+    /// Constructs the exact symmetric midplane between two planar frames (supports both parallel
+    /// and angled planes; rejects degenerate coincident normals only when inputs are invalid).
+    pub fn midplane(a: &Self, b: &Self) -> Option<Self> {
+        let oa = DVec3::from_array(a.origin);
+        let ob = DVec3::from_array(b.origin);
+        let na = DVec3::from_array(a.normal).normalize_or_zero();
+        let mut nb = DVec3::from_array(b.normal).normalize_or_zero();
+        if !oa.is_finite() || !ob.is_finite() || na.length_squared() < 0.5 || nb.length_squared() < 0.5 {
+            return None;
+        }
+        if na.dot(nb) < 0.0 {
+            nb = -nb;
+        }
+        let n = (na + nb).normalize_or_zero();
+        if n.length_squared() < 0.5 {
+            return None;
+        }
+        let origin = (oa + ob) * 0.5;
+        let cand_u = DVec3::from_array(a.u_axis);
+        let mut u = cand_u - n * cand_u.dot(n);
+        if u.length_squared() < 1e-6 {
+            let fallback = if n.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+            u = fallback - n * fallback.dot(n);
+        }
+        let u = u.normalize();
+        let v = n.cross(u).normalize();
+        Some(Self {
+            origin: origin.to_array(),
+            u_axis: u.to_array(),
+            v_axis: v.to_array(),
+            normal: n.to_array(),
+        })
+    }
+
+    /// Constructs a right-handed tangent plane to a cylinder at azimuth `angle_deg`.
+    pub fn from_cylinder_tangent(
+        axis_point: [f64; 3],
+        axis_dir: [f64; 3],
+        radius_mm: f64,
+        angle_deg: f64,
+    ) -> Option<Self> {
+        if !radius_mm.is_finite() || radius_mm < 1e-4 || !angle_deg.is_finite() {
+            return None;
+        }
+        let ap = DVec3::from_array(axis_point);
+        let ax = DVec3::from_array(axis_dir).normalize_or_zero();
+        if !ap.is_finite() || ax.length_squared() < 0.5 {
+            return None;
+        }
+        let ref_v = if ax.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+        let e1 = (ref_v - ax * ref_v.dot(ax)).normalize();
+        let e2 = ax.cross(e1).normalize();
+        let (s, c) = angle_deg.to_radians().sin_cos();
+        let n = (e1 * c + e2 * s).normalize();
+        let origin = ap + n * radius_mm;
+        let v = ax;
+        let u = v.cross(n).normalize();
+        Some(Self {
+            origin: origin.to_array(),
+            u_axis: u.to_array(),
+            v_axis: v.to_array(),
+            normal: n.to_array(),
+        })
     }
 
     /// Constructs a right-handed orthonormal plane from three non-collinear 3D points.
@@ -1247,6 +1346,19 @@ impl BrepSolid {
         })
     }
 
+    pub fn cylindrical_face_tangent(&self, face_id: u32, angle_deg: f64) -> Option<PlaneFrame> {
+        let r = ffi::get_cylindrical_face_tangent(&self.inner, face_id, angle_deg);
+        if !r.valid {
+            return None;
+        }
+        Some(PlaneFrame {
+            origin: [r.ox, r.oy, r.oz],
+            u_axis: [r.ux, r.uy, r.uz],
+            v_axis: [r.vx, r.vy, r.vz],
+            normal: [r.nx, r.ny, r.nz],
+        })
+    }
+
     pub fn section_slice_2d(&self, plane: PlaneFrame, deflection: f64) -> HlrView2D {
         let r = ffi::section_slice_2d(
             &self.inner,
@@ -1541,5 +1653,22 @@ mod tests {
         // Collinear points must be rejected
         assert!(PlaneFrame::from_three_points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [25.0, 0.0, 0.0]).is_none());
         assert!(PlaneFrame::from_three_points([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [5.0, 6.0, 7.0]).is_none());
+
+        // 2-axis rotation, midplane & cylinder tangent must stay right-handed orthonormal
+        let uv = PlaneFrame::front().rotated_uv(30.0, -40.0);
+        let mid = PlaneFrame::midplane(&PlaneFrame::top(), &PlaneFrame::top().offset(40.0)).unwrap();
+        assert!((mid.origin[1] - 20.0).abs() < 1e-9);
+        let cyl = BrepSolid::make_cylinder(25.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let cmesh = cyl.tessellate(0.2, 0.25);
+        let cface = cmesh.faces.iter().find(|f| f.is_cylindrical).expect("cyl face");
+        let tang = cyl.cylindrical_face_tangent(cface.id, 90.0).expect("tangent frame");
+        let r_dist = (tang.origin[0].hypot(tang.origin[2]) - 25.0).abs();
+        assert!(r_dist < 1e-3, "tangent plane must lie on R=25 cylinder, got err={r_dist}");
+        for f in [uv, mid, tang] {
+            let u = DVec3::from_array(f.u_axis);
+            let v = DVec3::from_array(f.v_axis);
+            let n = DVec3::from_array(f.normal);
+            assert!((u.cross(v) - n).length() < 1e-9);
+        }
     }
 }

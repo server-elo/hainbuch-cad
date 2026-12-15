@@ -174,7 +174,7 @@ impl PlaneRef {
 /// Constructive parametric definition of a user `RefPlane` feature.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RefPlaneDef {
-    /// Offset along parent normal and/or tilted around parent local U-axis.
+    /// Offset along parent normal and/or tilted around parent local U and V axes (2-axis spatial tilt).
     /// When `parent_plane_id` is `Some(pid)`, chains dynamically onto that upstream `RefPlane`.
     OffsetAngle {
         #[serde(default)]
@@ -183,12 +183,28 @@ pub enum RefPlaneDef {
         offset_mm: f64,
         #[serde(default)]
         angle_deg: f64,
+        #[serde(default)]
+        angle_v_deg: f64,
     },
     /// Parallel to a planar B-Rep face tracked via Topological Naming (`FaceSignature`).
     ParallelToFace {
         face_id: u32,
         face_signature: FaceSignature,
         offset_mm: f64,
+    },
+    /// Symmetric midplane halfway between two planar B-Rep faces tracked via Topological Naming.
+    MidplaneBetweenFaces {
+        face1_id: u32,
+        face1_signature: FaceSignature,
+        face2_id: u32,
+        face2_signature: FaceSignature,
+    },
+    /// Plane tangent to a cylindrical B-Rep face at azimuth `angle_deg` around its axis.
+    TangentToCylinder {
+        face_id: u32,
+        face_signature: FaceSignature,
+        #[serde(default)]
+        angle_deg: f64,
     },
     /// Defined by 3 non-collinear 3D points (origin = p1, +U = p2 - p1, +N = (p2 - p1) x (p3 - p1)).
     ThroughThreePoints {
@@ -199,11 +215,13 @@ pub enum RefPlaneDef {
 }
 
 impl RefPlaneDef {
-    /// Resolves a preview `PlaneFrame` against already-evaluated planes and the current solid.
-    pub fn resolve_preview(
+    /// Resolves a preview `PlaneFrame` against already-evaluated planes and the current solid,
+    /// reusing an already-tessellated `existing_mesh` whenever supplied to avoid redundant OCCT tessellation.
+    pub fn resolve_preview_with_mesh(
         &self,
         resolved_planes: &[ResolvedRefPlane],
         solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
     ) -> Option<PlaneFrame> {
         match self {
             RefPlaneDef::OffsetAngle {
@@ -211,8 +229,14 @@ impl RefPlaneDef {
                 base,
                 offset_mm,
                 angle_deg,
+                angle_v_deg,
             } => {
-                if !offset_mm.is_finite() || !angle_deg.is_finite() || angle_deg.abs() > 180.0 {
+                if !offset_mm.is_finite()
+                    || !angle_deg.is_finite()
+                    || !angle_v_deg.is_finite()
+                    || angle_deg.abs() > 180.0
+                    || angle_v_deg.abs() > 180.0
+                {
                     return None;
                 }
                 let parent_frame = if let Some(pid) = parent_plane_id {
@@ -223,7 +247,11 @@ impl RefPlaneDef {
                 } else {
                     base.frame()
                 };
-                Some(parent_frame.offset(*offset_mm).rotated_around_u(*angle_deg))
+                Some(
+                    parent_frame
+                        .offset(*offset_mm)
+                        .rotated_uv(*angle_deg, *angle_v_deg),
+                )
             }
             RefPlaneDef::ParallelToFace {
                 face_id,
@@ -234,16 +262,90 @@ impl RefPlaneDef {
                     return None;
                 }
                 let s = solid?;
-                let mesh = s.tessellate(0.5, 0.5);
-                let res = resolve_faces(&mesh, &[*face_id], std::slice::from_ref(face_signature));
+                let owned_mesh;
+                let mesh = match existing_mesh {
+                    Some(m) if !m.faces.is_empty() => m,
+                    _ => {
+                        owned_mesh = s.tessellate(0.5, 0.5);
+                        &owned_mesh
+                    }
+                };
+                let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(face_signature));
                 let target_id = res.ids.first().copied().unwrap_or(*face_id);
                 s.planar_face_frame(target_id).map(|f| f.offset(*offset_mm))
+            }
+            RefPlaneDef::MidplaneBetweenFaces {
+                face1_id,
+                face1_signature,
+                face2_id,
+                face2_signature,
+            } => {
+                let s = solid?;
+                let owned_mesh;
+                let mesh = match existing_mesh {
+                    Some(m) if !m.faces.is_empty() => m,
+                    _ => {
+                        owned_mesh = s.tessellate(0.5, 0.5);
+                        &owned_mesh
+                    }
+                };
+                let r1 = resolve_faces(mesh, &[*face1_id], std::slice::from_ref(face1_signature));
+                let r2 = resolve_faces(mesh, &[*face2_id], std::slice::from_ref(face2_signature));
+                let id1 = r1.ids.first().copied().unwrap_or(*face1_id);
+                let id2 = r2.ids.first().copied().unwrap_or(*face2_id);
+                if id1 == id2 {
+                    return None;
+                }
+                let f1 = s.planar_face_frame(id1)?;
+                let f2 = s.planar_face_frame(id2)?;
+                PlaneFrame::midplane(&f1, &f2)
+            }
+            RefPlaneDef::TangentToCylinder {
+                face_id,
+                face_signature,
+                angle_deg,
+            } => {
+                if !angle_deg.is_finite() {
+                    return None;
+                }
+                let s = solid?;
+                let owned_mesh;
+                let mesh = match existing_mesh {
+                    Some(m) if !m.faces.is_empty() => m,
+                    _ => {
+                        owned_mesh = s.tessellate(0.5, 0.5);
+                        &owned_mesh
+                    }
+                };
+                let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(face_signature));
+                let target_id = res.ids.first().copied().unwrap_or(*face_id);
+                s.cylindrical_face_tangent(target_id, *angle_deg)
             }
             RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {
                 PlaneFrame::from_three_points(*p1, *p2, *p3)
             }
         }
     }
+
+    pub fn resolve_preview(
+        &self,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+    ) -> Option<PlaneFrame> {
+        self.resolve_preview_with_mesh(resolved_planes, solid, None)
+    }
+}
+
+/// Persistent named 3D camera viewpoint stored directly inside `PartDocument` (`.hcad` / `.hcproj`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCameraView {
+    pub name: String,
+    pub target: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    #[serde(default)]
+    pub orthographic: bool,
 }
 
 /// Evaluated 3D reference plane exported by `RebuildOutput` for dynamic 3D rendering,
@@ -653,6 +755,9 @@ pub struct PartDocument {
     /// Per-plane visibility for the 6 standard planes (Front, Back, Top, Bottom, Right, Left).
     #[serde(default = "default_std_plane_visibility")]
     pub standard_plane_visibility: [bool; 6],
+    /// Persistent custom 3D camera views saved with the part document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_views: Vec<SavedCameraView>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -863,6 +968,7 @@ impl PartDocument {
             parameters: Vec::new(),
             parameter_bindings: Vec::new(),
             standard_plane_visibility: default_std_plane_visibility(),
+            saved_views: Vec::new(),
             next_id: 1,
         }
     }
@@ -1540,8 +1646,18 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
             "angle_deg",
         ) => {
             plane.angle_deg = val;
-            if let Some(RefPlaneDef::OffsetAngle { angle_deg, .. }) = definition {
-                *angle_deg = val;
+            match definition {
+                Some(RefPlaneDef::OffsetAngle { angle_deg, .. })
+                | Some(RefPlaneDef::TangentToCylinder { angle_deg, .. }) => *angle_deg = val,
+                _ => {}
+            }
+        }
+        (
+            FeatureKind::RefPlane { definition, .. },
+            "angle_v_deg",
+        ) => {
+            if let Some(RefPlaneDef::OffsetAngle { angle_v_deg, .. }) = definition {
+                *angle_v_deg = val;
             }
         }
         (FeatureKind::Sketch { plane, .. }, "offset_mm") => plane.offset_mm = val,
@@ -2347,17 +2463,20 @@ impl EvalState {
                         base,
                         offset_mm,
                         angle_deg,
+                        angle_v_deg,
                     }) => {
                         if !offset_mm.is_finite()
                             || !angle_deg.is_finite()
+                            || !angle_v_deg.is_finite()
                             || angle_deg.abs() > 180.0
+                            || angle_v_deg.abs() > 180.0
                         {
                             Err(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::InvalidParameter,
                                 format!(
-                                    "Ungültiger Bezugsebenen-Parameter (Versatz={:.2} mm, Winkel={:.1}°)",
-                                    offset_mm, angle_deg
+                                    "Ungültiger Bezugsebenen-Parameter (Versatz={:.2} mm, U={:.1}°, V={:.1}°)",
+                                    offset_mm, angle_deg, angle_v_deg
                                 ),
                             ))
                         } else if let Some(pid) = parent_plane_id {
@@ -2369,7 +2488,9 @@ impl EvalState {
                                 ))
                             } else if let Some(&parent_frame) = self.ref_planes.get(pid) {
                                 Ok((
-                                    parent_frame.offset(*offset_mm).rotated_around_u(*angle_deg),
+                                    parent_frame
+                                        .offset(*offset_mm)
+                                        .rotated_uv(*angle_deg, *angle_v_deg),
                                     *angle_deg,
                                 ))
                             } else {
@@ -2381,7 +2502,9 @@ impl EvalState {
                             }
                         } else {
                             Ok((
-                                base.frame().offset(*offset_mm).rotated_around_u(*angle_deg),
+                                base.frame()
+                                    .offset(*offset_mm)
+                                    .rotated_uv(*angle_deg, *angle_v_deg),
                                 *angle_deg,
                             ))
                         }
@@ -2440,6 +2563,123 @@ impl EvalState {
                                 feat.id,
                                 DiagCode::NoBaseBody,
                                 "Kein Grundkörper für flächenparallele Bezugsebene vorhanden",
+                            ))
+                        }
+                    }
+                    Some(RefPlaneDef::MidplaneBetweenFaces {
+                        face1_id,
+                        face1_signature,
+                        face2_id,
+                        face2_signature,
+                    }) => {
+                        if let Some(ref base_solid) = self.current_solid {
+                            let mesh = base_solid.tessellate(0.5, 0.5);
+                            let r1 = resolve_faces(
+                                &mesh,
+                                &[*face1_id],
+                                std::slice::from_ref(face1_signature),
+                            );
+                            let r2 = resolve_faces(
+                                &mesh,
+                                &[*face2_id],
+                                std::slice::from_ref(face2_signature),
+                            );
+                            if !r1.ambiguous.is_empty() || !r2.ambiguous.is_empty() {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::AmbiguousReference,
+                                    "Flächenreferenz für Mittelebene mehrdeutig – bitte Flächen neu wählen",
+                                ))
+                            } else if !r1.missing.is_empty()
+                                || r1.ids.is_empty()
+                                || !r2.missing.is_empty()
+                                || r2.ids.is_empty()
+                            {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    "Mindestens eine der beiden Flächen für die Mittelebene nicht mehr gefunden",
+                                ))
+                            } else if r1.ids[0] == r2.ids[0] {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::InvalidParameter,
+                                    "Mittelebene benötigt zwei unterschiedliche Planflächen",
+                                ))
+                            } else {
+                                match (
+                                    base_solid.planar_face_frame(r1.ids[0]),
+                                    base_solid.planar_face_frame(r2.ids[0]),
+                                ) {
+                                    (Some(f1), Some(f2)) => match PlaneFrame::midplane(&f1, &f2) {
+                                        Some(mid) => Ok((mid, 0.0)),
+                                        None => Err(FeatureDiagnostic::error(
+                                            feat.id,
+                                            DiagCode::InvalidParameter,
+                                            "Mittelebene konnte nicht berechnet werden",
+                                        )),
+                                    },
+                                    _ => Err(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        "Beide Referenzen der Mittelebene müssen planar sein",
+                                    )),
+                                }
+                            }
+                        } else {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoBaseBody,
+                                "Kein Grundkörper für Mittelebene vorhanden",
+                            ))
+                        }
+                    }
+                    Some(RefPlaneDef::TangentToCylinder {
+                        face_id,
+                        face_signature,
+                        angle_deg,
+                    }) => {
+                        if !angle_deg.is_finite() {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                "Ungültiger Winkel für Tangentialebene",
+                            ))
+                        } else if let Some(ref base_solid) = self.current_solid {
+                            let mesh = base_solid.tessellate(0.5, 0.5);
+                            let res = resolve_faces(
+                                &mesh,
+                                &[*face_id],
+                                std::slice::from_ref(face_signature),
+                            );
+                            if !res.ambiguous.is_empty() {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::AmbiguousReference,
+                                    "Zylinderfläche für Tangentialebene mehrdeutig",
+                                ))
+                            } else if !res.missing.is_empty() || res.ids.is_empty() {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    "Referenzierte Zylinderfläche nicht mehr vorhanden",
+                                ))
+                            } else if let Some(tf) =
+                                base_solid.cylindrical_face_tangent(res.ids[0], *angle_deg)
+                            {
+                                Ok((tf, *angle_deg))
+                            } else {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    "Ausgewählte Referenzfläche ist keine gültige Zylinderfläche",
+                                ))
+                            }
+                        } else {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoBaseBody,
+                                "Kein Grundkörper für Tangentialebene vorhanden",
                             ))
                         }
                     }
@@ -4250,6 +4490,7 @@ mod tests {
                     base: BasePlane::Back,
                     offset_mm: 10.0,
                     angle_deg: 0.0,
+                    angle_v_deg: 0.0,
                 }),
                 visible: true,
             },
@@ -4264,6 +4505,7 @@ mod tests {
                     base: BasePlane::Back,
                     offset_mm: 15.0,
                     angle_deg: 0.0,
+                    angle_v_deg: 0.0,
                 }),
                 visible: true,
             },
@@ -4443,5 +4685,122 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.feature_id == bad_rp && d.code == DiagCode::InvalidParameter));
+    }
+
+    #[test]
+    fn ref_plane_midplane_and_tangent_to_cylinder_track_geometry_and_saved_views_persist() {
+        let mut doc = PartDocument::empty("MidAndTangent");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 25.0, false);
+        let s1 = doc.push_feature(
+            "Sk1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let e1 = doc.push_feature(
+            "Zylinder",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let pre = doc.rebuild(0.2);
+        let bot = pre
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] < -0.9)
+            .expect("bottom planar face");
+        let top = pre
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top planar face");
+        let cyl = pre
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical)
+            .expect("cylindrical face");
+
+        let mid_rp = doc.push_feature(
+            "Mittelebene1",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 10.0),
+                definition: Some(RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id: bot.id,
+                    face1_signature: FaceSignature::from(bot),
+                    face2_id: top.id,
+                    face2_signature: FaceSignature::from(top),
+                }),
+                visible: true,
+            },
+        );
+        let tang_rp = doc.push_feature(
+            "Tangential1",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Right, 25.0),
+                definition: Some(RefPlaneDef::TangentToCylinder {
+                    face_id: cyl.id,
+                    face_signature: FaceSignature::from(cyl),
+                    angle_deg: 0.0,
+                }),
+                visible: true,
+            },
+        );
+
+        // Persist a custom SavedCameraView in the document and verify JSON roundtrip
+        doc.saved_views.push(SavedCameraView {
+            name: "Spannkontrolle".into(),
+            target: [1.0, 10.0, 2.0],
+            yaw: 0.5,
+            pitch: 0.4,
+            distance: 180.0,
+            orthographic: true,
+        });
+        let json = serde_json::to_string(&doc).expect("serialize");
+        let doc_rt = PartDocument::from_json_str(&json).expect("deserialize");
+        assert_eq!(doc_rt.saved_views.len(), 1);
+        assert_eq!(doc_rt.saved_views[0].name, "Spannkontrolle");
+        assert!(doc_rt.saved_views[0].orthographic);
+
+        let o1 = doc.rebuild(0.2);
+        assert!(!o1.has_errors(), "errors: {:?}", o1.diagnostics);
+        let m1 = o1
+            .resolved_planes
+            .iter()
+            .find(|p| p.feature_id == Some(mid_rp))
+            .expect("resolved midplane");
+        assert!((m1.frame.origin[1] - 10.0).abs() < 0.05);
+        let t1 = o1
+            .resolved_planes
+            .iter()
+            .find(|p| p.feature_id == Some(tang_rp))
+            .expect("resolved tangent plane");
+        assert!((t1.frame.origin[0].hypot(t1.frame.origin[2]) - 25.0).abs() < 0.05);
+
+        // Resize cylinder height 20 -> 50 mm: midplane MUST track to Y = 25 mm!
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(e1).unwrap().kind {
+            *depth_mm = 50.0;
+        }
+        let o2 = doc.rebuild(0.2);
+        assert!(!o2.has_errors(), "errors after resize: {:?}", o2.diagnostics);
+        let m2 = o2
+            .resolved_planes
+            .iter()
+            .find(|p| p.feature_id == Some(mid_rp))
+            .expect("resolved midplane after resize");
+        assert!(
+            (m2.frame.origin[1] - 25.0).abs() < 0.05,
+            "expected midplane at Y=25, got {}",
+            m2.frame.origin[1]
+        );
     }
 }

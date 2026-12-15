@@ -82,6 +82,7 @@ pub struct PendingFeatureCmd {
     pub preview_enabled: bool,
     pub preview_dirty: bool,
     pub preview_mesh: Option<Arc<RenderMesh>>,
+    pub preview_plane_frame: Option<PlaneFrame>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
 }
@@ -244,6 +245,7 @@ impl PendingFeatureCmd {
                         base: BasePlane::Top,
                         offset_mm: 30.0,
                         angle_deg: 0.0,
+                        angle_v_deg: 0.0,
                     }),
                     visible: true,
                 },
@@ -257,6 +259,7 @@ impl PendingFeatureCmd {
             preview_enabled: true,
             preview_dirty: true,
             preview_mesh: None,
+            preview_plane_frame: None,
             preview_revision: 500_000,
             preview_error: None,
         }
@@ -279,37 +282,25 @@ impl PendingFeatureCmd {
                     base,
                     offset_mm,
                     angle_deg: 0.0,
+                    angle_v_deg: 0.0,
                 }),
                 visible: true,
             },
             preview_enabled: true,
             preview_dirty: true,
             preview_mesh: None,
+            preview_plane_frame: None,
             preview_revision: 500_000,
             preview_error: None,
         }
     }
 
-    /// Resolves a live 3D preview `PlaneFrame` if this pending command is a `RefPlane`.
-    pub fn preview_ref_plane_frame(
-        &self,
-        resolved_planes: &[ResolvedRefPlane],
-        solid: Option<&BrepSolid>,
-    ) -> Option<PlaneFrame> {
+    /// Returns the cached live 3D preview `PlaneFrame` without re-evaluating OCCT per frame.
+    pub fn cached_ref_plane_frame(&self) -> Option<PlaneFrame> {
         if !self.preview_enabled {
             return None;
         }
-        if let FeatureKind::RefPlane {
-            plane, definition, ..
-        } = &self.kind
-        {
-            match definition {
-                Some(def) => def.resolve_preview(resolved_planes, solid),
-                None => Some(plane.to_frame()),
-            }
-        } else {
-            None
-        }
+        self.preview_plane_frame
     }
 
     pub fn ghost_color(&self) -> [f32; 4] {
@@ -358,14 +349,68 @@ impl PendingFeatureCmd {
                     }
                 }
             }
+            FeatureKind::RefPlane {
+                definition:
+                    Some(RefPlaneDef::MidplaneBetweenFaces {
+                        face1_id,
+                        face1_signature,
+                        face2_id,
+                        face2_signature,
+                    }),
+                ..
+            } => {
+                let planar: Vec<_> = faces
+                    .iter()
+                    .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid && f.is_planar))
+                    .collect();
+                if planar.len() >= 2 {
+                    let f1 = planar[planar.len() - 2];
+                    let f2 = planar[planar.len() - 1];
+                    if *face1_id != f1.id || *face2_id != f2.id {
+                        *face1_id = f1.id;
+                        *face1_signature = FaceSignature::from(f1);
+                        *face2_id = f2.id;
+                        *face2_signature = FaceSignature::from(f2);
+                        self.preview_dirty = true;
+                    }
+                }
+            }
+            FeatureKind::RefPlane {
+                definition:
+                    Some(RefPlaneDef::TangentToCylinder {
+                        face_id,
+                        face_signature,
+                        ..
+                    }),
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        {
+                            *face_id = fid;
+                            *face_signature = FaceSignature::from(fm);
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    /// Recomputes live 3D Ghost Preview mesh from a scratch clone of `doc` (never mutates `doc`).
-    pub fn update_preview_if_needed(&mut self, doc: &PartDocument) {
+    /// Recomputes live 3D Ghost Preview mesh or cached `RefPlane` frame ONLY when `preview_dirty`
+    /// is true (never mutates `doc`, never re-tessellates OCCT per frame!).
+    pub fn update_preview_if_needed(
+        &mut self,
+        doc: &PartDocument,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+        existing_mesh: Option<&RenderMesh>,
+    ) {
         if !self.preview_enabled {
             self.preview_mesh = None;
+            self.preview_plane_frame = None;
             return;
         }
         if !self.preview_dirty {
@@ -374,11 +419,23 @@ impl PendingFeatureCmd {
         self.preview_dirty = false;
         self.preview_error = None;
 
-        if matches!(self.kind, FeatureKind::RefPlane { .. }) {
+        if let FeatureKind::RefPlane {
+            plane, definition, ..
+        } = &self.kind
+        {
             self.preview_mesh = None;
+            self.preview_plane_frame = match definition {
+                Some(def) => def.resolve_preview_with_mesh(resolved_planes, solid, existing_mesh),
+                None => Some(plane.to_frame()),
+            };
+            if self.preview_plane_frame.is_none() {
+                self.preview_error =
+                    Some("Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)".into());
+            }
             return;
         }
 
+        self.preview_plane_frame = None;
         let mut scratch = doc.clone();
         scratch.rollback_count = None;
         let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
@@ -404,7 +461,7 @@ mod tests {
         let doc = PartDocument::sample_hainbuch_flange();
         let orig_len = doc.features.len();
         let mut cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
-        cmd.update_preview_if_needed(&doc);
+        cmd.update_preview_if_needed(&doc, &[], None, None);
         assert_eq!(doc.features.len(), orig_len, "preview must never mutate real document");
         assert!(cmd.preview_error.is_none());
         assert!(cmd.preview_mesh.is_some());

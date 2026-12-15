@@ -170,6 +170,11 @@ FaceFrameResult get_planar_face_frame(
     const ShapeHandle& shape,
     uint32_t face_id);
 
+FaceFrameResult get_cylindrical_face_tangent(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double angle_deg);
+
 HlrProjectionResult section_slice_2d(
     const ShapeHandle& shape,
     double ox, double oy, double oz,

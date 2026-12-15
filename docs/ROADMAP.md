@@ -96,7 +96,9 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 - **Dynamisches 3D-Ebenen-Rendering & 3D-Picking (`viewport/renderer.rs` + `picking.rs`):**
   - Ersetzt statische Ebenen durch dynamische, automatisch auf das Modell skalierte GPU-Linien- und transluzente Flächen-Buffer aus `RebuildOutput::resolved_planes` inkl. `+N`-Normalenpfeilen, 2D-Beschriftungen, Live-Vorschau beim Erstellen und 3D-Klick-/Rechtsklick-Interaktion.
 - **Kamera & 26-Zonen-View-Cube (`viewport/camera.rs` + `view_cube.rs`):**
-  - Perspektive / Orthografisch (`Taste O` / View-Cube), Orbit-Drehpunkt auf Auswahl (`Taste P` / HUD), benutzerdefinierte gespeicherte Ansichten (`SavedView`) sowie interaktiver 26-Zonen-View-Cube (6 Flächen, 12 Kanten, 8 Ecken).
+  - Perspektive / Orthografisch (`Taste O` / View-Cube), Orbit-Drehpunkt auf Auswahl (`Taste P` / HUD), persistent gespeicherte Ansichten (`PartDocument::saved_views` in `.hcad`/`.hcproj`) sowie interaktiver 26-Zonen-View-Cube (6 Flächen, 12 Kanten, 8 Ecken).
+- **Release 3.1.1 — Ebenen-Feinschliff & Performance *(Umgesetzt)*:**
+  - 2-Achsen-Drehung (`rotated_uv`), symmetrische Mittelebene (`MidplaneBetweenFaces`), exakte OCCT-Zylinder-Tangentialebene (`TangentToCylinder`), Auswahlfilter `PlanesOnly` (`Taste E` + `Tab`-Wechsel bei Überlagerung), überlappungsfreie Ebenen-Beschriftungen mit `[REF]`-Kennzeichnung & eigenem Schalter sowie gecachte Zero-Tessellation-Vorschau in `PendingFeatureCmd`.
 
 ---
 

@@ -1508,6 +1508,82 @@ FaceFrameResult get_planar_face_frame(
     return res;
 }
 
+FaceFrameResult get_cylindrical_face_tangent(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double angle_deg) {
+    FaceFrameResult res{};
+    res.valid = false;
+    if (shape.shape.IsNull() || !std::isfinite(angle_deg)) {
+        return res;
+    }
+    TopTools_IndexedMapOfShape face_map;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+    int idx = static_cast<int>(face_id);
+    if (idx < 1 || idx > face_map.Extent()) {
+        return res;
+    }
+    const TopoDS_Face& face = TopoDS::Face(face_map(idx));
+    BRepAdaptor_Surface surf(face);
+    if (surf.GetType() != GeomAbs_Cylinder) {
+        return res;
+    }
+    gp_Cylinder cyl = surf.Cylinder();
+    double radius = cyl.Radius();
+    if (!std::isfinite(radius) || radius < 1e-4) {
+        return res;
+    }
+    gp_Pnt loc = cyl.Location();
+    gp_Vec ax(cyl.Axis().Direction());
+    ax.Normalize();
+
+    // Project face center of mass onto the cylinder axis so the tangent plane centers axially
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(face, props);
+    gp_Pnt com = props.CentreOfMass();
+    gp_Vec delta(loc, com);
+    double axial_proj = delta.Dot(ax);
+    gp_Pnt axis_mid(
+        loc.X() + ax.X() * axial_proj,
+        loc.Y() + ax.Y() * axial_proj,
+        loc.Z() + ax.Z() * axial_proj);
+
+    gp_Vec ref_v = std::abs(ax.X()) < 0.85 ? gp_Vec(1.0, 0.0, 0.0) : gp_Vec(0.0, 1.0, 0.0);
+    gp_Vec e1 = ref_v - ax * ref_v.Dot(ax);
+    e1.Normalize();
+    gp_Vec e2 = ax.Crossed(e1);
+    e2.Normalize();
+
+    double rad = angle_deg * M_PI / 180.0;
+    gp_Vec n = e1 * std::cos(rad) + e2 * std::sin(rad);
+    n.Normalize();
+
+    gp_Pnt origin(
+        axis_mid.X() + n.X() * radius,
+        axis_mid.Y() + n.Y() * radius,
+        axis_mid.Z() + n.Z() * radius);
+
+    // Right-handed frame: u x v == n, with v along cylinder axis
+    gp_Vec vvec = ax;
+    gp_Vec uvec = vvec.Crossed(n);
+    uvec.Normalize();
+
+    res.valid = true;
+    res.ox = origin.X();
+    res.oy = origin.Y();
+    res.oz = origin.Z();
+    res.ux = uvec.X();
+    res.uy = uvec.Y();
+    res.uz = uvec.Z();
+    res.vx = vvec.X();
+    res.vy = vvec.Y();
+    res.vz = vvec.Z();
+    res.nx = n.X();
+    res.ny = n.Y();
+    res.nz = n.Z();
+    return res;
+}
+
 HlrProjectionResult section_slice_2d(
     const ShapeHandle& shape,
     double ox, double oy, double oz,

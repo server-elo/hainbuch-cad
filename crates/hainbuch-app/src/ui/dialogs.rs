@@ -4,7 +4,7 @@
 use crate::document::DocumentController;
 use crate::ui::theme::{CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
 use crate::ui::ViewportTool;
-use crate::viewport::{OrbitCamera, SavedView, StandardView};
+use crate::viewport::{OrbitCamera, StandardView};
 use egui::{RichText, Vec2};
 use glam::Vec3;
 
@@ -24,9 +24,8 @@ pub enum DialogAction {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dialogs(
     ctx: &egui::Context,
-    ctrl: &DocumentController,
+    ctrl: &mut DocumentController,
     camera: &mut OrbitCamera,
-    saved_views: &mut Vec<SavedView>,
     new_view_name: &mut String,
     tool: ViewportTool,
     measure_picks: &mut Vec<MeasurePick>,
@@ -153,7 +152,11 @@ pub fn draw_dialogs(
                     }
                 });
                 ui.separator();
-                ui.label(RichText::new("Benutzerdefinierte Ansichten:").strong().small());
+                ui.label(
+                    RichText::new("Gespeicherte Ansichten (werden in .hcad/.hcproj gesichert):")
+                        .strong()
+                        .small(),
+                );
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(new_view_name)
@@ -162,21 +165,21 @@ pub fn draw_dialogs(
                     );
                     if ui.button("+ Speichern").clicked() {
                         let name = if new_view_name.trim().is_empty() {
-                            format!("Ansicht {}", saved_views.len() + 1)
+                            format!("Ansicht {}", ctrl.doc.saved_views.len() + 1)
                         } else {
                             new_view_name.trim().to_string()
                         };
-                        saved_views.push(camera.save_view(name));
+                        ctrl.push_undo_atomic();
+                        ctrl.doc.saved_views.push(camera.save_view(name));
+                        ctrl.dirty = true;
                         new_view_name.clear();
                     }
                 });
                 let mut remove_idx: Option<usize> = None;
-                for (i, sv) in saved_views.iter().enumerate() {
+                for (i, sv) in ctrl.doc.saved_views.iter().enumerate() {
+                    let proj = if sv.orthographic { "Ortho" } else { "Persp" };
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(format!("{} [{}]", sv.name, sv.projection.short_label()))
-                            .clicked()
-                        {
+                        if ui.button(format!("{} [{proj}]", sv.name)).clicked() {
                             camera.apply_saved_view(sv);
                             *show_view_popup = false;
                         }
@@ -186,7 +189,9 @@ pub fn draw_dialogs(
                     });
                 }
                 if let Some(ri) = remove_idx {
-                    saved_views.remove(ri);
+                    ctrl.push_undo_atomic();
+                    ctrl.doc.saved_views.remove(ri);
+                    ctrl.dirty = true;
                 }
             });
         *show_view_popup &= open;

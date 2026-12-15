@@ -1,4 +1,5 @@
 use glam::{Mat4, Vec3, Vec4};
+use hainbuch_core::SavedCameraView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionMode {
@@ -20,16 +21,6 @@ impl ProjectionMode {
             ProjectionMode::Orthographic => ProjectionMode::Perspective,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct SavedView {
-    pub name: String,
-    pub target: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub distance: f32,
-    pub projection: ProjectionMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,23 +137,27 @@ impl OrbitCamera {
         }
     }
 
-    pub fn save_view(&self, name: impl Into<String>) -> SavedView {
-        SavedView {
+    pub fn save_view(&self, name: impl Into<String>) -> SavedCameraView {
+        SavedCameraView {
             name: name.into(),
-            target: self.target,
+            target: self.target.to_array(),
             yaw: self.yaw,
             pitch: self.pitch,
             distance: self.distance,
-            projection: self.projection,
+            orthographic: self.projection == ProjectionMode::Orthographic,
         }
     }
 
-    pub fn apply_saved_view(&mut self, sv: &SavedView) {
-        self.target = sv.target;
+    pub fn apply_saved_view(&mut self, sv: &SavedCameraView) {
+        self.target = Vec3::from_array(sv.target);
         self.yaw = sv.yaw;
         self.pitch = sv.pitch;
         self.distance = sv.distance;
-        self.projection = sv.projection;
+        self.projection = if sv.orthographic {
+            ProjectionMode::Orthographic
+        } else {
+            ProjectionMode::Perspective
+        };
     }
 
     pub fn set_standard_view(&mut self, view: StandardView) {
