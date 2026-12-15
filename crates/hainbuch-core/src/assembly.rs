@@ -430,6 +430,10 @@ impl AssemblyDocument {
                 through_all: true,
                 counterbore_dia_mm: 0.0,
                 counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
             },
         );
         let collet_id = asm.add_part_component(
@@ -507,6 +511,10 @@ impl AssemblyDocument {
                 through_all: true,
                 counterbore_dia_mm: 0.0,
                 counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
             },
         );
         let ring_id = asm.add_part_component(

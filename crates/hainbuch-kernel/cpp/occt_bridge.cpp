@@ -49,7 +49,10 @@
 #include <GeomAPI_PointsToBSpline.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom2d_Line.hxx>
+#include <Geom2d_TrimmedCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_CylindricalSurface.hxx>
 #include <IGESControl_Writer.hxx>
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
@@ -74,12 +77,15 @@
 #include <TopoDS_Wire.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
+#include <gp_Ax3.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Dir2d.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Pnt2d.hxx>
 #include <gp_Torus.hxx>
 #include <gp_Vec.hxx>
 
@@ -2109,6 +2115,493 @@ std::unique_ptr<ShapeHandle> section_half_space(
         return finalize_solid(cut.Shape(), "section_half_space");
     } catch (const Standard_Failure& e) {
         throw std::runtime_error(std::string("E_OP_FAILED|") + e.GetMessageString());
+    }
+}
+
+static void build_axis_frame(const gp_Dir& z_dir, gp_Vec& x_vec, gp_Vec& y_vec) {
+    gp_Vec z_vec(z_dir);
+    gp_Vec ref_v = std::abs(z_dir.X()) < 0.85 ? gp_Vec(1.0, 0.0, 0.0) : gp_Vec(0.0, 1.0, 0.0);
+    x_vec = ref_v - z_vec * ref_v.Dot(z_vec);
+    x_vec.Normalize();
+    y_vec = z_vec.Crossed(x_vec);
+    y_vec.Normalize();
+}
+
+static TopoDS_Wire build_helix_wire(
+    const gp_Pnt& origin,
+    const gp_Dir& z_dir,
+    const gp_Vec& x_vec,
+    double radius,
+    double v_start,
+    double v_end,
+    double du_total,
+    double max_du_per_seg) {
+    gp_Ax3 cyl_ax3(origin, z_dir, gp_Dir(x_vec));
+    Handle(Geom_CylindricalSurface) cyl = new Geom_CylindricalSurface(cyl_ax3, radius);
+
+    double dv_total = v_end - v_start;
+    int n_segs = std::max(1, static_cast<int>(std::ceil(std::abs(du_total) / max_du_per_seg)));
+    double du_step = du_total / static_cast<double>(n_segs);
+    double dv_step = dv_total / static_cast<double>(n_segs);
+    double seg_len_2d = std::hypot(du_step, dv_step);
+
+    gp_Dir2d dir2d(du_total, dv_total);
+    BRepBuilderAPI_MakeWire mk_wire;
+    for (int i = 0; i < n_segs; ++i) {
+        double u0 = static_cast<double>(i) * du_step;
+        double v0 = v_start + static_cast<double>(i) * dv_step;
+        Handle(Geom2d_Line) line2d = new Geom2d_Line(gp_Pnt2d(u0, v0), dir2d);
+        Handle(Geom2d_TrimmedCurve) seg2d = new Geom2d_TrimmedCurve(line2d, 0.0, seg_len_2d);
+        TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(seg2d, cyl);
+        BRepLib::BuildCurves3d(edge);
+        mk_wire.Add(edge);
+    }
+    if (!mk_wire.IsDone()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT helix spine MakeWire failed");
+    }
+    return mk_wire.Wire();
+}
+
+static TopoDS_Shape sweep_helical_cutter(
+    const TopoDS_Wire& spine_wire,
+    const TopoDS_Wire& profile_wire,
+    const gp_Dir& axis_dir,
+    int max_segments) {
+    BRepOffsetAPI_MakePipeShell pipe(spine_wire);
+    pipe.SetMode(axis_dir);
+    pipe.SetTransitionMode(BRepBuilderAPI_Transformed);
+    pipe.SetTolerance(1e-3, 1e-3, 2e-2);
+    pipe.SetMaxDegree(3);
+    pipe.SetMaxSegments(std::max(64, max_segments));
+    pipe.SetForceApproxC1(true);
+    pipe.Add(profile_wire, false, false);
+    if (!pipe.IsReady()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT helical MakePipeShell not ready");
+    }
+    pipe.Build();
+    if (!pipe.IsDone()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT helical MakePipeShell failed");
+    }
+    if (!pipe.MakeSolid()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT helical MakePipeShell failed to build closed solid");
+    }
+    TopoDS_Shape cutter = pipe.Shape();
+    GProp_GProps cprops;
+    BRepGProp::VolumeProperties(cutter, cprops);
+    if (cprops.Mass() < 0.0) {
+        cutter.Reverse();
+    }
+    return cutter;
+}
+
+std::unique_ptr<ShapeHandle> apply_helical_thread(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double nominal_dia_mm,
+    double pitch_mm,
+    double length_mm,
+    bool is_internal,
+    bool left_hand) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|HelicalThread: Quellgeometrie ist leer");
+    }
+    if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ax, ay, az)) {
+        throw std::runtime_error("E_INVALID_INPUT|HelicalThread axis origin or direction is invalid");
+    }
+    if (!std::isfinite(nominal_dia_mm) || nominal_dia_mm < 1.5 || nominal_dia_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|HelicalThread nominal diameter must be >= 1.5 mm");
+    }
+    if (!std::isfinite(pitch_mm) || pitch_mm < 0.25 || pitch_mm >= nominal_dia_mm * 0.45) {
+        throw std::runtime_error("E_INVALID_INPUT|HelicalThread pitch must be >= 0.25 mm and < 0.45 * nominal_dia");
+    }
+    if (!std::isfinite(length_mm) || length_mm < pitch_mm * 0.5 || length_mm > 500.0) {
+        throw std::runtime_error("E_INVALID_INPUT|HelicalThread length must be >= 0.5 * pitch and <= 500 mm");
+    }
+
+    try {
+        gp_Pnt origin(ox, oy, oz);
+        gp_Dir z_dir(ax, ay, az);
+        gp_Vec x_vec, y_vec;
+        build_axis_frame(z_dir, x_vec, y_vec);
+        gp_Vec z_vec(z_dir);
+
+        // Cap modeled turns safely at 30 turns so OCCT stays fast and numerically robust
+        constexpr double kMaxTurns = 30.0;
+        double modeled_length = std::min(length_mm, kMaxTurns * pitch_mm);
+        double v_start = -0.5 * pitch_mm;
+        double v_end = modeled_length + 0.5 * pitch_mm;
+        double total_turns = (v_end - v_start) / pitch_mm;
+        double u_sign = left_hand ? -1.0 : 1.0;
+        double du_total = u_sign * 2.0 * M_PI * total_turns;
+
+        double r_maj = nominal_dia_mm * 0.5;
+        double r_ref = is_internal ? ((nominal_dia_mm - pitch_mm) * 0.5) : r_maj;
+
+        TopoDS_Wire spine_wire = build_helix_wire(
+            origin, z_dir, x_vec, r_ref, v_start, v_end, du_total, M_PI);
+
+        // ISO 68-1 / DIN 13 60-degree trapezoidal cutter tooth profile in the axial-radial plane
+        constexpr double kTan30 = 0.5773502691896257645;
+        double h3 = 0.6134 * pitch_mm;
+        double over_radial = 0.15 * pitch_mm;
+
+        auto make_rz_pnt = [&](double r, double z_off) -> gp_Pnt {
+            double v = v_start + z_off;
+            return gp_Pnt(
+                origin.X() + r * x_vec.X() + v * z_vec.X(),
+                origin.Y() + r * x_vec.Y() + v * z_vec.Y(),
+                origin.Z() + r * x_vec.Z() + v * z_vec.Z());
+        };
+
+        BRepBuilderAPI_MakePolygon poly;
+        if (!is_internal) {
+            double r_min = r_maj - h3;
+            double over_flank = 0.03 * pitch_mm;
+            double r_mid = r_maj + over_flank;
+            double r_out = r_maj + over_radial;
+            double w_root = pitch_mm / 12.0;
+            double w_mid = w_root + (h3 + over_flank) * kTan30;
+
+            poly.Add(make_rz_pnt(r_min, -w_root));
+            poly.Add(make_rz_pnt(r_mid, -w_mid));
+            poly.Add(make_rz_pnt(r_out, -w_mid));
+            poly.Add(make_rz_pnt(r_out, +w_mid));
+            poly.Add(make_rz_pnt(r_mid, +w_mid));
+            poly.Add(make_rz_pnt(r_min, +w_root));
+        } else {
+            double w_tip = pitch_mm / 16.0;
+            double r_mid = std::max(0.2 * r_maj, r_maj - h3 - 0.06 * pitch_mm);
+            double w_mid = std::min(0.46 * pitch_mm, w_tip + (r_maj - r_mid) * kTan30);
+            double r_in = std::max(0.1 * r_maj, r_maj - h3 - over_radial);
+
+            if (r_in < r_mid - 1e-3) {
+                poly.Add(make_rz_pnt(r_in, -w_mid));
+                poly.Add(make_rz_pnt(r_mid, -w_mid));
+                poly.Add(make_rz_pnt(r_maj, -w_tip));
+                poly.Add(make_rz_pnt(r_maj, +w_tip));
+                poly.Add(make_rz_pnt(r_mid, +w_mid));
+                poly.Add(make_rz_pnt(r_in, +w_mid));
+            } else {
+                poly.Add(make_rz_pnt(r_mid, -w_mid));
+                poly.Add(make_rz_pnt(r_maj, -w_tip));
+                poly.Add(make_rz_pnt(r_maj, +w_tip));
+                poly.Add(make_rz_pnt(r_mid, +w_mid));
+            }
+        }
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT thread profile polygon failed");
+        }
+
+        TopoDS_Shape cutter = sweep_helical_cutter(
+            spine_wire,
+            poly.Wire(),
+            z_dir,
+            static_cast<int>(std::ceil(total_turns * 16.0)));
+
+        BRepAlgoAPI_Cut cut(shape.shape, cutter);
+        cut.SetFuzzyValue(1e-4);
+        cut.SetRunParallel(true);
+        cut.Build();
+        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+            throw std::runtime_error("E_BOOLEAN_FAILED|HelicalThread boolean cut failed");
+        }
+        return finalize_solid(cut.Shape(), "HelicalThread");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT HelicalThread error: ") + ex.GetMessageString());
+    }
+}
+
+static TopoDS_Shape make_knurl_groove_cutter(
+    const gp_Pnt& origin,
+    const gp_Dir& z_dir,
+    const gp_Vec& x_vec,
+    const gp_Vec& y_vec,
+    double radius,
+    double length_mm,
+    double depth_mm,
+    double max_circ_half_w,
+    double helix_angle_deg) {
+    gp_Vec z_vec(z_dir);
+    double r_root = radius - depth_mm;
+    double angle_rad = helix_angle_deg * M_PI / 180.0;
+    double cos_a = std::max(0.5, std::cos(angle_rad));
+
+    // Compute clean 3-vertex triangular V-groove profile (2 flanks + 1 outer back face)
+    // with radial overhang outside `radius` so boolean cut has zero coplanar slivers.
+    double over_radial = std::max(0.15, 0.2 * depth_mm);
+    double r_out = radius + over_radial;
+    double w_out_ideal = (depth_mm + over_radial) / cos_a;
+    double w_out = std::min(max_circ_half_w, w_out_ideal);
+
+    auto make_xy_pnt = [&](double r, double y_off) -> gp_Pnt {
+        return gp_Pnt(
+            origin.X() + r * x_vec.X() + y_off * y_vec.X(),
+            origin.Y() + r * x_vec.Y() + y_off * y_vec.Y(),
+            origin.Z() + r * x_vec.Z() + y_off * y_vec.Z());
+    };
+
+    BRepBuilderAPI_MakePolygon poly;
+    poly.Add(make_xy_pnt(r_root, 0.0));
+    poly.Add(make_xy_pnt(r_out, +w_out));
+    poly.Add(make_xy_pnt(r_out, -w_out));
+    poly.Close();
+    if (!poly.IsDone()) {
+        throw std::runtime_error("E_OPERATION_FAILED|OCCT knurl groove profile failed");
+    }
+
+    if (std::abs(helix_angle_deg) < 1e-6) {
+        BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT knurl straight face failed");
+        }
+        BRepPrimAPI_MakePrism prism(mk_face.Face(), z_vec * length_mm, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT knurl straight prism failed");
+        }
+        TopoDS_Shape cutter = prism.Shape();
+        GProp_GProps cprops;
+        BRepGProp::VolumeProperties(cutter, cprops);
+        if (cprops.Mass() < 0.0) {
+            cutter.Reverse();
+        }
+        return cutter;
+    }
+
+    double du_total = std::tan(angle_rad) * (length_mm / radius);
+    TopoDS_Wire spine_wire = build_helix_wire(
+        origin, z_dir, x_vec, radius, 0.0, length_mm, du_total, 2.0 * M_PI);
+
+    int segs = std::max(32, static_cast<int>(std::ceil(std::abs(du_total) / (2.0 * M_PI) * 16.0)));
+    return sweep_helical_cutter(spine_wire, poly.Wire(), z_dir, segs);
+}
+
+static TopoDS_Shape cut_knurl_pass(
+    const TopoDS_Shape& base_shape,
+    const TopoDS_Shape& single_cutter,
+    const gp_Ax1& axis,
+    int n_teeth) {
+    BRep_Builder builder;
+    TopoDS_Compound comp;
+    builder.MakeCompound(comp);
+    double step_rad = (2.0 * M_PI) / static_cast<double>(n_teeth);
+    for (int i = 0; i < n_teeth; ++i) {
+        if (i == 0) {
+            builder.Add(comp, single_cutter);
+        } else {
+            gp_Trsf rot;
+            rot.SetRotation(axis, step_rad * static_cast<double>(i));
+            BRepBuilderAPI_Transform xf(single_cutter, rot, true);
+            if (!xf.IsDone() || xf.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|Knurl circular pattern transform failed");
+            }
+            builder.Add(comp, xf.Shape());
+        }
+    }
+
+    BRepAlgoAPI_Cut cut(base_shape, comp);
+    cut.SetFuzzyValue(1e-4);
+    cut.SetRunParallel(true);
+    cut.Build();
+    if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+        throw std::runtime_error("E_BOOLEAN_FAILED|Knurl boolean cut failed");
+    }
+    return cut.Shape();
+}
+
+std::unique_ptr<ShapeHandle> apply_knurl(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double diameter_mm,
+    double length_mm,
+    double pitch_mm,
+    double depth_mm,
+    uint8_t pattern_code) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Knurl: Quellgeometrie ist leer");
+    }
+    if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ax, ay, az)) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl axis origin or direction is invalid");
+    }
+    if (!std::isfinite(diameter_mm) || diameter_mm < 3.0 || diameter_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl diameter must be >= 3.0 mm");
+    }
+    if (!std::isfinite(length_mm) || length_mm < 1.0 || length_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl length must be >= 1.0 mm");
+    }
+    if (!std::isfinite(pitch_mm) || pitch_mm < 0.3 || pitch_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl pitch must be >= 0.3 mm");
+    }
+    if (!std::isfinite(depth_mm) || depth_mm <= 0.05 || depth_mm >= diameter_mm * 0.2) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl depth must be > 0.05 mm and < 0.2 * diameter");
+    }
+    if (pattern_code > 3) {
+        throw std::runtime_error("E_INVALID_INPUT|Knurl pattern_code must be 0..=3");
+    }
+
+    try {
+        gp_Pnt origin(ox, oy, oz);
+        gp_Dir z_dir(ax, ay, az);
+        gp_Vec x_vec, y_vec;
+        build_axis_frame(z_dir, x_vec, y_vec);
+        gp_Ax1 axis(origin, z_dir);
+
+        double radius = diameter_mm * 0.5;
+        int n_teeth = std::clamp(
+            static_cast<int>(std::llround((M_PI * diameter_mm) / pitch_mm)),
+            8,
+            48);
+        if (pattern_code == 1) {
+            // DiamondRGE performs two crossing helical boolean passes (O(N^2) diamond facets);
+            // capping at 20 teeth keeps the diamond pattern visually authentic and responsive.
+            n_teeth = std::min(n_teeth, 20);
+        }
+        // Keep N patterned cutters strictly disjoint at the cylinder circumference
+        double chord_spacing = 2.0 * radius * std::sin(M_PI / static_cast<double>(n_teeth));
+        double max_circ_half_w = 0.45 * chord_spacing;
+
+        TopoDS_Shape result = shape.shape;
+        if (pattern_code == 0) {
+            // StraightRAA (parallel axial grooves)
+            TopoDS_Shape cutter = make_knurl_groove_cutter(
+                origin, z_dir, x_vec, y_vec, radius, length_mm, depth_mm, max_circ_half_w, 0.0);
+            result = cut_knurl_pass(result, cutter, axis, n_teeth);
+        } else if (pattern_code == 1) {
+            // DiamondRGE (+30 deg then -30 deg).
+            // Offset the second pass root depth and axial ends by 5 microns so crossing V-roots
+            // and end caps intersect cleanly without degenerate tangent coincidences in BOPAlgo.
+            TopoDS_Shape cutter_pos = make_knurl_groove_cutter(
+                origin, z_dir, x_vec, y_vec, radius, length_mm, depth_mm, max_circ_half_w, +30.0);
+            result = cut_knurl_pass(result, cutter_pos, axis, n_teeth);
+
+            gp_Vec z_vec(z_dir);
+            gp_Pnt origin_neg(
+                origin.X() - z_vec.X() * 0.005,
+                origin.Y() - z_vec.Y() * 0.005,
+                origin.Z() - z_vec.Z() * 0.005);
+            TopoDS_Shape cutter_neg = make_knurl_groove_cutter(
+                origin_neg,
+                z_dir,
+                x_vec,
+                y_vec,
+                radius,
+                length_mm + 0.01,
+                depth_mm + 0.005,
+                max_circ_half_w,
+                -30.0);
+            result = cut_knurl_pass(result, cutter_neg, axis, n_teeth);
+        } else if (pattern_code == 2) {
+            // LeftRBL (-30 deg)
+            TopoDS_Shape cutter = make_knurl_groove_cutter(
+                origin, z_dir, x_vec, y_vec, radius, length_mm, depth_mm, max_circ_half_w, -30.0);
+            result = cut_knurl_pass(result, cutter, axis, n_teeth);
+        } else {
+            // RightRBR (+30 deg)
+            TopoDS_Shape cutter = make_knurl_groove_cutter(
+                origin, z_dir, x_vec, y_vec, radius, length_mm, depth_mm, max_circ_half_w, +30.0);
+            result = cut_knurl_pass(result, cutter, axis, n_teeth);
+        }
+
+        return finalize_solid(result, "Knurl");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Knurl error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> apply_revolved_groove(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double base_dia_mm,
+    double width_mm,
+    double depth_mm,
+    bool is_internal) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|RevolvedGroove: Quellgeometrie ist leer");
+    }
+    if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ax, ay, az)) {
+        throw std::runtime_error("E_INVALID_INPUT|RevolvedGroove axis origin or direction is invalid");
+    }
+    if (!std::isfinite(base_dia_mm) || base_dia_mm < 1.0 || base_dia_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|RevolvedGroove base diameter must be >= 1.0 mm");
+    }
+    if (!std::isfinite(width_mm) || width_mm < 0.1 || width_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|RevolvedGroove width must be >= 0.1 mm");
+    }
+    if (!std::isfinite(depth_mm) || depth_mm < 0.05 || depth_mm > MAX_CAD_DIM) {
+        throw std::runtime_error("E_INVALID_INPUT|RevolvedGroove depth must be >= 0.05 mm");
+    }
+    if (!is_internal && depth_mm >= base_dia_mm * 0.49) {
+        throw std::runtime_error("E_INVALID_INPUT|External RevolvedGroove depth must be < 0.49 * base_dia");
+    }
+
+    try {
+        gp_Pnt origin(ox, oy, oz);
+        gp_Dir z_dir(ax, ay, az);
+        gp_Vec x_vec, y_vec;
+        build_axis_frame(z_dir, x_vec, y_vec);
+        gp_Vec z_vec(z_dir);
+
+        double r_base = base_dia_mm * 0.5;
+        double over = is_internal ? std::min(0.2, r_base * 0.5) : 0.2;
+        double r_min = is_internal ? (r_base - over) : (r_base - depth_mm);
+        double r_max = is_internal ? (r_base + depth_mm) : (r_base + over);
+        double half_w = 0.5 * width_mm;
+
+        auto make_rz_pnt = [&](double r, double z_off) -> gp_Pnt {
+            return gp_Pnt(
+                origin.X() + r * x_vec.X() + z_off * z_vec.X(),
+                origin.Y() + r * x_vec.Y() + z_off * z_vec.Y(),
+                origin.Z() + r * x_vec.Z() + z_off * z_vec.Z());
+        };
+
+        BRepBuilderAPI_MakePolygon poly;
+        poly.Add(make_rz_pnt(r_min, -half_w));
+        poly.Add(make_rz_pnt(r_max, -half_w));
+        poly.Add(make_rz_pnt(r_max, +half_w));
+        poly.Add(make_rz_pnt(r_min, +half_w));
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT RevolvedGroove polygon failed");
+        }
+
+        BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT RevolvedGroove face failed");
+        }
+
+        gp_Ax1 axis(origin, z_dir);
+        BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, 2.0 * M_PI, true);
+        revol.Build();
+        if (!revol.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT RevolvedGroove MakeRevol failed");
+        }
+
+        TopoDS_Shape ring_cutter = revol.Shape();
+        GProp_GProps cprops;
+        BRepGProp::VolumeProperties(ring_cutter, cprops);
+        if (cprops.Mass() < 0.0) {
+            ring_cutter.Reverse();
+        }
+
+        BRepAlgoAPI_Cut cut(shape.shape, ring_cutter);
+        cut.SetFuzzyValue(1e-4);
+        cut.Build();
+        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+            throw std::runtime_error("E_BOOLEAN_FAILED|RevolvedGroove boolean cut failed");
+        }
+        return finalize_solid(cut.Shape(), "RevolvedGroove");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvedGroove error: ") + ex.GetMessageString());
     }
 }
 

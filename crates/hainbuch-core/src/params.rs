@@ -56,7 +56,8 @@ impl GlobalParameter {
 ///   `dist2_mm` / `distance_2_mm`, `diameter_mm`, `thickness_mm`, `bolt_circle_dia_mm`,
 ///   `hole_dia_mm`, `angle_deg` / `draft_angle_deg`, `offset_mm`, `height_mm`,
 ///   `spacing_x_mm`, `spacing_z_mm`, `x_mm`, `y_mm`, `counterbore_dia_mm`,
-///   `counterbore_depth_mm`, `angle_v_deg`.
+///   `counterbore_depth_mm`, `countersink_dia_mm`, `countersink_angle_deg`, `angle_v_deg`,
+///   `nominal_dia_mm`, `pitch_mm`, `length_mm`, `width_mm`.
 /// - Sketch dimensions (`Sketch` / `SketchOnFace`):
 ///   `circle_radius:<eid>`, `rect_w:<eid>`, `rect_h:<eid>`, `constraint:<cid>`, `offset_mm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

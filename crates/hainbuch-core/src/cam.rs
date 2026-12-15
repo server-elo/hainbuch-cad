@@ -1,4 +1,5 @@
-use crate::{MaterialKind, PartDocument};
+use crate::threads::{lookup_thread_spec, recognize_threads_from_mesh, DetectedThread};
+use crate::{FeatureKind, MaterialKind, PartDocument};
 use hainbuch_kernel::{MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -489,9 +490,9 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             }
             if gcode.lines().any(|l| {
                 let t = l.trim();
-                !t.starts_with(';') && t.starts_with("G83 ")
+                !t.starts_with(';') && (t.starts_with("G83 ") || t.starts_with("G84 "))
             }) {
-                warnings.push("Siemens 840D: Unkonvertiertes ISO G83 gefunden (erwartet CYCLE83)".into());
+                warnings.push("Siemens 840D: Unkonvertiertes ISO G83/G84 gefunden (erwartet CYCLE83/CYCLE84)".into());
             }
         }
         PostProcessor::HeidenhainTnc => {
@@ -500,7 +501,11 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             }
             if gcode.lines().any(|l| {
                 let rest = l.split_once(' ').map(|(_, r)| r.trim()).unwrap_or(l.trim());
-                !rest.starts_with(';') && (rest.starts_with("G00 ") || rest.starts_with("G01 ") || rest.starts_with("G83 "))
+                !rest.starts_with(';')
+                    && (rest.starts_with("G00 ")
+                        || rest.starts_with("G01 ")
+                        || rest.starts_with("G83 ")
+                        || rest.starts_with("G84 "))
             }) {
                 warnings.push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden".into());
             }
@@ -598,6 +603,8 @@ pub struct CamResult {
     pub total_cut_length_mm: f64,
     pub total_rapid_length_mm: f64,
     pub detected_holes: Vec<DetectedHole>,
+    #[serde(default)]
+    pub detected_threads: Vec<DetectedThread>,
     pub detected_tilted_faces: usize,
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
@@ -836,6 +843,142 @@ struct TiltedPlaneOp {
     b_deg: f64,
 }
 
+#[derive(Debug, Clone)]
+struct TapOp {
+    face_id: u32,
+    designation: String,
+    pitch_mm: f64,
+    depth_mm: f64,
+    left_hand: bool,
+    is_tilted: bool,
+    cad_origin: [f64; 3],
+    cad_dir: [f64; 3],
+    mc_x: f64,
+    mc_y: f64,
+    mc_z: f64,
+    top_z_mc: f64,
+    a_deg: f64,
+    b_deg: f64,
+    rpm: u32,
+    feed_mm_min: f64,
+}
+
+fn collect_explicit_threads_for_cam(
+    part_doc: &PartDocument,
+    mesh: &RenderMesh,
+) -> Vec<DetectedThread> {
+    let mut threads = Vec::new();
+    let limit = part_doc
+        .rollback_count
+        .unwrap_or(part_doc.features.len())
+        .min(part_doc.features.len());
+    for feat in &part_doc.features[..limit] {
+        if feat.suppressed {
+            continue;
+        }
+        match &feat.kind {
+            FeatureKind::Thread {
+                face_id,
+                plane,
+                x_mm,
+                y_mm,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                is_internal,
+                left_hand,
+                modeled_3d,
+                ..
+            } => {
+                let face = if *face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == *face_id && f.is_cylindrical)
+                } else {
+                    None
+                };
+                let (origin, dir, resolved_internal) = if let Some(f) = face {
+                    (
+                        [
+                            f.axis_origin[0] as f64,
+                            f.axis_origin[1] as f64,
+                            f.axis_origin[2] as f64,
+                        ],
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                        f.is_internal,
+                    )
+                } else {
+                    let pf = plane.to_frame();
+                    (pf.to_world(*x_mm, *y_mm).to_array(), pf.normal, *is_internal)
+                };
+                let core_dia = lookup_thread_spec(designation)
+                    .map(|s| s.core_drill_mm)
+                    .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
+                threads.push(DetectedThread::explicit(
+                    *face_id,
+                    designation,
+                    *nominal_dia_mm,
+                    *pitch_mm,
+                    core_dia,
+                    *length_mm,
+                    origin,
+                    dir,
+                    resolved_internal,
+                    *left_hand,
+                    *modeled_3d,
+                ));
+            }
+            FeatureKind::HoleWizard {
+                plane,
+                x_mm,
+                y_mm,
+                diameter_mm,
+                depth_mm,
+                thread_designation: Some(desig),
+                modeled_thread_3d,
+                ..
+            } if !desig.trim().is_empty() => {
+                let spec = lookup_thread_spec(desig);
+                let nom = spec
+                    .map(|s| s.nominal_dia_mm)
+                    .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
+                let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
+                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
+                let pf = plane.to_frame();
+                let origin = pf.to_world(*x_mm, *y_mm).to_array();
+                let left_hand = desig.to_ascii_uppercase().contains("LH");
+                threads.push(DetectedThread::explicit(
+                    0,
+                    desig,
+                    nom,
+                    pitch,
+                    core,
+                    *depth_mm,
+                    origin,
+                    pf.normal,
+                    true,
+                    left_hand,
+                    *modeled_thread_3d,
+                ));
+            }
+            _ => {}
+        }
+    }
+    threads
+}
+
+fn tapping_vc_for_material(mat: MaterialKind) -> f64 {
+    match mat {
+        MaterialKind::Aluminum6061 => 18.0,
+        MaterialKind::BrassCuZn39Pb3 => 20.0,
+        MaterialKind::PomDelrin => 24.0,
+        MaterialKind::AlloySteel42CrMo4 => 10.0,
+        MaterialKind::Stainless304 => 6.0,
+        MaterialKind::TitaniumTi6Al4V => 4.0,
+    }
+}
+
 pub fn generate_cam_program(
     part_doc: &PartDocument,
     mesh: &RenderMesh,
@@ -844,6 +987,8 @@ pub fn generate_cam_program(
 ) -> CamResult {
     let mut tools = default_tool_library(part_doc.material);
     let detected_holes = detect_vertical_holes(mesh, mp);
+    let explicit_threads = collect_explicit_threads_for_cam(part_doc, mesh);
+    let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
     const MAX_STANDARD_DRILL_DIA: f64 = 16.0;
     let drill_holes: Vec<DetectedHole> = detected_holes
         .iter()
@@ -1107,6 +1252,176 @@ pub fn generate_cam_program(
         }
     }
 
+    // Build OP 3C tapping operations for all detected internal threads across ALL axes (X, Y, Z & tilted)
+    let mut tilted_ops: Vec<TiltedPlaneOp> = Vec::new();
+    let vc_tap = tapping_vc_for_material(part_doc.material);
+    let tap_ops: Vec<TapOp> = detected_threads
+        .iter()
+        .filter(|th| th.is_internal && th.pitch_mm > 0.1 && th.nominal_dia_mm > 1.0)
+        .map(|th| {
+            let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2))
+                .sqrt()
+                .max(1e-9);
+            let mut u = [th.axis_dir[0] / len, th.axis_dir[1] / len, th.axis_dir[2] / len];
+            if u[1] < -0.5 {
+                u = [-u[0], -u[1], -u[2]];
+            }
+            let is_tilted = u[1].abs() < 0.92;
+            let mn_x = u[0];
+            let mn_y = -u[2];
+            let mn_z = u[1];
+            let a_deg = if is_tilted {
+                (-mn_y).atan2(mn_z).to_degrees()
+            } else {
+                0.0
+            };
+            let b_deg = if is_tilted {
+                mn_x.clamp(-1.0, 1.0).asin().to_degrees()
+            } else {
+                0.0
+            };
+            let depth_mm = th.length_mm.clamp(2.0, 150.0);
+            let rpm = ((1000.0 * vc_tap) / (std::f64::consts::PI * th.nominal_dia_mm.max(1.0)))
+                .round()
+                .clamp(150.0, 2500.0) as u32;
+            // Exact synchronized tapping feed F = S * pitch_mm
+            let feed_mm_min = (rpm as f64) * th.pitch_mm;
+            let (mc_x, mc_y, mc_z, top_z_mc) = if is_tilted {
+                let entry_cad = [
+                    th.axis_origin[0] + u[0] * (0.5 * depth_mm),
+                    th.axis_origin[1] + u[1] * (0.5 * depth_mm),
+                    th.axis_origin[2] + u[2] * (0.5 * depth_mm),
+                ];
+                (entry_cad[0], -entry_cad[2], entry_cad[1], 0.0)
+            } else {
+                let top_y = (th.axis_origin[1] + 0.5 * depth_mm).min(mp.bbox_max[1]);
+                (th.axis_origin[0], -th.axis_origin[2], top_y, top_y)
+            };
+            TapOp {
+                face_id: th.face_id,
+                designation: th.designation.clone(),
+                pitch_mm: th.pitch_mm,
+                depth_mm,
+                left_hand: th.left_hand,
+                is_tilted,
+                cad_origin: th.axis_origin,
+                cad_dir: u,
+                mc_x,
+                mc_y,
+                mc_z,
+                top_z_mc,
+                a_deg,
+                b_deg,
+                rpm,
+                feed_mm_min,
+            }
+        })
+        .collect();
+
+    // OP 3C: Synchronized Rigid Tapping (G84 / CYCLE84 / CYCL DEF 207) on vertical & multi-axis bores
+    if config.enable_drilling && !tap_ops.is_empty() {
+        let first_tap = &tap_ops[0];
+        let _ = writeln!(
+            em.gcode,
+            "\n(OP3C: GEWINDEBOHREN - {} INNENGEWINDE, GEWINDEBOHRER {} P={:.2})",
+            tap_ops.len(),
+            first_tap.designation,
+            first_tap.pitch_mm
+        );
+        let _ = writeln!(em.gcode, "T06 M06");
+        let _ = writeln!(em.gcode, "S{} M03", first_tap.rpm);
+        for (i, tap) in tap_ops.iter().enumerate() {
+            if tap.is_tilted {
+                tilted_ops.push(TiltedPlaneOp {
+                    face_id: tap.face_id,
+                    mc_x: tap.mc_x,
+                    mc_y: tap.mc_y,
+                    mc_z: tap.mc_z,
+                    a_deg: tap.a_deg,
+                    b_deg: tap.b_deg,
+                });
+                em.retract(safe_y, tap.feed_mm_min, 3);
+                let _ = writeln!(
+                    em.gcode,
+                    "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (GEWINDE {} #{})",
+                    tap.mc_x,
+                    tap.mc_y,
+                    tap.mc_z,
+                    tap.a_deg,
+                    tap.b_deg,
+                    tap.designation,
+                    i + 1
+                );
+                let _ = writeln!(em.gcode, "G00 A{:.2} B{:.2}", tap.a_deg, tap.b_deg);
+                let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
+                let _ = writeln!(
+                    em.gcode,
+                    "G84 X0.000 Y0.000 Z-{:.3} R2.000 F{:.2} (GEWINDE {} P={:.2}{})",
+                    tap.depth_mm,
+                    tap.feed_mm_min,
+                    tap.designation,
+                    tap.pitch_mm,
+                    if tap.left_hand { " LH" } else { "" }
+                );
+                let _ = writeln!(em.gcode, "G80");
+                let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", i + 1);
+                let _ = writeln!(em.gcode, "G00 A0.0 B0.0");
+
+                // Add cutting visualization segment along the 3D thread axis (no rapid collision below stock)
+                let p_entry = [
+                    (tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
+                    (tap.cad_origin[1] + tap.cad_dir[1] * (0.5 * tap.depth_mm)) as f32,
+                    (tap.cad_origin[2] + tap.cad_dir[2] * (0.5 * tap.depth_mm)) as f32,
+                ];
+                let p_bottom = [
+                    (tap.cad_origin[0] - tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
+                    (tap.cad_origin[1] - tap.cad_dir[1] * (0.5 * tap.depth_mm)) as f32,
+                    (tap.cad_origin[2] - tap.cad_dir[2] * (0.5 * tap.depth_mm)) as f32,
+                ];
+                em.segments.push(ToolpathSegment {
+                    from_cad: p_entry,
+                    to_cad: p_bottom,
+                    rapid: false,
+                    op_index: 3,
+                });
+            } else {
+                let cx = tap.cad_origin[0];
+                let cz = tap.cad_origin[2];
+                let y_bot = tap.top_z_mc - tap.depth_mm;
+                em.move_to([cx, safe_y, cz], true, tap.feed_mm_min, 3);
+                let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
+                let _ = writeln!(
+                    em.gcode,
+                    "G84 X{:.3} Y{:.3} Z{:.3} R{:.3} F{:.2} (GEWINDE {} P={:.2}{})",
+                    tap.mc_x,
+                    tap.mc_y,
+                    y_bot,
+                    tap.top_z_mc + 2.0,
+                    tap.feed_mm_min,
+                    tap.designation,
+                    tap.pitch_mm,
+                    if tap.left_hand { " LH" } else { "" }
+                );
+                let _ = writeln!(em.gcode, "G80");
+                em.segments.push(ToolpathSegment {
+                    from_cad: [cx as f32, (tap.top_z_mc + 2.0) as f32, cz as f32],
+                    to_cad: [cx as f32, y_bot as f32, cz as f32],
+                    rapid: false,
+                    op_index: 3,
+                });
+                em.segments.push(ToolpathSegment {
+                    from_cad: [cx as f32, y_bot as f32, cz as f32],
+                    to_cad: [cx as f32, safe_y as f32, cz as f32],
+                    rapid: true,
+                    op_index: 3,
+                });
+                em.cur_cad = [cx, safe_y, cz];
+            }
+            em.cut_len += tap.depth_mm * 2.0;
+            em.cut_time_min += (tap.depth_mm * 2.0) / tap.feed_mm_min.max(40.0);
+        }
+    }
+
     // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster with surface-normal offset & drop-cutter gouge protection)
     if config.enable_3axis_surface && !mesh.positions.is_empty() {
         let t3 = &tools[2];
@@ -1185,7 +1500,6 @@ pub fn generate_cam_program(
         .filter(|f| f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0)
         .take(4)
         .collect();
-    let mut tilted_ops: Vec<TiltedPlaneOp> = Vec::with_capacity(tilted_faces.len());
     if config.enable_5axis_indexed && !tilted_faces.is_empty() {
         let t5 = &tools[4];
         let _ = writeln!(
@@ -1303,6 +1617,7 @@ pub fn generate_cam_program(
         &part_doc.name,
         &tools,
         &drill_holes,
+        &tap_ops,
         &tilted_ops,
         safe_y,
         stock_min,
@@ -1322,6 +1637,7 @@ pub fn generate_cam_program(
         total_cut_length_mm: em.cut_len,
         total_rapid_length_mm: em.rapid_len,
         detected_holes,
+        detected_threads,
         detected_tilted_faces: tilted_faces.len(),
         stock_min,
         stock_max,
@@ -1330,11 +1646,13 @@ pub fn generate_cam_program(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn postprocess_gcode(
     iso: &str,
     part_name: &str,
     tools: &[CamTool],
     drill_holes: &[DetectedHole],
+    tap_ops: &[TapOp],
     tilted_ops: &[TiltedPlaneOp],
     safe_y: f64,
     stock_min: [f64; 3],
@@ -1353,10 +1671,11 @@ fn postprocess_gcode(
             let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
             let _ = writeln!(out, "G54 G90 G17 G71");
             let mut hole_idx = 0usize;
+            let mut tap_idx = 0usize;
             let mut tilt_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
-                if t == "%" || t.starts_with('O') {
+                if t == "%" || t.starts_with('O') || t.starts_with("M29 ") {
                     continue;
                 }
                 if t.starts_with('(') && t.ends_with(')') {
@@ -1377,6 +1696,27 @@ fn postprocess_gcode(
                         );
                     }
                     hole_idx += 1;
+                } else if t.starts_with("G84 ") {
+                    if let Some(tap) = tap_ops.get(tap_idx) {
+                        let (tx, ty, rtp, rfp, dp) = if tap.is_tilted {
+                            (0.0, 0.0, 10.0, 0.0, -tap.depth_mm)
+                        } else {
+                            (tap.mc_x, tap.mc_y, safe_y, tap.top_z_mc, tap.top_z_mc - tap.depth_mm)
+                        };
+                        let sdir = if tap.left_hand { 4 } else { 3 };
+                        let _ = writeln!(out, "G00 X{tx:.3} Y{ty:.3}");
+                        let _ = writeln!(
+                            out,
+                            "CYCLE84({rtp:.2},{rfp:.2},2.00,{dp:.2},,0.20,{sdir},,{:.3},0,{},{},0,1,0,0) ; GEWINDEBOHREN {} P={:.2} F={:.1}",
+                            tap.pitch_mm,
+                            tap.rpm,
+                            tap.rpm,
+                            tap.designation,
+                            tap.pitch_mm,
+                            tap.feed_mm_min
+                        );
+                    }
+                    tap_idx += 1;
                 } else if t.starts_with("G68.2 ") {
                     if let Some(op) = tilted_ops.get(tilt_idx) {
                         let _ = writeln!(
@@ -1431,17 +1771,32 @@ fn postprocess_gcode(
                 .map(|t| (t.feed_mm_min * 0.7).round())
                 .unwrap_or(200.0);
             let mut hole_idx = 0usize;
+            let mut tap_idx = 0usize;
             let mut tilt_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
-                if t.is_empty() || t == "%" || t.starts_with('O') || t.starts_with("G90") || t.starts_with("G80") {
+                if t.is_empty()
+                    || t == "%"
+                    || t.starts_with('O')
+                    || t.starts_with("G90")
+                    || t.starts_with("G80")
+                    || t.starts_with("M29 ")
+                {
                     continue;
                 }
                 if t.starts_with('(') && t.ends_with(')') {
                     emit(&format!("; {}", &t[1..t.len() - 1]));
                 } else if t.starts_with('T') && t.contains("M06") {
                     let tnum: u32 = t[1..3].trim().parse().unwrap_or(1);
-                    cur_rpm = tools.iter().find(|tl| tl.number == tnum).map(|tl| tl.rpm).unwrap_or(cur_rpm);
+                    if tnum == 6 {
+                        cur_rpm = tap_ops.first().map(|op| op.rpm).unwrap_or(400);
+                    } else {
+                        cur_rpm = tools
+                            .iter()
+                            .find(|tl| tl.number == tnum)
+                            .map(|tl| tl.rpm)
+                            .unwrap_or(cur_rpm);
+                    }
                     emit(&format!("TOOL CALL {tnum} Z S{cur_rpm}"));
                 } else if t.starts_with('S') && t.contains("M03") {
                     emit("M3");
@@ -1484,6 +1839,26 @@ fn postprocess_gcode(
                         emit(&format!("L X{:.3} Y{:.3} R0 FMAX M99", h.cx, -h.cz));
                     }
                     hole_idx += 1;
+                } else if t.starts_with("G84 ") {
+                    if let Some(tap) = tap_ops.get(tap_idx) {
+                        let (tx, ty, rfp, retract) = if tap.is_tilted {
+                            (0.0, 0.0, 0.0, 10.0)
+                        } else {
+                            (tap.mc_x, tap.mc_y, tap.top_z_mc, (safe_y - tap.top_z_mc).max(5.0))
+                        };
+                        let q239 = if tap.left_hand { -tap.pitch_mm } else { tap.pitch_mm };
+                        emit("CYCL DEF 207 GEWINDEBOHREN GS ~");
+                        emit("  Q200=+2.00 ;SICHERHEITS-ABST. ~");
+                        emit(&format!("  Q201=-{:.2} ;GEWINDETIEFE ~", tap.depth_mm));
+                        emit(&format!("  Q239={q239:+.3} ;GEWINDESTEIGUNG ~"));
+                        emit(&format!("  Q203={rfp:+.2} ;KOOR. OBERFLAECHE ~"));
+                        emit(&format!("  Q204=+{retract:.2} ;2. SICHERHEITS-ABST."));
+                        emit(&format!(
+                            "L X{tx:.3} Y{ty:.3} R0 FMAX M99 ; {} F={:.1}",
+                            tap.designation, tap.feed_mm_min
+                        ));
+                    }
+                    tap_idx += 1;
                 } else if t == "M09" || t == "M05" {
                     emit(t);
                 } else if t == "M30" {
@@ -1883,5 +2258,92 @@ mod tests {
                 "OP5 cutting move must lie on tilted face plane, got off-plane dist {dist:.3} mm"
             );
         }
+    }
+
+    #[test]
+    fn horizontal_m8_core_bore_generates_op3c_tapping_on_fanuc_siemens_and_heidenhain() {
+        // 30x30x30 block with a horizontal Z-axis Ø6.8 mm M8 core bore
+        let blk = hainbuch_kernel::BrepSolid::make_box([30.0, 30.0, 30.0], [-15.0, 0.0, -15.0])
+            .expect("box");
+        let bore = hainbuch_kernel::BrepSolid::make_cylinder(
+            3.4,
+            40.0,
+            [0.0, 15.0, -20.0],
+            [0.0, 0.0, 1.0],
+        )
+        .expect("Ø6.8 Z-axis bore");
+        let solid = blk.cut(&bore).expect("block with horizontal M8 core bore");
+        let mesh = solid.tessellate(0.2, 0.25);
+        let mp = solid.mass_properties();
+        let doc = PartDocument::empty("M8HorizontalCamBlock");
+
+        // 1) ISO / Fanuc: G68.2 + G84 with exact synchronized feed F = S * 1.25
+        let mut cfg_iso = CamConfig::default();
+        cfg_iso.post_processor = PostProcessor::IsoFanuc;
+        let cam_iso = generate_cam_program(&doc, &mesh, &mp, &cfg_iso);
+        assert!(
+            cam_iso
+                .detected_threads
+                .iter()
+                .any(|t| t.designation == "M8" && t.is_internal && (t.pitch_mm - 1.25).abs() < 1e-3),
+            "CAM must auto-recognize horizontal M8 thread, got: {:?}",
+            cam_iso.detected_threads
+        );
+        assert!(cam_iso.gcode.contains("OP3C: GEWINDEBOHREN"), "Fanuc missing OP3C header");
+        assert!(cam_iso.gcode.contains("G68.2 "), "Fanuc missing 3+2 tilt for horizontal M8 bore");
+        let g84_line = cam_iso
+            .gcode
+            .lines()
+            .find(|l| l.starts_with("G84 "))
+            .expect("Fanuc must emit G84 tapping cycle");
+        // AlloySteel42CrMo4 (default): vc=10 m/min -> rpm=398, F = 398 * 1.25 = 497.50
+        assert!(
+            g84_line.contains("F497.50") && g84_line.contains("M8"),
+            "Fanuc G84 must carry synchronized feed F = S * pitch (497.50), got: {g84_line}"
+        );
+        assert!(
+            cam_iso.safety.postprocessor_warnings.is_empty(),
+            "{:?}",
+            cam_iso.safety.postprocessor_warnings
+        );
+
+        // 2) Siemens 840D: CYCLE800 tilt + CYCLE84 rigid tapping + CYCLE800() reset
+        let mut cfg_s = CamConfig::default();
+        cfg_s.post_processor = PostProcessor::Siemens840D;
+        let cam_s = generate_cam_program(&doc, &mesh, &mp, &cfg_s);
+        assert!(cam_s.gcode.contains("OP3C: GEWINDEBOHREN"));
+        assert!(cam_s.gcode.contains("CYCLE800(1,"), "Siemens 840D must emit CYCLE800 tilt before horizontal CYCLE84");
+        assert!(cam_s.gcode.contains("CYCLE84("), "Siemens 840D must emit CYCLE84 rigid tapping");
+        assert!(cam_s.gcode.contains(",1.250,"), "Siemens CYCLE84 must carry exact 1.250 mm pitch");
+        assert!(cam_s.gcode.contains("CYCLE800()"), "Siemens 840D must reset CYCLE800()");
+        assert!(
+            cam_s.safety.postprocessor_warnings.is_empty(),
+            "{:?}",
+            cam_s.safety.postprocessor_warnings
+        );
+
+        // 3) Heidenhain TNC: PLANE SPATIAL + CYCL DEF 207 GEWINDEBOHREN GS + PLANE RESET
+        let mut cfg_hh = CamConfig::default();
+        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cam_hh = generate_cam_program(&doc, &mesh, &mp, &cfg_hh);
+        assert!(cam_hh.gcode.contains("OP3C: GEWINDEBOHREN"));
+        assert!(
+            cam_hh.gcode.contains("PLANE SPATIAL"),
+            "Heidenhain must emit PLANE SPATIAL before horizontal tapping"
+        );
+        assert!(
+            cam_hh.gcode.contains("CYCL DEF 207 GEWINDEBOHREN GS"),
+            "Heidenhain must emit CYCL DEF 207 GEWINDEBOHREN GS"
+        );
+        assert!(
+            cam_hh.gcode.contains("Q239=+1.250"),
+            "Heidenhain CYCL DEF 207 must carry exact Q239=+1.250 pitch"
+        );
+        assert!(cam_hh.gcode.contains("PLANE RESET TURN FMAX"));
+        assert!(
+            cam_hh.safety.postprocessor_warnings.is_empty(),
+            "{:?}",
+            cam_hh.safety.postprocessor_warnings
+        );
     }
 }

@@ -1,5 +1,6 @@
 use crate::assembly::{AssemblyBuildOutput, BomItem};
-use crate::{CoreError, PartDocument};
+use crate::threads::{lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread};
+use crate::{CoreError, FeatureKind, PartDocument};
 use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -797,6 +798,10 @@ pub struct DrawingOutput {
     pub section_contours: Vec<[f32; 4]>,
     pub dimensions: Vec<AutoDimension>,
     #[serde(default)]
+    pub detected_threads: Vec<DetectedThread>,
+    #[serde(default)]
+    pub detected_knurls: Vec<DetectedKnurl>,
+    #[serde(default)]
     pub model_fingerprint: String,
     #[serde(default)]
     pub content_fingerprint: String,
@@ -989,6 +994,9 @@ pub fn generate_drawing(
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
     }
 
+    let (explicit_threads, detected_knurls) = collect_explicit_threads_and_knurls(part_doc, mesh);
+    let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+
     let model_fingerprint = compute_part_model_fingerprint(part_doc, Some(solid), mass_props, mesh);
     let content_fingerprint = compute_drawing_fingerprint(&cfg, &model_fingerprint);
     let approval_invalidation_reason = cfg.approval_invalidation_reason(&model_fingerprint);
@@ -1006,6 +1014,8 @@ pub fn generate_drawing(
         views,
         section_contours,
         dimensions,
+        detected_threads,
+        detected_knurls,
         model_fingerprint,
         content_fingerprint,
         approval_valid,
@@ -1096,6 +1106,230 @@ fn map_view_pt(v: &DrawingViewSheet, x: f32, y: f32) -> (f64, f64) {
     let sx = v.center_mm[0] + (x as f64 - cx) * v.scale;
     let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
     (sx, sy)
+}
+
+fn collect_explicit_threads_and_knurls(
+    part_doc: &PartDocument,
+    mesh: &RenderMesh,
+) -> (Vec<DetectedThread>, Vec<DetectedKnurl>) {
+    let mut threads = Vec::new();
+    let mut knurls = Vec::new();
+    let limit = part_doc
+        .rollback_count
+        .unwrap_or(part_doc.features.len())
+        .min(part_doc.features.len());
+
+    for feat in &part_doc.features[..limit] {
+        if feat.suppressed {
+            continue;
+        }
+        match &feat.kind {
+            FeatureKind::Thread {
+                face_id,
+                plane,
+                x_mm,
+                y_mm,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                is_internal,
+                left_hand,
+                modeled_3d,
+                ..
+            } => {
+                let face = if *face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == *face_id && f.is_cylindrical)
+                } else {
+                    None
+                };
+                let (origin, dir, resolved_internal) = if let Some(f) = face {
+                    (
+                        [
+                            f.axis_origin[0] as f64,
+                            f.axis_origin[1] as f64,
+                            f.axis_origin[2] as f64,
+                        ],
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                        f.is_internal,
+                    )
+                } else {
+                    let pf = plane.to_frame();
+                    (pf.to_world(*x_mm, *y_mm).to_array(), pf.normal, *is_internal)
+                };
+                let core_dia = lookup_thread_spec(designation)
+                    .map(|s| s.core_drill_mm)
+                    .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
+                threads.push(DetectedThread::explicit(
+                    *face_id,
+                    designation,
+                    *nominal_dia_mm,
+                    *pitch_mm,
+                    core_dia,
+                    *length_mm,
+                    origin,
+                    dir,
+                    resolved_internal,
+                    *left_hand,
+                    *modeled_3d,
+                ));
+            }
+            FeatureKind::HoleWizard {
+                plane,
+                x_mm,
+                y_mm,
+                diameter_mm,
+                depth_mm,
+                thread_designation: Some(desig),
+                modeled_thread_3d,
+                ..
+            } if !desig.trim().is_empty() => {
+                let spec = lookup_thread_spec(desig);
+                let nom = spec
+                    .map(|s| s.nominal_dia_mm)
+                    .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
+                let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
+                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
+                let pf = plane.to_frame();
+                let origin = pf.to_world(*x_mm, *y_mm).to_array();
+                let left_hand = desig.to_ascii_uppercase().contains("LH");
+                threads.push(DetectedThread::explicit(
+                    0,
+                    desig,
+                    nom,
+                    pitch,
+                    core,
+                    *depth_mm,
+                    origin,
+                    pf.normal,
+                    true,
+                    left_hand,
+                    *modeled_thread_3d,
+                ));
+            }
+            FeatureKind::Knurl {
+                face_id,
+                plane,
+                pattern,
+                pitch_mm,
+                length_mm,
+                offset_mm,
+                ..
+            } => {
+                let face = if *face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == *face_id && f.is_cylindrical)
+                } else {
+                    None
+                };
+                let (origin, dir, diameter) = if let Some(f) = face {
+                    (
+                        [
+                            f.axis_origin[0] as f64,
+                            f.axis_origin[1] as f64,
+                            f.axis_origin[2] as f64,
+                        ],
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                        (f.radius_mm * 2.0).max(3.0),
+                    )
+                } else {
+                    let pf = plane.to_frame();
+                    let orig = [
+                        pf.origin[0] + pf.normal[0] * offset_mm,
+                        pf.origin[1] + pf.normal[1] * offset_mm,
+                        pf.origin[2] + pf.normal[2] * offset_mm,
+                    ];
+                    (orig, pf.normal, 20.0)
+                };
+                knurls.push(DetectedKnurl::new(
+                    *face_id,
+                    *pattern,
+                    *pitch_mm,
+                    diameter,
+                    *length_mm,
+                    origin,
+                    dir,
+                ));
+            }
+            _ => {}
+        }
+    }
+    (threads, knurls)
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedThreadSymbol {
+    cx_mm: f64,
+    cy_mm: f64,
+    r_arc_mm: f64,
+    leader_x_mm: f64,
+    leader_y_mm: f64,
+    callout: String,
+}
+
+/// Returns `(view_dir, hlr_x_axis, hlr_y_axis)` matching OCCT `HLRAlgo_Projector` in `project_hlr_view`.
+fn orthogonal_view_frame(view_name: &str) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    match view_name {
+        "front" => Some(([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+        "top" => Some(([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
+        "right" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])),
+        _ => None,
+    }
+}
+
+fn projected_threads_for_view(
+    v: &DrawingViewSheet,
+    threads: &[DetectedThread],
+) -> Vec<ProjectedThreadSymbol> {
+    let Some((vdir, xax, yax)) = orthogonal_view_frame(&v.name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, th) in threads.iter().enumerate() {
+        let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let adir = [th.axis_dir[0] / len, th.axis_dir[1] / len, th.axis_dir[2] / len];
+        let align = (adir[0] * vdir[0] + adir[1] * vdir[1] + adir[2] * vdir[2]).abs();
+        if align <= 0.92 {
+            continue;
+        }
+        let u = th.axis_origin[0] * xax[0] + th.axis_origin[1] * xax[1] + th.axis_origin[2] * xax[2];
+        let w = th.axis_origin[0] * yax[0] + th.axis_origin[1] * yax[1] + th.axis_origin[2] * yax[2];
+        let (cx_mm, cy_mm) = map_view_pt(v, u as f32, w as f32);
+
+        // DIN ISO 6410-1: internal thread 3/4 thin arc sits at nominal_dia/2;
+        // external thread 3/4 thin arc sits inside at minor_dia/2.
+        let arc_dia_mm = if th.is_internal {
+            th.nominal_dia_mm
+        } else {
+            lookup_thread_spec(&th.designation)
+                .map(|s| s.minor_dia_mm)
+                .unwrap_or_else(|| (th.nominal_dia_mm - 1.2268 * th.pitch_mm).max(th.nominal_dia_mm * 0.6))
+        };
+        let r_arc_mm = (arc_dia_mm * 0.5 * v.scale).max(1.2);
+        let spread = ((idx % 4) as f64) * 3.8;
+        let leader_x_mm = cx_mm + r_arc_mm + 5.5 + spread;
+        let leader_y_mm = cy_mm - r_arc_mm - 4.0 - spread * 0.6;
+        let callout = if th.left_hand && !th.designation.to_ascii_uppercase().ends_with("LH") {
+            format!("{} LH", th.designation.trim())
+        } else {
+            th.designation.trim().to_string()
+        };
+        out.push(ProjectedThreadSymbol {
+            cx_mm,
+            cy_mm,
+            r_arc_mm,
+            leader_x_mm,
+            leader_y_mm,
+            callout,
+        });
+    }
+    out
 }
 
 /// Computes ISO 45-degree section hatch segments in sheet coordinates (`[x0, y0, x1, y1]`)
@@ -1281,6 +1515,42 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             let _ = writeln!(svg, r##""/>"##);
         }
 
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread circles + callouts on aligned orthogonal views
+        for ts in projected_threads_for_view(v, &drw.detected_threads) {
+            let x_start = ts.cx_mm + ts.r_arc_mm;
+            let y_start = ts.cy_mm;
+            let x_end = ts.cx_mm;
+            let y_end = ts.cy_mm - ts.r_arc_mm;
+            // 270-degree thin arc clockwise in SVG Y-down (leaves top-right quadrant open per DIN ISO 6410-1)
+            let _ = writeln!(
+                svg,
+                r##"<path fill="none" stroke="#111827" stroke-width="0.20" d="M{x_start:.2} {y_start:.2} A{:.2} {:.2} 0 1 1 {x_end:.2} {y_end:.2}"/>"##,
+                ts.r_arc_mm, ts.r_arc_mm
+            );
+            let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{ax:.2}" y1="{ay:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
+                ts.leader_x_mm, ts.leader_y_mm
+            );
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.20"/>"##,
+                ts.leader_x_mm,
+                ts.leader_y_mm,
+                ts.leader_x_mm + 9.0,
+                ts.leader_y_mm
+            );
+            let _ = writeln!(
+                svg,
+                r##"<text x="{:.2}" y="{:.2}" font-size="2.7" font-weight="bold" fill="#155ec2">{}</text>"##,
+                ts.leader_x_mm + 0.8,
+                ts.leader_y_mm - 0.8,
+                escape_xml(&ts.callout)
+            );
+        }
+
         // Automatic ISO bounding dimensions on front & top views
         if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
             let x0 = cx - w_mm * 0.5;
@@ -1385,6 +1655,33 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             d.y_mm + 1.3,
             escape_xml(d.letter.trim())
         );
+    }
+
+    // DIN 82 Knurling surface callouts (RAA / RGE / RBL / RBR)
+    if !drw.detected_knurls.is_empty() {
+        let kx = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.5 + 8.0
+        };
+        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
+        let _ = writeln!(
+            svg,
+            r##"<text x="{kx:.1}" y="{:.1}" font-size="2.7" font-weight="bold" fill="#374151">RAENDELUNG (DIN 82)</text>"##,
+            ky - 1.6
+        );
+        for kn in &drw.detected_knurls {
+            let _ = writeln!(
+                svg,
+                r##"<text x="{kx:.1}" y="{:.1}" font-size="2.6" font-weight="bold" fill="#155ec2">{}  (D{:.1} x L{:.1} mm)</text>"##,
+                ky + 2.4,
+                escape_xml(&kn.callout),
+                kn.diameter_mm,
+                kn.length_mm
+            );
+            ky += 4.8;
+        }
     }
 
     // GD&T Feature Control Frames (Bottom Left inside border)
@@ -1731,6 +2028,54 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
                 );
             }
         }
+
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs + callouts in PDF
+        let view_threads = projected_threads_for_view(v, &drw.detected_threads);
+        if !view_threads.is_empty() {
+            for ts in &view_threads {
+                let _ = writeln!(content, "0.07 0.09 0.13 RG 0.5 w");
+                let segs = 24usize;
+                for s in 0..segs {
+                    // 90 deg -> 360 deg in Y-up PDF leaves top-right quadrant (0..90 deg) open
+                    let a0 = std::f64::consts::FRAC_PI_2
+                        + (s as f64) * (1.5 * std::f64::consts::PI) / (segs as f64);
+                    let a1 = std::f64::consts::FRAC_PI_2
+                        + ((s + 1) as f64) * (1.5 * std::f64::consts::PI) / (segs as f64);
+                    let p0x = ts.cx_mm + ts.r_arc_mm * a0.cos();
+                    let p0y = ts.cy_mm - ts.r_arc_mm * a0.sin();
+                    let p1x = ts.cx_mm + ts.r_arc_mm * a1.cos();
+                    let p1y = ts.cy_mm - ts.r_arc_mm * a1.sin();
+                    let _ = writeln!(
+                        content,
+                        "{:.2} {:.2} m {:.2} {:.2} l S",
+                        x_pdf(p0x),
+                        y_pdf(p0y),
+                        x_pdf(p1x),
+                        y_pdf(p1y)
+                    );
+                }
+                let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+                let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+                let _ = writeln!(
+                    content,
+                    "0.08 0.37 0.76 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S",
+                    x_pdf(ax),
+                    y_pdf(ay),
+                    x_pdf(ts.leader_x_mm),
+                    y_pdf(ts.leader_y_mm),
+                    x_pdf(ts.leader_x_mm + 9.0),
+                    y_pdf(ts.leader_y_mm)
+                );
+                let _ = writeln!(
+                    content,
+                    "BT /F1 7.5 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
+                    x_pdf(ts.leader_x_mm + 0.8),
+                    y_pdf(ts.leader_y_mm - 0.8),
+                    pdf_escape(&ts.callout)
+                );
+            }
+        }
+
         let lbl_y = v.center_mm[1] - h_mm * 0.5 - 3.5;
         let _ = writeln!(
             content,
@@ -1871,6 +2216,35 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         pdf_escape(&drw.scale_label),
         drw.mass_grams
     );
+
+    // DIN 82 Knurling callouts in PDF
+    if !drw.detected_knurls.is_empty() {
+        let kx = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
+        };
+        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
+        let _ = writeln!(
+            content,
+            "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (RAENDELUNG DIN 82) Tj ET",
+            x_pdf(kx),
+            y_pdf(ky - 1.5)
+        );
+        for kn in &drw.detected_knurls {
+            let _ = writeln!(
+                content,
+                "BT /F1 7.5 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({} D{:.1} x L{:.1} mm) Tj ET",
+                x_pdf(kx),
+                y_pdf(ky + 2.4),
+                pdf_escape(&kn.callout),
+                kn.diameter_mm,
+                kn.length_mm
+            );
+            ky += 4.8;
+        }
+    }
 
     // GD&T Feature Control Frames in PDF
     if !drw.config.gdt_callouts.is_empty() {
@@ -2062,6 +2436,20 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             sh - cy
         );
     };
+    let emit_arc = |buf: &mut String,
+                    layer: &str,
+                    color: u8,
+                    cx: f64,
+                    cy: f64,
+                    radius: f64,
+                    start_deg: f64,
+                    end_deg: f64| {
+        let _ = write!(
+            buf,
+            "0\nARC\n8\n{layer}\n62\n{color}\n10\n{cx:.3}\n20\n{:.3}\n30\n0.0\n40\n{radius:.3}\n50\n{start_deg:.1}\n51\n{end_deg:.1}\n",
+            sh - cy
+        );
+    };
     let emit_text = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, height: f64, text: &str| {
         let clean = dxf_sanitize(text);
         let _ = write!(
@@ -2139,6 +2527,33 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                 emit_line(&mut dxf, "HIDDEN", 8, x0, y0, x1, y1);
             }
         }
+
+        // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs (true DXF ARC + TEXT entities)
+        for ts in projected_threads_for_view(v, &drw.detected_threads) {
+            emit_arc(&mut dxf, "THREADS", 4, ts.cx_mm, ts.cy_mm, ts.r_arc_mm, 90.0, 360.0);
+            let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
+            emit_line(&mut dxf, "THREADS", 5, ax, ay, ts.leader_x_mm, ts.leader_y_mm);
+            emit_line(
+                &mut dxf,
+                "THREADS",
+                5,
+                ts.leader_x_mm,
+                ts.leader_y_mm,
+                ts.leader_x_mm + 9.0,
+                ts.leader_y_mm,
+            );
+            emit_text(
+                &mut dxf,
+                "THREADS",
+                5,
+                ts.leader_x_mm + 0.8,
+                ts.leader_y_mm - 0.8,
+                2.6,
+                &ts.callout,
+            );
+        }
+
         let lbl_y = cy - h_mm * 0.5 - 3.5;
         emit_text(
             &mut dxf,
@@ -2169,6 +2584,30 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         emit_line(&mut dxf, "DATUMS", 1, d.x_mm - 2.0, d.y_mm + 5.5, d.x_mm + 2.0, d.y_mm + 5.5);
         emit_line(&mut dxf, "DATUMS", 1, d.x_mm + 2.0, d.y_mm + 5.5, d.x_mm, d.y_mm + 3.0);
         emit_text(&mut dxf, "DATUMS", 1, d.x_mm - 1.4, d.y_mm + 1.2, 3.0, d.letter.trim());
+    }
+
+    // DIN 82 Knurling callouts in DXF
+    if !drw.detected_knurls.is_empty() {
+        let kx = bx + 4.0;
+        let gdt_h = if drw.config.gdt_callouts.is_empty() {
+            0.0
+        } else {
+            (drw.config.gdt_callouts.len() as f64) * 6.2 + 8.0
+        };
+        let mut ky = by + bh - 8.0 - gdt_h - (drw.detected_knurls.len() as f64) * 5.0;
+        emit_text(&mut dxf, "KNURL", 5, kx, ky - 1.5, 2.5, "RAENDELUNG DIN 82");
+        for kn in &drw.detected_knurls {
+            emit_text(
+                &mut dxf,
+                "KNURL",
+                5,
+                kx,
+                ky + 2.4,
+                2.5,
+                &format!("{} D{:.1} x L{:.1} mm", kn.callout, kn.diameter_mm, kn.length_mm),
+            );
+            ky += 4.8;
+        }
     }
 
     // GD&T Feature Control Frames
@@ -2506,6 +2945,82 @@ mod tests {
         assert!(
             h_drw.views.iter().any(|v| v.name == "section" && !v.hlr.visible.is_empty()),
             "2500mm beam must produce a full non-empty section view via section_half_space"
+        );
+    }
+
+    #[test]
+    fn horizontal_m8_core_bore_and_knurl_render_din_iso_6410_and_din82_in_svg_pdf_dxf() {
+        // 30x30x30 block with a horizontal Z-axis Ø6.8 mm M8 core bore + explicit DIN 82 DiamondRGE knurl
+        let blk = BrepSolid::make_box([30.0, 30.0, 30.0], [-15.0, 0.0, -15.0]).expect("box");
+        let bore = BrepSolid::make_cylinder(3.4, 40.0, [0.0, 15.0, -20.0], [0.0, 0.0, 1.0])
+            .expect("Ø6.8 Z-axis bore");
+        let solid = blk.cut(&bore).expect("block with horizontal M8 core bore");
+        let mp = solid.mass_properties();
+        let mesh = solid.tessellate(0.2, 0.25);
+
+        let mut doc = PartDocument::empty("M8HorizontalBlock");
+        doc.push_feature(
+            "Rändelung RGE 0,8",
+            FeatureKind::Knurl {
+                face_id: 0,
+                face_signature: None,
+                plane: crate::PlaneRef::new(crate::BasePlane::Front, 0.0),
+                pattern: crate::threads::KnurlPattern::DiamondRGE,
+                pitch_mm: 0.8,
+                length_mm: 14.0,
+                offset_mm: 0.0,
+                depth_mm: 0.35,
+                modeled_3d: false,
+            },
+        );
+
+        let cfg = DrawingDocument::for_part(&doc);
+        let drw = generate_drawing(&doc, &solid, &mesh, &mp, 200.0, &cfg);
+
+        assert!(
+            drw.detected_threads
+                .iter()
+                .any(|t| t.designation == "M8" && t.is_internal && (t.pitch_mm - 1.25).abs() < 1e-3),
+            "expected auto-recognized internal M8 thread, got: {:?}",
+            drw.detected_threads
+        );
+        assert!(
+            drw.detected_knurls
+                .iter()
+                .any(|k| k.callout == "RGE 0,8 DIN 82"),
+            "expected RGE 0,8 DIN 82 knurl callout, got: {:?}",
+            drw.detected_knurls
+        );
+
+        // SVG parity: thin 270-deg arc (`0 1 1`) + M8 callout + DIN 82 knurl callout
+        assert!(drw.svg.contains("0 1 1"), "SVG missing DIN ISO 6410-1 3/4 thread arc");
+        assert!(drw.svg.contains(">M8<"), "SVG missing M8 thread callout");
+        assert!(drw.svg.contains("RGE 0,8 DIN 82"), "SVG missing DIN 82 knurl callout");
+
+        // PDF parity: thin 270-deg arc strokes + (M8) Tj + RGE 0,8 DIN 82
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("0.07 0.09 0.13 RG 0.5 w"), "PDF missing thin 3/4 thread arc stroke");
+        assert!(pdf_str.contains("(M8) Tj"), "PDF missing M8 thread callout");
+        assert!(pdf_str.contains("RGE 0,8 DIN 82"), "PDF missing DIN 82 knurl callout");
+
+        // DXF parity: true DXF ARC entity (90..360 deg) on THREADS layer + TEXT M8 + KNURL layer
+        let dxf = export_drawing_dxf(&drw);
+        assert!(
+            dxf.contains("0\nARC\n8\nTHREADS\n"),
+            "DXF missing true ARC entity on THREADS layer"
+        );
+        assert!(
+            dxf.contains("\n50\n90.0\n51\n360.0\n"),
+            "DXF thread ARC must span 270 degrees (90.0..360.0)"
+        );
+        assert!(
+            dxf.contains("0\nTEXT\n8\nTHREADS\n") && dxf.contains("\n1\nM8\n"),
+            "DXF missing M8 TEXT entity on THREADS layer"
+        );
+        assert!(
+            dxf.contains("0\nTEXT\n8\nKNURL\n") && dxf.contains("RGE 0,8 DIN 82"),
+            "DXF missing DIN 82 knurl TEXT entity"
         );
     }
 }

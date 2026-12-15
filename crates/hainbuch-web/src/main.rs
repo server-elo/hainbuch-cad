@@ -259,6 +259,10 @@ fn sample_hainbuch_bracket() -> PartDocument {
             through_all: true,
             counterbore_dia_mm: 0.0,
             counterbore_depth_mm: 0.0,
+            thread_designation: None,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            modeled_thread_3d: false,
         },
     );
 
@@ -282,6 +286,10 @@ fn sample_hainbuch_bracket() -> PartDocument {
                 through_all: true,
                 counterbore_dia_mm: 0.0,
                 counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
             },
         );
     }
@@ -418,6 +426,10 @@ fn preset_collet() -> PartDocument {
             through_all: true,
             counterbore_dia_mm: 38.0,
             counterbore_depth_mm: 12.0,
+            thread_designation: None,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            modeled_thread_3d: false,
         },
     );
     let mut sk_slot = Sketch2D::new();

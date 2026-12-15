@@ -4,8 +4,8 @@
 
 use crate::document::autosave;
 use hainbuch_core::{
-    DependencyGraph, FeatureDiagnostic, FeatureId, FeatureKind, PartDocument, RebuildCache,
-    ResolvedRefPlane, UndoHistory,
+    DependencyGraph, DetectedKnurl, DetectedThread, FeatureDiagnostic, FeatureId, FeatureKind,
+    PartDocument, RebuildCache, ResolvedRefPlane, UndoHistory,
 };
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::collections::HashMap;
@@ -37,6 +37,8 @@ pub struct DocumentController {
     pub diagnostics: Vec<FeatureDiagnostic>,
     pub resolved_planes: Vec<ResolvedRefPlane>,
     pub resolved_parameters: HashMap<String, f64>,
+    pub detected_threads: Vec<DetectedThread>,
+    pub detected_knurls: Vec<DetectedKnurl>,
     pub dag: DependencyGraph,
     pub rebuild_ms: f64,
 }
@@ -59,6 +61,8 @@ impl DocumentController {
             diagnostics: Vec::new(),
             resolved_planes: Vec::new(),
             resolved_parameters: HashMap::new(),
+            detected_threads: Vec::new(),
+            detected_knurls: Vec::new(),
             dag: DependencyGraph::default(),
             rebuild_ms: 0.0,
         };
@@ -190,6 +194,8 @@ impl DocumentController {
         self.diagnostics = out.diagnostics;
         self.resolved_planes = out.resolved_planes;
         self.resolved_parameters = out.resolved_parameters;
+        self.detected_threads = out.detected_threads;
+        self.detected_knurls = out.detected_knurls;
         self.dag = out.dag;
         self.rebuild_ms = out.elapsed_ms;
     }

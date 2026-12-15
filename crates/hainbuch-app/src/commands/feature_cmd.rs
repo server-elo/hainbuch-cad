@@ -2,9 +2,12 @@
 //! Eliminates silent hardcoded default creation: every 3D modeling feature opens in the
 //! PropertyManager first, renders a live translucent preview, and only commits 1 Undo step on OK.
 
+use hainbuch_core::threads::{
+    cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
+};
 use hainbuch_core::{
-    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, PartDocument, PlaneRef,
-    RebuildCache, RefPlaneDef, ResolvedRefPlane,
+    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
+    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane,
 };
 use hainbuch_kernel::{BrepSolid, PlaneFrame, RenderMesh};
 use std::sync::Arc;
@@ -31,7 +34,13 @@ pub enum PendingFeatureType {
     LinearPattern,
     CircularBodyPattern,
     BooleanCombine,
+    Rib,
+    Thread,
+    Knurl,
+    Groove,
     RefPlane,
+    RefAxis,
+    RefPoint,
 }
 
 impl PendingFeatureType {
@@ -54,7 +63,13 @@ impl PendingFeatureType {
             PendingFeatureType::LinearPattern => "LINEARES MUSTER",
             PendingFeatureType::CircularBodyPattern => "KREISMUSTER (KOERPER)",
             PendingFeatureType::BooleanCombine => "BOOLESCHE OPERATION",
+            PendingFeatureType::Rib => "RIPPE (RIB)",
+            PendingFeatureType::Thread => "GEWINDE (ISO / DIN)",
+            PendingFeatureType::Knurl => "RAENDELN (DIN 82)",
+            PendingFeatureType::Groove => "EINSTICH / FREISTICH",
             PendingFeatureType::RefPlane => "REFERENZEBENE",
+            PendingFeatureType::RefAxis => "REFERENZACHSE",
+            PendingFeatureType::RefPoint => "REFERENZPUNKT",
         }
     }
 
@@ -66,6 +81,9 @@ impl PendingFeatureType {
                 | PendingFeatureType::HoleWizard
                 | PendingFeatureType::BoltCircle
                 | PendingFeatureType::Shell
+                | PendingFeatureType::Thread
+                | PendingFeatureType::Knurl
+                | PendingFeatureType::Groove
         )
     }
 
@@ -79,7 +97,14 @@ impl PendingFeatureType {
     }
 
     pub fn wants_faces(self) -> bool {
-        matches!(self, PendingFeatureType::Shell | PendingFeatureType::RefPlane)
+        matches!(
+            self,
+            PendingFeatureType::Shell
+                | PendingFeatureType::RefPlane
+                | PendingFeatureType::Thread
+                | PendingFeatureType::Knurl
+                | PendingFeatureType::Groove
+        )
     }
 }
 
@@ -99,11 +124,22 @@ pub struct PendingFeatureCmd {
 }
 
 impl PendingFeatureCmd {
+    #[cfg(test)]
     pub fn start(
         cmd_type: PendingFeatureType,
         sketch_id: Option<FeatureId>,
         selected_edges: &[u32],
         selected_faces: &[u32],
+    ) -> Self {
+        Self::start_with_mesh(cmd_type, sketch_id, selected_edges, selected_faces, None)
+    }
+
+    pub fn start_with_mesh(
+        cmd_type: PendingFeatureType,
+        sketch_id: Option<FeatureId>,
+        selected_edges: &[u32],
+        selected_faces: &[u32],
+        mesh: Option<&RenderMesh>,
     ) -> Self {
         let sk_id = sketch_id.unwrap_or(1);
         let (name, kind) = match cmd_type {
@@ -159,6 +195,10 @@ impl PendingFeatureCmd {
                     through_all: true,
                     counterbore_dia_mm: 18.0,
                     counterbore_depth_mm: 10.0,
+                    thread_designation: None,
+                    countersink_dia_mm: 0.0,
+                    countersink_angle_deg: 90.0,
+                    modeled_thread_3d: false,
                 },
             ),
             PendingFeatureType::BoltCircle => (
@@ -201,7 +241,7 @@ impl PendingFeatureCmd {
             PendingFeatureType::Shell => (
                 "Wandung".into(),
                 FeatureKind::Shell {
-                    // STRICT: never silently default to face #1 — user must pick opening face(s)
+                    // STRICT: never silently default to face #1 - user must pick opening face(s)
                     remove_face_ids: selected_faces.to_vec(),
                     face_signatures: Vec::new(),
                     thickness_mm: 3.0,
@@ -259,6 +299,152 @@ impl PendingFeatureCmd {
                     symmetric: false,
                 },
             ),
+            PendingFeatureType::Rib => (
+                "Rippe".into(),
+                FeatureKind::Rib {
+                    plane: PlaneRef::new(BasePlane::Front, 0.0),
+                    x1_mm: -20.0,
+                    y1_mm: 0.0,
+                    x2_mm: 20.0,
+                    y2_mm: 20.0,
+                    thickness_mm: 6.0,
+                    height_mm: 15.0,
+                },
+            ),
+            PendingFeatureType::Thread => {
+                let mut name = "Gewinde M8".to_string();
+                let mut face_id = 0u32;
+                let mut face_signature = None;
+                let mut designation = "M8".to_string();
+                let mut nominal_dia_mm = 8.0_f64;
+                let mut pitch_mm = 1.25_f64;
+                let mut length_mm = 16.0_f64;
+                let mut is_internal = true;
+
+                if let Some(m) = mesh {
+                    if let Some(f) = selected_faces
+                        .iter()
+                        .rev()
+                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
+                    {
+                        face_id = f.id;
+                        face_signature = Some(FaceSignature::from(f));
+                        is_internal = f.is_internal;
+                        let dia = f.radius_mm * 2.0;
+                        if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(f, m) {
+                            let span = (t_max - t_min).abs();
+                            if span > 1.0 {
+                                length_mm = (span * 10.0).round() / 10.0;
+                            }
+                        }
+                        let matched = if is_internal {
+                            match_internal_core_diameter(dia, 0.25)
+                                .or_else(|| match_external_nominal_diameter(dia, 0.25))
+                        } else {
+                            match_external_nominal_diameter(dia, 0.35)
+                        };
+                        if let Some(spec) = matched {
+                            designation = spec.designation.to_string();
+                            nominal_dia_mm = spec.nominal_dia_mm;
+                            pitch_mm = spec.pitch_mm;
+                            let kind_lbl = if is_internal { "Innen" } else { "Aussen" };
+                            name = format!("Gewinde {} ({kind_lbl})", spec.designation);
+                        } else if dia > 1.0 {
+                            nominal_dia_mm = (dia * 10.0).round() / 10.0;
+                            name = format!("Gewinde #{face_id}");
+                        }
+                    }
+                }
+                (
+                    name,
+                    FeatureKind::Thread {
+                        face_id,
+                        face_signature,
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        x_mm: 0.0,
+                        y_mm: 0.0,
+                        designation,
+                        nominal_dia_mm,
+                        pitch_mm,
+                        length_mm,
+                        through_all: false,
+                        is_internal,
+                        left_hand: false,
+                        modeled_3d: false,
+                        add_chamfer_lead: false,
+                    },
+                )
+            }
+            PendingFeatureType::Knurl => {
+                let mut face_id = 0u32;
+                let mut face_signature = None;
+                let mut length_mm = 15.0_f64;
+                if let Some(m) = mesh {
+                    if let Some(f) = selected_faces
+                        .iter()
+                        .rev()
+                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
+                    {
+                        face_id = f.id;
+                        face_signature = Some(FaceSignature::from(f));
+                        if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(f, m) {
+                            let span = (t_max - t_min).abs();
+                            if span > 1.0 {
+                                length_mm = (span * 10.0).round() / 10.0;
+                            }
+                        }
+                    }
+                }
+                (
+                    "Raendeln RGE 0,8".into(),
+                    FeatureKind::Knurl {
+                        face_id,
+                        face_signature,
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        pattern: KnurlPattern::DiamondRGE,
+                        pitch_mm: 0.8,
+                        length_mm,
+                        offset_mm: 0.0,
+                        depth_mm: 0.35,
+                        modeled_3d: false,
+                    },
+                )
+            }
+            PendingFeatureType::Groove => {
+                let mut face_id = 0u32;
+                let mut face_signature = None;
+                let mut is_internal = false;
+                let mut offset_mm = 5.0_f64;
+                if let Some(m) = mesh {
+                    if let Some(f) = selected_faces
+                        .iter()
+                        .rev()
+                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
+                    {
+                        face_id = f.id;
+                        face_signature = Some(FaceSignature::from(f));
+                        is_internal = f.is_internal;
+                        if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(f, m) {
+                            let span = (t_max - t_min).abs();
+                            if span > 2.0 {
+                                offset_mm = ((span * 0.5) * 10.0).round() / 10.0;
+                            }
+                        }
+                    }
+                }
+                (
+                    "Einstich".into(),
+                    FeatureKind::Groove {
+                        face_id,
+                        face_signature,
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        offset_mm,
+                        width_mm: 3.0,
+                        depth_mm: 1.5,
+                        is_internal,
+                    },
+                )
+            }
             PendingFeatureType::RefPlane => (
                 "Referenzebene".into(),
                 FeatureKind::RefPlane {
@@ -271,6 +457,19 @@ impl PendingFeatureCmd {
                         angle_v_deg: 0.0,
                     }),
                     visible: true,
+                },
+            ),
+            PendingFeatureType::RefAxis => (
+                "Referenzachse".into(),
+                FeatureKind::RefAxis {
+                    origin: [0.0, 0.0, 0.0],
+                    direction: [0.0, 1.0, 0.0],
+                },
+            ),
+            PendingFeatureType::RefPoint => (
+                "Referenzpunkt".into(),
+                FeatureKind::RefPoint {
+                    position: [0.0, 20.0, 0.0],
                 },
             ),
         };
@@ -431,6 +630,87 @@ impl PendingFeatureCmd {
                     }
                 }
             }
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                is_internal,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            *is_internal = fm.is_internal;
+                            let dia = fm.radius_mm * 2.0;
+                            if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                                let span = (t_max - t_min).abs();
+                                if span > 1.0 {
+                                    *length_mm = (span * 10.0).round() / 10.0;
+                                }
+                            }
+                            let matched = if fm.is_internal {
+                                match_internal_core_diameter(dia, 0.25)
+                                    .or_else(|| match_external_nominal_diameter(dia, 0.25))
+                            } else {
+                                match_external_nominal_diameter(dia, 0.35)
+                            };
+                            if let Some(spec) = matched {
+                                *designation = spec.designation.to_string();
+                                *nominal_dia_mm = spec.nominal_dia_mm;
+                                *pitch_mm = spec.pitch_mm;
+                            }
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
+            FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                length_mm,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                                let span = (t_max - t_min).abs();
+                                if span > 1.0 {
+                                    *length_mm = (span * 10.0).round() / 10.0;
+                                }
+                            }
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
+            FeatureKind::Groove {
+                face_id,
+                face_signature,
+                is_internal,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            *is_internal = fm.is_internal;
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -476,6 +756,33 @@ impl PendingFeatureCmd {
                 self.preview_error =
                     Some("Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)".into());
             }
+            return false;
+        }
+
+        // RefAxis / RefPoint preview is non-mesh metadata - validate cleanly in O(1)
+        if let FeatureKind::RefAxis { direction, .. } = &self.kind {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.preview_mesh = None;
+            self.preview_plane_frame = None;
+            self.has_initial_preview = true;
+            let len_sq = direction[0] * direction[0]
+                + direction[1] * direction[1]
+                + direction[2] * direction[2];
+            self.preview_error = if len_sq < 1e-12 {
+                Some("Richtungsvektor darf nicht (0, 0, 0) sein".into())
+            } else {
+                None
+            };
+            return false;
+        }
+        if matches!(self.kind, FeatureKind::RefPoint { .. }) {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.preview_mesh = None;
+            self.preview_plane_frame = None;
+            self.preview_error = None;
+            self.has_initial_preview = true;
             return false;
         }
 
@@ -566,5 +873,53 @@ mod tests {
             "Shell without selected faces must surface a clear preview error"
         );
         assert!(cmd.preview_mesh.is_none());
+    }
+
+    #[test]
+    fn thread_command_on_6_8mm_internal_cylinder_auto_selects_iso_m8() {
+        use hainbuch_kernel::{FaceInfo, SurfaceKind};
+
+        let mut mesh = RenderMesh::default();
+        mesh.faces.push(FaceInfo {
+            id: 7,
+            area_mm2: 340.0,
+            centroid: [0.0, 10.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            is_planar: false,
+            is_cylindrical: true,
+            is_internal: true,
+            radius_mm: 3.4, // Ø6.8 mm = DIN 336 core drill for ISO M8
+            axis_origin: [0.0, 10.0, 0.0],
+            surface_type: SurfaceKind::Cylinder,
+            bbox_min: [-3.4, 6.6, 0.0],
+            bbox_max: [3.4, 13.4, 20.0],
+        });
+
+        let cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::Thread,
+            None,
+            &[],
+            &[7],
+            Some(&mesh),
+        );
+        match &cmd.kind {
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                is_internal,
+                ..
+            } => {
+                assert_eq!(*face_id, 7);
+                assert!(face_signature.is_some());
+                assert_eq!(designation, "M8");
+                assert!((*nominal_dia_mm - 8.0).abs() < 1e-6);
+                assert!((*pitch_mm - 1.25).abs() < 1e-6);
+                assert!(*is_internal);
+            }
+            other => panic!("expected Thread, got {other:?}"),
+        }
     }
 }

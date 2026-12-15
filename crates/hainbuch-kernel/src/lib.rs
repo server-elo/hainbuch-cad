@@ -326,6 +326,53 @@ mod ffi {
             angle_deg: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        #[allow(clippy::too_many_arguments)]
+        fn apply_helical_thread(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ax: f64,
+            ay: f64,
+            az: f64,
+            nominal_dia_mm: f64,
+            pitch_mm: f64,
+            length_mm: f64,
+            is_internal: bool,
+            left_hand: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn apply_knurl(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ax: f64,
+            ay: f64,
+            az: f64,
+            diameter_mm: f64,
+            length_mm: f64,
+            pitch_mm: f64,
+            depth_mm: f64,
+            pattern_code: u8,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn apply_revolved_groove(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ax: f64,
+            ay: f64,
+            az: f64,
+            base_dia_mm: f64,
+            width_mm: f64,
+            depth_mm: f64,
+            is_internal: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn linear_pattern_shape(
             shape: &ShapeHandle,
             count_x: u32,
@@ -1126,6 +1173,95 @@ impl BrepSolid {
                 neutral_plane.normal[1],
                 neutral_plane.normal[2],
                 angle_deg,
+            )?,
+        })
+    }
+
+    /// Cuts a true 3D ISO 68-1 / DIN 13 60° helical thread (external or internal, right- or left-hand).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_helical_thread(
+        &self,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        nominal_dia_mm: f64,
+        pitch_mm: f64,
+        length_mm: f64,
+        is_internal: bool,
+        left_hand: bool,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_helical_thread(
+                &self.inner,
+                axis_origin[0],
+                axis_origin[1],
+                axis_origin[2],
+                axis_dir[0],
+                axis_dir[1],
+                axis_dir[2],
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                is_internal,
+                left_hand,
+            )?,
+        })
+    }
+
+    /// Cuts true 3D DIN 82 knurling grooves around a cylindrical shaft:
+    /// `pattern_code`: 0 = StraightRAA (parallel), 1 = DiamondRGE (cross ±30°),
+    /// 2 = LeftRBL (-30°), 3 = RightRBR (+30°).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_knurl(
+        &self,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        diameter_mm: f64,
+        length_mm: f64,
+        pitch_mm: f64,
+        depth_mm: f64,
+        pattern_code: u8,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_knurl(
+                &self.inner,
+                axis_origin[0],
+                axis_origin[1],
+                axis_origin[2],
+                axis_dir[0],
+                axis_dir[1],
+                axis_dir[2],
+                diameter_mm,
+                length_mm,
+                pitch_mm,
+                depth_mm,
+                pattern_code,
+            )?,
+        })
+    }
+
+    /// Cuts a 360° revolved annular groove / undercut (DIN 76 relief groove or DIN 3771 O-Ring groove).
+    pub fn apply_revolved_groove(
+        &self,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        base_dia_mm: f64,
+        width_mm: f64,
+        depth_mm: f64,
+        is_internal: bool,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_revolved_groove(
+                &self.inner,
+                axis_origin[0],
+                axis_origin[1],
+                axis_origin[2],
+                axis_dir[0],
+                axis_dir[1],
+                axis_dir[2],
+                base_dia_mm,
+                width_mm,
+                depth_mm,
+                is_internal,
             )?,
         })
     }
@@ -2073,5 +2209,220 @@ mod tests {
             let res = h.join().unwrap_or_else(|_| panic!("worker thread {idx} panicked"));
             assert!(res.is_ok(), "worker thread {idx} failed: {:?}", res.err());
         }
+    }
+
+    #[test]
+    fn helical_thread_cuts_valid_external_and_internal_m8x1_25() {
+        // 1) External M8x1.25 right-hand thread on a Ø8 mm x 20 mm shaft
+        let shaft = BrepSolid::make_cylinder(4.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("M8 shaft");
+        let props_before = shaft.mass_properties();
+
+        let ext_rh = shaft
+            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 12.0, false, false)
+            .expect("external M8x1.25 RH thread");
+        let props_ext = ext_rh.mass_properties();
+        assert_eq!(props_ext.num_solids, 1);
+        assert!(
+            props_ext.volume_mm3 < props_before.volume_mm3 - 50.0,
+            "external thread must remove material: before={}, after={}",
+            props_before.volume_mm3,
+            props_ext.volume_mm3
+        );
+        assert!(
+            props_ext.num_faces > props_before.num_faces,
+            "external thread must add helical flank/root faces: before={}, after={}",
+            props_before.num_faces,
+            props_ext.num_faces
+        );
+        let mesh_ext = ext_rh.tessellate(0.15, 0.25);
+        assert!(!mesh_ext.positions.is_empty());
+        assert!(!mesh_ext.indices.is_empty());
+
+        // External left-hand thread on same shaft
+        let ext_lh = shaft
+            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 10.0, false, true)
+            .expect("external M8x1.25 LH thread");
+        let props_lh = ext_lh.mass_properties();
+        assert_eq!(props_lh.num_solids, 1);
+        assert!(props_lh.volume_mm3 < props_before.volume_mm3 - 40.0);
+
+        // 2) Internal M8x1.25 thread inside a Ø6.8 mm core bore in a Ø20 mm x 16 mm boss
+        let boss = BrepSolid::make_cylinder(10.0, 16.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("boss");
+        let core_bore = BrepSolid::make_cylinder(3.4, 24.0, [0.0, -4.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("Ø6.8 core bore");
+        let nut_blank = boss.cut(&core_bore).expect("nut blank");
+        let nut_before = nut_blank.mass_properties();
+
+        let int_thread = nut_blank
+            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 12.0, true, false)
+            .expect("internal M8x1.25 thread");
+        let nut_after = int_thread.mass_properties();
+        assert_eq!(nut_after.num_solids, 1);
+        assert!(
+            nut_after.volume_mm3 < nut_before.volume_mm3 - 30.0,
+            "internal thread must remove material from Ø6.8 bore: before={}, after={}",
+            nut_before.volume_mm3,
+            nut_after.volume_mm3
+        );
+        assert!(
+            nut_after.num_faces > nut_before.num_faces,
+            "internal thread must add helical faces: before={}, after={}",
+            nut_before.num_faces,
+            nut_after.num_faces
+        );
+        let mesh_int = int_thread.tessellate(0.15, 0.25);
+        assert!(!mesh_int.positions.is_empty());
+        assert!(!mesh_int.indices.is_empty());
+
+        // 2b) Long thread (>30 turns) must cap cleanly and remain watertight
+        let long_shaft = BrepSolid::make_cylinder(5.0, 50.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+            .expect("long X-axis shaft");
+        let long_threaded = long_shaft
+            .apply_helical_thread([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, 1.0, 45.0, false, false)
+            .expect("long M10x1.0 X-axis thread (>30 turns capped)");
+        assert_eq!(long_threaded.mass_properties().num_solids, 1);
+        assert!(long_threaded.mass_properties().volume_mm3 < long_shaft.mass_properties().volume_mm3);
+
+        // 3) Invalid parameters must be rejected cleanly
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 0.0, 0.0], 8.0, 1.25, 10.0, false, false)
+            .is_err());
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], 1.0, 0.25, 5.0, false, false)
+            .is_err());
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], 8.0, 0.1, 5.0, false, false)
+            .is_err());
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], 8.0, 4.0, 10.0, false, false)
+            .is_err());
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], 8.0, 1.25, 600.0, false, false)
+            .is_err());
+        assert!(shaft
+            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], f64::NAN, 1.25, 10.0, false, false)
+            .is_err());
+    }
+
+    #[test]
+    fn din82_knurl_cuts_straight_spiral_and_diamond_patterns() {
+        // Ø20 mm x 24 mm cylindrical grip
+        let cyl = BrepSolid::make_cylinder(10.0, 24.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("Ø20 cylinder");
+        let props_before = cyl.mass_properties();
+
+        // StraightRAA (0) mid-band knurl
+        let raa = cyl
+            .apply_knurl([0.0, 4.0, 0.0], [0.0, 1.0, 0.0], 20.0, 16.0, 1.6, 0.5, 0)
+            .expect("StraightRAA knurl");
+        let props_raa = raa.mass_properties();
+        assert_eq!(props_raa.num_solids, 1);
+        assert!(
+            props_raa.volume_mm3 < props_before.volume_mm3 - 100.0,
+            "StraightRAA must remove material: before={}, after={}",
+            props_before.volume_mm3,
+            props_raa.volume_mm3
+        );
+        assert!(props_raa.num_faces > props_before.num_faces + 30);
+
+        // Full-length StraightRAA on Z-axis cylinder (verifies arbitrary axis + coplanar ends)
+        let z_cyl = BrepSolid::make_cylinder(10.0, 15.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            .expect("Z-axis cylinder");
+        let z_raa = z_cyl
+            .apply_knurl([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 15.0, 1.6, 0.45, 0)
+            .expect("Z-axis full-length StraightRAA");
+        assert_eq!(z_raa.mass_properties().num_solids, 1);
+        assert!(z_raa.mass_properties().volume_mm3 < z_cyl.mass_properties().volume_mm3 - 80.0);
+
+        // LeftRBL (2) and RightRBR (3)
+        let rbl = cyl
+            .apply_knurl([0.0, 4.0, 0.0], [0.0, 1.0, 0.0], 20.0, 16.0, 2.0, 0.45, 2)
+            .expect("LeftRBL knurl");
+        assert!(rbl.mass_properties().volume_mm3 < props_before.volume_mm3 - 50.0);
+
+        let rbr = cyl
+            .apply_knurl([0.0, 4.0, 0.0], [0.0, 1.0, 0.0], 20.0, 16.0, 2.0, 0.45, 3)
+            .expect("RightRBR knurl");
+        assert!(rbr.mass_properties().volume_mm3 < props_before.volume_mm3 - 50.0);
+
+        // DiamondRGE (1) cross ±30° knurl
+        let rge = cyl
+            .apply_knurl([0.0, 4.0, 0.0], [0.0, 1.0, 0.0], 20.0, 16.0, 2.0, 0.45, 1)
+            .expect("DiamondRGE knurl");
+        let props_rge = rge.mass_properties();
+        assert_eq!(props_rge.num_solids, 1);
+        assert!(
+            props_rge.volume_mm3 < props_before.volume_mm3 - 100.0,
+            "DiamondRGE must remove material: before={}, after={}",
+            props_before.volume_mm3,
+            props_rge.volume_mm3
+        );
+        assert!(props_rge.num_faces > props_before.num_faces + 30);
+        let mesh_rge = rge.tessellate(0.2, 0.3);
+        assert!(!mesh_rge.positions.is_empty());
+        assert!(!mesh_rge.indices.is_empty());
+
+        // Invalid parameters rejected
+        assert!(cyl
+            .apply_knurl([0.0; 3], [0.0, 1.0, 0.0], 2.0, 10.0, 1.0, 0.3, 0)
+            .is_err());
+        assert!(cyl
+            .apply_knurl([0.0; 3], [0.0, 1.0, 0.0], 20.0, 10.0, 1.0, 0.02, 0)
+            .is_err());
+        assert!(cyl
+            .apply_knurl([0.0; 3], [0.0, 1.0, 0.0], 20.0, 10.0, 1.0, 5.0, 0)
+            .is_err());
+        assert!(cyl
+            .apply_knurl([0.0; 3], [0.0, 1.0, 0.0], 20.0, 10.0, 1.0, 0.4, 9)
+            .is_err());
+    }
+
+    #[test]
+    fn revolved_groove_cuts_external_din76_undercut_and_internal_oring_groove() {
+        // 1) External DIN 76 relief groove on Ø20 mm x 40 mm shaft: width=3.0 mm, depth=1.5 mm
+        let shaft = BrepSolid::make_cylinder(10.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("shaft");
+        let v_shaft = shaft.mass_properties().volume_mm3;
+        let grooved_shaft = shaft
+            .apply_revolved_groove([0.0, 20.0, 0.0], [0.0, 1.0, 0.0], 20.0, 3.0, 1.5, false)
+            .expect("external DIN 76 groove");
+        let p_ext = grooved_shaft.mass_properties();
+        assert_eq!(p_ext.num_solids, 1);
+        let expected_ext_removed = std::f64::consts::PI * (10.0_f64.powi(2) - 8.5_f64.powi(2)) * 3.0;
+        let actual_ext_removed = v_shaft - p_ext.volume_mm3;
+        assert!(
+            (actual_ext_removed - expected_ext_removed).abs() < 0.5,
+            "external groove removed volume mismatch: expected={expected_ext_removed}, actual={actual_ext_removed}"
+        );
+
+        // 2) Internal DIN 3771 O-Ring groove inside a Ø20 mm bore in a Ø40 mm x 30 mm sleeve: width=2.6 mm, depth=1.8 mm
+        let sleeve_outer = BrepSolid::make_cylinder(20.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("sleeve outer");
+        let sleeve_bore = BrepSolid::make_cylinder(10.0, 40.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("sleeve bore");
+        let sleeve = sleeve_outer.cut(&sleeve_bore).expect("sleeve");
+        let v_sleeve = sleeve.mass_properties().volume_mm3;
+
+        let grooved_bore = sleeve
+            .apply_revolved_groove([0.0, 15.0, 0.0], [0.0, 1.0, 0.0], 20.0, 2.6, 1.8, true)
+            .expect("internal O-Ring groove");
+        let p_int = grooved_bore.mass_properties();
+        assert_eq!(p_int.num_solids, 1);
+        let expected_int_removed = std::f64::consts::PI * (11.8_f64.powi(2) - 10.0_f64.powi(2)) * 2.6;
+        let actual_int_removed = v_sleeve - p_int.volume_mm3;
+        assert!(
+            (actual_int_removed - expected_int_removed).abs() < 0.5,
+            "internal O-Ring groove removed volume mismatch: expected={expected_int_removed}, actual={actual_int_removed}"
+        );
+
+        // Invalid parameters rejected
+        assert!(shaft
+            .apply_revolved_groove([0.0; 3], [0.0, 1.0, 0.0], 20.0, 2.0, 10.0, false)
+            .is_err());
+        assert!(shaft
+            .apply_revolved_groove([0.0; 3], [0.0, 0.0, 0.0], 20.0, 2.0, 1.0, false)
+            .is_err());
     }
 }

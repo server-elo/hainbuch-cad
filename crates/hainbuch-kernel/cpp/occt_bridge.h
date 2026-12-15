@@ -127,6 +127,35 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double dx, double dy, double dz,
     double angle_deg);
 
+std::unique_ptr<ShapeHandle> apply_helical_thread(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double nominal_dia_mm,
+    double pitch_mm,
+    double length_mm,
+    bool is_internal,
+    bool left_hand);
+
+std::unique_ptr<ShapeHandle> apply_knurl(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double diameter_mm,
+    double length_mm,
+    double pitch_mm,
+    double depth_mm,
+    uint8_t pattern_code);
+
+std::unique_ptr<ShapeHandle> apply_revolved_groove(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ax, double ay, double az,
+    double base_dia_mm,
+    double width_mm,
+    double depth_mm,
+    bool is_internal);
+
 std::unique_ptr<ShapeHandle> linear_pattern_shape(
     const ShapeHandle& shape,
     uint32_t count_x,

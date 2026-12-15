@@ -437,7 +437,7 @@ pub fn ui_assembly(
                     Some(ComponentDofStatus::UnderConstrained(d)) => format!("Unterbestimmt ({d} DOF)"),
                     None => "-".to_string(),
                 };
-                cols[0].label(RichText::new(format!("• {} — {:.1} g — {st}", c.name, c.mass_grams)).small());
+                cols[0].label(RichText::new(format!("- {} - {:.1} g - {st}", c.name, c.mass_grams)).small());
             }
         }
     });

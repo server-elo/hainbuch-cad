@@ -14,9 +14,9 @@ use hainbuch_core::drawing::{
 use hainbuch_core::fem::{run_fem_analysis, BoundarySide, FemConfig, FemMesherKind};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::{
-    BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
-    MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefPlaneDef, Severity,
-    SurfaceKind, UndoHistory,
+    lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
+    FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, RebuildCache,
+    RebuildOutput, RefPlaneDef, Severity, SurfaceKind, UndoHistory,
 };
 use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
@@ -171,6 +171,14 @@ impl AgentSession {
         )
     }
 
+    fn detected_threads_json(out: &RebuildOutput) -> Value {
+        serde_json::to_value(&out.detected_threads).unwrap_or_else(|_| json!([]))
+    }
+
+    fn detected_knurls_json(out: &RebuildOutput) -> Value {
+        serde_json::to_value(&out.detected_knurls).unwrap_or_else(|_| json!([]))
+    }
+
     fn mass_props_json(out: &RebuildOutput) -> Value {
         let mp = &out.mass_props;
         json!({
@@ -280,6 +288,8 @@ impl AgentSession {
             "reference_planes": planes,
             "parameters": params,
             "parameter_bindings": bindings,
+            "detected_threads": Self::detected_threads_json(&self.last_build),
+            "detected_knurls": Self::detected_knurls_json(&self.last_build),
             "diagnostics": Self::diagnostics_json(&self.last_build),
             "can_undo": self.history.can_undo(),
             "can_redo": self.history.can_redo(),
@@ -659,6 +669,8 @@ impl AgentSession {
             "matched_edges": edges.len(),
             "faces": faces,
             "edges": edges,
+            "detected_threads": Self::detected_threads_json(&self.last_build),
+            "detected_knurls": Self::detected_knurls_json(&self.last_build),
         }))
     }
 
@@ -1368,28 +1380,58 @@ impl AgentSession {
                     cut: args.get("cut").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
             }
-            "hole_wizard" => Ok(FeatureKind::HoleWizard {
-                plane: get_plane_ref("plane"),
-                x_mm: args.get("x_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                y_mm: args.get("y_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                diameter_mm: args
-                    .get("diameter_mm")
-                    .and_then(|v| v.as_f64())
-                    .ok_or("hole_wizard requires 'diameter_mm'")?,
-                depth_mm: args.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(20.0),
-                through_all: args
-                    .get("through_all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-                counterbore_dia_mm: args
-                    .get("counterbore_dia_mm")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-                counterbore_depth_mm: args
-                    .get("counterbore_depth_mm")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-            }),
+            "hole_wizard" => {
+                let thread_designation = args
+                    .get("thread_designation")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let diameter_mm = match args.get("diameter_mm").and_then(|v| v.as_f64()) {
+                    Some(d) => d,
+                    None => {
+                        if let Some(spec) = thread_designation
+                            .as_deref()
+                            .and_then(lookup_thread_spec)
+                        {
+                            spec.core_drill_mm
+                        } else {
+                            return Err("hole_wizard requires 'diameter_mm'".into());
+                        }
+                    }
+                };
+                Ok(FeatureKind::HoleWizard {
+                    plane: get_plane_ref("plane"),
+                    x_mm: args.get("x_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    y_mm: args.get("y_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    diameter_mm,
+                    depth_mm: args.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(20.0),
+                    through_all: args
+                        .get("through_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    counterbore_dia_mm: args
+                        .get("counterbore_dia_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    counterbore_depth_mm: args
+                        .get("counterbore_depth_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    thread_designation,
+                    countersink_dia_mm: args
+                        .get("countersink_dia_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    countersink_angle_deg: args
+                        .get("countersink_angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(90.0),
+                    modeled_thread_3d: args
+                        .get("modeled_thread_3d")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            }
             "circular_hole_pattern" => Ok(FeatureKind::CircularHolePattern {
                 plane: get_plane_ref("plane"),
                 bolt_circle_dia_mm: args
@@ -1627,8 +1669,159 @@ impl AgentSession {
                     path: PathBuf::from(p),
                 })
             }
+            "thread" => {
+                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let resolved_face = if face_id > 0 {
+                    mesh.faces.iter().find(|f| f.id == face_id)
+                } else {
+                    None
+                };
+                let face_signature = resolved_face.map(FaceSignature::from);
+                let raw_desig = args
+                    .get("designation")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let spec = raw_desig.and_then(lookup_thread_spec);
+                let nominal_dia_mm = args
+                    .get("nominal_dia_mm")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| spec.map(|s| s.nominal_dia_mm))
+                    .or_else(|| resolved_face.filter(|f| f.radius_mm > 0.5).map(|f| 2.0 * f.radius_mm))
+                    .ok_or("thread requires 'designation' (e.g. 'M8') or 'nominal_dia_mm'")?;
+                let pitch_mm = args
+                    .get("pitch_mm")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| spec.map(|s| s.pitch_mm))
+                    .ok_or("thread requires 'designation' (e.g. 'M8') or 'pitch_mm'")?;
+                let designation = raw_desig
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("M{nominal_dia_mm:.0}x{pitch_mm}"));
+                let through_all = args
+                    .get("through_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let length_mm = args
+                    .get("length_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(if through_all { 0.0 } else { 15.0 });
+                let is_internal = args
+                    .get("is_internal")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| resolved_face.map(|f| f.is_internal))
+                    .unwrap_or(false);
+                let base_plane = parse_base_plane(
+                    args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"),
+                )
+                .unwrap_or(BasePlane::Top);
+                Ok(FeatureKind::Thread {
+                    face_id,
+                    face_signature,
+                    plane: PlaneRef::new(base_plane, 0.0),
+                    x_mm: args.get("x_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    y_mm: args.get("y_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    designation,
+                    nominal_dia_mm,
+                    pitch_mm,
+                    length_mm,
+                    through_all,
+                    is_internal,
+                    left_hand: args
+                        .get("left_hand")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    modeled_3d: args
+                        .get("modeled_3d")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    add_chamfer_lead: args
+                        .get("add_chamfer_lead")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            }
+            "knurl" => {
+                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let face_signature = if face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == face_id)
+                        .map(FaceSignature::from)
+                } else {
+                    None
+                };
+                let pat_str = args
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("RGE");
+                let pattern = KnurlPattern::from_code(pat_str).ok_or_else(|| {
+                    format!("Unknown knurl pattern '{pat_str}' (expected RAA, RGE, RBL, or RBR)")
+                })?;
+                let pitch_mm = args.get("pitch_mm").and_then(|v| v.as_f64()).unwrap_or(0.8);
+                let length_mm = args.get("length_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let offset_mm = args.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let depth_mm = args
+                    .get("depth_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or((pitch_mm * 0.35).clamp(0.15, 1.0));
+                let modeled_3d = args
+                    .get("modeled_3d")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let base_plane = parse_base_plane(
+                    args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"),
+                )
+                .unwrap_or(BasePlane::Top);
+                Ok(FeatureKind::Knurl {
+                    face_id,
+                    face_signature,
+                    plane: PlaneRef::new(base_plane, 0.0),
+                    pattern,
+                    pitch_mm,
+                    length_mm,
+                    offset_mm,
+                    depth_mm,
+                    modeled_3d,
+                })
+            }
+            "groove" => {
+                let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let resolved_face = if face_id > 0 {
+                    mesh.faces.iter().find(|f| f.id == face_id)
+                } else {
+                    None
+                };
+                let face_signature = resolved_face.map(FaceSignature::from);
+                let width_mm = args
+                    .get("width_mm")
+                    .and_then(|v| v.as_f64())
+                    .ok_or("groove requires 'width_mm'")?;
+                let depth_mm = args
+                    .get("depth_mm")
+                    .and_then(|v| v.as_f64())
+                    .ok_or("groove requires 'depth_mm'")?;
+                let offset_mm = args.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let is_internal = args
+                    .get("is_internal")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| resolved_face.map(|f| f.is_internal))
+                    .unwrap_or(false);
+                let base_plane = parse_base_plane(
+                    args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"),
+                )
+                .unwrap_or(BasePlane::Top);
+                Ok(FeatureKind::Groove {
+                    face_id,
+                    face_signature,
+                    plane: PlaneRef::new(base_plane, 0.0),
+                    offset_mm,
+                    width_mm,
+                    depth_mm,
+                    is_internal,
+                })
+            }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove"
             )),
         }
     }
@@ -2724,6 +2917,8 @@ impl AgentSession {
             "material_removal_pct": removal_pct,
             "detected_cylindrical_features": bores_json,
             "detected_bore_count": cyls.iter().filter(|c| c.is_likely_bore).count(),
+            "detected_threads": Self::detected_threads_json(&self.last_build),
+            "detected_knurls": Self::detected_knurls_json(&self.last_build),
             "risk_flags": risk_flags,
             "recommendations": recommendations,
         }))
@@ -3250,6 +3445,7 @@ impl AgentSession {
             "total_rapid_length_mm": res.total_rapid_length_mm,
             "total_segments": res.segments.len(),
             "detected_holes": res.detected_holes,
+            "detected_threads": res.detected_threads,
             "detected_tilted_faces": res.detected_tilted_faces,
             "stock_min_mm": res.stock_min,
             "stock_max_mm": res.stock_max,
@@ -4048,6 +4244,70 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::HoleWizard { x_mm, .. }, "x_mm") => *x_mm = as_f64()?,
         (FeatureKind::HoleWizard { y_mm, .. }, "y_mm") => *y_mm = as_f64()?,
         (FeatureKind::HoleWizard { through_all, .. }, "through_all") => *through_all = as_bool()?,
+        (FeatureKind::HoleWizard { counterbore_dia_mm, .. }, "counterbore_dia_mm") => {
+            *counterbore_dia_mm = as_f64()?;
+        }
+        (FeatureKind::HoleWizard { counterbore_depth_mm, .. }, "counterbore_depth_mm") => {
+            *counterbore_depth_mm = as_f64()?;
+        }
+        (FeatureKind::HoleWizard { countersink_dia_mm, .. }, "countersink_dia_mm") => {
+            *countersink_dia_mm = as_f64()?;
+        }
+        (FeatureKind::HoleWizard { countersink_angle_deg, .. }, "countersink_angle_deg") => {
+            *countersink_angle_deg = as_f64()?;
+        }
+        (FeatureKind::HoleWizard { modeled_thread_3d, .. }, "modeled_thread_3d") => {
+            *modeled_thread_3d = as_bool()?;
+        }
+        (FeatureKind::HoleWizard { thread_designation, .. }, "thread_designation") => {
+            if val.is_null() {
+                *thread_designation = None;
+            } else if let Some(s) = val.as_str() {
+                let t = s.trim();
+                *thread_designation = if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                };
+            } else {
+                return Err("Field 'thread_designation' expects a string or null".into());
+            }
+        }
+        (FeatureKind::Thread { designation, .. }, "designation") => {
+            *designation = val
+                .as_str()
+                .ok_or("Field 'designation' expects a string")?
+                .trim()
+                .to_string();
+        }
+        (FeatureKind::Thread { nominal_dia_mm, .. }, "nominal_dia_mm") => {
+            *nominal_dia_mm = as_f64()?;
+        }
+        (FeatureKind::Thread { pitch_mm, .. }, "pitch_mm") => *pitch_mm = as_f64()?,
+        (FeatureKind::Thread { length_mm, .. }, "length_mm") => *length_mm = as_f64()?,
+        (FeatureKind::Thread { x_mm, .. }, "x_mm") => *x_mm = as_f64()?,
+        (FeatureKind::Thread { y_mm, .. }, "y_mm") => *y_mm = as_f64()?,
+        (FeatureKind::Thread { through_all, .. }, "through_all") => *through_all = as_bool()?,
+        (FeatureKind::Thread { is_internal, .. }, "is_internal") => *is_internal = as_bool()?,
+        (FeatureKind::Thread { left_hand, .. }, "left_hand") => *left_hand = as_bool()?,
+        (FeatureKind::Thread { modeled_3d, .. }, "modeled_3d") => *modeled_3d = as_bool()?,
+        (FeatureKind::Thread { add_chamfer_lead, .. }, "add_chamfer_lead") => {
+            *add_chamfer_lead = as_bool()?;
+        }
+        (FeatureKind::Knurl { pattern, .. }, "pattern") => {
+            let s = val.as_str().ok_or("Field 'pattern' expects a string")?;
+            *pattern = KnurlPattern::from_code(s)
+                .ok_or_else(|| format!("Unknown knurl pattern '{s}' (RAA|RGE|RBL|RBR)"))?;
+        }
+        (FeatureKind::Knurl { pitch_mm, .. }, "pitch_mm") => *pitch_mm = as_f64()?,
+        (FeatureKind::Knurl { length_mm, .. }, "length_mm") => *length_mm = as_f64()?,
+        (FeatureKind::Knurl { offset_mm, .. }, "offset_mm") => *offset_mm = as_f64()?,
+        (FeatureKind::Knurl { depth_mm, .. }, "depth_mm") => *depth_mm = as_f64()?,
+        (FeatureKind::Knurl { modeled_3d, .. }, "modeled_3d") => *modeled_3d = as_bool()?,
+        (FeatureKind::Groove { offset_mm, .. }, "offset_mm") => *offset_mm = as_f64()?,
+        (FeatureKind::Groove { width_mm, .. }, "width_mm") => *width_mm = as_f64()?,
+        (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => *depth_mm = as_f64()?,
+        (FeatureKind::Groove { is_internal, .. }, "is_internal") => *is_internal = as_bool()?,
         (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
             *bolt_circle_dia_mm = as_f64()?;
         }

@@ -92,7 +92,10 @@ impl DependencyGraph {
                 | FeatureKind::MirrorBody { .. }
                 | FeatureKind::Draft { .. }
                 | FeatureKind::LinearPattern { .. }
-                | FeatureKind::Rib { .. } => {
+                | FeatureKind::Rib { .. }
+                | FeatureKind::Thread { .. }
+                | FeatureKind::Knurl { .. }
+                | FeatureKind::Groove { .. } => {
                     produces_solid = true;
                     if let Some(base) = last_solid_id {
                         p.push(base);
@@ -211,7 +214,10 @@ impl DependencyGraph {
             | FeatureKind::LinearPattern { .. }
             | FeatureKind::CircularBodyPattern { .. }
             | FeatureKind::BooleanCombine { .. }
-            | FeatureKind::SketchOnFace { .. } => true,
+            | FeatureKind::SketchOnFace { .. }
+            | FeatureKind::Thread { .. }
+            | FeatureKind::Knurl { .. }
+            | FeatureKind::Groove { .. } => true,
             FeatureKind::RefPlane {
                 definition:
                     Some(RefPlaneDef::ParallelToFace { .. })
@@ -239,6 +245,9 @@ impl DependencyGraph {
             | FeatureKind::Chamfer { edge_signatures, .. }
             | FeatureKind::AsymmetricChamfer { edge_signatures, .. } => !edge_signatures.is_empty(),
             FeatureKind::Shell { face_signatures, .. } => !face_signatures.is_empty(),
+            FeatureKind::Thread { face_signature, .. }
+            | FeatureKind::Knurl { face_signature, .. }
+            | FeatureKind::Groove { face_signature, .. } => face_signature.is_some(),
             _ => false,
         }
     }

@@ -1,16 +1,24 @@
 //! Dedicated Right-Hand PropertyManager Panel (SOLIDWORKS-style):
+//! Collapsible & resizable (`>>` / `<<` toggle buttons).
 //! Automatically adapts to:
-//! 1. Active Pending Feature Creation Command (Live 3D Preview + [✓ OK] / [✕ Abbrechen])
-//! 2. Transactional Editing of Selected Existing Feature ([✓ Uebernehmen] / [✕ Verwerfen] -> 1 Undo step!)
+//! 1. Active Pending Feature Creation Command (Live 3D Preview + [OK] / [Abbrechen])
+//! 2. Transactional Editing of Selected Existing Feature ([Uebernehmen] / [Verwerfen] -> 1 Undo step!)
 //! 3. Real OpenCASCADE Section View Controls (Multi-Plane X/Y/Z, Cap Color, Saved Presets)
 
 use crate::commands::PendingFeatureCmd;
 use crate::document::DocumentController;
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, HAINBUCH_RED};
+use crate::ui::theme::{
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
+};
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
-use egui::{Color32, RichText};
+use egui::{Color32, Frame, Margin, RichText, Stroke};
+use hainbuch_core::threads::{
+    cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
+    DIN82_PITCHES_MM, ISO_THREAD_SPECS,
+};
 use hainbuch_core::{
-    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, PlaneRef, RefPlaneDef,
+    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PlaneRef,
+    RefPlaneDef,
 };
 use hainbuch_kernel::{PlaneFrame, RenderMesh};
 use hainbuch_sketch::SketchEntity;
@@ -30,16 +38,49 @@ pub fn draw_property_manager_panel(
     selected_feature: Option<FeatureId>,
     selection: &SelectionEngine,
     section: &mut SectionViewManager,
+    panel_visible: &mut bool,
 ) -> PropertyAction {
     let mut action = PropertyAction::None;
 
+    if !*panel_visible && pending_cmd.is_none() {
+        let rail_frame = Frame::NONE
+            .fill(SW_PANEL_BG)
+            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .inner_margin(Margin::symmetric(2, 6));
+        egui::SidePanel::right("property_manager_collapsed")
+            .resizable(false)
+            .exact_width(26.0)
+            .frame(rail_frame)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .small_button("<<")
+                        .on_hover_text("PropertyManager einblenden")
+                        .clicked()
+                    {
+                        *panel_visible = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("P").strong().small().color(HAINBUCH_RED));
+                    ui.label(RichText::new("M").strong().small().color(CAD_NAVY));
+                });
+            });
+        return action;
+    }
+
+    let panel_frame = Frame::NONE
+        .fill(SW_PANEL_BG)
+        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .inner_margin(Margin::symmetric(8, 6));
+
     egui::SidePanel::right("property_manager_panel")
         .resizable(true)
-        .default_width(255.0)
+        .default_width(265.0)
         .min_width(220.0)
-        .max_width(380.0)
+        .max_width(400.0)
+        .frame(panel_frame)
         .show(ctx, |ui| {
-            // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY — OK / Cancel!)
+            // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY - OK / Cancel!)
             if let Some(cmd) = pending_cmd.as_mut() {
                 // Keep edge/face selection live-synced from 3D viewport
                 if cmd.cmd_type.wants_edges() || cmd.cmd_type.wants_faces() {
@@ -189,7 +230,24 @@ pub fn draw_property_manager_panel(
             }
 
             // 3. Existing Feature Inspector (Transactional Editing -> 1 Undo step!)
-            ui.heading(RichText::new("PropertyManager").size(15.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PropertyManager")
+                        .size(14.0)
+                        .strong()
+                        .color(CAD_NAVY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(">>")
+                        .on_hover_text("PropertyManager einklappen")
+                        .clicked()
+                    {
+                        *panel_visible = false;
+                    }
+                });
+            });
+            ui.separator();
             if let Some(fid) = selected_feature {
                 let sketches: Vec<(FeatureId, String)> = ctrl
                     .doc
@@ -353,7 +411,7 @@ pub fn draw_property_manager_panel(
             } else {
                 ui.label(
                     RichText::new(
-                        "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n• Linksklick: Flaeche/Kante/Ebene waehlen\n• Links-/Rechtsklick ziehen: Drehen (Orbit)\n• Shift + Ziehen: Verschieben (Pan)\n• Scrollen / Trackpad-Pinch: Zoomen\n• Alt + Ziehen (oder 'Rahmen'): Auswahlrahmen",
+                        "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n- Linksklick: Flaeche / Kante / Ebene waehlen\n- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)\n- Shift + Mittlere / Linke oder Rechte Maustaste ziehen: Verschieben (Pan)\n- Mausrad / Trackpad-Pinch: Zoomen\n- Alt + Ziehen (oder 'Rahmen'): Auswahlrahmen",
                     )
                     .small()
                     .color(CAD_MUTED),
@@ -712,6 +770,10 @@ fn draw_feature_kind_editor(
             through_all,
             counterbore_dia_mm,
             counterbore_depth_mm,
+            thread_designation,
+            countersink_dia_mm,
+            countersink_angle_deg,
+            modeled_thread_3d,
         } => {
             changed |= draw_plane_editor(ui, plane);
             ui.horizontal(|ui| {
@@ -726,10 +788,52 @@ fn draw_feature_kind_editor(
                         *diameter_mm = d;
                         *counterbore_dia_mm = cb_d;
                         *counterbore_depth_mm = cb_h;
+                        *thread_designation = None;
+                        *modeled_thread_3d = false;
                         changed = true;
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("ISO-Gewinde:");
+                let sel_txt = thread_designation
+                    .as_deref()
+                    .unwrap_or("Kein Gewinde")
+                    .to_string();
+                egui::ComboBox::from_id_salt(("hw_thread_cb", current_fid))
+                    .selected_text(sel_txt)
+                    .width(135.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(thread_designation.is_none(), "Kein Gewinde")
+                            .clicked()
+                        {
+                            *thread_designation = None;
+                            *modeled_thread_3d = false;
+                            changed = true;
+                        }
+                        for spec in ISO_THREAD_SPECS {
+                            let is_sel =
+                                thread_designation.as_deref() == Some(spec.designation);
+                            let lbl = format!(
+                                "{} (Kern Ø{:.2}, P{:.2})",
+                                spec.designation, spec.core_drill_mm, spec.pitch_mm
+                            );
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                *thread_designation = Some(spec.designation.to_string());
+                                *diameter_mm = spec.core_drill_mm;
+                                *counterbore_dia_mm = 0.0;
+                                *counterbore_depth_mm = 0.0;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            if thread_designation.is_some() {
+                changed |= ui
+                    .checkbox(modeled_thread_3d, "3D-Gewinde modellieren (Helix)")
+                    .changed();
+            }
             ui.horizontal(|ui| {
                 changed |= ui.add(egui::DragValue::new(x_mm).prefix("X ").suffix(" mm").speed(0.5)).changed();
                 changed |= ui.add(egui::DragValue::new(y_mm).prefix("Y ").suffix(" mm").speed(0.5)).changed();
@@ -745,10 +849,18 @@ fn draw_feature_kind_editor(
             }
             ui.horizontal(|ui| {
                 changed |= ui
-                    .add(egui::DragValue::new(counterbore_dia_mm).prefix("Senk-Ø ").speed(0.2).range(0.0..=250.0))
+                    .add(egui::DragValue::new(counterbore_dia_mm).prefix("Zyl.-Senk Ø ").speed(0.2).range(0.0..=250.0))
                     .changed();
                 changed |= ui
                     .add(egui::DragValue::new(counterbore_depth_mm).prefix("T ").speed(0.2).range(0.0..=100.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(egui::DragValue::new(countersink_dia_mm).prefix("Kegelsenkung Ø ").speed(0.2).range(0.0..=250.0))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(countersink_angle_deg).prefix("Winkel ").suffix("°").speed(1.0).range(30.0..=150.0))
                     .changed();
             });
         }
@@ -825,7 +937,7 @@ fn draw_feature_kind_editor(
                 ui.colored_label(
                     HAINBUCH_RED,
                     RichText::new(
-                        "[!] Keine Oeffnungsflaeche gewaehlt — bitte Flaeche(n) im 3D-Viewport anklicken",
+                        "[!] Keine Oeffnungsflaeche gewaehlt - bitte Flaeche(n) im 3D-Viewport anklicken",
                     )
                     .small(),
                 );
@@ -1228,7 +1340,7 @@ fn draw_feature_kind_editor(
                     if PlaneFrame::from_three_points(*p1, *p2, *p3).is_none() {
                         ui.colored_label(
                             HAINBUCH_RED,
-                            RichText::new("Punkte sind kollinear — keine Ebene definierbar").small(),
+                            RichText::new("Punkte sind kollinear - keine Ebene definierbar").small(),
                         );
                     }
                 }
@@ -1284,6 +1396,332 @@ fn draw_feature_kind_editor(
                 .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").range(0.5..=500.0).speed(0.5))
                 .changed();
             changed |= ui.checkbox(symmetric, "Symmetrisch").changed();
+        }
+        FeatureKind::Thread {
+            face_id,
+            face_signature,
+            plane,
+            x_mm,
+            y_mm,
+            designation,
+            nominal_dia_mm,
+            pitch_mm,
+            length_mm,
+            through_all,
+            is_internal,
+            left_hand,
+            modeled_3d,
+            add_chamfer_lead,
+        } => {
+            // Cylindrical face capture (topological signature)
+            ui.label(
+                RichText::new(if *face_id != 0 {
+                    format!("Zylinderflaeche: #{face_id} (Topologie gebunden)")
+                } else {
+                    "Zylinderflaeche: (keine - Ebene + X/Y Fallback)".to_string()
+                })
+                .small()
+                .strong(),
+            );
+            if let Some(&sfid) = selected_faces.last() {
+                if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical) {
+                    let dia = fm.radius_mm * 2.0;
+                    let kind_txt = if fm.is_internal { "Innen" } else { "Aussen" };
+                    if ui
+                        .small_button(format!(
+                            "Zylinder #{sfid} (Ø{dia:.2}, {kind_txt}) uebernehmen"
+                        ))
+                        .clicked()
+                    {
+                        *face_id = sfid;
+                        *face_signature = Some(FaceSignature::from(fm));
+                        *is_internal = fm.is_internal;
+                        if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                            let span = (t_max - t_min).abs();
+                            if span > 1.0 {
+                                *length_mm = (span * 10.0).round() / 10.0;
+                            }
+                        }
+                        let matched = if fm.is_internal {
+                            match_internal_core_diameter(dia, 0.25)
+                                .or_else(|| match_external_nominal_diameter(dia, 0.25))
+                        } else {
+                            match_external_nominal_diameter(dia, 0.35)
+                        };
+                        if let Some(spec) = matched {
+                            *designation = spec.designation.to_string();
+                            *nominal_dia_mm = spec.nominal_dia_mm;
+                            *pitch_mm = spec.pitch_mm;
+                        }
+                        changed = true;
+                    }
+                }
+            } else if *face_id == 0 {
+                ui.label(
+                    RichText::new("Tipp: Klicke eine zylindrische Flaeche im 3D-Viewport.")
+                        .small()
+                        .color(CAD_MUTED),
+                );
+            }
+            ui.separator();
+
+            // ISO / DIN Thread Spec ComboBox
+            ui.horizontal(|ui| {
+                ui.label("ISO-Gewinde:");
+                egui::ComboBox::from_id_salt(("thread_spec_cb", current_fid))
+                    .selected_text(designation.as_str())
+                    .width(135.0)
+                    .show_ui(ui, |ui| {
+                        for spec in ISO_THREAD_SPECS {
+                            let is_sel = designation == spec.designation;
+                            let lbl = format!(
+                                "{} (Ø{:.1} x {:.2}, Kern Ø{:.2})",
+                                spec.designation,
+                                spec.nominal_dia_mm,
+                                spec.pitch_mm,
+                                spec.core_drill_mm
+                            );
+                            if ui.selectable_label(is_sel, lbl).clicked() {
+                                *designation = spec.designation.to_string();
+                                *nominal_dia_mm = spec.nominal_dia_mm;
+                                *pitch_mm = spec.pitch_mm;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            // Internal / External toggle
+            ui.horizontal(|ui| {
+                changed |= ui.selectable_value(is_internal, true, "Innengewinde").changed();
+                changed |= ui.selectable_value(is_internal, false, "Aussengewinde").changed();
+            });
+
+            changed |= ui
+                .add(
+                    egui::DragValue::new(nominal_dia_mm)
+                        .prefix("Nenn-Ø ")
+                        .suffix(" mm")
+                        .range(1.0..=200.0)
+                        .speed(0.2),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(pitch_mm)
+                        .prefix("Steigung P ")
+                        .suffix(" mm")
+                        .range(0.2..=10.0)
+                        .speed(0.05),
+                )
+                .changed();
+            changed |= ui.checkbox(through_all, "Durchgehend").changed();
+            if !*through_all {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(length_mm)
+                            .prefix("Laenge ")
+                            .suffix(" mm")
+                            .range(1.0..=500.0)
+                            .speed(0.5),
+                    )
+                    .changed();
+            }
+            changed |= ui.checkbox(left_hand, "Linksgewinde (LH)").changed();
+            changed |= ui.checkbox(modeled_3d, "3D-Helix modellieren").changed();
+            changed |= ui.checkbox(add_chamfer_lead, "Einfuehrfase").changed();
+
+            if *face_id == 0 {
+                ui.separator();
+                changed |= draw_plane_editor(ui, plane);
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::DragValue::new(x_mm).prefix("X ").suffix(" mm").speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(y_mm).prefix("Y ").suffix(" mm").speed(0.5)).changed();
+                });
+            }
+        }
+        FeatureKind::Knurl {
+            face_id,
+            face_signature,
+            plane,
+            pattern,
+            pitch_mm,
+            length_mm,
+            offset_mm,
+            depth_mm,
+            modeled_3d,
+        } => {
+            ui.label(
+                RichText::new(if *face_id != 0 {
+                    format!("Zylinderflaeche: #{face_id}")
+                } else {
+                    "Zylinderflaeche: (keine gewaehlt)".to_string()
+                })
+                .small()
+                .strong(),
+            );
+            if let Some(&sfid) = selected_faces.last() {
+                if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical) {
+                    if ui
+                        .small_button(format!(
+                            "Zylinder #{sfid} (Ø{:.2}) uebernehmen",
+                            fm.radius_mm * 2.0
+                        ))
+                        .clicked()
+                    {
+                        *face_id = sfid;
+                        *face_signature = Some(FaceSignature::from(fm));
+                        if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                            let span = (t_max - t_min).abs();
+                            if span > 1.0 {
+                                *length_mm = (span * 10.0).round() / 10.0;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            ui.separator();
+
+            // DIN 82 Pattern ComboBox (strictly ASCII/Latin-1 labels)
+            let pat_label = |p: KnurlPattern| -> &'static str {
+                match p {
+                    KnurlPattern::StraightRAA => "RAA - Parallel",
+                    KnurlPattern::DiamondRGE => "RGE - Kreuzraendel",
+                    KnurlPattern::LeftRBL => "RBL - Links (-30°)",
+                    KnurlPattern::RightRBR => "RBR - Rechts (+30°)",
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.label("DIN 82 Form:");
+                egui::ComboBox::from_id_salt(("knurl_pat_cb", current_fid))
+                    .selected_text(pat_label(*pattern))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for p in KnurlPattern::ALL {
+                            if ui.selectable_label(*pattern == p, pat_label(p)).clicked() {
+                                *pattern = p;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new(format!("Zeichnung: {}", pattern.din82_callout(*pitch_mm)))
+                    .small()
+                    .color(CAD_BLUE),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Teilung t:").small());
+                for p in DIN82_PITCHES_MM {
+                    let is_sel = (*pitch_mm - p).abs() < 0.02;
+                    if ui.selectable_label(is_sel, format!("{p:.1}")).clicked() {
+                        *pitch_mm = p;
+                        changed = true;
+                    }
+                }
+            });
+            changed |= ui
+                .add(
+                    egui::DragValue::new(length_mm)
+                        .prefix("Laenge ")
+                        .suffix(" mm")
+                        .range(1.0..=500.0)
+                        .speed(0.5),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(offset_mm)
+                        .prefix("Versatz ")
+                        .suffix(" mm")
+                        .speed(0.5),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(depth_mm)
+                        .prefix("Tiefe ")
+                        .suffix(" mm")
+                        .range(0.05..=2.0)
+                        .speed(0.05),
+                )
+                .changed();
+            changed |= ui.checkbox(modeled_3d, "3D modellieren (OCCT)").changed();
+            if *face_id == 0 {
+                ui.separator();
+                changed |= draw_plane_editor(ui, plane);
+            }
+        }
+        FeatureKind::Groove {
+            face_id,
+            face_signature,
+            plane,
+            offset_mm,
+            width_mm,
+            depth_mm,
+            is_internal,
+        } => {
+            ui.label(
+                RichText::new(if *face_id != 0 {
+                    format!("Zylinderflaeche: #{face_id}")
+                } else {
+                    "Zylinderflaeche: (keine gewaehlt)".to_string()
+                })
+                .small()
+                .strong(),
+            );
+            if let Some(&sfid) = selected_faces.last() {
+                if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical) {
+                    if ui
+                        .small_button(format!(
+                            "Zylinder #{sfid} (Ø{:.2}) uebernehmen",
+                            fm.radius_mm * 2.0
+                        ))
+                        .clicked()
+                    {
+                        *face_id = sfid;
+                        *face_signature = Some(FaceSignature::from(fm));
+                        *is_internal = fm.is_internal;
+                        changed = true;
+                    }
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                changed |= ui.selectable_value(is_internal, false, "Aussen-Einstich").changed();
+                changed |= ui.selectable_value(is_internal, true, "Innen-Nut").changed();
+            });
+            changed |= ui
+                .add(
+                    egui::DragValue::new(width_mm)
+                        .prefix("Breite ")
+                        .suffix(" mm")
+                        .range(0.2..=100.0)
+                        .speed(0.1),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(depth_mm)
+                        .prefix("Tiefe ")
+                        .suffix(" mm")
+                        .range(0.1..=50.0)
+                        .speed(0.1),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(offset_mm)
+                        .prefix("Versatz ")
+                        .suffix(" mm")
+                        .speed(0.5),
+                )
+                .changed();
+            if *face_id == 0 {
+                ui.separator();
+                changed |= draw_plane_editor(ui, plane);
+            }
         }
     }
     changed

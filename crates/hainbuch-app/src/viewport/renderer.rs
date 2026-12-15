@@ -6,7 +6,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
-use glam::Mat4;
+use glam::{Mat4, Vec3};
+use hainbuch_core::DetectedThread;
 use hainbuch_kernel::{PlaneFrame, RenderMesh};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -22,6 +23,10 @@ pub struct PlaneRenderItem {
 }
 
 pub const MAX_HIGHLIGHT_IDS: usize = 64;
+
+/// Clean SOLIDWORKS light-gray-to-white studio viewport backdrop gradient colors (RGB).
+pub const STUDIO_BG_TOP: [u8; 3] = [232, 236, 242];
+pub const STUDIO_BG_BOTTOM: [u8; 3] = [254, 255, 255];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -182,9 +187,9 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 
 fn studio_env_sample(refl_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(refl_dir.y, -1.0, 1.0);
-    let zenith = vec3<f32>(0.88, 0.92, 0.98);
-    let horizon = vec3<f32>(0.98, 0.99, 1.00);
-    let ground = vec3<f32>(0.34, 0.38, 0.44);
+    let zenith = vec3<f32>(0.91, 0.93, 0.96);
+    let horizon = vec3<f32>(0.99, 0.99, 1.00);
+    let ground = vec3<f32>(0.42, 0.45, 0.50);
     var env = mix(ground, horizon, smoothstep(-0.35, 0.08, y));
     env = mix(env, zenith, smoothstep(0.08, 0.75, y));
     // Softbox studio reflection bands for realistic machined-steel sheen
@@ -281,16 +286,19 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
     }
 
     if (u.cap_body_flags.y != 0u) {
-        albedo = mix(albedo, vec3<f32>(0.12, 0.55, 0.96), 0.35);
+        // Whole body selection: HAINBUCH-Red tint
+        albedo = mix(albedo, vec3<f32>(0.82, 0.07, 0.10), 0.36);
     }
     if (contains_id(u.sel_faces, u.hover_counts.z, f_in.face_id)) {
-        albedo = mix(albedo, vec3<f32>(0.14, 0.54, 0.96), 0.60);
-        metalness = 0.22;
+        // Face selection: crisp HAINBUCH-Red highlight
+        albedo = mix(albedo, vec3<f32>(0.82, 0.07, 0.10), 0.62);
+        metalness = 0.20;
         rough = 0.32;
     } else if (f_in.face_id != 0u && f_in.face_id == u.hover_counts.x) {
-        albedo = mix(albedo, vec3<f32>(0.98, 0.56, 0.12), 0.50);
-        metalness = 0.22;
-        rough = 0.32;
+        // Face hover: crisp CAD-Blue highlight
+        albedo = mix(albedo, vec3<f32>(0.09, 0.40, 0.85), 0.54);
+        metalness = 0.20;
+        rough = 0.30;
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metalness);
@@ -380,9 +388,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = in.color;
     if (in.edge_id != 0u) {
         if (contains_id(u.sel_edges, u.hover_counts.w, in.edge_id)) {
-            col = vec4<f32>(0.08, 0.62, 1.0, 1.0);
+            // Selected edge: HAINBUCH-Red
+            col = vec4<f32>(0.82, 0.07, 0.10, 1.0);
         } else if (in.edge_id == u.hover_counts.y) {
-            col = vec4<f32>(1.0, 0.56, 0.08, 1.0);
+            // Hovered edge: crisp CAD-Blue
+            col = vec4<f32>(0.09, 0.46, 0.96, 1.0);
         }
     }
     return col;
@@ -466,6 +476,10 @@ pub struct CadGpuResources {
     cam_line_vbuf: Option<wgpu::Buffer>,
     cam_line_vert_count: u32,
     uploaded_cam_revision: u64,
+
+    thread_line_vbuf: Option<wgpu::Buffer>,
+    thread_line_vert_count: u32,
+    uploaded_thread_revision: u64,
 
     uploaded_revision: u64,
     uploaded_fem_revision: u64,
@@ -751,6 +765,9 @@ impl CadGpuResources {
             cam_line_vbuf: None,
             cam_line_vert_count: 0,
             uploaded_cam_revision: 0,
+            thread_line_vbuf: None,
+            thread_line_vert_count: 0,
+            uploaded_thread_revision: 0,
             uploaded_revision: 0,
             uploaded_fem_revision: 0,
         }
@@ -959,6 +976,111 @@ impl CadGpuResources {
         ));
         self.cam_line_vert_count = verts.len() as u32;
     }
+
+    pub fn upload_thread_lines_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        lines: &[([f32; 3], [f32; 3], [f32; 4])],
+        revision: u64,
+    ) {
+        if self.uploaded_thread_revision == revision
+            && (lines.is_empty() == self.thread_line_vbuf.is_none())
+        {
+            return;
+        }
+        self.uploaded_thread_revision = revision;
+        if lines.is_empty() {
+            self.thread_line_vbuf = None;
+            self.thread_line_vert_count = 0;
+            return;
+        }
+        let mut verts = Vec::with_capacity(lines.len() * 2);
+        for &(a, b, col) in lines {
+            push_line(&mut verts, a, b, col);
+        }
+        self.thread_line_vbuf = Some(create_buf(
+            device,
+            "cad_cosmetic_thread_lines",
+            &verts,
+            wgpu::BufferUsages::VERTEX,
+        ));
+        self.thread_line_vert_count = verts.len() as u32;
+    }
+}
+
+/// Builds SOLIDWORKS-style 3D cosmetic thread rings (DIN ISO 6410-1 270-deg thin rings
+/// at entry & exit of every non-3D-modeled detected thread) for the wgpu line pipeline.
+pub fn build_cosmetic_thread_rings(
+    threads: &[DetectedThread],
+) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+    let mut out = Vec::new();
+    for t in threads {
+        if t.modeled_3d || t.nominal_dia_mm <= 0.1 {
+            continue;
+        }
+        let axis = Vec3::new(
+            t.axis_dir[0] as f32,
+            t.axis_dir[1] as f32,
+            t.axis_dir[2] as f32,
+        )
+        .normalize_or_zero();
+        if axis.length_squared() < 0.5 {
+            continue;
+        }
+        let origin = Vec3::new(
+            t.axis_origin[0] as f32,
+            t.axis_origin[1] as f32,
+            t.axis_origin[2] as f32,
+        );
+        let up_ref = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = up_ref.cross(axis).normalize_or_zero();
+        let v = axis.cross(u).normalize_or_zero();
+        if u.length_squared() < 0.5 || v.length_squared() < 0.5 {
+            continue;
+        }
+
+        // Internal thread: nominal major radius (outside core bore); External thread: minor/core radius
+        let r_ring = if t.is_internal {
+            (0.5 * t.nominal_dia_mm) as f32
+        } else {
+            let minor = if t.core_dia_mm > 0.2 && t.core_dia_mm < t.nominal_dia_mm {
+                t.core_dia_mm
+            } else {
+                (t.nominal_dia_mm - 1.226 * t.pitch_mm).max(0.5 * t.nominal_dia_mm)
+            };
+            (0.5 * minor) as f32
+        };
+
+        // Crisp cyan for internal threads, warm amber for external threads
+        let col = if t.is_internal {
+            [0.06, 0.62, 0.88, 0.96]
+        } else {
+            [0.88, 0.54, 0.08, 0.96]
+        };
+
+        let len = (t.length_mm as f32).max(1.0);
+        let segs = 36usize;
+        // 270-degree (3/4) solid DIN ISO 6410-1 cosmetic arc at entry and exit
+        let arc_segs = (segs * 3) / 4;
+        for end_t in [0.0_f32, len] {
+            let center = origin + axis * end_t;
+            for s in 0..arc_segs {
+                let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let p0 = center + (u * a0.cos() + v * a0.sin()) * r_ring;
+                let p1 = center + (u * a1.cos() + v * a1.sin()) * r_ring;
+                out.push((p0.to_array(), p1.to_array(), col));
+            }
+        }
+        // Two thin axial cosmetic silhouette lines linking entry & exit rings
+        for a in [0.0_f32, std::f32::consts::PI] {
+            let offset = (u * a.cos() + v * a.sin()) * r_ring;
+            let p0 = origin + offset;
+            let p1 = origin + axis * len + offset;
+            out.push((p0.to_array(), p1.to_array(), [col[0], col[1], col[2], 0.65]));
+        }
+    }
+    out
 }
 
 pub struct CadViewportCallback {
@@ -987,6 +1109,8 @@ pub struct CadViewportCallback {
     pub fem_overlay_revision: u64,
     pub cam_overlay_lines: Vec<([f32; 3], [f32; 3], [f32; 4])>,
     pub cam_overlay_revision: u64,
+    pub thread_overlay_lines: Vec<([f32; 3], [f32; 3], [f32; 4])>,
+    pub thread_overlay_revision: u64,
 }
 
 impl egui_wgpu::CallbackTrait for CadViewportCallback {
@@ -1028,6 +1152,11 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             res.upload_planes_if_needed(device, &self.plane_items, self.plane_half_size);
         }
         res.upload_cam_lines_if_needed(device, &self.cam_overlay_lines, self.cam_overlay_revision);
+        res.upload_thread_lines_if_needed(
+            device,
+            &self.thread_overlay_lines,
+            self.thread_overlay_revision,
+        );
 
         let (sel_f, n_sf) = pack_u32_64(&self.selected_faces);
         let (sel_e, n_se) = pack_u32_64(&self.selected_edges);
@@ -1142,6 +1271,18 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                     render_pass.set_bind_group(0, &res.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, pqvb.slice(..));
                     render_pass.draw(0..res.planes_quad_vert_count, 0..1);
+                }
+            }
+        }
+
+        // 3D Cosmetic Thread Rings (DIN ISO 6410-1)
+        if !self.thread_overlay_lines.is_empty() {
+            if let Some(tvb) = &res.thread_line_vbuf {
+                if res.thread_line_vert_count > 0 {
+                    render_pass.set_pipeline(&res.line_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, tvb.slice(..));
+                    render_pass.draw(0..res.thread_line_vert_count, 0..1);
                 }
             }
         }
@@ -1289,9 +1430,9 @@ fn build_dynamic_ref_planes(
         let (line_col, quad_col) = if item.is_preview {
             ([0.96, 0.62, 0.04, 1.0], [1.0, 0.72, 0.10, 0.24])
         } else if item.selected {
-            ([0.85, 0.12, 0.16, 1.0], [0.85, 0.12, 0.16, 0.18])
+            ([0.82, 0.07, 0.10, 1.0], [0.82, 0.07, 0.10, 0.18])
         } else if item.hovered {
-            ([1.0, 0.48, 0.04, 1.0], [1.0, 0.58, 0.10, 0.22])
+            ([0.09, 0.40, 0.85, 1.0], [0.09, 0.40, 0.85, 0.20])
         } else {
             (
                 [item.color[0], item.color[1], item.color[2], 0.80],
@@ -1382,5 +1523,38 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} WGSL validation failed: {e:?}"));
         }
+    }
+
+    #[test]
+    fn cosmetic_thread_rings_generate_for_cosmetic_and_skip_modeled_3d() {
+        let cosmetic = DetectedThread::explicit(
+            4,
+            "M8",
+            8.0,
+            1.25,
+            6.8,
+            16.0,
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            true,
+            false,
+            false,
+        );
+        let modeled = DetectedThread::explicit(
+            5,
+            "M10",
+            10.0,
+            1.5,
+            8.5,
+            20.0,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            false,
+            false,
+            true,
+        );
+        let lines = build_cosmetic_thread_rings(&[cosmetic, modeled]);
+        // 2 ends * 27 segments (270 deg) + 2 axial witness lines = 56 segments for the cosmetic thread only
+        assert_eq!(lines.len(), 56);
     }
 }

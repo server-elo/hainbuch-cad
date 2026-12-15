@@ -5,12 +5,18 @@ pub mod cam;
 pub mod dag;
 pub mod drawing;
 pub mod fem;
+pub mod live_sync;
 pub mod params;
 pub mod project;
+pub mod threads;
 
 pub use dag::DependencyGraph;
 pub use params::{
     eval_expression, resolve_parameters, GlobalParameter, ParamError, ParameterBinding,
+};
+pub use threads::{
+    lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread, IsoThreadSpec,
+    KnurlPattern, ThreadDetectionSource, DIN82_PITCHES_MM, ISO_THREAD_SPECS,
 };
 
 use hainbuch_kernel::{
@@ -33,6 +39,10 @@ fn legacy_schema_version() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_countersink_angle() -> f64 {
+    90.0
 }
 
 fn default_std_plane_visibility() -> [bool; 6] {
@@ -572,6 +582,14 @@ pub enum FeatureKind {
         through_all: bool,
         counterbore_dia_mm: f64,
         counterbore_depth_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_designation: Option<String>,
+        #[serde(default)]
+        countersink_dia_mm: f64,
+        #[serde(default = "default_countersink_angle")]
+        countersink_angle_deg: f64,
+        #[serde(default)]
+        modeled_thread_3d: bool,
     },
     CircularHolePattern {
         plane: PlaneRef,
@@ -702,6 +720,62 @@ pub enum FeatureKind {
         spine_points: Vec<[f64; 3]>,
         cut: bool,
     },
+    /// Parametric ISO / DIN thread (cosmetic engineering metadata or true 3D helical B-Rep cut).
+    Thread {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default)]
+        x_mm: f64,
+        #[serde(default)]
+        y_mm: f64,
+        designation: String,
+        nominal_dia_mm: f64,
+        pitch_mm: f64,
+        length_mm: f64,
+        #[serde(default)]
+        through_all: bool,
+        #[serde(default)]
+        is_internal: bool,
+        #[serde(default)]
+        left_hand: bool,
+        #[serde(default)]
+        modeled_3d: bool,
+        #[serde(default)]
+        add_chamfer_lead: bool,
+    },
+    /// DIN 82 knurling pattern (RAA / RGE / RBL / RBR) on a cylindrical surface.
+    Knurl {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        pattern: KnurlPattern,
+        pitch_mm: f64,
+        length_mm: f64,
+        #[serde(default)]
+        offset_mm: f64,
+        depth_mm: f64,
+        #[serde(default)]
+        modeled_3d: bool,
+    },
+    /// Revolved annular groove / undercut (DIN 76 relief groove or DIN 3771 O-Ring groove).
+    Groove {
+        #[serde(default)]
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default)]
+        offset_mm: f64,
+        width_mm: f64,
+        depth_mm: f64,
+        #[serde(default)]
+        is_internal: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,6 +831,9 @@ impl FeatureNode {
             FeatureKind::BooleanCombine { .. } => "[BL]",
             FeatureKind::RevolveCut { .. } => "[RC]",
             FeatureKind::SweepProfile { .. } => "[SP]",
+            FeatureKind::Thread { .. } => "[TH]",
+            FeatureKind::Knurl { .. } => "[KN]",
+            FeatureKind::Groove { .. } => "[GR]",
         }
     }
 }
@@ -883,12 +960,14 @@ pub struct RebuildOutput {
     pub resolved_planes: Vec<ResolvedRefPlane>,
     pub resolved_parameters: HashMap<String, f64>,
     pub dag: DependencyGraph,
+    pub detected_threads: Vec<DetectedThread>,
+    pub detected_knurls: Vec<DetectedKnurl>,
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
 }
 
-const CACHE_FORMAT: u64 = 1;
+const CACHE_FORMAT: u64 = 2;
 const MAX_CACHE_ENTRIES: usize = 512;
 
 struct CacheEntry {
@@ -926,6 +1005,8 @@ struct EvalState {
     ref_geometry: Vec<RefGeometry>,
     current_solid: Option<BrepSolid>,
     cached_mesh: Option<RenderMesh>,
+    explicit_threads: Vec<DetectedThread>,
+    detected_knurls: Vec<DetectedKnurl>,
     diagnostics: Vec<FeatureDiagnostic>,
     last_evaluated_id: Option<FeatureId>,
 }
@@ -943,6 +1024,8 @@ impl EvalState {
             ref_geometry: Vec::new(),
             current_solid: None,
             cached_mesh: None,
+            explicit_threads: Vec::new(),
+            detected_knurls: Vec::new(),
             diagnostics: Vec::new(),
             last_evaluated_id: None,
         }
@@ -983,6 +1066,8 @@ impl EvalState {
             ref_geometry: self.ref_geometry.clone(),
             current_solid,
             cached_mesh: self.cached_mesh.clone(),
+            explicit_threads: self.explicit_threads.clone(),
+            detected_knurls: self.detected_knurls.clone(),
             diagnostics: self.diagnostics.clone(),
             last_evaluated_id: self.last_evaluated_id,
         })
@@ -1659,6 +1744,9 @@ impl PartDocument {
         }
         resolved_planes.extend(state.resolved_user_planes);
 
+        let detected_threads = recognize_threads_from_mesh(&mesh, &state.explicit_threads);
+        let detected_knurls = state.detected_knurls;
+
         RebuildOutput {
             solid: state.current_solid,
             mesh,
@@ -1670,6 +1758,8 @@ impl PartDocument {
             resolved_planes,
             resolved_parameters,
             dag,
+            detected_threads,
+            detected_knurls,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
@@ -1746,6 +1836,24 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::HoleWizard { counterbore_depth_mm, .. }, "counterbore_depth_mm") => {
             *counterbore_depth_mm = val
         }
+        (FeatureKind::HoleWizard { countersink_dia_mm, .. }, "countersink_dia_mm") => {
+            *countersink_dia_mm = val
+        }
+        (FeatureKind::HoleWizard { countersink_angle_deg, .. }, "countersink_angle_deg") => {
+            *countersink_angle_deg = val
+        }
+        (FeatureKind::Thread { nominal_dia_mm, .. }, "nominal_dia_mm") => *nominal_dia_mm = val,
+        (FeatureKind::Thread { pitch_mm, .. }, "pitch_mm") => *pitch_mm = val,
+        (FeatureKind::Thread { length_mm, .. }, "length_mm") => *length_mm = val,
+        (FeatureKind::Thread { x_mm, .. }, "x_mm") => *x_mm = val,
+        (FeatureKind::Thread { y_mm, .. }, "y_mm") => *y_mm = val,
+        (FeatureKind::Knurl { pitch_mm, .. }, "pitch_mm") => *pitch_mm = val,
+        (FeatureKind::Knurl { length_mm, .. }, "length_mm") => *length_mm = val,
+        (FeatureKind::Knurl { offset_mm, .. }, "offset_mm") => *offset_mm = val,
+        (FeatureKind::Knurl { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::Groove { offset_mm, .. }, "offset_mm") => *offset_mm = val,
+        (FeatureKind::Groove { width_mm, .. }, "width_mm") => *width_mm = val,
+        (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
             *bolt_circle_dia_mm = val
         }
@@ -2099,10 +2207,29 @@ impl EvalState {
                 through_all,
                 counterbore_dia_mm,
                 counterbore_depth_mm,
+                thread_designation,
+                countersink_dia_mm,
+                countersink_angle_deg,
+                modeled_thread_3d,
             } => {
+                let thread_spec = thread_designation
+                    .as_deref()
+                    .and_then(lookup_thread_spec);
+                let eff_dia = if let Some(spec) = thread_spec {
+                    if *diameter_mm <= 0.0
+                        || (*diameter_mm - spec.nominal_dia_mm).abs() < 0.05
+                    {
+                        spec.core_drill_mm
+                    } else {
+                        *diameter_mm
+                    }
+                } else {
+                    *diameter_mm
+                };
+
                 if !valid_coord(*x_mm)
                     || !valid_coord(*y_mm)
-                    || !valid_pos(*diameter_mm, 0.0)
+                    || !valid_pos(eff_dia, 0.0)
                     || (!*through_all && !valid_pos(*depth_mm, 0.001))
                     || !counterbore_dia_mm.is_finite()
                     || *counterbore_dia_mm < 0.0
@@ -2110,15 +2237,21 @@ impl EvalState {
                     || !counterbore_depth_mm.is_finite()
                     || *counterbore_depth_mm < 0.0
                     || *counterbore_depth_mm > MAX_CAD_DIM_MM
+                    || !countersink_dia_mm.is_finite()
+                    || *countersink_dia_mm < 0.0
+                    || *countersink_dia_mm > MAX_CAD_DIM_MM
+                    || !countersink_angle_deg.is_finite()
+                    || *countersink_angle_deg < 10.0
+                    || *countersink_angle_deg > 175.0
                 {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Bohrungsposition, Durchmesser und Tiefe müssen endlich und gültig sein",
+                        "Bohrungsposition, Durchmesser, Senkung und Tiefe müssen endlich und gültig sein",
                     ));
                 } else if let Some(base) = self.take_solid() {
                     let frame = plane.to_frame();
-                    let r = (*diameter_mm * 0.5).max(0.2);
+                    let r = (eff_dia * 0.5).max(0.2);
                     let d = if *through_all {
                         dynamic_through_all_depth(&base)
                     } else {
@@ -2132,7 +2265,7 @@ impl EvalState {
                         },
                         Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
-                    if *counterbore_dia_mm > *diameter_mm && *counterbore_depth_mm > 0.05 {
+                    if *counterbore_dia_mm > eff_dia && *counterbore_depth_mm > 0.05 {
                         match BrepSolid::extrude_circle(
                             frame,
                             [*x_mm, *y_mm],
@@ -2149,6 +2282,107 @@ impl EvalState {
                             Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     }
+                    if *countersink_dia_mm > eff_dia + 0.05 {
+                        let half_rad = (*countersink_angle_deg * 0.5).to_radians();
+                        let tan_half = half_rad.tan().max(0.1);
+                        let csk_depth = (0.5 * (*countersink_dia_mm - eff_dia)) / tan_half;
+                        if csk_depth > 0.02 {
+                            let over = 0.2;
+                            let r_top = 0.5 * *countersink_dia_mm + over * tan_half;
+                            let r_bot = (0.5 * eff_dia).max(0.1);
+                            let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
+                            let csk_plane = PlaneFrame {
+                                origin: hole_world,
+                                ..frame
+                            };
+                            match BrepSolid::loft_circles(
+                                csk_plane,
+                                &[-over, csk_depth],
+                                &[r_top, r_bot],
+                                true,
+                            ) {
+                                Ok(csk) => match acc.cut(&csk) {
+                                    Ok(res) => acc = res,
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                },
+                                Err(e) => {
+                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(raw_desig) =
+                        thread_designation.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let (canon_desig, nom_dia, pitch, core_dia) = if let Some(spec) = thread_spec {
+                            (
+                                spec.designation.to_string(),
+                                spec.nominal_dia_mm,
+                                spec.pitch_mm,
+                                spec.core_drill_mm,
+                            )
+                        } else {
+                            let p = (eff_dia * 0.15).clamp(0.5, 4.0);
+                            (raw_desig.to_string(), eff_dia + p, p, eff_dia)
+                        };
+
+                        let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
+                        let n = frame.normal;
+                        let (thread_start, thread_len) = if *through_all {
+                            let (t_lo, t_hi) = solid_axial_bounds_along(&acc, hole_world, n);
+                            let span = (t_hi - t_lo).clamp(pitch * 0.5, 500.0);
+                            (
+                                [
+                                    hole_world[0] + n[0] * t_lo,
+                                    hole_world[1] + n[1] * t_lo,
+                                    hole_world[2] + n[2] * t_lo,
+                                ],
+                                span,
+                            )
+                        } else {
+                            (hole_world, (*depth_mm).clamp(pitch * 0.5, 500.0))
+                        };
+
+                        if *modeled_thread_3d {
+                            match acc.apply_helical_thread(
+                                thread_start,
+                                n,
+                                nom_dia,
+                                pitch,
+                                thread_len,
+                                true,
+                                false,
+                            ) {
+                                Ok(res) => acc = res,
+                                Err(e) => {
+                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
+                                }
+                            }
+                        }
+
+                        let mid_origin = [
+                            thread_start[0] + n[0] * (0.5 * thread_len),
+                            thread_start[1] + n[1] * (0.5 * thread_len),
+                            thread_start[2] + n[2] * (0.5 * thread_len),
+                        ];
+                        self.explicit_threads.push(DetectedThread::explicit(
+                            0,
+                            &canon_desig,
+                            nom_dia,
+                            pitch,
+                            core_dia,
+                            thread_len,
+                            mid_origin,
+                            n,
+                            true,
+                            false,
+                            *modeled_thread_3d,
+                        ));
+                    }
+
                     self.set_solid(Some(acc));
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3556,8 +3790,490 @@ impl EvalState {
                     ));
                 }
             }
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                plane,
+                x_mm,
+                y_mm,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                through_all,
+                is_internal,
+                left_hand,
+                modeled_3d,
+                add_chamfer_lead,
+            } => {
+                if !valid_coord(*x_mm)
+                    || !valid_coord(*y_mm)
+                    || !nominal_dia_mm.is_finite()
+                    || *nominal_dia_mm < 1.5
+                    || *nominal_dia_mm > MAX_CAD_DIM_MM
+                    || !pitch_mm.is_finite()
+                    || *pitch_mm < 0.25
+                    || *pitch_mm >= *nominal_dia_mm * 0.45
+                    || (!*through_all
+                        && (!length_mm.is_finite()
+                            || *length_mm < *pitch_mm * 0.5
+                            || *length_mm > 500.0))
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Gewindeparameter (Nenndurchmesser >= 1,5 mm, Steigung, Länge) ungültig",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkörper vorhanden",
+                    ));
+                } else {
+                    let resolved_cyl =
+                        self.resolve_target_cylinder(feat.id, *face_id, face_signature.as_ref());
+                    if let Ok(cyl_opt) = resolved_cyl {
+                        if let Some(base) = self.take_solid() {
+                            let (resolved_fid, start_origin, axis_dir, eff_len, eff_internal) =
+                                if let Some(cyl) = cyl_opt {
+                                    let span = (cyl.t_max - cyl.t_min).max(*pitch_mm * 0.5);
+                                    let len = if *through_all || *length_mm <= 0.0 {
+                                        span.clamp(*pitch_mm * 0.5, 500.0)
+                                    } else {
+                                        (*length_mm).min(span).clamp(*pitch_mm * 0.5, 500.0)
+                                    };
+                                    let start = [
+                                        cyl.axis_ref[0] + cyl.axis_dir[0] * cyl.t_min,
+                                        cyl.axis_ref[1] + cyl.axis_dir[1] * cyl.t_min,
+                                        cyl.axis_ref[2] + cyl.axis_dir[2] * cyl.t_min,
+                                    ];
+                                    (cyl.face_id, start, cyl.axis_dir, len, cyl.is_internal)
+                                } else {
+                                    let frame = plane.to_frame();
+                                    let world_pt = frame.to_world(*x_mm, *y_mm).to_array();
+                                    let n = frame.normal;
+                                    let (start, len) = if *through_all {
+                                        let (t_lo, t_hi) =
+                                            solid_axial_bounds_along(&base, world_pt, n);
+                                        (
+                                            [
+                                                world_pt[0] + n[0] * t_lo,
+                                                world_pt[1] + n[1] * t_lo,
+                                                world_pt[2] + n[2] * t_lo,
+                                            ],
+                                            (t_hi - t_lo).clamp(*pitch_mm * 0.5, 500.0),
+                                        )
+                                    } else {
+                                        (world_pt, (*length_mm).clamp(*pitch_mm * 0.5, 500.0))
+                                    };
+                                    (*face_id, start, n, len, *is_internal)
+                                };
+
+                            let mut acc = base;
+                            if *modeled_3d {
+                                match acc.apply_helical_thread(
+                                    start_origin,
+                                    axis_dir,
+                                    *nominal_dia_mm,
+                                    *pitch_mm,
+                                    eff_len,
+                                    eff_internal,
+                                    *left_hand,
+                                ) {
+                                    Ok(res) => acc = res,
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                }
+                                if *add_chamfer_lead && eff_internal {
+                                    let csk_depth = (0.5 * *pitch_mm).max(0.25);
+                                    let r_maj = 0.5 * *nominal_dia_mm;
+                                    let r_core = (r_maj - 0.5 * *pitch_mm).max(0.2);
+                                    if let Some(lead_frame) =
+                                        plane_frame_from_axis(start_origin, axis_dir)
+                                    {
+                                        if let Ok(cone) = BrepSolid::loft_circles(
+                                            lead_frame,
+                                            &[-0.15, csk_depth],
+                                            &[r_maj + 0.15, r_core],
+                                            true,
+                                        ) {
+                                            if let Ok(cut_res) = acc.cut(&cone) {
+                                                acc = cut_res;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let core_dia = lookup_thread_spec(designation)
+                                .map(|s| s.core_drill_mm)
+                                .unwrap_or((*nominal_dia_mm - *pitch_mm).max(0.5));
+                            let mid_origin = [
+                                start_origin[0] + axis_dir[0] * (0.5 * eff_len),
+                                start_origin[1] + axis_dir[1] * (0.5 * eff_len),
+                                start_origin[2] + axis_dir[2] * (0.5 * eff_len),
+                            ];
+                            self.explicit_threads.push(DetectedThread::explicit(
+                                resolved_fid,
+                                designation,
+                                *nominal_dia_mm,
+                                *pitch_mm,
+                                core_dia,
+                                eff_len,
+                                mid_origin,
+                                axis_dir,
+                                eff_internal,
+                                *left_hand,
+                                *modeled_3d,
+                            ));
+                            self.set_solid(Some(acc));
+                        }
+                    }
+                }
+            }
+            FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                plane,
+                pattern,
+                pitch_mm,
+                length_mm,
+                offset_mm,
+                depth_mm,
+                modeled_3d,
+            } => {
+                if !pitch_mm.is_finite()
+                    || *pitch_mm < 0.3
+                    || !depth_mm.is_finite()
+                    || *depth_mm <= 0.05
+                    || !length_mm.is_finite()
+                    || *length_mm < 0.0
+                    || !offset_mm.is_finite()
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Rändel-Parameter (Teilung >= 0,3 mm, Tiefe > 0,05 mm, Länge/Versatz) ungültig",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkörper vorhanden",
+                    ));
+                } else {
+                    let resolved_cyl =
+                        self.resolve_target_cylinder(feat.id, *face_id, face_signature.as_ref());
+                    if let Ok(cyl_opt) = resolved_cyl {
+                        if let Some(base) = self.take_solid() {
+                            let (resolved_fid, start_origin, axis_dir, dia_mm, eff_len) =
+                                if let Some(cyl) = cyl_opt {
+                                    let span = (cyl.t_max - cyl.t_min).max(1.0);
+                                    let len = if *length_mm > 0.0 {
+                                        *length_mm
+                                    } else {
+                                        (span - *offset_mm).max(1.0)
+                                    };
+                                    let t0 = cyl.t_min + *offset_mm;
+                                    let start = [
+                                        cyl.axis_ref[0] + cyl.axis_dir[0] * t0,
+                                        cyl.axis_ref[1] + cyl.axis_dir[1] * t0,
+                                        cyl.axis_ref[2] + cyl.axis_dir[2] * t0,
+                                    ];
+                                    (cyl.face_id, start, cyl.axis_dir, 2.0 * cyl.radius_mm, len)
+                                } else {
+                                    let frame = plane.to_frame();
+                                    let n = frame.normal;
+                                    let (t_lo, t_hi) =
+                                        solid_axial_bounds_along(&base, frame.origin, n);
+                                    let t0 = t_lo + *offset_mm;
+                                    let start = [
+                                        frame.origin[0] + n[0] * t0,
+                                        frame.origin[1] + n[1] * t0,
+                                        frame.origin[2] + n[2] * t0,
+                                    ];
+                                    let len = if *length_mm > 0.0 {
+                                        *length_mm
+                                    } else {
+                                        (t_hi - t_lo - *offset_mm).max(1.0)
+                                    };
+                                    let dia = estimate_bbox_cross_dia(&base, n);
+                                    (*face_id, start, n, dia, len)
+                                };
+
+                            let mut acc = base;
+                            if *modeled_3d {
+                                let clamped_depth = (*depth_mm).min(dia_mm * 0.19).max(0.06);
+                                match acc.apply_knurl(
+                                    start_origin,
+                                    axis_dir,
+                                    dia_mm,
+                                    eff_len.max(1.0),
+                                    *pitch_mm,
+                                    clamped_depth,
+                                    pattern.to_kernel_code(),
+                                ) {
+                                    Ok(res) => acc = res,
+                                    Err(e) => self
+                                        .diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                }
+                            }
+                            let mid_origin = [
+                                start_origin[0] + axis_dir[0] * (0.5 * eff_len),
+                                start_origin[1] + axis_dir[1] * (0.5 * eff_len),
+                                start_origin[2] + axis_dir[2] * (0.5 * eff_len),
+                            ];
+                            self.detected_knurls.push(DetectedKnurl::new(
+                                resolved_fid,
+                                *pattern,
+                                *pitch_mm,
+                                dia_mm,
+                                eff_len,
+                                mid_origin,
+                                axis_dir,
+                            ));
+                            self.set_solid(Some(acc));
+                        }
+                    }
+                }
+            }
+            FeatureKind::Groove {
+                face_id,
+                face_signature,
+                plane,
+                offset_mm,
+                width_mm,
+                depth_mm,
+                is_internal,
+            } => {
+                if !offset_mm.is_finite()
+                    || !width_mm.is_finite()
+                    || *width_mm < 0.1
+                    || !depth_mm.is_finite()
+                    || *depth_mm < 0.05
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Einstich-Parameter (Breite >= 0,1 mm, Tiefe >= 0,05 mm, Versatz) ungültig",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkörper vorhanden",
+                    ));
+                } else {
+                    let resolved_cyl =
+                        self.resolve_target_cylinder(feat.id, *face_id, face_signature.as_ref());
+                    if let Ok(cyl_opt) = resolved_cyl {
+                        if let Some(base) = self.take_solid() {
+                            let (center, axis_dir, base_dia, eff_internal) =
+                                if let Some(cyl) = cyl_opt {
+                                    let t_mid = 0.5 * (cyl.t_min + cyl.t_max) + *offset_mm;
+                                    let ctr = [
+                                        cyl.axis_ref[0] + cyl.axis_dir[0] * t_mid,
+                                        cyl.axis_ref[1] + cyl.axis_dir[1] * t_mid,
+                                        cyl.axis_ref[2] + cyl.axis_dir[2] * t_mid,
+                                    ];
+                                    (ctr, cyl.axis_dir, 2.0 * cyl.radius_mm, cyl.is_internal)
+                                } else {
+                                    let frame = plane.to_frame();
+                                    let n = frame.normal;
+                                    let ctr = [
+                                        frame.origin[0] + n[0] * *offset_mm,
+                                        frame.origin[1] + n[1] * *offset_mm,
+                                        frame.origin[2] + n[2] * *offset_mm,
+                                    ];
+                                    let dia = estimate_bbox_cross_dia(&base, n);
+                                    (ctr, n, dia, *is_internal)
+                                };
+
+                            let mut acc = base;
+                            match acc.apply_revolved_groove(
+                                center,
+                                axis_dir,
+                                base_dia,
+                                *width_mm,
+                                *depth_mm,
+                                eff_internal,
+                            ) {
+                                Ok(res) => acc = res,
+                                Err(e) => self
+                                    .diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            }
+                            self.set_solid(Some(acc));
+                        }
+                    }
+                }
+            }
         }
     }
+
+    fn resolve_target_cylinder(
+        &mut self,
+        feat_id: FeatureId,
+        face_id: u32,
+        face_signature: Option<&FaceSignature>,
+    ) -> Result<Option<ResolvedCylinder>, ()> {
+        if face_id == 0 && face_signature.is_none() {
+            return Ok(None);
+        }
+        let Some(mesh) = self.get_or_build_resolve_mesh() else {
+            return Ok(None);
+        };
+        let target_id = if let Some(sig) = face_signature {
+            let res = resolve_faces(mesh, &[face_id], std::slice::from_ref(sig));
+            if !res.ambiguous.is_empty() {
+                self.diagnostics.push(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::AmbiguousReference,
+                    "Mehrdeutige Zylinderflächen-Referenz",
+                ));
+                return Err(());
+            }
+            if !res.missing.is_empty() || res.ids.is_empty() {
+                self.diagnostics.push(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::MissingReference,
+                    "Referenzierte Zylinderfläche nicht mehr vorhanden",
+                ));
+                return Err(());
+            }
+            res.ids[0]
+        } else {
+            face_id
+        };
+
+        let Some(f) = mesh.faces.iter().find(|f| f.id == target_id) else {
+            if face_signature.is_some() {
+                self.diagnostics.push(FeatureDiagnostic::error(
+                    feat_id,
+                    DiagCode::MissingReference,
+                    format!("Zylinderfläche #{target_id} nicht gefunden"),
+                ));
+                return Err(());
+            }
+            return Ok(None);
+        };
+        if !(f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder) {
+            return Ok(None);
+        }
+        let Some((axis_ref, axis_dir, t_min, t_max)) =
+            threads::cylinder_face_axial_interval(f, mesh)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ResolvedCylinder {
+            face_id: f.id,
+            radius_mm: f.radius_mm,
+            is_internal: f.is_internal,
+            axis_ref,
+            axis_dir,
+            t_min,
+            t_max,
+        }))
+    }
+}
+
+struct ResolvedCylinder {
+    face_id: u32,
+    radius_mm: f64,
+    is_internal: bool,
+    axis_ref: [f64; 3],
+    axis_dir: [f64; 3],
+    t_min: f64,
+    t_max: f64,
+}
+
+fn solid_axial_bounds_along(solid: &BrepSolid, origin: [f64; 3], dir: [f64; 3]) -> (f64, f64) {
+    let mp = solid.mass_properties();
+    let xs = [mp.bbox_min[0], mp.bbox_max[0]];
+    let ys = [mp.bbox_min[1], mp.bbox_max[1]];
+    let zs = [mp.bbox_min[2], mp.bbox_max[2]];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if len < 1e-9 {
+        return (0.0, 10.0);
+    }
+    let u = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let mut t_lo = f64::INFINITY;
+    let mut t_hi = f64::NEG_INFINITY;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let t = (x - origin[0]) * u[0] + (y - origin[1]) * u[1] + (z - origin[2]) * u[2];
+                t_lo = t_lo.min(t);
+                t_hi = t_hi.max(t);
+            }
+        }
+    }
+    if t_lo.is_finite() && t_hi.is_finite() && t_hi > t_lo {
+        (t_lo, t_hi)
+    } else {
+        (0.0, 10.0)
+    }
+}
+
+fn estimate_bbox_cross_dia(solid: &BrepSolid, axis_dir: [f64; 3]) -> f64 {
+    let mp = solid.mass_properties();
+    let ext = [
+        (mp.bbox_max[0] - mp.bbox_min[0]).abs(),
+        (mp.bbox_max[1] - mp.bbox_min[1]).abs(),
+        (mp.bbox_max[2] - mp.bbox_min[2]).abs(),
+    ];
+    let mut sum = 0.0;
+    let mut cnt = 0.0;
+    for k in 0..3 {
+        if axis_dir[k].abs() < 0.7 {
+            sum += ext[k];
+            cnt += 1.0;
+        }
+    }
+    if cnt > 0.0 {
+        (sum / cnt).max(3.0)
+    } else {
+        10.0
+    }
+}
+
+fn plane_frame_from_axis(origin: [f64; 3], axis_dir: [f64; 3]) -> Option<PlaneFrame> {
+    let len = (axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1] + axis_dir[2] * axis_dir[2])
+        .sqrt();
+    if !len.is_finite() || len < 1e-9 {
+        return None;
+    }
+    let n = [axis_dir[0] / len, axis_dir[1] / len, axis_dir[2] / len];
+    let ref_v = if n[0].abs() < 0.85 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let dot = ref_v[0] * n[0] + ref_v[1] * n[1] + ref_v[2] * n[2];
+    let u_raw = [
+        ref_v[0] - n[0] * dot,
+        ref_v[1] - n[1] * dot,
+        ref_v[2] - n[2] * dot,
+    ];
+    let u_len = (u_raw[0] * u_raw[0] + u_raw[1] * u_raw[1] + u_raw[2] * u_raw[2]).sqrt();
+    if u_len < 1e-9 {
+        return None;
+    }
+    let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+    let v = [
+        n[1] * u[2] - n[2] * u[1],
+        n[2] * u[0] - n[0] * u[2],
+        n[0] * u[1] - n[1] * u[0],
+    ];
+    Some(PlaneFrame {
+        origin,
+        u_axis: u,
+        v_axis: v,
+        normal: n,
+    })
 }
 
 fn profile_to_polygon_2d(profile: &ClosedProfile2D) -> Vec<[f64; 2]> {
@@ -4947,6 +5663,10 @@ mod tests {
                 through_all: true,
                 counterbore_dia_mm: 0.0,
                 counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
             },
         );
         let out_cut = reimp.rebuild(0.25);
@@ -5701,5 +6421,259 @@ mod tests {
         doc.set_feature_suppressed_checked(boss_id, false).unwrap();
         doc.set_feature_suppressed_checked(fillet_id, false).unwrap();
         assert!(!doc.feature(fillet_id).unwrap().suppressed);
+    }
+
+    #[test]
+    fn horizontal_m8_core_bore_auto_recognized_as_iso_m8_thread() {
+        let mut doc = PartDocument::empty("HorizontalM8Block");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "BlockSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Block30",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: true,
+                reverse: false,
+            },
+        );
+        // Horizontal Ø6.8 mm bore along Z-axis (BasePlane::Front normal = +Z)
+        doc.push_feature(
+            "Kernloch_M8_Z",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                diameter_mm: 6.8,
+                depth_mm: 30.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+
+        let out = doc.rebuild(0.2);
+        assert!(
+            !out.has_errors(),
+            "horizontal M8 block rebuild failed: {:?}",
+            out.diagnostics
+        );
+        let m8 = out
+            .detected_threads
+            .iter()
+            .find(|t| t.designation == "M8" && t.is_internal)
+            .expect("horizontal Ø6.8 mm Z-axis bore must auto-recognize as internal M8 thread");
+        assert!((m8.nominal_dia_mm - 8.0).abs() < 1e-6);
+        assert!((m8.pitch_mm - 1.25).abs() < 1e-6);
+        assert!((m8.core_dia_mm - 6.8).abs() < 1e-6);
+        assert_eq!(m8.source, ThreadDetectionSource::IsoCoreDrillMatch);
+        assert!(
+            m8.axis_dir[2].abs() > 0.99,
+            "expected Z-axis direction, got {:?}",
+            m8.axis_dir
+        );
+    }
+
+    #[test]
+    fn explicit_3d_external_and_internal_thread_knurl_groove_and_threaded_hole_wizard_build_cleanly()
+    {
+        // 1. External shaft (Ø20 mm × 40 mm) with DIN 82 DiamondRGE knurl + DIN 76 groove + stepped M8 external 3D thread
+        let mut shaft_doc = PartDocument::empty("KnurlGrooveThreadShaft");
+        let mut sk_main = Sketch2D::new();
+        sk_main.add_circle(0.0, 0.0, 10.0, false);
+        let sk_main_id = shaft_doc.push_feature(
+            "SchaftD20",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk_main,
+            },
+        );
+        shaft_doc.push_feature(
+            "SchaftExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_main_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let base_out = shaft_doc.rebuild(0.25);
+        assert!(!base_out.has_errors());
+        let cyl_face = base_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal)
+            .expect("shaft outer cylinder face");
+        let cyl_sig = FaceSignature::from(cyl_face);
+
+        shaft_doc.push_feature(
+            "Raendel_RGE",
+            FeatureKind::Knurl {
+                face_id: cyl_face.id,
+                face_signature: Some(cyl_sig.clone()),
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                pattern: KnurlPattern::DiamondRGE,
+                pitch_mm: 1.0,
+                length_mm: 12.0,
+                offset_mm: 2.0,
+                depth_mm: 0.35,
+                modeled_3d: true,
+            },
+        );
+        shaft_doc.push_feature(
+            "Einstich_DIN76",
+            FeatureKind::Groove {
+                face_id: cyl_face.id,
+                face_signature: Some(cyl_sig),
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                offset_mm: 8.0,
+                width_mm: 3.0,
+                depth_mm: 1.5,
+                is_internal: false,
+            },
+        );
+        let out_kg = shaft_doc.rebuild(0.3);
+        assert!(
+            !out_kg.has_errors(),
+            "knurl + groove rebuild failed: {:?}",
+            out_kg.diagnostics
+        );
+        assert!(out_kg.mass_props.volume_mm3 < base_out.mass_props.volume_mm3 - 50.0);
+        assert_eq!(out_kg.detected_knurls.len(), 1);
+        assert_eq!(out_kg.detected_knurls[0].callout, "RGE 1,0 DIN 82");
+
+        // 2. External M8x1.25 3D helical thread on Ø8 mm × 16 mm stud
+        let mut bolt_doc = PartDocument::empty("ExternalM8Bolt");
+        let mut sk_bolt = Sketch2D::new();
+        sk_bolt.add_circle(0.0, 0.0, 4.0, false);
+        let sk_bolt_id = bolt_doc.push_feature(
+            "BolzenD8",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk_bolt,
+            },
+        );
+        bolt_doc.push_feature(
+            "BolzenExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_bolt_id,
+                depth_mm: 16.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let bolt_base = bolt_doc.rebuild(0.25);
+        let bolt_cyl = bolt_base
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal)
+            .expect("bolt cylinder");
+        bolt_doc.push_feature(
+            "Aussengewinde_M8",
+            FeatureKind::Thread {
+                face_id: bolt_cyl.id,
+                face_signature: Some(FaceSignature::from(bolt_cyl)),
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                designation: "M8".to_string(),
+                nominal_dia_mm: 8.0,
+                pitch_mm: 1.25,
+                length_mm: 10.0,
+                through_all: false,
+                is_internal: false,
+                left_hand: false,
+                modeled_3d: true,
+                add_chamfer_lead: false,
+            },
+        );
+        let bolt_out = bolt_doc.rebuild(0.3);
+        assert!(
+            !bolt_out.has_errors(),
+            "external 3D M8 thread failed: {:?}",
+            bolt_out.diagnostics
+        );
+        assert!(bolt_out.mass_props.volume_mm3 < bolt_base.mass_props.volume_mm3 - 5.0);
+        assert!(bolt_out.detected_threads.iter().any(|t| {
+            t.designation == "M8"
+                && !t.is_internal
+                && t.modeled_3d
+                && t.source == ThreadDetectionSource::ExplicitFeature
+        }));
+
+        // 3. Block with threaded HoleWizard (M8 internal 3D helical thread + 90° countersink)
+        let mut block_doc = PartDocument::empty("ThreadedHoleBlock");
+        let mut sk_blk = Sketch2D::new();
+        sk_blk.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+        let sk_blk_id = block_doc.push_feature(
+            "BlockSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_blk,
+            },
+        );
+        block_doc.push_feature(
+            "BlockExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_blk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let blk_base = block_doc.rebuild(0.25);
+        block_doc.push_feature(
+            "Gewindebohrung_M8",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                diameter_mm: 8.0, // auto-resolves to DIN 336 core drill Ø6.8 mm!
+                depth_mm: 14.0,
+                through_all: false,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: Some("M8".to_string()),
+                countersink_dia_mm: 10.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: true,
+            },
+        );
+        let blk_out = block_doc.rebuild(0.3);
+        assert!(
+            !blk_out.has_errors(),
+            "threaded HoleWizard with 3D thread + countersink failed: {:?}",
+            blk_out.diagnostics
+        );
+        assert!(blk_out.mass_props.volume_mm3 < blk_base.mass_props.volume_mm3 - 400.0);
+        let hw_thread = blk_out
+            .detected_threads
+            .iter()
+            .find(|t| {
+                t.designation == "M8"
+                    && t.is_internal
+                    && t.modeled_3d
+                    && t.source == ThreadDetectionSource::ExplicitFeature
+            })
+            .expect("explicit M8 internal thread from HoleWizard must be reported");
+        assert!((hw_thread.core_dia_mm - 6.8).abs() < 1e-6);
+        assert!((hw_thread.pitch_mm - 1.25).abs() < 1e-6);
     }
 }

@@ -137,3 +137,23 @@ Umfassende Härtung und industrielle Aufrüstung über alle 6 Crates (Kernel, 2D
 - **KI-Agenten-Plattform 4.0 (21 MCP-Tools & komprimiertes 2×-SSAA-Rendering, `hainbuch-agent`):**
   - Pure-Rust RFC-1950/1951-DEFLATE-PNG-Encoder (~20× kleinere PNGs), vollständiger ASCII-5×7-Font, **2× SSAA** und **`annotate_ids`-Flächen-Badges (`F<id>`)** direkt im Zero-GPU-Renderer.
   - Ausbau von 15 auf **21 MCP-Tools** (`cad_edit_sketch`, `cad_measure`, `cad_dfm_check`, `cad_assembly_run`, `cad_cam_generate`, `cad_drawing_annotate`) inklusive `revolve_cut`, `sweep_profile`, `tet10` & B-Rep-Flächen-BCs sowie `hainbuch-cli` `dfm`, `cam` und `render --annotate-ids/--no-ssaa`.
+
+---
+
+## Release 4.1 – ISO-Gewinde (Innen/Außen), DIN 82 Rändeln, Einstiche & SOLIDWORKS 5-Zonen-UI *(Umgesetzt)*
+
+- **Echte 3D-OpenCASCADE-Gewinde, Rändelungen & Einstiche (`hainbuch-kernel`):**
+  - `BrepSolid::apply_helical_thread`: Analytische 3D-Helix (`Geom_CylindricalSurface` + `Geom2d_Line`) mit ISO-68-1-/DIN-13-60°-Trapezprofil für Innen- und Außengewinde (Rechts- & Linksgewinde, Anlauf-/Auslauf-Überstand, 30-Gang-Schutz, wasserdichte `BRepCheck_Analyzer`-Prüfung).
+  - `BrepSolid::apply_knurl`: Echte 3D-DIN-82-Rändelgeometrie für `RAA` (achsparallel), `RGE` (Kreuzrändel ±30°), `RBL` (-30°) und `RBR` (+30°) über gebündelte `TopoDS_Compound`-Fräswerkzeuge.
+  - `BrepSolid::apply_revolved_groove`: 360°-Rotationseinstiche für DIN-76-Gewindefreistiche und DIN-3771-O-Ring-Nuten (außen & innen).
+- **ISO-261-/DIN-13-/ISO-228-/DIN-82-/DIN-76-Datenbank & automatische Mehrachs-Gewindeerkennung (`hainbuch-core/src/threads.rs`):**
+  - Vollständige Normtabelle (`ISO_THREAD_SPECS`: Regelgewinde `M2`..`M36`, Feingewinde `M6x0.75`..`M30x1.5`, Rohrgewinde `G1/8`..`G1/2`) mit exakten DIN-336-Kernlochdurchmessern, DIN-EN-20273-Durchgangslöchern, 90°-Senkdurchmessern und DIN-76-Freistichmaßen sowie `KnurlPattern` (`DIN82_PITCHES_MM`, Callouts wie `RGE 0,8 DIN 82`).
+  - Koordinatenunabhängige Mehrachs-Erkennung (`recognize_threads_from_mesh`) auf X-, Y-, Z- und beliebigen geneigten 3D-Achsen: führt geteilte Halbzylinder zusammen, erkennt DIN-336-Kernlöcher (`±0,12 mm`), modellierte 3D-Helix-Flächencluster (`BSpline`/`Other`) sowie Außenschäfte und liefert `RebuildOutput::{detected_threads, detected_knurls}`.
+  - Neue parametrische Features **`FeatureKind::Thread`**, **`FeatureKind::Knurl`** und **`FeatureKind::Groove`** sowie erweitertes **`FeatureKind::HoleWizard`** (Gewindebezeichnung mit automatischem DIN-336-Kernloch, konische 90°-Senkung & optionales echtes 3D-Gewinde) inklusive DAG- & Parameter-Unterstützung.
+- **2D-Zeichnungsableitung nach DIN ISO 6410-1 & Mehrachs-CAM-Gewindebohren (`drawing.rs`, `cam.rs`):**
+  - Automatische Darstellung dünner **270°-(3/4)-Gewindekreise** nach DIN ISO 6410-1 mit `M8`/`M8 LH`- und DIN-82-Rändel-Callouts in **SVG, PDF und DXF** (echte DXF-`ARC`- & `TEXT`-Entitäten).
+  - Neue CAM-Operation **OP 3C: GEWINDEBOHREN** für vertikale und horizontale Innengewinde mit synchronisiertem Steigungsvorschub (`F = S * P`) für Fanuc (`G84`), Siemens 840D (`CYCLE84` + `CYCLE800`) und Heidenhain TNC (`CYCL DEF 207` + `PLANE SPATIAL`).
+- **Authentische SOLIDWORKS 5-Zonen-Desktop-UI (`hainbuch-app`):**
+  - Klassische Menüleiste (`Datei | Bearbeiten | Ansicht | Einfuegen | Extras | Fenster | Hilfe`), gruppierter CommandManager, einklapp- & skalierbarer FeatureManager (inkl. Drag-and-Drop-Reihenfolge & ziehbarer Rollback-Leiste) und PropertyManager, heller SOLIDWORKS-Studio-Viewport mit HAINBUCH-Rot-Selektion / CAD-Blau-Hover, SOLIDWORKS-Mittelmaustaste + Mac-Trackpad-Navigation sowie dauerhafte Statusleiste mit Live-3D-Koordinaten.
+- **KI-Agenten-Plattform 4.1 (`hainbuch-mcp` & `hainbuch-cli`):**
+  - Volle Unterstützung für `thread`, `knurl`, `groove` und Gewinde-/Senkbohrungen in `cad_add_feature` & `cad_edit_feature` sowie automatische Ausgabe von `detected_threads` und `detected_knurls` in `cad_get_state`, `cad_inspect_topology` und `cad_dfm_check`.

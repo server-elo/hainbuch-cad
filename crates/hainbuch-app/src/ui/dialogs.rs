@@ -2,7 +2,7 @@
 //! and Crash-Recovery startup dialog.
 
 use crate::document::DocumentController;
-use crate::ui::theme::{CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
+use crate::ui::theme::{CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::ui::ViewportTool;
 use crate::viewport::{OrbitCamera, StandardView};
 use egui::{RichText, Vec2};
@@ -33,6 +33,8 @@ pub fn draw_dialogs(
     measure_picks: &mut Vec<MeasurePick>,
     show_mass_modal: &mut bool,
     show_view_popup: &mut bool,
+    show_shortcuts_modal: &mut bool,
+    show_about_modal: &mut bool,
     show_recovery_prompt: &mut bool,
     show_unsaved_close_confirm: &mut bool,
 ) -> DialogAction {
@@ -49,7 +51,7 @@ pub fn draw_dialogs(
                 } else {
                     for (i, pick) in measure_picks.iter().enumerate() {
                         ui.label(
-                            RichText::new(format!("{}. {} — {}", i + 1, pick.label, pick.extra))
+                            RichText::new(format!("{}. {} - {}", i + 1, pick.label, pick.extra))
                                 .strong(),
                         );
                     }
@@ -198,6 +200,55 @@ pub fn draw_dialogs(
                 }
             });
         *show_view_popup &= open;
+    }
+
+    if *show_shortcuts_modal {
+        let mut open = *show_shortcuts_modal;
+        egui::Window::new("Tastenkuerzel & Maussteuerung")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("3D-Navigation (SOLIDWORKS & Trackpad)").strong().color(CAD_NAVY));
+                ui.label("- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)");
+                ui.label("- Shift + Mittlere / Linke oder Rechte Maustaste ziehen: Verschieben (Pan)");
+                ui.label("- Mausrad / 2-Finger-Scrollen / Trackpad-Pinch: Zoomen");
+                ui.label("- Alt + Linksklick ziehen (oder 'Rahmen'): Fenster-/Kreuzungsauswahl");
+                ui.separator();
+                ui.label(RichText::new("Tastenkuerzel").strong().color(CAD_NAVY));
+                ui.label("- 1 .. 6: Standardansichten (Vorne, Hinten, Oben, Unten, Rechts, Links)");
+                ui.label("- 7: Isometrische Ansicht   |   Leertaste: Ausrichtungs-Dialog");
+                ui.label("- F: Auf Modell einpassen   |   O: Perspektive / Orthografisch");
+                ui.label("- P: Drehpunkt auf Auswahl  |   E: Nur Ebenen auswaehlen");
+                ui.label("- Ctrl+Z / Ctrl+Y: Rueckgaengig / Wiederholen");
+                ui.label("- Ctrl+S: Speichern         |   Ctrl+B: Neu aufbauen");
+                ui.label("- Esc: Befehl abbrechen / Auswahl aufheben");
+            });
+        *show_shortcuts_modal = open;
+    }
+
+    if *show_about_modal {
+        let mut open = *show_about_modal;
+        egui::Window::new("Ueber Hainbuch CAD")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("HAINBUCH CAD 4.1")
+                        .strong()
+                        .size(16.0)
+                        .color(HAINBUCH_RED),
+                );
+                ui.label("Parametrischer 3D-B-Rep CAD/FEM/CAM Desktop-Arbeitsplatz");
+                ui.separator();
+                ui.label(RichText::new("Kernel: OpenCASCADE Technology (OCCT) + wgpu 3D").small().color(CAD_MUTED));
+                ui.label(RichText::new("Einheiten: MMGS (Millimeter, Gramm, Sekunde)").small().color(CAD_MUTED));
+                ui.label(RichText::new("Dateiformate: .hcad, .hcproj (SHA-256), STEP, STL, IGES").small().color(CAD_MUTED));
+            });
+        *show_about_modal = open;
     }
 
     if *show_recovery_prompt {

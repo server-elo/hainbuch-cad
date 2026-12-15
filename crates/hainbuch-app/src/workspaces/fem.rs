@@ -87,7 +87,7 @@ pub fn ui_fem(
     ui.colored_label(
         CAD_AMBER,
         RichText::new(
-            "Hinweis (Solver-Grenzen): Linear-elastische Statik (kleine Verformungen, isotrop). Keine nichtlinearen Kontakte oder Schraubenvorspannungen — Ergebnisse vor Sicherheitsfreigabe extern pruefen.",
+            "Hinweis (Solver-Grenzen): Linear-elastische Statik (kleine Verformungen, isotrop). Keine nichtlinearen Kontakte oder Schraubenvorspannungen - Ergebnisse vor Sicherheitsfreigabe extern pruefen.",
         )
         .small(),
     );

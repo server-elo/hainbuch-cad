@@ -2,7 +2,9 @@
 //! Delegates cleanly to modular subsystems: `document`, `viewport`, `commands`, `ui`, and `workspaces`.
 
 use crate::commands::{PendingFeatureCmd, PendingFeatureType};
-use crate::document::{autosave, BackgroundResult, BackgroundWorker, DocumentController};
+use crate::document::{
+    autosave, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
+};
 use crate::ui::dialogs::{draw_dialogs, DialogAction, MeasurePick};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
 use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction};
@@ -11,13 +13,14 @@ use crate::ui::status_bar::draw_status_bar;
 use crate::ui::theme::{
     apply_hainbuch_theme, CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED,
 };
-use crate::ui::{CenterMode, RibbonTab, ViewportTool};
+use crate::ui::{CenterMode, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
-    draw_drag_gizmo, draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh,
-    pick_ref_planes_all, pick_sketch_plane_target, plane_target_of, project_world_to_viewport,
-    CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec, MarqueeMode, MeshBvh,
-    OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine,
-    SelectionFilter, SketchPlaneHover, StandardView,
+    build_cosmetic_thread_rings, draw_drag_gizmo, draw_view_cube, effective_viewport_planes,
+    pick_marquee, pick_mesh_bvh, pick_ref_planes_all, pick_sketch_plane_target, plane_target_of,
+    project_world_to_viewport, CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec,
+    MarqueeMode, MeshBvh, OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager,
+    SelectionEngine, SelectionFilter, SketchPlaneHover, StandardView, STUDIO_BG_BOTTOM,
+    STUDIO_BG_TOP,
 };
 use crate::workspaces::fem::FemAction;
 use crate::workspaces::EngineeringWorkspaces;
@@ -48,6 +51,8 @@ pub struct HainbuchCadApp {
 
     ribbon_tab: RibbonTab,
     center_mode: CenterMode,
+    panels: PanelVisibility,
+    cursor_world_pos: Option<[f32; 3]>,
     active_sketch_id: Option<FeatureId>,
     active_sketch_is_new: bool,
     tool: ViewportTool,
@@ -63,8 +68,12 @@ pub struct HainbuchCadApp {
 
     measure_picks: Vec<MeasurePick>,
     worker: BackgroundWorker,
+    live_sync: LiveSyncBridge,
+    last_published_mesh_rev: u64,
     show_mass_modal: bool,
     show_view_popup: bool,
+    show_shortcuts_modal: bool,
+    show_about_modal: bool,
     show_recovery_prompt: bool,
     show_unsaved_close_confirm: bool,
     allow_close_without_save: bool,
@@ -89,10 +98,46 @@ impl HainbuchCadApp {
 
         apply_hainbuch_theme(&cc.egui_ctx);
 
-        let ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        let sync_path = hainbuch_core::live_sync::live_sync_path();
+        let (initial_doc, initial_seq, initial_toast, initial_from_mcp) =
+            if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
+                let age_ms = hainbuch_core::live_sync::now_unix_ms().saturating_sub(env.timestamp_ms);
+                if env.source == hainbuch_core::live_sync::LiveSyncSource::Mcp
+                    && age_ms < 10 * 60 * 1000
+                {
+                    let toast = format!(
+                        "Hainbuch CAD 4.1 bereit - MCP Live-Sync geladen: {} [{}]",
+                        env.doc.name, env.event
+                    );
+                    (env.doc, env.seq, toast, true)
+                } else {
+                    (
+                        PartDocument::sample_hainbuch_flange(),
+                        env.seq,
+                        "Hainbuch CAD 4.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                            .to_string(),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    PartDocument::sample_hainbuch_flange(),
+                    0,
+                    "Hainbuch CAD 4.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                        .to_string(),
+                    false,
+                )
+            };
+
+        let ctrl = DocumentController::new(initial_doc);
         let bvh = MeshBvh::build(&ctrl.mesh, ctrl.mesh_revision);
         let mut camera = OrbitCamera::default();
         camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+        let last_published_mesh_rev = ctrl.mesh_revision;
+        let live_sync = LiveSyncBridge::start(sync_path, cc.egui_ctx.clone(), initial_seq);
+        if !initial_from_mcp {
+            live_sync.publish_gui("gui_init", &ctrl.doc);
+        }
 
         Self {
             ctrl,
@@ -110,8 +155,10 @@ impl HainbuchCadApp {
             banner_hover_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
-            ribbon_tab: RibbonTab::Sketch,
+            ribbon_tab: RibbonTab::Features,
             center_mode: CenterMode::Viewport3D,
+            panels: PanelVisibility::default(),
+            cursor_world_pos: None,
             active_sketch_id: None,
             active_sketch_is_new: false,
             tool: ViewportTool::Select,
@@ -124,13 +171,16 @@ impl HainbuchCadApp {
             right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             worker: BackgroundWorker::default(),
+            live_sync,
+            last_published_mesh_rev,
             show_mass_modal: false,
             show_view_popup: false,
+            show_shortcuts_modal: false,
+            show_about_modal: false,
             show_recovery_prompt: autosave::has_recovery_autosave(),
             show_unsaved_close_confirm: false,
             allow_close_without_save: false,
-            status_toast: "Hainbuch CAD 4.0 bereit (6 Referenzebenen + Spannflansch DN110 geladen)"
-                .into(),
+            status_toast: initial_toast,
             gpu_backend_name,
         }
     }
@@ -164,7 +214,7 @@ impl HainbuchCadApp {
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         self.status_toast = format!(
-            "Bestehende Skizze '{name}' zur Bearbeitung geoeffnet — [OK] Beenden oder Abbrechen"
+            "Bestehende Skizze '{name}' zur Bearbeitung geoeffnet - [OK] Beenden oder Abbrechen"
         );
     }
 
@@ -180,7 +230,7 @@ impl HainbuchCadApp {
         self.ribbon_tab = RibbonTab::Features;
         self.tree_state.selected_feature = Some(sid);
         self.status_toast = format!(
-            "Skizze #{sid} beendet — waehle jetzt 'Austragen' oder 'Schnitt' im Reiter Features"
+            "Skizze #{sid} beendet - waehle jetzt 'Austragen' oder 'Schnitt' im Reiter Features"
         );
         Some(sid)
     }
@@ -416,6 +466,7 @@ impl HainbuchCadApp {
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
         self.center_mode = CenterMode::Viewport3D;
+        self.panels.show_property_manager = true;
         match target {
             PlaneTarget::Standard(bp) => {
                 self.pending_cmd = Some(PendingFeatureCmd::start_ref_plane_offset(
@@ -619,11 +670,12 @@ impl HainbuchCadApp {
             return;
         }
 
-        let mut cmd = PendingFeatureCmd::start(
+        let mut cmd = PendingFeatureCmd::start_with_mesh(
             cmd_type,
             sk_id,
             &self.selection.selected_edges,
             &self.selection.selected_faces,
+            Some(&self.ctrl.mesh),
         );
         cmd.update_preview_if_needed(
             &self.ctrl.doc,
@@ -632,9 +684,10 @@ impl HainbuchCadApp {
             Some(&self.ctrl.mesh),
         );
         self.status_toast = format!(
-            "{} im PropertyManager geoeffnet — Vorschau pruefen & mit OK bestaetigen",
+            "{} im PropertyManager geoeffnet - Vorschau pruefen & mit OK bestaetigen",
             cmd_type.title_de()
         );
+        self.panels.show_property_manager = true;
         self.pending_cmd = Some(cmd);
     }
 
@@ -665,7 +718,7 @@ impl HainbuchCadApp {
         );
     }
 
-    fn handle_ribbon_action(&mut self, act: RibbonAction) {
+    fn handle_ribbon_action(&mut self, ctx: &egui::Context, act: RibbonAction) {
         match act {
             RibbonAction::None => {}
             RibbonAction::StartFeatureCmd(t) => self.start_feature_command(t),
@@ -740,7 +793,7 @@ impl HainbuchCadApp {
                     self.create_new_sketch_on_ref_plane(pid);
                 } else {
                     self.status_toast =
-                        "Keine Benutzer-Referenzebene vorhanden — erstelle zuerst eine unter Features -> Ref-Ebene"
+                        "Keine Benutzer-Referenzebene vorhanden - erstelle zuerst eine unter Features -> Referenz"
                             .into();
                 }
             }
@@ -759,7 +812,7 @@ impl HainbuchCadApp {
                 self.ctrl
                     .replace_document(PartDocument::empty("Neues_Teil"), None, None, true);
                 self.status_toast =
-                    "Neues Teil bereit — Ebene anklicken und '+ Neue Skizze' starten".into();
+                    "Neues Teil bereit - Ebene anklicken und '+ Neue Skizze' starten".into();
             }
             RibbonAction::LoadSampleFlange => {
                 self.awaiting_sketch_plane = false;
@@ -967,6 +1020,20 @@ impl HainbuchCadApp {
                     }
                 }
             }
+            RibbonAction::ExportIges => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.igs", self.ctrl.doc.name))
+                        .add_filter("IGES CAD", &["igs", "iges"])
+                        .save_file(),
+                ) {
+                    match solid.export_iges(&p) {
+                        Ok(()) => self.status_toast = format!("IGES exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("IGES-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
                     self.awaiting_sketch_plane = false;
@@ -982,6 +1049,39 @@ impl HainbuchCadApp {
                     self.status_toast = "Keine Autosave-Datei vorhanden".into();
                 }
             }
+            RibbonAction::QuitApp => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            RibbonAction::ClearSelection => {
+                self.selection.clear();
+                self.selected_plane = None;
+                self.tree_state.selected_std_plane = None;
+                self.status_toast = "Auswahl aufgehoben".into();
+            }
+            RibbonAction::SetStandardView(v) => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.camera.transition_to_standard_view(v);
+            }
+            RibbonAction::FitView => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+            }
+            RibbonAction::ToggleProjection => {
+                self.camera.projection = self.camera.projection.toggle();
+                self.status_toast = format!(
+                    "Projektion: {}",
+                    self.camera.projection.short_label()
+                );
+            }
+            RibbonAction::SetDisplayMode(m) => {
+                self.display_mode = m;
+                self.status_toast = format!("Darstellungsart: {}", m.label());
+            }
+            RibbonAction::OpenViewPopup => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.show_view_popup = true;
+            }
             RibbonAction::ToggleMeasure => {
                 self.tool = if self.tool == ViewportTool::Measure {
                     ViewportTool::Select
@@ -991,6 +1091,26 @@ impl HainbuchCadApp {
                 };
             }
             RibbonAction::ToggleMassModal => self.show_mass_modal = !self.show_mass_modal,
+            RibbonAction::OpenParameters => {
+                self.ribbon_tab = RibbonTab::Engineering;
+                self.center_mode = CenterMode::Parameters;
+            }
+            RibbonAction::SaveNewConfiguration => {
+                self.ctrl.push_undo_atomic();
+                let next_n = self.ctrl.doc.configurations.len() + 1;
+                let cname = format!("Konfig {next_n}");
+                self.ctrl.doc.save_configuration(cname.clone());
+                self.status_toast = format!("Konfiguration '{cname}' gespeichert");
+            }
+            RibbonAction::ActivateConfiguration(cname) => {
+                self.ctrl.push_undo_atomic();
+                if self.ctrl.doc.activate_configuration(&cname) {
+                    self.ctrl.rebuild();
+                    self.status_toast = format!("Konfiguration '{cname}' aktiviert");
+                }
+            }
+            RibbonAction::OpenShortcutsDialog => self.show_shortcuts_modal = true,
+            RibbonAction::OpenAboutDialog => self.show_about_modal = true,
             RibbonAction::Undo => {
                 if self.ctrl.undo_step() {
                     self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
@@ -1006,6 +1126,27 @@ impl HainbuchCadApp {
                 self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
             }
         }
+    }
+
+    fn cursor_ray_world_fallback(&self, u: f32, v: f32, aspect: f32) -> [f32; 3] {
+        let (ro, rd) = self.camera.screen_ray(u, v, aspect);
+        // Prefer ground plane Y = 0 when ray is not nearly parallel to it
+        if rd.y.abs() > 0.08 {
+            let t = -ro.y / rd.y;
+            if t > 0.0 && t < 20_000.0 {
+                return (ro + rd * t).to_array();
+            }
+        }
+        // Fallback: view-facing plane through camera target
+        let view_dir = (self.camera.eye() - self.camera.target).normalize_or_zero();
+        let denom = rd.dot(view_dir);
+        if denom.abs() > 1e-4 {
+            let t = (self.camera.target - ro).dot(view_dir) / denom;
+            if t > 0.0 {
+                return (ro + rd * t).to_array();
+            }
+        }
+        self.camera.target.to_array()
     }
 
     fn draw_viewport(&mut self, ctx: &egui::Context) {
@@ -1039,10 +1180,18 @@ impl HainbuchCadApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
 
-                // Industrial light studio vertical gradient backdrop
+                // Bright clean SOLIDWORKS light-gray-to-white studio vertical gradient backdrop
                 let mut bg = egui::Mesh::default();
-                let top_col = Color32::from_rgb(235, 239, 245);
-                let bot_col = Color32::from_rgb(255, 255, 255);
+                let top_col = Color32::from_rgb(
+                    STUDIO_BG_TOP[0],
+                    STUDIO_BG_TOP[1],
+                    STUDIO_BG_TOP[2],
+                );
+                let bot_col = Color32::from_rgb(
+                    STUDIO_BG_BOTTOM[0],
+                    STUDIO_BG_BOTTOM[1],
+                    STUDIO_BG_BOTTOM[2],
+                );
                 bg.colored_vertex(rect.left_top(), top_col);
                 bg.colored_vertex(rect.right_top(), top_col);
                 bg.colored_vertex(rect.right_bottom(), bot_col);
@@ -1053,11 +1202,12 @@ impl HainbuchCadApp {
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
-                // Camera navigation (effortless on Mac Trackpad, Mouse, VNC & RustDesk):
-                // - Left-Drag = Orbit (unless Alt held or Marquee mode active)
-                // - Middle / Right-Drag = Orbit
-                // - Shift + Any Drag = Pan
-                // - Scroll Wheel / 2-Finger Scroll / Trackpad Pinch = Zoom (anywhere over viewport!)
+                // Full SOLIDWORKS mouse bindings alongside Mac Trackpad support:
+                // - Middle Mouse Button drag = Orbit (Drehen)
+                // - Left-Drag (non-marquee) = Orbit (Drehen)
+                // - Shift + Middle Mouse Button drag = Pan (Verschieben)
+                // - Shift + Left-Drag OR Right-Drag = Pan (Verschieben)
+                // - Mouse wheel / 2-Finger Scroll / Trackpad Pinch = Zoom
                 let shift = ui.input(|i| i.modifiers.shift);
                 let alt_mod = ui.input(|i| i.modifiers.alt);
                 let ctrl_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
@@ -1069,18 +1219,20 @@ impl HainbuchCadApp {
                     self.right_drag_accum = 0.0;
                 }
                 if response.dragged_by(egui::PointerButton::Secondary) {
-                    self.right_drag_accum += response.drag_delta().length();
+                    let delta = response.drag_delta();
+                    self.right_drag_accum += delta.length();
+                    if self.right_drag_accum >= 3.0 {
+                        self.camera.pan(delta.x, delta.y, rect.height());
+                    }
                 }
 
-                let primary_orbit = response.dragged_by(egui::PointerButton::Primary)
+                let primary_drag = response.dragged_by(egui::PointerButton::Primary)
                     && !wants_marquee
                     && self.marquee_start.is_none();
-                if primary_orbit
-                    || response.dragged_by(egui::PointerButton::Middle)
-                    || response.dragged_by(egui::PointerButton::Secondary)
-                {
+                let middle_drag = response.dragged_by(egui::PointerButton::Middle);
+                if middle_drag || primary_drag {
                     let delta = response.drag_delta();
-                    if shift {
+                    if shift || (middle_drag && ctrl_mod) {
                         self.camera.pan(delta.x, delta.y, rect.height());
                     } else {
                         self.camera.orbit(delta.x, delta.y);
@@ -1187,6 +1339,9 @@ impl HainbuchCadApp {
                     if rect.contains(pos) && self.marquee_start.is_none() {
                         let u = (pos.x - rect.left()) / rect.width().max(1.0);
                         let v = (pos.y - rect.top()) / rect.height().max(1.0);
+                        let aspect_hover = rect.width() / rect.height().max(1.0);
+                        self.cursor_world_pos =
+                            Some(self.cursor_ray_world_fallback(u, v, aspect_hover));
 
                         if self.awaiting_sketch_plane {
                             let (hover_res, plane_hit_cnt) = pick_sketch_plane_target(
@@ -1299,6 +1454,8 @@ impl HainbuchCadApp {
 
                             if plane_wins {
                                 let mut ph = plane_hit.unwrap();
+                                let (ro, rd) = self.camera.screen_ray(u, v, aspect_hover);
+                                self.cursor_world_pos = Some((ro + rd * ph.t).to_array());
                                 self.selection.hover_face = 0;
                                 self.selection.hover_edge = 0;
                                 self.hover_plane = Some(ph.target);
@@ -1343,6 +1500,7 @@ impl HainbuchCadApp {
                                     }
                                 }
                             } else if let Some(hit) = mesh_hit {
+                                self.cursor_world_pos = Some(hit.hit_point.to_array());
                                 self.hover_plane = None;
                                 self.selection.hover_face = hit.face_id.unwrap_or(0);
                                 self.selection.hover_edge = hit.edge_id.unwrap_or(0);
@@ -1379,6 +1537,7 @@ impl HainbuchCadApp {
                         }
                     }
                 } else {
+                    self.cursor_world_pos = None;
                     self.hover_plane = None;
                     if self.awaiting_sketch_plane {
                         self.selection.hover_face = 0;
@@ -1519,6 +1678,13 @@ impl HainbuchCadApp {
                 } else {
                     self.workspaces.cam.overlay_revision
                 };
+                let thread_overlay_lines =
+                    build_cosmetic_thread_rings(&self.ctrl.detected_threads);
+                let thread_overlay_revision = if thread_overlay_lines.is_empty() {
+                    0
+                } else {
+                    self.ctrl.mesh_revision
+                };
                 let fem_legend_max = if fem_vertex_stress
                     .as_deref()
                     .map(|s| s.len() == display_mesh.positions.len())
@@ -1556,6 +1722,8 @@ impl HainbuchCadApp {
                     fem_overlay_revision,
                     cam_overlay_lines,
                     cam_overlay_revision,
+                    thread_overlay_lines,
+                    thread_overlay_revision,
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
@@ -2544,6 +2712,8 @@ impl HainbuchCadApp {
                 self.tool = ViewportTool::Select;
                 self.show_view_popup = false;
                 self.selection.clear();
+                self.selected_plane = None;
+                self.tree_state.selected_std_plane = None;
             }
         }
         if do_undo && self.ctrl.undo_step() {
@@ -2553,7 +2723,7 @@ impl HainbuchCadApp {
             self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
         }
         if do_save {
-            self.handle_ribbon_action(RibbonAction::SaveHcad);
+            self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
         }
         if do_delete {
             if let Some(did) = self.tree_state.selected_feature {
@@ -2581,6 +2751,37 @@ impl eframe::App for HainbuchCadApp {
             } else {
                 autosave::clear_autosave();
             }
+        }
+
+        // Poll live MCP-to-GUI synchronization bridge
+        if let Some(env) = self.live_sync.poll_latest() {
+            let had_solid = self.ctrl.solid.is_some();
+            self.awaiting_sketch_plane = false;
+            self.banner_hover_plane = None;
+            self.pending_cmd = None;
+            self.active_sketch_id = None;
+            self.active_sketch_is_new = false;
+            self.selection.clear();
+            self.tree_state.selected_feature = None;
+            if self.center_mode == CenterMode::Sketch2D {
+                self.center_mode = CenterMode::Viewport3D;
+            }
+            let cur_file = self.ctrl.current_file.clone();
+            let cur_proj = self.ctrl.current_project_file.clone();
+            self.ctrl.replace_document(env.doc, cur_file, cur_proj, true);
+            self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+            self.last_published_mesh_rev = self.ctrl.mesh_revision;
+            if env.fit_camera || (!had_solid && self.ctrl.solid.is_some()) {
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+            }
+            self.status_toast = format!(
+                "MCP Live-Sync: {} [{}] ({} Features)",
+                self.ctrl.doc.name,
+                env.event,
+                self.ctrl.doc.features.len()
+            );
+            ctx.request_repaint();
         }
 
         // Advance smooth ease-in-out camera transitions
@@ -2625,12 +2826,18 @@ impl eframe::App for HainbuchCadApp {
 
         self.handle_shortcuts(ctx);
 
-        // 1. Top CommandManager Ribbon
+        // 1. Top SOLIDWORKS Menu Bar + CommandManager Ribbon
         let rib_act = draw_command_ribbon(
             ctx,
             &mut self.ctrl,
             &mut self.ribbon_tab,
             &mut self.center_mode,
+            &mut self.panels,
+            &self.camera,
+            &mut self.display_mode,
+            &mut self.show_planes,
+            &mut self.show_plane_labels,
+            &mut self.show_grid,
             self.active_sketch_id,
             self.awaiting_sketch_plane,
             self.selected_plane,
@@ -2638,13 +2845,17 @@ impl eframe::App for HainbuchCadApp {
             &mut self.selection,
             &mut self.section,
         );
-        self.handle_ribbon_action(rib_act);
+        self.handle_ribbon_action(ctx, rib_act);
         if self.center_mode != CenterMode::Viewport3D {
             self.awaiting_sketch_plane = false;
             self.banner_hover_plane = None;
+            self.cursor_world_pos = None;
         }
 
-        // 2. Bottom Status Bar
+        // 2. Bottom SOLIDWORKS Status Bar
+        let selected_plane_label = self
+            .selected_plane
+            .map(|pt| self.plane_display_name(pt));
         draw_status_bar(
             ctx,
             &self.ctrl,
@@ -2653,13 +2864,24 @@ impl eframe::App for HainbuchCadApp {
             self.worker.active_label(),
             self.tool,
             &self.selection,
+            self.selected_plane,
+            selected_plane_label.as_deref(),
+            self.cursor_world_pos,
             &self.bvh,
             &self.status_toast,
             &self.gpu_backend_name,
+            self.live_sync.sync_count,
         );
 
-        // 3. Left Hierarchical FeatureManager
-        let tree_act = draw_feature_manager(ctx, &mut self.ctrl, &mut self.tree_state);
+        // 3. Left Hierarchical SOLIDWORKS FeatureManager (resizable & collapsible)
+        let tree_act = draw_feature_manager(
+            ctx,
+            &mut self.ctrl,
+            &mut self.tree_state,
+            &mut self.panels.show_feature_manager,
+            self.selection.body_selected,
+            &self.selection.selected_faces,
+        );
         match tree_act {
             FeatureTreeAction::None => {}
             FeatureTreeAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
@@ -2692,6 +2914,14 @@ impl eframe::App for HainbuchCadApp {
                 self.selected_plane = None;
                 self.selection.body_selected = true;
             }
+            FeatureTreeAction::SelectFace(fid) => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.tree_state.selected_std_plane = None;
+                self.selection.selected_faces.push(fid);
+                self.status_toast = format!("Flaeche #{fid} im 3D-Viewport markiert");
+            }
             FeatureTreeAction::Toast(msg) => self.status_toast = msg,
         }
 
@@ -2715,6 +2945,7 @@ impl eframe::App for HainbuchCadApp {
                 self.tree_state.selected_feature,
                 &self.selection,
                 &mut self.section,
+                &mut self.panels.show_property_manager,
             );
             match prop_act {
                 PropertyAction::None => {}
@@ -2881,7 +3112,7 @@ impl eframe::App for HainbuchCadApp {
             }
         }
 
-        // 6. Floating CAD Dialogs, Startup Crash Recovery & Unsaved-Changes Close Confirmation
+        // 6. Floating CAD Dialogs, Help Modals, Startup Crash Recovery & Unsaved-Changes Close Confirmation
         let dlg_act = draw_dialogs(
             ctx,
             &mut self.ctrl,
@@ -2891,20 +3122,22 @@ impl eframe::App for HainbuchCadApp {
             &mut self.measure_picks,
             &mut self.show_mass_modal,
             &mut self.show_view_popup,
+            &mut self.show_shortcuts_modal,
+            &mut self.show_about_modal,
             &mut self.show_recovery_prompt,
             &mut self.show_unsaved_close_confirm,
         );
         match dlg_act {
             DialogAction::None => {}
             DialogAction::RecoverAutosave => {
-                self.handle_ribbon_action(RibbonAction::RestoreAutosave);
+                self.handle_ribbon_action(ctx, RibbonAction::RestoreAutosave);
             }
             DialogAction::DiscardAutosave => {
                 autosave::clear_all_recovery_autosaves();
                 self.status_toast = "Fruehere Autosave-Sicherungen verworfen".into();
             }
             DialogAction::SaveAndClose => {
-                self.handle_ribbon_action(RibbonAction::SaveHcad);
+                self.handle_ribbon_action(ctx, RibbonAction::SaveHcad);
                 if !self.ctrl.dirty {
                     self.allow_close_without_save = true;
                     autosave::clear_autosave();
@@ -2916,6 +3149,12 @@ impl eframe::App for HainbuchCadApp {
                 autosave::clear_autosave();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+
+        // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
+        if self.ctrl.mesh_revision != self.last_published_mesh_rev && !self.ctrl.in_transaction() {
+            self.last_published_mesh_rev = self.ctrl.mesh_revision;
+            self.live_sync.publish_gui("gui_edit", &self.ctrl.doc);
         }
     }
 }

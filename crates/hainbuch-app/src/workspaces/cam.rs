@@ -178,7 +178,7 @@ pub fn ui_cam(
 
     // Interactive Fixture / Clamping Jaw Editor (FixtureBox collision testing!)
     egui::CollapsingHeader::new(format!(
-        "Spannmittel / Schraubstock-Backen ({} aktiv — Kollisionspruefung)",
+        "Spannmittel / Schraubstock-Backen ({} aktiv - Kollisionspruefung)",
         state.cam_cfg.fixtures.len()
     ))
     .default_open(false)
