@@ -1,0 +1,116 @@
+name: Build Windows Installer (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenCASCADE (OCCT) via conda-forge
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: occt-env
+          create-args: >-
+            -c conda-forge
+            occt
+            tbb-devel
+
+      - name: Setup Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Hainbuch CAD native Windows executable
+        shell: pwsh
+        run: |
+          $occtRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library"
+          Write-Host "Using OCCT_ROOT = $occtRoot"
+          $env:OCCT_ROOT = $occtRoot
+          cargo build --release -p hainbuch-app --target x86_64-pc-windows-msvc
+
+      - name: Collect HainbuchCAD.exe and required OCCT DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $occtBin = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library\bin"
+          $outDir = "dist\HainbuchCAD"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-cad.exe" "$outDir\HainbuchCAD.exe"
+          Copy-Item "assets\HainbuchCAD.ico" "$outDir\HainbuchCAD.ico"
+
+          # Recursively collect all DLLs from conda occt-env\Library\bin referenced by HainbuchCAD.exe
+          python -c @"
+          import os, shutil, subprocess
+          occt_bin = r'$occtBin'
+          out_dir = r'$outDir'
+          # Find dumpbin
+          vswhere = r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          vs = subprocess.check_output([vswhere, '-latest', '-property', 'installationPath'], text=True).strip()
+          dumpbin = None
+          for root, _, files in os.walk(os.path.join(vs, 'VC', 'Tools', 'MSVC')):
+              if 'dumpbin.exe' in files and 'Hostx64\\x64' in root:
+                  dumpbin = os.path.join(root, 'dumpbin.exe')
+                  break
+          print('dumpbin:', dumpbin)
+          avail = {f.lower(): os.path.join(occt_bin, f) for f in os.listdir(occt_bin) if f.lower().endswith('.dll')}
+          queue = [os.path.join(out_dir, 'HainbuchCAD.exe')]
+          seen = set()
+          while queue:
+              cur = queue.pop(0)
+              out = subprocess.check_output([dumpbin, '/dependents', cur], text=True, errors='ignore')
+              for line in out.splitlines():
+                  tok = line.strip()
+                  if tok.lower().endswith('.dll'):
+                      k = tok.lower()
+                      if k in avail and k not in seen:
+                          seen.add(k)
+                          dst = os.path.join(out_dir, os.path.basename(avail[k]))
+                          shutil.copy2(avail[k], dst)
+                          queue.append(dst)
+          print(f'Copied {len(seen)} OCCT/runtime DLLs')
+          "@
+
+          # Also include VC++ runtime DLLs if present alongside conda bin
+          foreach ($pat in @("vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll")) {
+            Get-ChildItem "$env:SystemRoot\System32\$pat" -ErrorAction SilentlyContinue | Copy-Item -Destination $outDir -Force
+          }
+
+          Compress-Archive -Path "$outDir\*" -DestinationPath "dist\Hainbuch-CAD-Portable-Win64.zip" -Force
+
+      - name: Build Windows Setup Installer (NSIS)
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer\hainbuch-cad.nsi
+          Get-ChildItem dist\
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hainbuch-cad-windows-x64
+          path: |
+            dist/Hainbuch-CAD-Setup.exe
+            dist/Hainbuch-CAD-Portable-Win64.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Hainbuch CAD 1.0.0 (Windows Installer)
+          body: |
+            ## Hainbuch CAD 1.0.0 — Windows 64-Bit (Native OpenCASCADE + Rust)
+            - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
+            - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (einfach entpacken & `HainbuchCAD.exe` starten)
+          files: |
+            dist/Hainbuch-CAD-Setup.exe
+            dist/Hainbuch-CAD-Portable-Win64.zip

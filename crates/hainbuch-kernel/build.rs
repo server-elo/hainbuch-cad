@@ -7,6 +7,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
         let root_path = PathBuf::from(root);
         let inc = [
             root_path.join("include/opencascade"),
+            root_path.join("Library/include/opencascade"),
             root_path.join("inc"),
             root_path.join("include"),
         ]
@@ -14,6 +15,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
         .find(|p| p.join("TopoDS_Shape.hxx").exists());
         let lib = [
             root_path.join("lib"),
+            root_path.join("Library/lib"),
             root_path.join("win64/vc14/lib"),
             root_path.join("lib64"),
         ]
@@ -79,6 +81,7 @@ fn lib_exists(lib_dir: &Path, name: &str) -> bool {
         format!("lib{name}.dylib"),
         format!("lib{name}.so"),
         format!("lib{name}.a"),
+        format!("lib{name}.dll.a"),
         format!("{name}.lib"),
     ];
     candidates.iter().any(|c| lib_dir.join(c).exists())
@@ -98,8 +101,11 @@ fn main() {
         .file("cpp/occt_bridge.cpp")
         .include("cpp")
         .include(&inc_dir)
+        .define("_USE_MATH_DEFINES", None)
+        .define("NOMINMAX", None)
         .flag_if_supported("-std=c++17")
         .flag_if_supported("/std:c++17")
+        .flag_if_supported("/EHsc")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-deprecated-declarations");
     build.compile("hainbuch-occt-bridge");
