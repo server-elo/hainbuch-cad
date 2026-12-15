@@ -84,3 +84,22 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 - **Interaktiver 2D-Maus-Skizzierer (`hainbuch-sketch` + `workspaces/sketch_2d.rs`):** Linie/Kette, Mittellinie, 2-Punkt-Rechteck, Kreis (M+R), 3-Punkt-Bogen, Langloch, Power-Trim an Schnittpunkten, Verlängern, Teilen, Live-Ziehen mit Echtzeit-Solver, Intelligente Bemaßung, Fang-Engine (Ursprung, Endpunkt, Mittelpunkt, H/V-Inferenz, Raster) und SOLIDWORKS-Farbstatus.
 - **Portables Projektpaket `.hcproj` (`crates/hainbuch-core/src/project.rs`):** Standard-ZIP-Container mit `manifest.json` (SHA-256-Prüfsummen), `parts/*.hcad`, eingebetteten `imports/*.step`, `drawings/*.hcdrw`, `assembly/*.hcasm` und `history/revisions.json`.
 - **Echte OpenCASCADE-Schnittansicht (`BrepSolid::section_half_space`):** Wasserdichter geschnittener B-Rep-Körper mit echten geschlossenen, schraffierten Schnittflächen (inkl. hohler Bohrungen), 2 gleichzeitigen Schnittebenen und Schnitt-Vorlagen.
+
+---
+
+## Release 3.1 – 6 Parametrische Referenzebenen, Dynamisches 3D-Ebenen-Rendering & View-Cube-Upgrade *(Umgesetzt)*
+
+- **Alle 6 Standard-Referenzebenen (`BasePlane::ALL_SIX`):** `Vorne (+Z)`, `Hinten (-Z)`, `Oben (+Y)`, `Unten (-Y)`, `Rechts (+X)` und `Links (-X)` als exakte rechtshändige Koordinatensysteme (`u × v == n`) mit individueller Sichtbarkeitssteuerung (`PartDocument::standard_plane_visibility`), Auswahl und Kontextmenü.
+- **Parametrische Benutzer-Ebenen & DAG-Kette (`RefPlaneDef` + `Sketch.plane_feature_id`):**
+  - Drei konstruktive Modi: `OffsetAngle` (verkettbar auf Standard- oder andere `RefPlane`-Features), `ParallelToFace` (topologie-verfolgte Planfläche + Abstand) und `ThroughThreePoints` (mit Kollinearitätsprüfung).
+  - Skizzen speichern optional `plane_feature_id` dauerhaft; Änderungen an übergeordneten Ebenen kaskadieren automatisch auf Skizzen und 3D-Volumenkörper, und der DAG schützt vor ungültigem Löschen, Verschieben oder Unterdrücken.
+- **Dynamisches 3D-Ebenen-Rendering & 3D-Picking (`viewport/renderer.rs` + `picking.rs`):**
+  - Ersetzt statische Ebenen durch dynamische, automatisch auf das Modell skalierte GPU-Linien- und transluzente Flächen-Buffer aus `RebuildOutput::resolved_planes` inkl. `+N`-Normalenpfeilen, 2D-Beschriftungen, Live-Vorschau beim Erstellen und 3D-Klick-/Rechtsklick-Interaktion.
+- **Kamera & 26-Zonen-View-Cube (`viewport/camera.rs` + `view_cube.rs`):**
+  - Perspektive / Orthografisch (`Taste O` / View-Cube), Orbit-Drehpunkt auf Auswahl (`Taste P` / HUD), benutzerdefinierte gespeicherte Ansichten (`SavedView`) sowie interaktiver 26-Zonen-View-Cube (6 Flächen, 12 Kanten, 8 Ecken).
+
+---
+
+## Release 3.2 – KI-Agenten-Schnittstelle *(Geplant)*
+
+- Offizieller MCP-Server (`hainbuch-mcp`) + Headless CLI (`hainbuch-cli --json`) mit Topologie-Abfrage, Dry-Run/Auto-Rollback und automatischem Multi-View-PNG-Renderer für multimodale KI-Agenten.

@@ -5,7 +5,7 @@
 use crate::document::autosave;
 use hainbuch_core::{
     DependencyGraph, FeatureDiagnostic, FeatureId, FeatureKind, PartDocument, RebuildCache,
-    UndoHistory,
+    ResolvedRefPlane, UndoHistory,
 };
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ pub struct DocumentController {
     pub mass_props: MassProperties,
     pub mass_grams: f64,
     pub diagnostics: Vec<FeatureDiagnostic>,
+    pub resolved_planes: Vec<ResolvedRefPlane>,
     pub resolved_parameters: HashMap<String, f64>,
     pub dag: DependencyGraph,
     pub rebuild_ms: f64,
@@ -56,6 +57,7 @@ impl DocumentController {
             mass_props: MassProperties::default(),
             mass_grams: 0.0,
             diagnostics: Vec::new(),
+            resolved_planes: Vec::new(),
             resolved_parameters: HashMap::new(),
             dag: DependencyGraph::default(),
             rebuild_ms: 0.0,
@@ -168,9 +170,23 @@ impl DocumentController {
         self.mass_props = out.mass_props;
         self.mass_grams = out.mass_grams;
         self.diagnostics = out.diagnostics;
+        self.resolved_planes = out.resolved_planes;
         self.resolved_parameters = out.resolved_parameters;
         self.dag = out.dag;
         self.rebuild_ms = out.elapsed_ms;
+    }
+
+    /// Computes a model-scaled half-extent (in mm) for rendering and picking 3D reference planes.
+    pub fn auto_plane_half_size(&self) -> f32 {
+        let dx = (self.mass_props.bbox_max[0] - self.mass_props.bbox_min[0]).abs();
+        let dy = (self.mass_props.bbox_max[1] - self.mass_props.bbox_min[1]).abs();
+        let dz = (self.mass_props.bbox_max[2] - self.mass_props.bbox_min[2]).abs();
+        let max_span = dx.max(dy).max(dz) as f32;
+        if max_span > 1.0 {
+            (max_span * 0.74).clamp(48.0, 420.0)
+        } else {
+            75.0
+        }
     }
 
     pub fn last_sketch_id(&self) -> Option<FeatureId> {

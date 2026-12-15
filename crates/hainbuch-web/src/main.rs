@@ -214,6 +214,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
         "Skizze1 (Grundplatte 120×80)",
         FeatureKind::Sketch {
             plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
             sketch: sk1,
         },
     );
@@ -233,6 +234,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
         "Skizze2 (Stehwand)",
         FeatureKind::Sketch {
             plane: PlaneRef::new(BasePlane::Top, 16.0),
+            plane_feature_id: None,
             sketch: sk2,
         },
     );
@@ -424,6 +426,7 @@ fn preset_collet() -> PartDocument {
         "Skizze1 (Spannschlitz)",
         FeatureKind::Sketch {
             plane: PlaneRef::new(BasePlane::Top, 14.0),
+            plane_feature_id: None,
             sketch: sk_slot,
         },
     );
@@ -449,6 +452,7 @@ fn preset_manifold() -> PartDocument {
         "Skizze1 (Gusskörper 100×66)",
         FeatureKind::Sketch {
             plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
             sketch: sk,
         },
     );

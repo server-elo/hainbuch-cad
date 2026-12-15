@@ -6,6 +6,7 @@
 
 use crate::document::DocumentController;
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, HAINBUCH_RED};
+use crate::viewport::PlaneTarget;
 use egui::{Color32, RichText};
 use hainbuch_core::{BasePlane, FeatureId, FeatureKind};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Default)]
 pub struct FeatureManagerState {
     pub selected_feature: Option<FeatureId>,
+    pub selected_std_plane: Option<BasePlane>,
     pub multi_selected: Vec<FeatureId>,
     pub renaming_feature: Option<FeatureId>,
     pub rename_buffer: String,
@@ -22,6 +24,11 @@ pub struct FeatureManagerState {
 pub enum FeatureTreeAction {
     None,
     NewSketchOnPlane(BasePlane),
+    NewSketchOnRefPlane(FeatureId),
+    NewOffsetPlaneFromBase(BasePlane),
+    NewOffsetPlaneFromFeature(FeatureId),
+    AlignCameraNormalToPlane(PlaneTarget),
+    SelectPlane(PlaneTarget),
     OpenSketchEditor(FeatureId),
     SelectBody,
     Toast(String),
@@ -205,14 +212,85 @@ pub fn draw_feature_manager(
                         }
                     });
 
-                    // 2. Reference Geometry Folder
-                    egui::CollapsingHeader::new(RichText::new("[E] Referenzgeometrie").strong())
-                        .default_open(false)
+                    // 2. Reference Geometry Folder (all 6 standard planes with visibility, selection & context menu)
+                    egui::CollapsingHeader::new(RichText::new("[E] Referenzgeometrie (6)").strong())
+                        .default_open(true)
                         .show(ui, |ui| {
-                            for plane in [BasePlane::Front, BasePlane::Top, BasePlane::Right] {
+                            for plane in BasePlane::ALL_SIX {
                                 ui.horizontal(|ui| {
-                                    ui.label(format!("  {}", plane.label()));
-                                    if ui.small_button("+ Skizze").clicked() {
+                                    let mut vis = ctrl.doc.is_standard_plane_visible(plane);
+                                    if ui
+                                        .checkbox(&mut vis, "")
+                                        .on_hover_text("Ebene im 3D-Viewport ein-/ausblenden")
+                                        .changed()
+                                    {
+                                        ctrl.doc.set_standard_plane_visible(plane, vis);
+                                        if let Some(rp) = ctrl
+                                            .resolved_planes
+                                            .iter_mut()
+                                            .find(|p| p.base_plane == Some(plane))
+                                        {
+                                            rp.visible = vis;
+                                        }
+                                        ctrl.dirty = true;
+                                    }
+                                    let is_sel = state.selected_std_plane == Some(plane);
+                                    let col = plane.color();
+                                    let lbl = RichText::new(plane.label()).color(if vis {
+                                        Color32::from_rgb(
+                                            (col[0] * 195.0) as u8,
+                                            (col[1] * 195.0) as u8,
+                                            (col[2] * 195.0) as u8,
+                                        )
+                                    } else {
+                                        CAD_MUTED
+                                    });
+                                    let resp = ui.selectable_label(is_sel, lbl);
+                                    if resp.clicked() {
+                                        state.selected_std_plane = Some(plane);
+                                        state.selected_feature = None;
+                                        action = FeatureTreeAction::SelectPlane(
+                                            PlaneTarget::Standard(plane),
+                                        );
+                                    }
+                                    resp.context_menu(|ui| {
+                                        ui.label(RichText::new(plane.label()).strong());
+                                        ui.separator();
+                                        if ui.button("Neue Skizze auf dieser Ebene").clicked() {
+                                            action = FeatureTreeAction::NewSketchOnPlane(plane);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Versatz-Ebene erstellen...").clicked() {
+                                            action =
+                                                FeatureTreeAction::NewOffsetPlaneFromBase(plane);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Ansicht normal zur Ebene").clicked() {
+                                            action = FeatureTreeAction::AlignCameraNormalToPlane(
+                                                PlaneTarget::Standard(plane),
+                                            );
+                                            ui.close_menu();
+                                        }
+                                        let toggle_lbl =
+                                            if vis { "Ausblenden" } else { "Einblenden" };
+                                        if ui.button(toggle_lbl).clicked() {
+                                            ctrl.doc.set_standard_plane_visible(plane, !vis);
+                                            if let Some(rp) = ctrl
+                                                .resolved_planes
+                                                .iter_mut()
+                                                .find(|p| p.base_plane == Some(plane))
+                                            {
+                                                rp.visible = !vis;
+                                            }
+                                            ctrl.dirty = true;
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    if ui
+                                        .small_button("+Sk")
+                                        .on_hover_text(format!("Neue Skizze auf {}", plane.label()))
+                                        .clicked()
+                                    {
                                         action = FeatureTreeAction::NewSketchOnPlane(plane);
                                     }
                                 });
@@ -412,6 +490,11 @@ fn draw_feature_row(
         ctrl.doc.features[idx].kind,
         FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
     );
+    let is_ref_plane = matches!(ctrl.doc.features[idx].kind, FeatureKind::RefPlane { .. });
+    let ref_plane_visible = match ctrl.doc.features[idx].kind {
+        FeatureKind::RefPlane { visible, .. } => visible,
+        _ => false,
+    };
     let has_err = ctrl.diagnostics.iter().any(|d| d.feature_id == feat_id);
     let selected = state.selected_feature == Some(feat_id) || state.multi_selected.contains(&feat_id);
     let is_parent = parents_set.contains(&feat_id);
@@ -483,6 +566,7 @@ fn draw_feature_row(
                     state.rename_buffer = name.clone();
                 }
             } else if resp.clicked() {
+                state.selected_std_plane = None;
                 let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                 if ctrl_down {
                     if let Some(pos) = state.multi_selected.iter().position(|&x| x == feat_id) {
@@ -494,6 +578,9 @@ fn draw_feature_row(
                 } else {
                     state.selected_feature = Some(feat_id);
                     state.multi_selected = vec![feat_id];
+                }
+                if is_ref_plane {
+                    action = FeatureTreeAction::SelectPlane(PlaneTarget::Feature(feat_id));
                 }
             }
 
@@ -520,6 +607,44 @@ fn draw_feature_row(
                     state.selected_feature = Some(feat_id);
                     action = FeatureTreeAction::OpenSketchEditor(feat_id);
                     ui.close_menu();
+                }
+                if is_ref_plane {
+                    if ui.button("Neue Skizze auf dieser Ebene").clicked() {
+                        action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
+                        ui.close_menu();
+                    }
+                    if ui.button("Abhaengige Versatz-Ebene...").clicked() {
+                        action = FeatureTreeAction::NewOffsetPlaneFromFeature(feat_id);
+                        ui.close_menu();
+                    }
+                    if ui.button("Ansicht normal zur Ebene").clicked() {
+                        action = FeatureTreeAction::AlignCameraNormalToPlane(
+                            PlaneTarget::Feature(feat_id),
+                        );
+                        ui.close_menu();
+                    }
+                    let vis_lbl = if ref_plane_visible {
+                        "Ebene im 3D ausblenden"
+                    } else {
+                        "Ebene im 3D einblenden"
+                    };
+                    if ui.button(vis_lbl).clicked() {
+                        if let Some(f) = ctrl.doc.feature_mut(feat_id) {
+                            if let FeatureKind::RefPlane { visible, .. } = &mut f.kind {
+                                *visible = !*visible;
+                            }
+                        }
+                        if let Some(rp) = ctrl
+                            .resolved_planes
+                            .iter_mut()
+                            .find(|p| p.feature_id == Some(feat_id))
+                        {
+                            rp.visible = !ref_plane_visible;
+                        }
+                        ctrl.dirty = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                 }
                 if ui.button("Parameter bearbeiten").clicked() {
                     state.selected_feature = Some(feat_id);

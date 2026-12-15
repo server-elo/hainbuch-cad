@@ -11,14 +11,15 @@ use crate::ui::status_bar::draw_status_bar;
 use crate::ui::theme::{apply_hainbuch_theme, CAD_BLUE, CAD_GREEN, CAD_NAVY};
 use crate::ui::{CenterMode, RibbonTab, ViewportTool};
 use crate::viewport::{
-    draw_view_cube, pick_marquee, pick_mesh_bvh, CadGpuResources, CadViewportCallback, DisplayMode,
-    MarqueeMode, MeshBvh, OrbitCamera, SectionViewManager, SelectionEngine, StandardView,
+    draw_view_cube, pick_marquee, pick_mesh_bvh, pick_ref_plane, project_world_to_viewport,
+    CadGpuResources, CadViewportCallback, DisplayMode, MarqueeMode, MeshBvh, OrbitCamera,
+    PlaneRenderItem, PlaneTarget, SavedView, SectionViewManager, SelectionEngine, StandardView,
 };
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::Vec3;
 use hainbuch_core::project::ProjectPackage;
-use hainbuch_core::{BasePlane, FaceSignature, FeatureKind, PartDocument, PlaneRef};
+use hainbuch_core::{BasePlane, FaceSignature, FeatureId, FeatureKind, PartDocument, PlaneRef};
 use hainbuch_sketch::Sketch2D;
 
 pub struct HainbuchCadApp {
@@ -30,6 +31,10 @@ pub struct HainbuchCadApp {
     display_mode: DisplayMode,
     show_grid: bool,
     show_planes: bool,
+    hover_plane: Option<PlaneTarget>,
+    selected_plane: Option<PlaneTarget>,
+    saved_views: Vec<SavedView>,
+    new_view_name: String,
 
     ribbon_tab: RibbonTab,
     center_mode: CenterMode,
@@ -81,6 +86,10 @@ impl HainbuchCadApp {
             display_mode: DisplayMode::ShadedWithEdges,
             show_grid: true,
             show_planes: true,
+            hover_plane: None,
+            selected_plane: None,
+            saved_views: Vec::new(),
+            new_view_name: String::new(),
             ribbon_tab: RibbonTab::Features,
             center_mode: CenterMode::Viewport3D,
             tool: ViewportTool::Select,
@@ -93,15 +102,14 @@ impl HainbuchCadApp {
             show_mass_modal: false,
             show_view_popup: false,
             show_recovery_prompt: autosave::has_recovery_autosave(),
-            status_toast: "Hainbuch CAD 3.0 bereit (Spannflansch DN110 geladen)".into(),
+            status_toast: "Hainbuch CAD 3.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen)"
+                .into(),
             gpu_backend_name,
         }
     }
 
-    fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
-        self.ctrl.push_undo_atomic();
-        let n = self
-            .ctrl
+    fn next_sketch_index(&self) -> usize {
+        self.ctrl
             .doc
             .features
             .iter()
@@ -112,15 +120,23 @@ impl HainbuchCadApp {
                 )
             })
             .count()
-            + 1;
+            + 1
+    }
+
+    fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
+        self.ctrl.push_undo_atomic();
+        let n = self.next_sketch_index();
         let id = self.ctrl.doc.push_feature(
             format!("Skizze{n} ({})", plane.label()),
             FeatureKind::Sketch {
                 plane: PlaneRef::new(plane, 0.0),
+                plane_feature_id: None,
                 sketch: Sketch2D::new(),
             },
         );
         self.tree_state.selected_feature = Some(id);
+        self.tree_state.selected_std_plane = None;
+        self.selected_plane = None;
         self.pending_cmd = None;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
@@ -130,6 +146,97 @@ impl HainbuchCadApp {
             "Neue leere Skizze{n} auf {} geoeffnet — direkt mit der Maus zeichnen",
             plane.label()
         );
+    }
+
+    fn create_new_sketch_on_ref_plane(&mut self, ref_plane_id: FeatureId) {
+        let Some(rp_name) = self
+            .ctrl
+            .doc
+            .feature(ref_plane_id)
+            .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+            .map(|f| f.name.clone())
+        else {
+            self.status_toast =
+                "Keine gueltige Benutzer-Referenzebene ausgewaehlt (bitte zuerst Ref-Ebene erstellen oder waehlen)".into();
+            return;
+        };
+        self.ctrl.push_undo_atomic();
+        let n = self.next_sketch_index();
+        let id = self.ctrl.doc.push_feature(
+            format!("Skizze{n} ({rp_name})"),
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: Some(ref_plane_id),
+                sketch: Sketch2D::new(),
+            },
+        );
+        self.tree_state.selected_feature = Some(id);
+        self.tree_state.selected_std_plane = None;
+        self.selected_plane = None;
+        self.pending_cmd = None;
+        self.center_mode = CenterMode::Sketch2D;
+        self.ribbon_tab = RibbonTab::Sketch;
+        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.ctrl.rebuild();
+        self.status_toast = format!(
+            "Parametrische Skizze{n} dauerhaft an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden"
+        );
+    }
+
+    fn align_camera_to_plane(&mut self, target: PlaneTarget) {
+        let resolved = self.ctrl.resolved_planes.iter().find(|p| match target {
+            PlaneTarget::Standard(bp) => p.base_plane == Some(bp),
+            PlaneTarget::Feature(fid) => p.feature_id == Some(fid),
+        });
+        if let Some(rp) = resolved {
+            let origin = Vec3::new(
+                rp.frame.origin[0] as f32,
+                rp.frame.origin[1] as f32,
+                rp.frame.origin[2] as f32,
+            );
+            let normal = Vec3::new(
+                rp.frame.normal[0] as f32,
+                rp.frame.normal[1] as f32,
+                rp.frame.normal[2] as f32,
+            );
+            self.camera.focus_point(origin);
+            self.camera.look_from_direction(normal);
+            self.status_toast = format!("Kamera normal zu '{}' ausgerichtet", rp.name);
+        }
+    }
+
+    fn focus_pivot_on_selection(&mut self, mesh: &hainbuch_kernel::RenderMesh) {
+        if let Some(eid) = self.selection.selected_edges.last().copied() {
+            if let Some(e) = mesh.edges.iter().find(|e| e.id == eid) {
+                self.camera.focus_point(Vec3::from_array(e.midpoint));
+                self.status_toast = format!("Drehpunkt auf Kante #{eid} gesetzt");
+                return;
+            }
+        }
+        if let Some(fid) = self.selection.selected_faces.last().copied() {
+            if let Some(f) = mesh.faces.iter().find(|f| f.id == fid) {
+                self.camera.focus_point(Vec3::from_array(f.centroid));
+                self.status_toast = format!("Drehpunkt auf Flaeche #{fid} gesetzt");
+                return;
+            }
+        }
+        if let Some(pt) = self.selected_plane {
+            if let Some(rp) = self.ctrl.resolved_planes.iter().find(|p| match pt {
+                PlaneTarget::Standard(bp) => p.base_plane == Some(bp),
+                PlaneTarget::Feature(fid) => p.feature_id == Some(fid),
+            }) {
+                self.camera.focus_point(Vec3::new(
+                    rp.frame.origin[0] as f32,
+                    rp.frame.origin[1] as f32,
+                    rp.frame.origin[2] as f32,
+                ));
+                self.status_toast = format!("Drehpunkt auf '{}' gesetzt", rp.name);
+                return;
+            }
+        }
+        self.camera
+            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+        self.status_toast = "Drehpunkt auf Modellmitte zurueckgesetzt".into();
     }
 
     fn create_sketch_on_selected_face(&mut self) {
@@ -239,6 +346,37 @@ impl HainbuchCadApp {
             RibbonAction::None => {}
             RibbonAction::StartFeatureCmd(t) => self.start_feature_command(t),
             RibbonAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            RibbonAction::NewSketchOnSelectedRefPlane => {
+                let target_rp = match self.selected_plane {
+                    Some(PlaneTarget::Feature(fid)) => Some(fid),
+                    _ => self
+                        .tree_state
+                        .selected_feature
+                        .filter(|id| {
+                            self.ctrl
+                                .doc
+                                .feature(*id)
+                                .map(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+                                .unwrap_or(false)
+                        })
+                        .or_else(|| {
+                            self.ctrl
+                                .doc
+                                .features
+                                .iter()
+                                .rev()
+                                .find(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+                                .map(|f| f.id)
+                        }),
+                };
+                if let Some(pid) = target_rp {
+                    self.create_new_sketch_on_ref_plane(pid);
+                } else {
+                    self.status_toast =
+                        "Keine Benutzer-Referenzebene vorhanden — erstelle zuerst eine unter Features -> Ref-Ebene"
+                            .into();
+                }
+            }
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
                 self.pending_cmd = None;
@@ -582,11 +720,12 @@ impl HainbuchCadApp {
                     .unwrap_or(false)
                     || self.tool == ViewportTool::Measure;
 
+                let plane_half_size = self.ctrl.auto_plane_half_size();
                 if let Some(pos) = response.hover_pos() {
                     if rect.contains(pos) && self.marquee_start.is_none() {
                         let u = (pos.x - rect.left()) / rect.width().max(1.0);
                         let v = (pos.y - rect.top()) / rect.height().max(1.0);
-                        if let Some(hit) = pick_mesh_bvh(
+                        let mesh_hit = pick_mesh_bvh(
                             &display_mesh,
                             &self.bvh,
                             &self.camera,
@@ -596,11 +735,65 @@ impl HainbuchCadApp {
                             rect.height(),
                             prefer_edges,
                             self.selection.filter,
-                        ) {
+                        );
+                        let plane_hit = if self.show_planes {
+                            pick_ref_plane(
+                                &self.ctrl.resolved_planes,
+                                plane_half_size,
+                                &self.camera,
+                                u,
+                                v,
+                                rect.width(),
+                                rect.height(),
+                            )
+                        } else {
+                            None
+                        };
+
+                        // Solid faces/edges win over planes unless pointer missed solid or hits plane border closer
+                        let plane_wins = match (mesh_hit, plane_hit) {
+                            (None, Some(_)) => true,
+                            (Some(mh), Some(ph)) => {
+                                let mesh_t = (mh.hit_point - self.camera.eye()).length();
+                                ph.on_border && ph.t < mesh_t
+                            }
+                            _ => false,
+                        };
+
+                        if plane_wins {
+                            let ph = plane_hit.unwrap();
+                            self.selection.hover_face = 0;
+                            self.selection.hover_edge = 0;
+                            self.hover_plane = Some(ph.target);
+                            if response.clicked_by(egui::PointerButton::Primary) {
+                                self.selected_plane = Some(ph.target);
+                                match ph.target {
+                                    PlaneTarget::Standard(bp) => {
+                                        self.tree_state.selected_std_plane = Some(bp);
+                                        self.tree_state.selected_feature = None;
+                                        self.status_toast =
+                                            format!("{} ausgewaehlt (Rechtsklick fuer Skizze/Versatz)", bp.label());
+                                    }
+                                    PlaneTarget::Feature(fid) => {
+                                        self.tree_state.selected_std_plane = None;
+                                        self.tree_state.selected_feature = Some(fid);
+                                        if let Some(f) = self.ctrl.doc.feature(fid) {
+                                            self.status_toast = format!(
+                                                "Ref-Ebene '{}' (#{fid}) ausgewaehlt",
+                                                f.name
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(hit) = mesh_hit {
+                            self.hover_plane = None;
                             self.selection.hover_face = hit.face_id.unwrap_or(0);
                             self.selection.hover_edge = hit.edge_id.unwrap_or(0);
 
                             if response.clicked_by(egui::PointerButton::Primary) {
+                                self.selected_plane = None;
+                                self.tree_state.selected_std_plane = None;
                                 self.selection.apply_click(
                                     hit.face_id,
                                     hit.edge_id,
@@ -618,17 +811,190 @@ impl HainbuchCadApp {
                                 }
                             }
                         } else {
+                            self.hover_plane = None;
                             self.selection.hover_face = 0;
                             self.selection.hover_edge = 0;
                             if response.clicked_by(egui::PointerButton::Primary) {
+                                self.selected_plane = None;
+                                self.tree_state.selected_std_plane = None;
                                 self.selection.apply_click(None, None, ctrl_mod, shift, false);
                             }
                         }
                     }
+                } else {
+                    self.hover_plane = None;
                 }
 
-                // Render 3D scene + live Ghost Preview via native wgpu callback
+                // 3D Viewport Right-Click Context Menu when hovering or selecting a reference plane
+                let ctx_plane_target = self.hover_plane.or(self.selected_plane);
+                let mut ctx_new_sketch_std: Option<BasePlane> = None;
+                let mut ctx_new_sketch_ref: Option<FeatureId> = None;
+                let mut ctx_offset_std: Option<BasePlane> = None;
+                let mut ctx_offset_ref: Option<FeatureId> = None;
+                let mut ctx_align_plane: Option<PlaneTarget> = None;
+                let mut ctx_hide_plane: Option<PlaneTarget> = None;
+                let mut ctx_pivot_sel = false;
+
+                response.context_menu(|ui| {
+                    if let Some(pt) = ctx_plane_target {
+                        let pname = self
+                            .ctrl
+                            .resolved_planes
+                            .iter()
+                            .find(|p| match pt {
+                                PlaneTarget::Standard(bp) => p.base_plane == Some(bp),
+                                PlaneTarget::Feature(fid) => p.feature_id == Some(fid),
+                            })
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Referenzebene".into());
+                        ui.label(egui::RichText::new(pname).strong());
+                        ui.separator();
+                        if ui.button("Neue Skizze auf dieser Ebene").clicked() {
+                            match pt {
+                                PlaneTarget::Standard(bp) => ctx_new_sketch_std = Some(bp),
+                                PlaneTarget::Feature(fid) => ctx_new_sketch_ref = Some(fid),
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Versatz-Ebene erstellen...").clicked() {
+                            match pt {
+                                PlaneTarget::Standard(bp) => ctx_offset_std = Some(bp),
+                                PlaneTarget::Feature(fid) => ctx_offset_ref = Some(fid),
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Ansicht normal zur Ebene").clicked() {
+                            ctx_align_plane = Some(pt);
+                            ui.close_menu();
+                        }
+                        if ui.button("Ebene ausblenden").clicked() {
+                            ctx_hide_plane = Some(pt);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("Drehpunkt auf Auswahl setzen (P)").clicked() {
+                        ctx_pivot_sel = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Auf Modell einpassen (F)").clicked() {
+                        self.camera.fit_bbox(
+                            self.ctrl.mass_props.bbox_min,
+                            self.ctrl.mass_props.bbox_max,
+                        );
+                        ui.close_menu();
+                    }
+                });
+
+                if let Some(bp) = ctx_new_sketch_std {
+                    self.create_new_sketch_on_plane(bp);
+                }
+                if let Some(fid) = ctx_new_sketch_ref {
+                    self.create_new_sketch_on_ref_plane(fid);
+                }
+                if let Some(bp) = ctx_offset_std {
+                    self.ctrl.commit_transaction();
+                    self.pending_cmd = Some(PendingFeatureCmd::start_ref_plane_offset(
+                        bp,
+                        None,
+                        bp.short_label(),
+                        25.0,
+                    ));
+                }
+                if let Some(fid) = ctx_offset_ref {
+                    let lbl = self
+                        .ctrl
+                        .doc
+                        .feature(fid)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| format!("Ref#{fid}"));
+                    self.ctrl.commit_transaction();
+                    self.pending_cmd = Some(PendingFeatureCmd::start_ref_plane_offset(
+                        BasePlane::Top,
+                        Some(fid),
+                        &lbl,
+                        25.0,
+                    ));
+                }
+                if let Some(pt) = ctx_align_plane {
+                    self.align_camera_to_plane(pt);
+                }
+                if let Some(pt) = ctx_hide_plane {
+                    match pt {
+                        PlaneTarget::Standard(bp) => {
+                            self.ctrl.doc.set_standard_plane_visible(bp, false);
+                            if let Some(rp) = self
+                                .ctrl
+                                .resolved_planes
+                                .iter_mut()
+                                .find(|p| p.base_plane == Some(bp))
+                            {
+                                rp.visible = false;
+                            }
+                            self.ctrl.dirty = true;
+                        }
+                        PlaneTarget::Feature(fid) => {
+                            if let Some(f) = self.ctrl.doc.feature_mut(fid) {
+                                if let FeatureKind::RefPlane { visible, .. } = &mut f.kind {
+                                    *visible = false;
+                                }
+                            }
+                            if let Some(rp) = self
+                                .ctrl
+                                .resolved_planes
+                                .iter_mut()
+                                .find(|p| p.feature_id == Some(fid))
+                            {
+                                rp.visible = false;
+                            }
+                            self.ctrl.dirty = true;
+                        }
+                    }
+                    self.selected_plane = None;
+                }
+                if ctx_pivot_sel {
+                    self.focus_pivot_on_selection(&display_mesh);
+                }
+
+                // Assemble dynamic GPU plane items from document resolved planes + live RefPlane preview
+                let mut plane_items: Vec<PlaneRenderItem> = Vec::new();
+                if self.show_planes {
+                    for rp in &self.ctrl.resolved_planes {
+                        if !rp.visible {
+                            continue;
+                        }
+                        let tgt = if let Some(fid) = rp.feature_id {
+                            Some(PlaneTarget::Feature(fid))
+                        } else {
+                            rp.base_plane.map(PlaneTarget::Standard)
+                        };
+                        plane_items.push(PlaneRenderItem {
+                            frame: rp.frame,
+                            color: rp.color,
+                            selected: tgt.is_some() && tgt == self.selected_plane,
+                            hovered: tgt.is_some() && tgt == self.hover_plane,
+                            is_preview: false,
+                        });
+                    }
+                    if let Some(ref cmd) = self.pending_cmd {
+                        if let Some(pf) = cmd.preview_ref_plane_frame(
+                            &self.ctrl.resolved_planes,
+                            self.ctrl.solid.as_ref(),
+                        ) {
+                            plane_items.push(PlaneRenderItem {
+                                frame: pf,
+                                color: [0.96, 0.62, 0.04],
+                                selected: false,
+                                hovered: false,
+                                is_preview: true,
+                            });
+                        }
+                    }
+                }
+
+                // Render 3D scene + dynamic planes + live Ghost Preview via native wgpu callback
                 let aspect = rect.width() / rect.height().max(1.0);
+                let view_proj = self.camera.view_proj(aspect);
                 let (ghost_mesh, ghost_rev, ghost_color) = match &self.pending_cmd {
                     Some(cmd) if cmd.preview_enabled => (
                         cmd.preview_mesh.clone(),
@@ -643,13 +1009,15 @@ impl HainbuchCadApp {
                     ghost_mesh,
                     ghost_revision: ghost_rev,
                     ghost_color,
-                    view_proj: self.camera.view_proj(aspect),
+                    view_proj,
                     eye_pos: self.camera.eye().to_array(),
                     base_color: self.ctrl.doc.material.base_color(),
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,
                     show_planes: self.show_planes,
+                    plane_items,
+                    plane_half_size,
                     hover_face: self.selection.hover_face,
                     hover_edge: self.selection.hover_edge,
                     selected_faces: self.selection.selected_faces.clone(),
@@ -659,6 +1027,65 @@ impl HainbuchCadApp {
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+
+                // Draw crisp 2D projected plane name labels at each visible plane's top-left corner
+                if self.show_planes {
+                    let s64 = plane_half_size as f64;
+                    for rp in &self.ctrl.resolved_planes {
+                        if !rp.visible {
+                            continue;
+                        }
+                        let corner = rp.frame.to_world(-s64 * 0.94, s64 * 0.94);
+                        let wpt = Vec3::new(corner.x as f32, corner.y as f32, corner.z as f32);
+                        if let Some(local_px) =
+                            project_world_to_viewport(view_proj, wpt, rect.width(), rect.height())
+                        {
+                            let screen_p = Pos2::new(rect.left() + local_px.x, rect.top() + local_px.y);
+                            if rect.shrink(18.0).contains(screen_p) {
+                                let tgt = if let Some(fid) = rp.feature_id {
+                                    Some(PlaneTarget::Feature(fid))
+                                } else {
+                                    rp.base_plane.map(PlaneTarget::Standard)
+                                };
+                                let is_sel = tgt.is_some() && tgt == self.selected_plane;
+                                let is_hov = tgt.is_some() && tgt == self.hover_plane;
+                                let text_col = if is_sel {
+                                    Color32::from_rgb(209, 18, 26)
+                                } else if is_hov {
+                                    Color32::from_rgb(220, 108, 12)
+                                } else {
+                                    Color32::from_rgb(
+                                        (rp.color[0] * 175.0) as u8,
+                                        (rp.color[1] * 175.0) as u8,
+                                        (rp.color[2] * 175.0) as u8,
+                                    )
+                                };
+                                let galley = ui.painter().layout_no_wrap(
+                                    rp.name.clone(),
+                                    FontId::proportional(10.0),
+                                    text_col,
+                                );
+                                let pad = Vec2::new(4.0, 1.5);
+                                let pill = Rect::from_min_size(
+                                    screen_p - Vec2::new(2.0, galley.size().y + 3.0),
+                                    galley.size() + pad * 2.0,
+                                );
+                                ui.painter().rect_filled(
+                                    pill,
+                                    3.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 212),
+                                );
+                                ui.painter().rect_stroke(
+                                    pill,
+                                    3.0_f32,
+                                    Stroke::new(0.8_f32, text_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().galley(pill.min + pad, galley, text_col);
+                            }
+                        }
+                    }
+                }
 
                 // Draw Marquee Box overlay when dragging
                 if let (Some(p0), Some(p1)) = (self.marquee_start, self.marquee_current) {
@@ -694,23 +1121,60 @@ impl HainbuchCadApp {
                             .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 238))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button("Fit (F)").clicked() {
+                                    if ui.small_button("Fit").on_hover_text("Auf Modell einpassen (F)").clicked() {
                                         self.camera.fit_bbox(
                                             self.ctrl.mass_props.bbox_min,
                                             self.ctrl.mass_props.bbox_max,
                                         );
                                     }
-                                    if ui.small_button("Iso").clicked() {
+                                    if ui.small_button("Iso").on_hover_text("Isometrisch (7)").clicked() {
                                         self.camera.set_standard_view(StandardView::Isometric);
                                     }
-                                    if ui.small_button("Vorne").clicked() {
-                                        self.camera.set_standard_view(StandardView::Front);
+                                    ui.menu_button("Ansichten", |ui| {
+                                        for (lbl, v) in [
+                                            ("Vorne (1)", StandardView::Front),
+                                            ("Hinten (2)", StandardView::Back),
+                                            ("Oben (3)", StandardView::Top),
+                                            ("Unten (4)", StandardView::Bottom),
+                                            ("Rechts (5)", StandardView::Right),
+                                            ("Links (6)", StandardView::Left),
+                                            ("Isometrisch (7)", StandardView::Isometric),
+                                        ] {
+                                            if ui.button(lbl).clicked() {
+                                                self.camera.set_standard_view(v);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button("Aktuelle Ansicht speichern").clicked() {
+                                            let n = self.saved_views.len() + 1;
+                                            self.saved_views.push(self.camera.save_view(format!("Ansicht {n}")));
+                                            self.status_toast = format!("Ansicht {n} gespeichert");
+                                            ui.close_menu();
+                                        }
+                                        if !self.saved_views.is_empty() {
+                                            ui.separator();
+                                            for sv in &self.saved_views {
+                                                if ui.button(format!("{} [{}]", sv.name, sv.projection.short_label())).clicked() {
+                                                    self.camera.apply_saved_view(sv);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if ui
+                                        .small_button(self.camera.projection.short_label())
+                                        .on_hover_text("Perspektive / Orthografisch umschalten (Taste O)")
+                                        .clicked()
+                                    {
+                                        self.camera.projection = self.camera.projection.toggle();
                                     }
-                                    if ui.small_button("Oben").clicked() {
-                                        self.camera.set_standard_view(StandardView::Top);
-                                    }
-                                    if ui.small_button("Rechts").clicked() {
-                                        self.camera.set_standard_view(StandardView::Right);
+                                    if ui
+                                        .small_button("Pivot")
+                                        .on_hover_text("Drehpunkt auf gewaehlte Flaeche/Kante/Ebene setzen (Taste P)")
+                                        .clicked()
+                                    {
+                                        self.focus_pivot_on_selection(&display_mesh);
                                     }
                                     ui.separator();
                                     if ui.small_button(self.display_mode.label()).clicked() {
@@ -842,6 +1306,7 @@ impl HainbuchCadApp {
         let mut do_save = false;
         let mut do_delete = false;
         let mut do_esc = false;
+        let mut do_pivot = false;
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) && self.center_mode == CenterMode::Viewport3D {
@@ -851,14 +1316,29 @@ impl HainbuchCadApp {
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
             }
+            if i.key_pressed(egui::Key::O) && self.center_mode == CenterMode::Viewport3D {
+                self.camera.projection = self.camera.projection.toggle();
+            }
+            if i.key_pressed(egui::Key::P) && self.center_mode == CenterMode::Viewport3D {
+                do_pivot = true;
+            }
             if i.key_pressed(egui::Key::Num1) {
                 self.camera.set_standard_view(StandardView::Front);
             }
             if i.key_pressed(egui::Key::Num2) {
-                self.camera.set_standard_view(StandardView::Top);
+                self.camera.set_standard_view(StandardView::Back);
             }
             if i.key_pressed(egui::Key::Num3) {
+                self.camera.set_standard_view(StandardView::Top);
+            }
+            if i.key_pressed(egui::Key::Num4) {
+                self.camera.set_standard_view(StandardView::Bottom);
+            }
+            if i.key_pressed(egui::Key::Num5) {
                 self.camera.set_standard_view(StandardView::Right);
+            }
+            if i.key_pressed(egui::Key::Num6) {
+                self.camera.set_standard_view(StandardView::Left);
             }
             if i.key_pressed(egui::Key::Num7) {
                 self.camera.set_standard_view(StandardView::Isometric);
@@ -887,6 +1367,10 @@ impl HainbuchCadApp {
             }
         });
 
+        if do_pivot {
+            let mesh_arc = self.ctrl.mesh.clone();
+            self.focus_pivot_on_selection(&mesh_arc);
+        }
         if do_esc {
             if self.pending_cmd.is_some() {
                 self.pending_cmd = None;
@@ -955,6 +1439,47 @@ impl eframe::App for HainbuchCadApp {
         match tree_act {
             FeatureTreeAction::None => {}
             FeatureTreeAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            FeatureTreeAction::NewSketchOnRefPlane(pid) => self.create_new_sketch_on_ref_plane(pid),
+            FeatureTreeAction::NewOffsetPlaneFromBase(bp) => {
+                self.ctrl.commit_transaction();
+                self.center_mode = CenterMode::Viewport3D;
+                self.pending_cmd = Some(PendingFeatureCmd::start_ref_plane_offset(
+                    bp,
+                    None,
+                    bp.short_label(),
+                    25.0,
+                ));
+                self.status_toast = format!(
+                    "Versatz-Ebene auf {} im PropertyManager geoeffnet — Vorschau pruefen & mit OK bestaetigen",
+                    bp.label()
+                );
+            }
+            FeatureTreeAction::NewOffsetPlaneFromFeature(pid) => {
+                let lbl = self
+                    .ctrl
+                    .doc
+                    .feature(pid)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| format!("Ref#{pid}"));
+                self.ctrl.commit_transaction();
+                self.center_mode = CenterMode::Viewport3D;
+                self.pending_cmd = Some(PendingFeatureCmd::start_ref_plane_offset(
+                    BasePlane::Top,
+                    Some(pid),
+                    &lbl,
+                    25.0,
+                ));
+                self.status_toast = format!(
+                    "Abhaengige Versatz-Ebene auf '{lbl}' geoeffnet — mit OK bestaetigen"
+                );
+            }
+            FeatureTreeAction::AlignCameraNormalToPlane(pt) => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.align_camera_to_plane(pt);
+            }
+            FeatureTreeAction::SelectPlane(pt) => {
+                self.selected_plane = Some(pt);
+            }
             FeatureTreeAction::OpenSketchEditor(fid) => {
                 self.tree_state.selected_feature = Some(fid);
                 self.center_mode = CenterMode::Sketch2D;
@@ -962,6 +1487,7 @@ impl eframe::App for HainbuchCadApp {
             }
             FeatureTreeAction::SelectBody => {
                 self.selection.clear();
+                self.selected_plane = None;
                 self.selection.body_selected = true;
             }
             FeatureTreeAction::Toast(msg) => self.status_toast = msg,
@@ -1093,6 +1619,8 @@ impl eframe::App for HainbuchCadApp {
             ctx,
             &self.ctrl,
             &mut self.camera,
+            &mut self.saved_views,
+            &mut self.new_view_name,
             self.tool,
             &mut self.measure_picks,
             &mut self.show_mass_modal,
@@ -1133,6 +1661,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: Sketch2D::new(),
             },
         );

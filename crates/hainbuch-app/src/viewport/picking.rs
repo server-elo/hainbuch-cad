@@ -4,8 +4,22 @@ use crate::viewport::bvh::MeshBvh;
 use crate::viewport::camera::OrbitCamera;
 use crate::viewport::selection::{MarqueeMode, SelectionFilter};
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use hainbuch_core::{BasePlane, FeatureId, ResolvedRefPlane};
 use hainbuch_kernel::RenderMesh;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaneTarget {
+    Standard(BasePlane),
+    Feature(FeatureId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlanePick {
+    pub target: PlaneTarget,
+    pub t: f32,
+    pub on_border: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RayPick {
@@ -197,6 +211,98 @@ pub fn pick_marquee(
     (selected_faces, selected_edges)
 }
 
+/// Exact 3D ray-plane intersection against all visible `ResolvedRefPlane`s within `[-half_size, +half_size]`.
+/// Prioritizes hits near a plane border (like SOLIDWORKS) and otherwise selects the closest hit.
+pub fn pick_ref_plane(
+    planes: &[ResolvedRefPlane],
+    half_size: f32,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<PlanePick> {
+    let aspect = viewport_w / viewport_h.max(1.0);
+    let (ray_o, ray_d) = camera.screen_ray(u, v, aspect);
+    let border_thresh = half_size * 0.78;
+    let mut best: Option<PlanePick> = None;
+
+    for plane in planes {
+        if !plane.visible {
+            continue;
+        }
+        let target = if let Some(fid) = plane.feature_id {
+            PlaneTarget::Feature(fid)
+        } else if let Some(bp) = plane.base_plane {
+            PlaneTarget::Standard(bp)
+        } else {
+            continue;
+        };
+
+        let origin = Vec3::new(
+            plane.frame.origin[0] as f32,
+            plane.frame.origin[1] as f32,
+            plane.frame.origin[2] as f32,
+        );
+        let normal = Vec3::new(
+            plane.frame.normal[0] as f32,
+            plane.frame.normal[1] as f32,
+            plane.frame.normal[2] as f32,
+        );
+        let denom = ray_d.dot(normal);
+        if denom.abs() < 1e-5 {
+            continue;
+        }
+        let t = (origin - ray_o).dot(normal) / denom;
+        if t <= 0.0 || !t.is_finite() {
+            continue;
+        }
+        let hit = ray_o + ray_d * t;
+        let rel = hit - origin;
+        let u_ax = Vec3::new(
+            plane.frame.u_axis[0] as f32,
+            plane.frame.u_axis[1] as f32,
+            plane.frame.u_axis[2] as f32,
+        );
+        let v_ax = Vec3::new(
+            plane.frame.v_axis[0] as f32,
+            plane.frame.v_axis[1] as f32,
+            plane.frame.v_axis[2] as f32,
+        );
+        let lu = rel.dot(u_ax);
+        let lv = rel.dot(v_ax);
+        if lu.abs() > half_size || lv.abs() > half_size {
+            continue;
+        }
+        let on_border = lu.abs() >= border_thresh || lv.abs() >= border_thresh;
+        let candidate = PlanePick {
+            target,
+            t,
+            on_border,
+        };
+        let replace = match best {
+            None => true,
+            Some(prev) => {
+                if candidate.on_border != prev.on_border {
+                    candidate.on_border
+                } else {
+                    candidate.t < prev.t
+                }
+            }
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+
+    best
+}
+
+/// Projects a 3D world point to viewport-relative pixel coordinates (returns `None` if behind camera).
+pub fn project_world_to_viewport(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<Vec2> {
+    project_px(vp, p, w, h).map(|(pt, _)| pt)
+}
+
 fn project_px(vp: Mat4, p: Vec3, w: f32, h: f32) -> Option<(Vec2, f32)> {
     let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
     if clip.w <= 1e-5 {
@@ -256,4 +362,31 @@ fn seg_intersects_rect(a: Vec2, b: Vec2, rmin: Vec2, rmax: Vec2) -> bool {
         }
     }
     t0 <= t1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewport::camera::{ProjectionMode, StandardView};
+    use hainbuch_core::PartDocument;
+
+    #[test]
+    fn ray_picks_visible_ref_plane_in_perspective_and_orthographic_modes() {
+        let doc = PartDocument::empty("PickPlaneTest");
+        let out = doc.rebuild(0.2);
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 220.0;
+        cam.set_standard_view(StandardView::Front);
+
+        for mode in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            cam.projection = mode;
+            let hit = pick_ref_plane(&out.resolved_planes, 75.0, &cam, 0.5, 0.5, 800.0, 600.0)
+                .expect("center ray in Front view must hit Front plane");
+            assert_eq!(hit.target, PlaneTarget::Standard(BasePlane::Front));
+            // Ray outside plane half-size must miss
+            let miss = pick_ref_plane(&out.resolved_planes, 20.0, &cam, 0.02, 0.02, 800.0, 600.0);
+            assert!(miss.is_none(), "corner ray far outside small plane should miss");
+        }
+    }
 }

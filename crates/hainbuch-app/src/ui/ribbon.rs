@@ -3,7 +3,7 @@
 
 use crate::commands::PendingFeatureType;
 use crate::document::DocumentController;
-use crate::ui::theme::{CAD_BLUE, CAD_MUTED, HAINBUCH_RED};
+use crate::ui::theme::{CAD_BLUE, HAINBUCH_RED};
 use crate::ui::{CenterMode, RibbonTab, ViewportTool};
 use crate::viewport::{SectionViewManager, SelectionEngine, SelectionFilter};
 use egui::RichText;
@@ -13,6 +13,7 @@ pub enum RibbonAction {
     None,
     StartFeatureCmd(PendingFeatureType),
     NewSketchOnPlane(BasePlane),
+    NewSketchOnSelectedRefPlane,
     NewSketchOnFace,
     NewEmptyPart,
     LoadSampleFlange,
@@ -50,7 +51,7 @@ pub fn draw_command_ribbon(
             // Row 1: Brand + Tabs + Quick Actions (Undo / Redo / Rebuild)
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 3.0")
+                    RichText::new("HAINBUCH CAD 3.1")
                         .strong()
                         .size(14.0)
                         .color(HAINBUCH_RED),
@@ -134,16 +135,25 @@ pub fn draw_command_ribbon(
                     }
                 }
                 RibbonTab::Sketch => {
-                    if ui.button("Neue Skizze: Vorne (XY)").clicked() {
-                        action = RibbonAction::NewSketchOnPlane(BasePlane::Front);
+                    ui.label(RichText::new("Neue Skizze:").small().strong());
+                    for plane in BasePlane::ALL_SIX {
+                        if ui
+                            .button(plane.short_label())
+                            .on_hover_text(format!("Neue 2D-Skizze auf {}", plane.label()))
+                            .clicked()
+                        {
+                            action = RibbonAction::NewSketchOnPlane(plane);
+                        }
                     }
-                    if ui.button("Neue Skizze: Oben (XZ)").clicked() {
-                        action = RibbonAction::NewSketchOnPlane(BasePlane::Top);
+                    ui.separator();
+                    if ui
+                        .button("Auf Ref-Ebene")
+                        .on_hover_text("Parametrische Skizze dauerhaft an gewaehlte Referenzebene binden")
+                        .clicked()
+                    {
+                        action = RibbonAction::NewSketchOnSelectedRefPlane;
                     }
-                    if ui.button("Neue Skizze: Rechts (YZ)").clicked() {
-                        action = RibbonAction::NewSketchOnPlane(BasePlane::Right);
-                    }
-                    if ui.button("Skizze auf Flaeche").clicked() {
+                    if ui.button("Auf Flaeche").clicked() {
                         action = RibbonAction::NewSketchOnFace;
                     }
                     ui.separator();
@@ -151,11 +161,6 @@ pub fn draw_command_ribbon(
                         *center_mode = CenterMode::Viewport3D;
                         *ribbon_tab = RibbonTab::Features;
                     }
-                    ui.label(
-                        RichText::new("Tipp: Direkt im 2D-Canvas mit der Maus zeichnen, fangen, ziehen & bemassen.")
-                            .small()
-                            .color(CAD_MUTED),
-                    );
                 }
                 RibbonTab::Parameters => {
                     ui.label("Globale Parameter & Gleichungen (automatischer Rebuild bei Aenderung).");

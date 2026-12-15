@@ -4,7 +4,7 @@
 use crate::document::DocumentController;
 use crate::ui::theme::{CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
 use crate::ui::ViewportTool;
-use crate::viewport::{OrbitCamera, StandardView};
+use crate::viewport::{OrbitCamera, SavedView, StandardView};
 use egui::{RichText, Vec2};
 use glam::Vec3;
 
@@ -26,6 +26,8 @@ pub fn draw_dialogs(
     ctx: &egui::Context,
     ctrl: &DocumentController,
     camera: &mut OrbitCamera,
+    saved_views: &mut Vec<SavedView>,
+    new_view_name: &mut String,
     tool: ViewportTool,
     measure_picks: &mut Vec<MeasurePick>,
     show_mass_modal: &mut bool,
@@ -114,21 +116,21 @@ pub fn draw_dialogs(
 
     if *show_view_popup {
         let mut open = *show_view_popup;
-        egui::Window::new("Ausrichtung (Leertaste)")
+        egui::Window::new("Ausrichtung & Gespeicherte Ansichten (Leertaste)")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (lbl, v) in [
-                        ("Vorne", StandardView::Front),
-                        ("Hinten", StandardView::Back),
-                        ("Oben", StandardView::Top),
-                        ("Unten", StandardView::Bottom),
-                        ("Links", StandardView::Left),
-                        ("Rechts", StandardView::Right),
-                        ("Isometrisch", StandardView::Isometric),
+                        ("Vorne (1)", StandardView::Front),
+                        ("Hinten (2)", StandardView::Back),
+                        ("Oben (3)", StandardView::Top),
+                        ("Unten (4)", StandardView::Bottom),
+                        ("Rechts (5)", StandardView::Right),
+                        ("Links (6)", StandardView::Left),
+                        ("Isometrisch (7)", StandardView::Isometric),
                     ] {
                         if ui.button(lbl).clicked() {
                             camera.set_standard_view(v);
@@ -136,6 +138,56 @@ pub fn draw_dialogs(
                         }
                     }
                 });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Projektion:");
+                    if ui
+                        .button(format!("{} (Taste O)", camera.projection.short_label()))
+                        .clicked()
+                    {
+                        camera.projection = camera.projection.toggle();
+                    }
+                    if ui.button("Auf Modell einpassen (F)").clicked() {
+                        camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+                        *show_view_popup = false;
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Benutzerdefinierte Ansichten:").strong().small());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(new_view_name)
+                            .desired_width(140.0)
+                            .hint_text("Ansichtsname..."),
+                    );
+                    if ui.button("+ Speichern").clicked() {
+                        let name = if new_view_name.trim().is_empty() {
+                            format!("Ansicht {}", saved_views.len() + 1)
+                        } else {
+                            new_view_name.trim().to_string()
+                        };
+                        saved_views.push(camera.save_view(name));
+                        new_view_name.clear();
+                    }
+                });
+                let mut remove_idx: Option<usize> = None;
+                for (i, sv) in saved_views.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{} [{}]", sv.name, sv.projection.short_label()))
+                            .clicked()
+                        {
+                            camera.apply_saved_view(sv);
+                            *show_view_popup = false;
+                        }
+                        if ui.small_button("X").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(ri) = remove_idx {
+                    saved_views.remove(ri);
+                }
             });
         *show_view_popup &= open;
     }

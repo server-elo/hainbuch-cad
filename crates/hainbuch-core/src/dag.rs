@@ -1,6 +1,6 @@
 //! Explicit feature dependency DAG (parent/child relationships and safe reordering checks).
 
-use crate::{FeatureId, FeatureKind, FeatureNode};
+use crate::{FeatureId, FeatureKind, FeatureNode, RefPlaneDef};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -24,8 +24,15 @@ impl DependencyGraph {
             let mut p = Vec::new();
             let produces_solid;
             match &node.kind {
-                FeatureKind::Sketch { .. } => {
+                FeatureKind::Sketch {
+                    plane_feature_id, ..
+                } => {
                     produces_solid = false;
+                    if let Some(pid) = plane_feature_id {
+                        if existing_ids.contains(pid) {
+                            p.push(*pid);
+                        }
+                    }
                 }
                 FeatureKind::SketchOnFace { .. } => {
                     produces_solid = false;
@@ -109,9 +116,26 @@ impl DependencyGraph {
                         p.push(base);
                     }
                 }
-                FeatureKind::RefPlane { .. }
-                | FeatureKind::RefAxis { .. }
-                | FeatureKind::RefPoint { .. } => {
+                FeatureKind::RefPlane { definition, .. } => {
+                    produces_solid = false;
+                    match definition {
+                        Some(RefPlaneDef::OffsetAngle {
+                            parent_plane_id: Some(pid),
+                            ..
+                        }) => {
+                            if existing_ids.contains(pid) {
+                                p.push(*pid);
+                            }
+                        }
+                        Some(RefPlaneDef::ParallelToFace { .. }) => {
+                            if let Some(base) = last_solid_id {
+                                p.push(base);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                FeatureKind::RefAxis { .. } | FeatureKind::RefPoint { .. } => {
                     produces_solid = false;
                 }
             }
@@ -182,6 +206,10 @@ impl DependencyGraph {
             | FeatureKind::LinearPattern { .. }
             | FeatureKind::CircularBodyPattern { .. }
             | FeatureKind::SketchOnFace { .. } => true,
+            FeatureKind::RefPlane {
+                definition: Some(RefPlaneDef::ParallelToFace { .. }),
+                ..
+            } => true,
             FeatureKind::SweepPipe { cut, .. } => *cut,
             _ => false,
         }
@@ -191,6 +219,10 @@ impl DependencyGraph {
     fn has_topological_body_ref(kind: &FeatureKind) -> bool {
         match kind {
             FeatureKind::SketchOnFace { .. } => true,
+            FeatureKind::RefPlane {
+                definition: Some(RefPlaneDef::ParallelToFace { .. }),
+                ..
+            } => true,
             FeatureKind::Fillet { edge_signatures, .. }
             | FeatureKind::Chamfer { edge_signatures, .. }
             | FeatureKind::AsymmetricChamfer { edge_signatures, .. } => !edge_signatures.is_empty(),
@@ -223,8 +255,19 @@ impl DependencyGraph {
 
         let mut has_active_solid = false;
         for (i, f) in order.iter().enumerate() {
-            // 1. Explicit sketch/axis references
+            // 1. Explicit sketch/plane/axis references
             let direct_refs: Vec<FeatureId> = match &f.kind {
+                FeatureKind::Sketch {
+                    plane_feature_id, ..
+                } => plane_feature_id.into_iter().copied().collect(),
+                FeatureKind::RefPlane {
+                    definition:
+                        Some(RefPlaneDef::OffsetAngle {
+                            parent_plane_id: Some(pid),
+                            ..
+                        }),
+                    ..
+                } => vec![*pid],
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
                 | FeatureKind::RevolveBoss { sketch_id, .. } => vec![*sketch_id],
@@ -301,6 +344,16 @@ impl DependencyGraph {
                 continue;
             }
             let explicit_ref = match &f.kind {
+                FeatureKind::Sketch {
+                    plane_feature_id, ..
+                } => *plane_feature_id == Some(id),
+                FeatureKind::RefPlane {
+                    definition:
+                        Some(RefPlaneDef::OffsetAngle {
+                            parent_plane_id, ..
+                        }),
+                    ..
+                } => *parent_plane_id == Some(id),
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
                 | FeatureKind::RevolveBoss { sketch_id, .. } => *sketch_id == id,

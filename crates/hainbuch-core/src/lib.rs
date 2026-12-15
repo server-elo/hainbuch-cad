@@ -31,6 +31,15 @@ fn legacy_schema_version() -> u32 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_std_plane_visibility() -> [bool; 6] {
+    // Front, Top, Right visible by default; Back, Bottom, Left hidden to avoid coplanar Z-fighting at origin
+    [true, false, true, false, true, false]
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("Kernel error: {0}")]
@@ -49,28 +58,83 @@ pub enum CoreError {
     Serde(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BasePlane {
     Front,
+    Back,
     Top,
+    Bottom,
     Right,
+    Left,
 }
 
 impl BasePlane {
+    pub const ALL_SIX: [BasePlane; 6] = [
+        BasePlane::Front,
+        BasePlane::Back,
+        BasePlane::Top,
+        BasePlane::Bottom,
+        BasePlane::Right,
+        BasePlane::Left,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            BasePlane::Front => 0,
+            BasePlane::Back => 1,
+            BasePlane::Top => 2,
+            BasePlane::Bottom => 3,
+            BasePlane::Right => 4,
+            BasePlane::Left => 5,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             BasePlane::Front => "Ebene Vorne",
+            BasePlane::Back => "Ebene Hinten",
             BasePlane::Top => "Ebene Oben",
+            BasePlane::Bottom => "Ebene Unten",
             BasePlane::Right => "Ebene Rechts",
+            BasePlane::Left => "Ebene Links",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            BasePlane::Front => "Vorne",
+            BasePlane::Back => "Hinten",
+            BasePlane::Top => "Oben",
+            BasePlane::Bottom => "Unten",
+            BasePlane::Right => "Rechts",
+            BasePlane::Left => "Links",
         }
     }
 
     pub fn frame(self) -> PlaneFrame {
         match self {
             BasePlane::Front => PlaneFrame::front(),
+            BasePlane::Back => PlaneFrame::back(),
             BasePlane::Top => PlaneFrame::top(),
+            BasePlane::Bottom => PlaneFrame::bottom(),
             BasePlane::Right => PlaneFrame::right(),
+            BasePlane::Left => PlaneFrame::left(),
         }
+    }
+
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            BasePlane::Front => [0.18, 0.48, 0.88],
+            BasePlane::Back => [0.30, 0.64, 0.94],
+            BasePlane::Top => [0.16, 0.66, 0.36],
+            BasePlane::Bottom => [0.24, 0.72, 0.58],
+            BasePlane::Right => [0.84, 0.22, 0.24],
+            BasePlane::Left => [0.88, 0.44, 0.20],
+        }
+    }
+
+    pub fn default_visible(self) -> bool {
+        matches!(self, BasePlane::Front | BasePlane::Top | BasePlane::Right)
     }
 }
 
@@ -100,25 +164,101 @@ impl PlaneRef {
     }
 
     pub fn to_frame(self) -> PlaneFrame {
-        let mut f = self.base.frame().offset(self.offset_mm);
-        if self.angle_deg.abs() > 1e-9 {
-            let rad = self.angle_deg.to_radians();
-            let (s, c) = rad.sin_cos();
-            let v = f.v_axis;
-            let n = f.normal;
-            f.v_axis = [
-                v[0] * c + n[0] * s,
-                v[1] * c + n[1] * s,
-                v[2] * c + n[2] * s,
-            ];
-            f.normal = [
-                n[0] * c - v[0] * s,
-                n[1] * c - v[1] * s,
-                n[2] * c - v[2] * s,
-            ];
-        }
-        f
+        self.base
+            .frame()
+            .offset(self.offset_mm)
+            .rotated_around_u(self.angle_deg)
     }
+}
+
+/// Constructive parametric definition of a user `RefPlane` feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RefPlaneDef {
+    /// Offset along parent normal and/or tilted around parent local U-axis.
+    /// When `parent_plane_id` is `Some(pid)`, chains dynamically onto that upstream `RefPlane`.
+    OffsetAngle {
+        #[serde(default)]
+        parent_plane_id: Option<FeatureId>,
+        base: BasePlane,
+        offset_mm: f64,
+        #[serde(default)]
+        angle_deg: f64,
+    },
+    /// Parallel to a planar B-Rep face tracked via Topological Naming (`FaceSignature`).
+    ParallelToFace {
+        face_id: u32,
+        face_signature: FaceSignature,
+        offset_mm: f64,
+    },
+    /// Defined by 3 non-collinear 3D points (origin = p1, +U = p2 - p1, +N = (p2 - p1) x (p3 - p1)).
+    ThroughThreePoints {
+        p1: [f64; 3],
+        p2: [f64; 3],
+        p3: [f64; 3],
+    },
+}
+
+impl RefPlaneDef {
+    /// Resolves a preview `PlaneFrame` against already-evaluated planes and the current solid.
+    pub fn resolve_preview(
+        &self,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+    ) -> Option<PlaneFrame> {
+        match self {
+            RefPlaneDef::OffsetAngle {
+                parent_plane_id,
+                base,
+                offset_mm,
+                angle_deg,
+            } => {
+                if !offset_mm.is_finite() || !angle_deg.is_finite() || angle_deg.abs() > 180.0 {
+                    return None;
+                }
+                let parent_frame = if let Some(pid) = parent_plane_id {
+                    resolved_planes
+                        .iter()
+                        .find(|p| p.feature_id == Some(*pid))
+                        .map(|p| p.frame)?
+                } else {
+                    base.frame()
+                };
+                Some(parent_frame.offset(*offset_mm).rotated_around_u(*angle_deg))
+            }
+            RefPlaneDef::ParallelToFace {
+                face_id,
+                face_signature,
+                offset_mm,
+            } => {
+                if !offset_mm.is_finite() {
+                    return None;
+                }
+                let s = solid?;
+                let mesh = s.tessellate(0.5, 0.5);
+                let res = resolve_faces(&mesh, &[*face_id], std::slice::from_ref(face_signature));
+                let target_id = res.ids.first().copied().unwrap_or(*face_id);
+                s.planar_face_frame(target_id).map(|f| f.offset(*offset_mm))
+            }
+            RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {
+                PlaneFrame::from_three_points(*p1, *p2, *p3)
+            }
+        }
+    }
+}
+
+/// Evaluated 3D reference plane exported by `RebuildOutput` for dynamic 3D rendering,
+/// ray picking, viewport labels, and sketch creation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedRefPlane {
+    /// `None` for the 6 standard planes; `Some(fid)` for user `RefPlane` features.
+    pub feature_id: Option<FeatureId>,
+    /// `Some(b)` for the 6 standard planes; `None` for user `RefPlane` features.
+    pub base_plane: Option<BasePlane>,
+    pub name: String,
+    pub frame: PlaneFrame,
+    pub visible: bool,
+    pub color: [f32; 3],
+    pub is_standard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +431,8 @@ impl From<&FaceInfo> for FaceSignature {
 pub enum FeatureKind {
     Sketch {
         plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_feature_id: Option<FeatureId>,
         sketch: Sketch2D,
     },
     ExtrudeBoss {
@@ -384,6 +526,10 @@ pub enum FeatureKind {
     },
     RefPlane {
         plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<RefPlaneDef>,
+        #[serde(default = "default_true")]
+        visible: bool,
     },
     RefAxis {
         origin: [f64; 3],
@@ -504,6 +650,9 @@ pub struct PartDocument {
     pub parameters: Vec<GlobalParameter>,
     #[serde(default)]
     pub parameter_bindings: Vec<ParameterBinding>,
+    /// Per-plane visibility for the 6 standard planes (Front, Back, Top, Bottom, Right, Left).
+    #[serde(default = "default_std_plane_visibility")]
+    pub standard_plane_visibility: [bool; 6],
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -600,6 +749,7 @@ pub struct RebuildOutput {
     pub diagnostics: Vec<FeatureDiagnostic>,
     pub sketch_reports: HashMap<FeatureId, SolveReport>,
     pub reference_geometry: Vec<RefGeometry>,
+    pub resolved_planes: Vec<ResolvedRefPlane>,
     pub resolved_parameters: HashMap<String, f64>,
     pub dag: DependencyGraph,
     pub elapsed_ms: f64,
@@ -638,6 +788,9 @@ struct EvalState {
     sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)>,
     failed_sketches: HashSet<FeatureId>,
     sketch_reports: HashMap<FeatureId, SolveReport>,
+    ref_planes: HashMap<FeatureId, PlaneFrame>,
+    failed_ref_planes: HashSet<FeatureId>,
+    resolved_user_planes: Vec<ResolvedRefPlane>,
     ref_axes: HashMap<FeatureId, ([f64; 3], [f64; 3])>,
     ref_geometry: Vec<RefGeometry>,
     current_solid: Option<BrepSolid>,
@@ -651,6 +804,9 @@ impl EvalState {
             sketches: HashMap::new(),
             failed_sketches: HashSet::new(),
             sketch_reports: HashMap::new(),
+            ref_planes: HashMap::new(),
+            failed_ref_planes: HashSet::new(),
+            resolved_user_planes: Vec::new(),
             ref_axes: HashMap::new(),
             ref_geometry: Vec::new(),
             current_solid: None,
@@ -668,6 +824,9 @@ impl EvalState {
             sketches: self.sketches.clone(),
             failed_sketches: self.failed_sketches.clone(),
             sketch_reports: self.sketch_reports.clone(),
+            ref_planes: self.ref_planes.clone(),
+            failed_ref_planes: self.failed_ref_planes.clone(),
+            resolved_user_planes: self.resolved_user_planes.clone(),
             ref_axes: self.ref_axes.clone(),
             ref_geometry: self.ref_geometry.clone(),
             current_solid,
@@ -703,8 +862,23 @@ impl PartDocument {
             active_configuration: None,
             parameters: Vec::new(),
             parameter_bindings: Vec::new(),
+            standard_plane_visibility: default_std_plane_visibility(),
             next_id: 1,
         }
+    }
+
+    pub fn is_standard_plane_visible(&self, plane: BasePlane) -> bool {
+        self.standard_plane_visibility[plane.index()]
+    }
+
+    pub fn set_standard_plane_visible(&mut self, plane: BasePlane, visible: bool) {
+        self.standard_plane_visibility[plane.index()] = visible;
+    }
+
+    pub fn toggle_standard_plane_visible(&mut self, plane: BasePlane) -> bool {
+        let idx = plane.index();
+        self.standard_plane_visibility[idx] = !self.standard_plane_visibility[idx];
+        self.standard_plane_visibility[idx]
     }
 
     pub fn dependency_graph(&self) -> DependencyGraph {
@@ -768,6 +942,16 @@ impl PartDocument {
             for &pid in dag.parents_of(id) {
                 if let Some(p) = self.feature(pid) {
                     let is_direct_ref = match &self.feature(id).unwrap().kind {
+                        FeatureKind::Sketch {
+                            plane_feature_id, ..
+                        } => *plane_feature_id == Some(pid),
+                        FeatureKind::RefPlane {
+                            definition:
+                                Some(RefPlaneDef::OffsetAngle {
+                                    parent_plane_id, ..
+                                }),
+                            ..
+                        } => *parent_plane_id == Some(pid),
                         FeatureKind::ExtrudeBoss { sketch_id, .. }
                         | FeatureKind::ExtrudeCut { sketch_id, .. }
                         | FeatureKind::RevolveBoss { sketch_id, .. } => *sketch_id == pid,
@@ -838,6 +1022,7 @@ impl PartDocument {
             "Skizze1 (Grundflansch Ø110)",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_base,
             },
         );
@@ -859,6 +1044,7 @@ impl PartDocument {
             "Skizze2 (Spannnabe Ø64)",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 18.0),
+                plane_feature_id: None,
                 sketch: sk_hub,
             },
         );
@@ -880,6 +1066,7 @@ impl PartDocument {
             "Skizze3 (Mitnehmernut)",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 36.0),
+                plane_feature_id: None,
                 sketch: sk_key,
             },
         );
@@ -902,6 +1089,7 @@ impl PartDocument {
             "Skizze4 (Zentralbohrung Ø34)",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_bore,
             },
         );
@@ -1268,6 +1456,20 @@ impl PartDocument {
         // 1 cm³ = 1000 mm³
         let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
 
+        let mut resolved_planes = Vec::with_capacity(6 + state.resolved_user_planes.len());
+        for bp in BasePlane::ALL_SIX {
+            resolved_planes.push(ResolvedRefPlane {
+                feature_id: None,
+                base_plane: Some(bp),
+                name: bp.label().to_string(),
+                frame: bp.frame(),
+                visible: self.standard_plane_visibility[bp.index()],
+                color: bp.color(),
+                is_standard: true,
+            });
+        }
+        resolved_planes.extend(state.resolved_user_planes);
+
         RebuildOutput {
             solid: state.current_solid,
             mesh,
@@ -1276,6 +1478,7 @@ impl PartDocument {
             diagnostics: state.diagnostics,
             sketch_reports: state.sketch_reports,
             reference_geometry: state.ref_geometry,
+            resolved_planes,
             resolved_parameters,
             dag,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1317,8 +1520,30 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => *height_mm = val,
         (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => *spacing_x_mm = val,
         (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => *spacing_z_mm = val,
-        (FeatureKind::RefPlane { plane }, "offset_mm") => plane.offset_mm = val,
-        (FeatureKind::RefPlane { plane }, "angle_deg") => plane.angle_deg = val,
+        (
+            FeatureKind::RefPlane {
+                plane, definition, ..
+            },
+            "offset_mm",
+        ) => {
+            plane.offset_mm = val;
+            match definition {
+                Some(RefPlaneDef::OffsetAngle { offset_mm, .. })
+                | Some(RefPlaneDef::ParallelToFace { offset_mm, .. }) => *offset_mm = val,
+                _ => {}
+            }
+        }
+        (
+            FeatureKind::RefPlane {
+                plane, definition, ..
+            },
+            "angle_deg",
+        ) => {
+            plane.angle_deg = val;
+            if let Some(RefPlaneDef::OffsetAngle { angle_deg, .. }) = definition {
+                *angle_deg = val;
+            }
+        }
         (FeatureKind::Sketch { plane, .. }, "offset_mm") => plane.offset_mm = val,
         (FeatureKind::Rib { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::Rib { height_mm, .. }, "height_mm") => *height_mm = val,
@@ -1346,7 +1571,35 @@ impl EvalState {
         }
         self.last_evaluated_id = Some(feat.id);
         match &feat.kind {
-            FeatureKind::Sketch { plane, sketch } => {
+            FeatureKind::Sketch {
+                plane,
+                plane_feature_id,
+                sketch,
+            } => {
+                let resolved_frame = if let Some(pid) = plane_feature_id {
+                    if self.failed_ref_planes.contains(pid) {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Bezugsebene #{pid} ist fehlerhaft – Skizze übersprungen"),
+                        ));
+                        self.failed_sketches.insert(feat.id);
+                        return;
+                    } else if let Some(&rf) = self.ref_planes.get(pid) {
+                        rf
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Bezugsebene #{pid} nicht gefunden – Skizze übersprungen"),
+                        ));
+                        self.failed_sketches.insert(feat.id);
+                        return;
+                    }
+                } else {
+                    plane.to_frame()
+                };
+
                 let mut sk = sketch.clone();
                 let report = sk.solve();
                 let status = report.status;
@@ -1401,11 +1654,11 @@ impl EvalState {
                             ),
                         ));
                         let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (plane.to_frame(), profiles));
+                        self.sketches.insert(feat.id, (resolved_frame, profiles));
                     }
                     SolveStatus::UnderDefined | SolveStatus::FullyDefined => {
                         let profiles = sk.extract_profiles();
-                        self.sketches.insert(feat.id, (plane.to_frame(), profiles));
+                        self.sketches.insert(feat.id, (resolved_frame, profiles));
                     }
                 }
             }
@@ -2069,23 +2322,162 @@ impl EvalState {
                     ));
                 }
             }
-            FeatureKind::RefPlane { plane } => {
-                if plane.angle_deg.abs() >= 89.9 || !plane.angle_deg.is_finite() {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::InvalidParameter,
-                        format!(
-                            "Bezugsebenen-Winkel {:.1}° außerhalb des gültigen Bereichs (-89,9°..89,9°)",
-                            plane.angle_deg
-                        ),
-                    ));
-                } else {
-                    self.ref_geometry.push(RefGeometry::Plane {
-                        id: feat.id,
-                        name: feat.name.clone(),
-                        frame: plane.to_frame(),
-                        angle_deg: plane.angle_deg,
-                    });
+            FeatureKind::RefPlane {
+                plane,
+                definition,
+                visible,
+            } => {
+                let resolved: Result<(PlaneFrame, f64), FeatureDiagnostic> = match definition {
+                    None => {
+                        if !plane.angle_deg.is_finite() || plane.angle_deg.abs() > 180.0 {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                format!(
+                                    "Bezugsebenen-Winkel {:.1}° außerhalb des gültigen Bereichs (-180°..180°)",
+                                    plane.angle_deg
+                                ),
+                            ))
+                        } else {
+                            Ok((plane.to_frame(), plane.angle_deg))
+                        }
+                    }
+                    Some(RefPlaneDef::OffsetAngle {
+                        parent_plane_id,
+                        base,
+                        offset_mm,
+                        angle_deg,
+                    }) => {
+                        if !offset_mm.is_finite()
+                            || !angle_deg.is_finite()
+                            || angle_deg.abs() > 180.0
+                        {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                format!(
+                                    "Ungültiger Bezugsebenen-Parameter (Versatz={:.2} mm, Winkel={:.1}°)",
+                                    offset_mm, angle_deg
+                                ),
+                            ))
+                        } else if let Some(pid) = parent_plane_id {
+                            if self.failed_ref_planes.contains(pid) {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    format!("Eltern-Bezugsebene #{pid} ist fehlerhaft – Ebene übersprungen"),
+                                ))
+                            } else if let Some(&parent_frame) = self.ref_planes.get(pid) {
+                                Ok((
+                                    parent_frame.offset(*offset_mm).rotated_around_u(*angle_deg),
+                                    *angle_deg,
+                                ))
+                            } else {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    format!("Referenzierte Eltern-Bezugsebene #{pid} nicht gefunden"),
+                                ))
+                            }
+                        } else {
+                            Ok((
+                                base.frame().offset(*offset_mm).rotated_around_u(*angle_deg),
+                                *angle_deg,
+                            ))
+                        }
+                    }
+                    Some(RefPlaneDef::ParallelToFace {
+                        face_id,
+                        face_signature,
+                        offset_mm,
+                    }) => {
+                        if !offset_mm.is_finite() {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                "Ungültiger Versatz für flächenparallele Ebene",
+                            ))
+                        } else if let Some(ref base_solid) = self.current_solid {
+                            let mesh = base_solid.tessellate(0.5, 0.5);
+                            let res = resolve_faces(
+                                &mesh,
+                                &[*face_id],
+                                std::slice::from_ref(face_signature),
+                            );
+                            if let Some(&idx) = res.ambiguous.first() {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::AmbiguousReference,
+                                    format!("Flächenreferenz #{idx} mehrdeutig – Bezugsebene abgebrochen"),
+                                ))
+                            } else if !res.missing.is_empty() || res.ids.is_empty() {
+                                Err(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::MissingReference,
+                                    "Referenzierte Fläche für Bezugsebene nicht mehr vorhanden",
+                                ))
+                            } else {
+                                for (idx, diff) in res.uncertain {
+                                    self.diagnostics.push(FeatureDiagnostic::warning(
+                                        feat.id,
+                                        DiagCode::ReferenceUncertain,
+                                        format!("Flächenreferenz #{idx} für Bezugsebene verschoben (Abweichung {diff:.1})"),
+                                    ));
+                                }
+                                let resolved_id = res.ids[0];
+                                if let Some(face_frame) = base_solid.planar_face_frame(resolved_id) {
+                                    Ok((face_frame.offset(*offset_mm), 0.0))
+                                } else {
+                                    Err(FeatureDiagnostic::error(
+                                        feat.id,
+                                        DiagCode::MissingReference,
+                                        "Aufgelöste Referenzfläche ist nicht planar",
+                                    ))
+                                }
+                            }
+                        } else {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoBaseBody,
+                                "Kein Grundkörper für flächenparallele Bezugsebene vorhanden",
+                            ))
+                        }
+                    }
+                    Some(RefPlaneDef::ThroughThreePoints { p1, p2, p3 }) => {
+                        if let Some(frame) = PlaneFrame::from_three_points(*p1, *p2, *p3) {
+                            Ok((frame, 0.0))
+                        } else {
+                            Err(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                "Die 3 Punkte sind kollinear oder ungültig – keine eindeutige Ebene möglich",
+                            ))
+                        }
+                    }
+                };
+                match resolved {
+                    Ok((frame, angle_deg)) => {
+                        self.ref_planes.insert(feat.id, frame);
+                        self.resolved_user_planes.push(ResolvedRefPlane {
+                            feature_id: Some(feat.id),
+                            base_plane: None,
+                            name: feat.name.clone(),
+                            frame,
+                            visible: *visible,
+                            color: [0.88, 0.54, 0.12],
+                            is_standard: false,
+                        });
+                        self.ref_geometry.push(RefGeometry::Plane {
+                            id: feat.id,
+                            name: feat.name.clone(),
+                            frame,
+                            angle_deg,
+                        });
+                    }
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        self.failed_ref_planes.insert(feat.id);
+                    }
                 }
             }
             FeatureKind::RefAxis { origin, direction } => {
@@ -2757,6 +3149,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_plate,
             },
         );
@@ -2776,6 +3169,7 @@ mod tests {
             "Skizze2 (Langloch)",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_slot,
             },
         );
@@ -2833,6 +3227,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -2887,6 +3282,7 @@ mod tests {
             "Sk",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: psk,
             },
         );
@@ -2955,6 +3351,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -2988,6 +3385,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3018,6 +3416,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3089,6 +3488,7 @@ mod tests {
             "S1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk.clone(),
             },
         );
@@ -3099,6 +3499,7 @@ mod tests {
             folder: None,
             kind: FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         });
@@ -3116,6 +3517,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3162,6 +3564,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3305,10 +3708,24 @@ mod tests {
     fn sketch_on_angled_ref_plane_extrudes() {
         let mut doc = PartDocument::empty("AngledPlaneTest");
         let plane = PlaneRef::with_angle(BasePlane::Top, 0.0, 30.0);
-        doc.push_feature("Bezugsebene1", FeatureKind::RefPlane { plane });
+        doc.push_feature(
+            "Bezugsebene1",
+            FeatureKind::RefPlane {
+                plane,
+                definition: None,
+                visible: true,
+            },
+        );
         let mut sk = Sketch2D::new();
         sk.add_circle(0.0, 0.0, 10.0, false);
-        let sid = doc.push_feature("Skizze1", FeatureKind::Sketch { plane, sketch: sk });
+        let sid = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane,
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
         doc.push_feature(
             "Austragen1",
             FeatureKind::ExtrudeBoss {
@@ -3346,6 +3763,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3466,6 +3884,7 @@ mod tests {
             "Skizze1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk,
             },
         );
@@ -3499,6 +3918,7 @@ mod tests {
             "BasisSkizze",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk1,
             },
         );
@@ -3568,6 +3988,7 @@ mod tests {
             "S1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk1,
             },
         );
@@ -3599,6 +4020,7 @@ mod tests {
             "S2",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk2,
             },
         );
@@ -3627,6 +4049,7 @@ mod tests {
             "Sk1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk1,
             },
         );
@@ -3706,6 +4129,7 @@ mod tests {
             "Sk1",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk1,
             },
         );
@@ -3789,5 +4213,235 @@ mod tests {
         assert!(!out_cut.has_errors(), "cut on imported STEP failed: {:?}", out_cut.diagnostics);
         assert!(out_cut.mass_props.volume_mm3 < out_imp.mass_props.volume_mm3 - 300.0);
         let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[test]
+    fn six_standard_planes_and_visibility_toggle_work() {
+        let mut doc = PartDocument::empty("SixPlanes");
+        let out = doc.rebuild(0.2);
+        assert_eq!(out.resolved_planes.len(), 6);
+        assert!(out.resolved_planes[BasePlane::Front.index()].visible);
+        assert!(!out.resolved_planes[BasePlane::Back.index()].visible);
+        assert!(out.resolved_planes[BasePlane::Top.index()].visible);
+        assert!(!out.resolved_planes[BasePlane::Bottom.index()].visible);
+        assert!(out.resolved_planes[BasePlane::Right.index()].visible);
+        assert!(!out.resolved_planes[BasePlane::Left.index()].visible);
+
+        // Toggle Back and Left visible; verify rebuild reflects changes without breaking cache
+        let mut cache = RebuildCache::default();
+        let _ = doc.rebuild_incremental(&mut cache, 0.2);
+        assert!(doc.toggle_standard_plane_visible(BasePlane::Back));
+        assert!(doc.toggle_standard_plane_visible(BasePlane::Left));
+        let out2 = doc.rebuild_incremental(&mut cache, 0.2);
+        assert!(out2.resolved_planes[BasePlane::Back.index()].visible);
+        assert!(out2.resolved_planes[BasePlane::Left.index()].visible);
+    }
+
+    #[test]
+    fn parametric_ref_plane_chain_cascades_to_bound_sketch_and_dag() {
+        let mut doc = PartDocument::empty("ChainedRefPlanes");
+        // RefPlane 1: Offset 10 mm along Back plane (-Z -> origin Z = -10)
+        let rp1 = doc.push_feature(
+            "Ebene_Hinten_10",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Back, 10.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: None,
+                    base: BasePlane::Back,
+                    offset_mm: 10.0,
+                    angle_deg: 0.0,
+                }),
+                visible: true,
+            },
+        );
+        // RefPlane 2: Chained +15 mm onto RefPlane 1 -> origin Z = -25
+        let rp2 = doc.push_feature(
+            "Ebene_Kette_25",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Back, 25.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: Some(rp1),
+                    base: BasePlane::Back,
+                    offset_mm: 15.0,
+                    angle_deg: 0.0,
+                }),
+                visible: true,
+            },
+        );
+        // Sketch permanently bound to RefPlane 2 via plane_feature_id
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "Skizze_Auf_Kette",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0), // ignored because plane_feature_id is set
+                plane_feature_id: Some(rp2),
+                sketch: sk,
+            },
+        );
+        let boss_id = doc.push_feature(
+            "Austragen_Auf_Kette",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 10.0, // extrudes along -Z from Z=-25 to Z=-35 -> CoM Z = -30
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // DAG guards: cannot delete rp1 or rp2, cannot move sk_id before rp2
+        assert!(doc.delete_feature_checked(rp1).is_err());
+        assert!(doc.delete_feature_checked(rp2).is_err());
+        assert!(doc.move_feature_checked(sk_id, 0).is_err());
+        assert!(doc.move_feature_checked(rp2, 0).is_err());
+
+        let out1 = doc.rebuild(0.2);
+        assert!(!out1.has_errors(), "errors: {:?}", out1.diagnostics);
+        assert_eq!(out1.resolved_planes.len(), 8); // 6 standard + 2 user planes
+        assert!(
+            (out1.mass_props.center_of_mass[2] - (-30.0)).abs() < 0.05,
+            "expected CoM Z=-30, got {}",
+            out1.mass_props.center_of_mass[2]
+        );
+
+        // Now shift RefPlane 1 from 10 mm -> 35 mm (+25 mm along Back normal = -Z):
+        // RefPlane 2 -> Z=-50, Boss -> Z=-50..-60, CoM Z = -55!
+        if let FeatureKind::RefPlane {
+            definition: Some(RefPlaneDef::OffsetAngle { offset_mm, .. }),
+            ..
+        } = &mut doc.feature_mut(rp1).unwrap().kind
+        {
+            *offset_mm = 35.0;
+        }
+        let out2 = doc.rebuild(0.2);
+        assert!(!out2.has_errors(), "errors after plane edit: {:?}", out2.diagnostics);
+        assert!(
+            (out2.mass_props.center_of_mass[2] - (-55.0)).abs() < 0.05,
+            "expected CoM Z=-55 after RefPlane1 cascade, got {}",
+            out2.mass_props.center_of_mass[2]
+        );
+
+        // Suppressing rp1 must cascade-suppress rp2, sk_id, and boss_id!
+        let cascade = doc.set_feature_suppressed_checked(rp1, true).expect("cascade");
+        assert!(cascade.contains(&rp2));
+        assert!(cascade.contains(&sk_id));
+        assert!(cascade.contains(&boss_id));
+        // Unsuppressing sk_id while rp2 is suppressed must be blocked!
+        assert!(doc.set_feature_suppressed_checked(sk_id, false).is_err());
+    }
+
+    #[test]
+    fn ref_plane_parallel_to_face_tracks_resize_and_three_points_validates() {
+        let mut doc = PartDocument::empty("FaceParallelPlane");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk1_id = doc.push_feature(
+            "Sk1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        );
+        let ext1_id = doc.push_feature(
+            "Block1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let pre = doc.rebuild(0.2);
+        let top_face = pre
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+        let top_sig = FaceSignature::from(top_face);
+
+        let rp_face = doc.push_feature(
+            "Ebene_Parallel_Oben",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 30.0),
+                definition: Some(RefPlaneDef::ParallelToFace {
+                    face_id: top_face.id,
+                    face_signature: top_sig,
+                    offset_mm: 10.0,
+                }),
+                visible: true,
+            },
+        );
+        let mut sk2 = Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 8.0, false);
+        let sk2_id = doc.push_feature(
+            "Sk2_Auf_ParallelEbene",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: Some(rp_face),
+                sketch: sk2,
+            },
+        );
+        doc.push_feature(
+            "Zapfen2",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 12.0, // starts at Y=20+10=30 -> top Y=42
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let o1 = doc.rebuild(0.2);
+        assert!(!o1.has_errors(), "errors: {:?}", o1.diagnostics);
+        assert!((o1.mass_props.bbox_max[1] - 42.0).abs() < 0.2);
+
+        // Resize Block1 from 20 -> 45 mm: parallel plane shifts to Y=55 -> Zapfen2 top reaches Y=67!
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(ext1_id).unwrap().kind
+        {
+            *depth_mm = 45.0;
+        }
+        let o2 = doc.rebuild(0.2);
+        assert!(!o2.has_errors(), "errors after resize: {:?}", o2.diagnostics);
+        assert!(
+            (o2.mass_props.bbox_max[1] - 67.0).abs() < 0.2,
+            "expected bbox_max Y=67 after ParallelToFace tracking, got {}",
+            o2.mass_props.bbox_max[1]
+        );
+
+        // 3-point plane: valid non-collinear succeeds, collinear reports InvalidParameter
+        let mut doc3 = PartDocument::empty("ThreePointPlanes");
+        let good_rp = doc3.push_feature(
+            "Ebene_3Pkt_OK",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                definition: Some(RefPlaneDef::ThroughThreePoints {
+                    p1: [0.0, 0.0, 0.0],
+                    p2: [30.0, 0.0, 0.0],
+                    p3: [0.0, 30.0, 30.0],
+                }),
+                visible: true,
+            },
+        );
+        let bad_rp = doc3.push_feature(
+            "Ebene_3Pkt_Kollinear",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                definition: Some(RefPlaneDef::ThroughThreePoints {
+                    p1: [0.0, 0.0, 0.0],
+                    p2: [10.0, 10.0, 10.0],
+                    p3: [20.0, 20.0, 20.0],
+                }),
+                visible: true,
+            },
+        );
+        let o3 = doc3.rebuild(0.2);
+        assert!(o3.resolved_planes.iter().any(|p| p.feature_id == Some(good_rp)));
+        assert!(!o3.resolved_planes.iter().any(|p| p.feature_id == Some(bad_rp)));
+        assert!(o3
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == bad_rp && d.code == DiagCode::InvalidParameter));
     }
 }

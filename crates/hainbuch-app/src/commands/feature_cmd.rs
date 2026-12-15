@@ -2,8 +2,11 @@
 //! Eliminates silent hardcoded default creation: every 3D modeling feature opens in the
 //! PropertyManager first, renders a live translucent preview, and only commits 1 Undo step on OK.
 
-use hainbuch_core::{BasePlane, BooleanOp, FeatureId, FeatureKind, PartDocument, PlaneRef};
-use hainbuch_kernel::RenderMesh;
+use hainbuch_core::{
+    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, PartDocument, PlaneRef,
+    RefPlaneDef, ResolvedRefPlane,
+};
+use hainbuch_kernel::{BrepSolid, PlaneFrame, RenderMesh};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +71,7 @@ impl PendingFeatureType {
     }
 
     pub fn wants_faces(self) -> bool {
-        matches!(self, PendingFeatureType::Shell)
+        matches!(self, PendingFeatureType::Shell | PendingFeatureType::RefPlane)
     }
 }
 
@@ -236,6 +239,13 @@ impl PendingFeatureCmd {
                 "Referenzebene".into(),
                 FeatureKind::RefPlane {
                     plane: PlaneRef::new(BasePlane::Top, 30.0),
+                    definition: Some(RefPlaneDef::OffsetAngle {
+                        parent_plane_id: None,
+                        base: BasePlane::Top,
+                        offset_mm: 30.0,
+                        angle_deg: 0.0,
+                    }),
+                    visible: true,
                 },
             ),
         };
@@ -252,6 +262,56 @@ impl PendingFeatureCmd {
         }
     }
 
+    /// Starts a RefPlane PropertyManager command pre-configured as an offset from a standard or user plane.
+    pub fn start_ref_plane_offset(
+        base: BasePlane,
+        parent_plane_id: Option<FeatureId>,
+        parent_label: &str,
+        offset_mm: f64,
+    ) -> Self {
+        Self {
+            cmd_type: PendingFeatureType::RefPlane,
+            name: format!("Ebene ({parent_label} +{offset_mm:.0}mm)"),
+            kind: FeatureKind::RefPlane {
+                plane: PlaneRef::new(base, offset_mm),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id,
+                    base,
+                    offset_mm,
+                    angle_deg: 0.0,
+                }),
+                visible: true,
+            },
+            preview_enabled: true,
+            preview_dirty: true,
+            preview_mesh: None,
+            preview_revision: 500_000,
+            preview_error: None,
+        }
+    }
+
+    /// Resolves a live 3D preview `PlaneFrame` if this pending command is a `RefPlane`.
+    pub fn preview_ref_plane_frame(
+        &self,
+        resolved_planes: &[ResolvedRefPlane],
+        solid: Option<&BrepSolid>,
+    ) -> Option<PlaneFrame> {
+        if !self.preview_enabled {
+            return None;
+        }
+        if let FeatureKind::RefPlane {
+            plane, definition, ..
+        } = &self.kind
+        {
+            match definition {
+                Some(def) => def.resolve_preview(resolved_planes, solid),
+                None => Some(plane.to_frame()),
+            }
+        } else {
+            None
+        }
+    }
+
     pub fn ghost_color(&self) -> [f32; 4] {
         if self.cmd_type.is_subtractive() {
             [0.92, 0.24, 0.22, 0.42]
@@ -261,7 +321,7 @@ impl PendingFeatureCmd {
     }
 
     /// Synchronizes viewport multi-selection (edges or faces) into edge/face-based commands.
-    pub fn sync_viewport_selection(&mut self, edges: &[u32], faces: &[u32]) {
+    pub fn sync_viewport_selection(&mut self, edges: &[u32], faces: &[u32], mesh: &RenderMesh) {
         match &mut self.kind {
             FeatureKind::Fillet { edge_ids, .. }
             | FeatureKind::Chamfer { edge_ids, .. }
@@ -277,6 +337,25 @@ impl PendingFeatureCmd {
                 if !faces.is_empty() && *remove_face_ids != faces {
                     *remove_face_ids = faces.to_vec();
                     self.preview_dirty = true;
+                }
+            }
+            FeatureKind::RefPlane {
+                definition:
+                    Some(RefPlaneDef::ParallelToFace {
+                        face_id,
+                        face_signature,
+                        ..
+                    }),
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_planar) {
+                            *face_id = fid;
+                            *face_signature = FaceSignature::from(fm);
+                            self.preview_dirty = true;
+                        }
+                    }
                 }
             }
             _ => {}

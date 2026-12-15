@@ -46,9 +46,34 @@ pub fn ui_sketch_canvas(
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
             ui.heading("Keine aktive Skizze");
-            ui.label("Waehle oben im Reiter 'Skizze' eine Ebene (Vorne, Oben, Rechts) oder 'Skizze auf Flaeche'.");
+            ui.label("Waehle oben im Reiter 'Skizze' eine der 6 Ebenen (Vorne/Hinten/Oben/Unten/Rechts/Links), 'Auf Ref-Ebene' oder 'Auf Flaeche'.");
         });
         return false;
+    };
+
+    let plane_badge = match &doc.feature(fid).unwrap().kind {
+        FeatureKind::Sketch {
+            plane,
+            plane_feature_id: Some(pid),
+            ..
+        } => doc
+            .feature(*pid)
+            .map(|rp| format!("Ref-Ebene #{pid}: {}", rp.name))
+            .unwrap_or_else(|| format!("Ref-Ebene #{pid} ({})", plane.base.short_label())),
+        FeatureKind::Sketch { plane, .. } => {
+            if plane.offset_mm.abs() > 1e-3 || plane.angle_deg.abs() > 1e-3 {
+                format!(
+                    "{} ({:+.1} mm, {:.1}°)",
+                    plane.base.label(),
+                    plane.offset_mm,
+                    plane.angle_deg
+                )
+            } else {
+                plane.base.label().to_string()
+            }
+        }
+        FeatureKind::SketchOnFace { face_id, .. } => format!("B-Rep Flaeche #{face_id}"),
+        _ => String::new(),
     };
 
     let Some(node) = doc.feature_mut(fid) else {
@@ -65,6 +90,13 @@ pub fn ui_sketch_canvas(
     // Row 1: Status & Interactive Tool Bar
     ui.horizontal_wrapped(|ui| {
         ui.strong(RichText::new(format!("2D-Skizze: {sketch_name}")).color(CAD_NAVY));
+        if !plane_badge.is_empty() {
+            ui.label(
+                RichText::new(format!("[{plane_badge}]"))
+                    .small()
+                    .color(CAD_MUTED),
+            );
+        }
         let (st_lbl, st_col) = match report.status {
             SolveStatus::FullyDefined => ("Voll bestimmt (0 DOF)", CAD_GREEN),
             SolveStatus::UnderDefined => ("Unterbestimmt", CAD_BLUE),

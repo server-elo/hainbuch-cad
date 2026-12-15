@@ -7,8 +7,19 @@
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::Mat4;
-use hainbuch_kernel::RenderMesh;
+use hainbuch_kernel::{PlaneFrame, RenderMesh};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+/// Dynamic 3D reference plane instance passed to the GPU renderer each frame.
+#[derive(Debug, Clone)]
+pub struct PlaneRenderItem {
+    pub frame: PlaneFrame,
+    pub color: [f32; 3],
+    pub selected: bool,
+    pub hovered: bool,
+    pub is_preview: bool,
+}
 
 pub const MAX_HIGHLIGHT_IDS: usize = 64;
 
@@ -270,10 +281,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const PLANE_QUAD_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    eye_pos: vec4<f32>,
+    base_color: vec4<f32>,
+    cap_color: vec4<f32>,
+    hover_counts: vec4<u32>,
+    cap_body_flags: vec4<u32>,
+    sel_faces: array<vec4<u32>, 16>,
+    sel_edges: array<vec4<u32>, 16>,
+    cap_faces: array<vec4<u32>, 16>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) edge_id: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = u.view_proj * vec4<f32>(in.pos, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
 pub struct CadGpuResources {
     mesh_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    plane_quad_pipeline: wgpu::RenderPipeline,
 
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -296,8 +349,11 @@ pub struct CadGpuResources {
     grid_vbuf: wgpu::Buffer,
     grid_vert_count: u32,
 
-    planes_vbuf: wgpu::Buffer,
-    planes_vert_count: u32,
+    planes_line_vbuf: Option<wgpu::Buffer>,
+    planes_line_vert_count: u32,
+    planes_quad_vbuf: Option<wgpu::Buffer>,
+    planes_quad_vert_count: u32,
+    uploaded_planes_hash: u64,
 
     uploaded_revision: u64,
 }
@@ -485,20 +541,75 @@ impl CadGpuResources {
             cache: None,
         });
 
+        let plane_quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cad_plane_quad_shader"),
+            source: wgpu::ShaderSource::Wgsl(PLANE_QUAD_SHADER.into()),
+        });
+
+        let plane_quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cad_plane_quad_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &plane_quad_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LineVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32,
+                            offset: 28,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &plane_quad_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let grid_verts = build_grid_and_triad();
         let grid_vbuf = create_buf(device, "cad_grid", &grid_verts, wgpu::BufferUsages::VERTEX);
-        let planes_verts = build_ref_planes();
-        let planes_vbuf = create_buf(
-            device,
-            "cad_planes",
-            &planes_verts,
-            wgpu::BufferUsages::VERTEX,
-        );
 
         Self {
             mesh_pipeline,
             transparent_pipeline,
             line_pipeline,
+            plane_quad_pipeline,
             uniform_buffer,
             bind_group,
             ghost_uniform_buffer,
@@ -514,8 +625,11 @@ impl CadGpuResources {
             uploaded_ghost_revision: 0,
             grid_vbuf,
             grid_vert_count: grid_verts.len() as u32,
-            planes_vbuf,
-            planes_vert_count: planes_verts.len() as u32,
+            planes_line_vbuf: None,
+            planes_line_vert_count: 0,
+            planes_quad_vbuf: None,
+            planes_quad_vert_count: 0,
+            uploaded_planes_hash: 0,
             uploaded_revision: 0,
         }
     }
@@ -637,6 +751,51 @@ impl CadGpuResources {
         ));
         self.ghost_index_count = mesh.indices.len() as u32;
     }
+
+    pub fn upload_planes_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        planes: &[PlaneRenderItem],
+        half_size: f32,
+    ) {
+        let key = hash_plane_items(planes, half_size);
+        if self.uploaded_planes_hash == key && (planes.is_empty() == self.planes_line_vbuf.is_none()) {
+            return;
+        }
+        self.uploaded_planes_hash = key;
+        if planes.is_empty() {
+            self.planes_line_vbuf = None;
+            self.planes_line_vert_count = 0;
+            self.planes_quad_vbuf = None;
+            self.planes_quad_vert_count = 0;
+            return;
+        }
+        let (lines, quads) = build_dynamic_ref_planes(planes, half_size);
+        if lines.is_empty() {
+            self.planes_line_vbuf = None;
+            self.planes_line_vert_count = 0;
+        } else {
+            self.planes_line_vbuf = Some(create_buf(
+                device,
+                "cad_planes_lines",
+                &lines,
+                wgpu::BufferUsages::VERTEX,
+            ));
+            self.planes_line_vert_count = lines.len() as u32;
+        }
+        if quads.is_empty() {
+            self.planes_quad_vbuf = None;
+            self.planes_quad_vert_count = 0;
+        } else {
+            self.planes_quad_vbuf = Some(create_buf(
+                device,
+                "cad_planes_quads",
+                &quads,
+                wgpu::BufferUsages::VERTEX,
+            ));
+            self.planes_quad_vert_count = quads.len() as u32;
+        }
+    }
 }
 
 pub struct CadViewportCallback {
@@ -652,6 +811,8 @@ pub struct CadViewportCallback {
     pub display_mode: DisplayMode,
     pub show_grid: bool,
     pub show_planes: bool,
+    pub plane_items: Vec<PlaneRenderItem>,
+    pub plane_half_size: f32,
     pub hover_face: u32,
     pub hover_edge: u32,
     pub selected_faces: Vec<u32>,
@@ -674,6 +835,9 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         };
         res.upload_mesh_if_needed(device, &self.mesh, self.revision);
         res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
+        if self.show_planes {
+            res.upload_planes_if_needed(device, &self.plane_items, self.plane_half_size);
+        }
 
         let (sel_f, n_sf) = pack_u32_64(&self.selected_faces);
         let (sel_e, n_se) = pack_u32_64(&self.selected_edges);
@@ -742,10 +906,14 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         }
 
         if self.show_planes {
-            render_pass.set_pipeline(&res.line_pipeline);
-            render_pass.set_bind_group(0, &res.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, res.planes_vbuf.slice(..));
-            render_pass.draw(0..res.planes_vert_count, 0..1);
+            if let Some(plvb) = &res.planes_line_vbuf {
+                if res.planes_line_vert_count > 0 {
+                    render_pass.set_pipeline(&res.line_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, plvb.slice(..));
+                    render_pass.draw(0..res.planes_line_vert_count, 0..1);
+                }
+            }
         }
 
         if self.display_mode != DisplayMode::Wireframe {
@@ -772,6 +940,18 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                     render_pass.set_bind_group(0, &res.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, evb.slice(..));
                     render_pass.draw(0..res.edge_vert_count, 0..1);
+                }
+            }
+        }
+
+        // Translucent Reference Plane Sheets (drawn after opaque solid & edges for accurate alpha blending)
+        if self.show_planes {
+            if let Some(pqvb) = &res.planes_quad_vbuf {
+                if res.planes_quad_vert_count > 0 {
+                    render_pass.set_pipeline(&res.plane_quad_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, pqvb.slice(..));
+                    render_pass.draw(0..res.planes_quad_vert_count, 0..1);
                 }
             }
         }
@@ -844,25 +1024,139 @@ fn build_grid_and_triad() -> Vec<LineVertex> {
     v
 }
 
-fn build_ref_planes() -> Vec<LineVertex> {
-    let mut v = Vec::new();
-    let s = 70.0_f32;
-    let c_front = [0.20, 0.55, 0.95, 0.65];
-    push_line(&mut v, [-s, -s, 0.0], [s, -s, 0.0], c_front);
-    push_line(&mut v, [s, -s, 0.0], [s, s, 0.0], c_front);
-    push_line(&mut v, [s, s, 0.0], [-s, s, 0.0], c_front);
-    push_line(&mut v, [-s, s, 0.0], [-s, -s, 0.0], c_front);
-    let c_top = [0.20, 0.75, 0.45, 0.65];
-    push_line(&mut v, [-s, 0.0, -s], [s, 0.0, -s], c_top);
-    push_line(&mut v, [s, 0.0, -s], [s, 0.0, s], c_top);
-    push_line(&mut v, [s, 0.0, s], [-s, 0.0, s], c_top);
-    push_line(&mut v, [-s, 0.0, s], [-s, 0.0, -s], c_top);
-    let c_right = [0.95, 0.55, 0.20, 0.65];
-    push_line(&mut v, [0.0, -s, -s], [0.0, s, -s], c_right);
-    push_line(&mut v, [0.0, s, -s], [0.0, s, s], c_right);
-    push_line(&mut v, [0.0, s, s], [0.0, -s, s], c_right);
-    push_line(&mut v, [0.0, -s, s], [0.0, -s, -s], c_right);
-    v
+fn hash_plane_items(planes: &[PlaneRenderItem], half_size: f32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    half_size.to_bits().hash(&mut h);
+    planes.len().hash(&mut h);
+    for p in planes {
+        for v in p.frame.origin {
+            v.to_bits().hash(&mut h);
+        }
+        for v in p.frame.u_axis {
+            v.to_bits().hash(&mut h);
+        }
+        for v in p.frame.v_axis {
+            v.to_bits().hash(&mut h);
+        }
+        for v in p.frame.normal {
+            v.to_bits().hash(&mut h);
+        }
+        for c in p.color {
+            c.to_bits().hash(&mut h);
+        }
+        p.selected.hash(&mut h);
+        p.hovered.hash(&mut h);
+        p.is_preview.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn push_quad(
+    out: &mut Vec<LineVertex>,
+    c00: [f32; 3],
+    c10: [f32; 3],
+    c11: [f32; 3],
+    c01: [f32; 3],
+    color: [f32; 4],
+) {
+    for p in [c00, c10, c11, c00, c11, c01] {
+        out.push(LineVertex {
+            pos: p,
+            color,
+            edge_id: 0,
+            _pad: [0; 3],
+        });
+    }
+}
+
+fn build_dynamic_ref_planes(
+    planes: &[PlaneRenderItem],
+    half_size: f32,
+) -> (Vec<LineVertex>, Vec<LineVertex>) {
+    let mut lines = Vec::new();
+    let mut quads = Vec::new();
+    let s = half_size.max(20.0) as f64;
+
+    for item in planes {
+        let f = item.frame;
+        let pt = |u: f64, v: f64| -> [f32; 3] {
+            let w = f.to_world(u, v);
+            [w.x as f32, w.y as f32, w.z as f32]
+        };
+
+        let (line_col, quad_col) = if item.is_preview {
+            ([0.96, 0.62, 0.04, 1.0], [1.0, 0.72, 0.10, 0.24])
+        } else if item.selected {
+            ([0.85, 0.12, 0.16, 1.0], [0.85, 0.12, 0.16, 0.18])
+        } else if item.hovered {
+            ([0.98, 0.52, 0.08, 0.96], [0.98, 0.56, 0.12, 0.16])
+        } else {
+            (
+                [item.color[0], item.color[1], item.color[2], 0.80],
+                [item.color[0], item.color[1], item.color[2], 0.075],
+            )
+        };
+
+        let c00 = pt(-s, -s);
+        let c10 = pt(s, -s);
+        let c11 = pt(s, s);
+        let c01 = pt(-s, s);
+
+        // Translucent sheet
+        push_quad(&mut quads, c00, c10, c11, c01, quad_col);
+
+        // Crisp outer frame
+        push_line(&mut lines, c00, c10, line_col);
+        push_line(&mut lines, c10, c11, line_col);
+        push_line(&mut lines, c11, c01, line_col);
+        push_line(&mut lines, c01, c00, line_col);
+
+        // Double inset border for selected or live-preview plane
+        if item.selected || item.is_preview {
+            let si = s * 0.955;
+            let i00 = pt(-si, -si);
+            let i10 = pt(si, -si);
+            let i11 = pt(si, si);
+            let i01 = pt(-si, si);
+            push_line(&mut lines, i00, i10, line_col);
+            push_line(&mut lines, i10, i11, line_col);
+            push_line(&mut lines, i11, i01, line_col);
+            push_line(&mut lines, i01, i00, line_col);
+        }
+
+        // Subtle local origin crosshair (+U / +V)
+        let ch = s * 0.14;
+        let sub_col = [line_col[0], line_col[1], line_col[2], line_col[3] * 0.58];
+        push_line(&mut lines, pt(-ch, 0.0), pt(ch, 0.0), sub_col);
+        push_line(&mut lines, pt(0.0, -ch), pt(0.0, ch), sub_col);
+
+        // 3D Normal Direction Arrow (+N) so Front/Back, Top/Bottom, Right/Left & tilted orientations are unmistakable
+        let nlen = s * 0.26;
+        let o = [f.origin[0] as f32, f.origin[1] as f32, f.origin[2] as f32];
+        let tip = [
+            (f.origin[0] + f.normal[0] * nlen) as f32,
+            (f.origin[1] + f.normal[1] * nlen) as f32,
+            (f.origin[2] + f.normal[2] * nlen) as f32,
+        ];
+        let arrow_col = [line_col[0], line_col[1], line_col[2], 0.95];
+        push_line(&mut lines, o, tip, arrow_col);
+        let head_back = nlen * 0.72;
+        let head_w = nlen * 0.18;
+        let fin1 = [
+            (f.origin[0] + f.normal[0] * head_back + f.u_axis[0] * head_w) as f32,
+            (f.origin[1] + f.normal[1] * head_back + f.u_axis[1] * head_w) as f32,
+            (f.origin[2] + f.normal[2] * head_back + f.u_axis[2] * head_w) as f32,
+        ];
+        let fin2 = [
+            (f.origin[0] + f.normal[0] * head_back - f.u_axis[0] * head_w) as f32,
+            (f.origin[1] + f.normal[1] * head_back - f.u_axis[1] * head_w) as f32,
+            (f.origin[2] + f.normal[2] * head_back - f.u_axis[2] * head_w) as f32,
+        ];
+        push_line(&mut lines, tip, fin1, arrow_col);
+        push_line(&mut lines, tip, fin2, arrow_col);
+    }
+
+    (lines, quads)
 }
 
 #[cfg(test)]
@@ -871,7 +1165,11 @@ mod tests {
 
     #[test]
     fn wgsl_shaders_parse_and_validate_cleanly() {
-        for (name, src) in [("MESH_SHADER", MESH_SHADER), ("LINE_SHADER", LINE_SHADER)] {
+        for (name, src) in [
+            ("MESH_SHADER", MESH_SHADER),
+            ("LINE_SHADER", LINE_SHADER),
+            ("PLANE_QUAD_SHADER", PLANE_QUAD_SHADER),
+        ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name} WGSL parse failed:\n{}", e.emit_to_string(src)));
             let mut validator = naga::valid::Validator::new(

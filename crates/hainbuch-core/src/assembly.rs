@@ -451,6 +451,7 @@ impl AssemblyDocument {
             "Wellenprofil Ø28",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_shaft,
             },
         );
@@ -482,6 +483,7 @@ impl AssemblyDocument {
             "Ringprofil",
             FeatureKind::Sketch {
                 plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
                 sketch: sk_ring,
             },
         );

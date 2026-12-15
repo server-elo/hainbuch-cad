@@ -9,7 +9,10 @@ use crate::document::DocumentController;
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, HAINBUCH_RED};
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
 use egui::{Color32, RichText};
-use hainbuch_core::{BasePlane, BooleanOp, FeatureId, FeatureKind, PlaneRef};
+use hainbuch_core::{
+    BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, PlaneRef, RefPlaneDef,
+};
+use hainbuch_kernel::{PlaneFrame, RenderMesh};
 use hainbuch_sketch::SketchEntity;
 
 pub enum PropertyAction {
@@ -40,7 +43,11 @@ pub fn draw_property_manager_panel(
             if let Some(cmd) = pending_cmd.as_mut() {
                 // Keep edge/face selection live-synced from 3D viewport
                 if cmd.cmd_type.wants_edges() || cmd.cmd_type.wants_faces() {
-                    cmd.sync_viewport_selection(&selection.selected_edges, &selection.selected_faces);
+                    cmd.sync_viewport_selection(
+                        &selection.selected_edges,
+                        &selection.selected_faces,
+                        &ctrl.mesh,
+                    );
                 }
 
                 ui.label(
@@ -75,7 +82,7 @@ pub fn draw_property_manager_panel(
                 });
                 ui.separator();
 
-                // Collect available sketches for dropdowns
+                // Collect available sketches & reference planes for dropdowns
                 let sketches: Vec<(FeatureId, String)> = ctrl
                     .doc
                     .features
@@ -86,6 +93,13 @@ pub fn draw_property_manager_panel(
                             FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
                         )
                     })
+                    .map(|f| (f.id, f.name.clone()))
+                    .collect();
+                let ref_planes: Vec<(FeatureId, String)> = ctrl
+                    .doc
+                    .features
+                    .iter()
+                    .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
                     .map(|f| (f.id, f.name.clone()))
                     .collect();
 
@@ -101,14 +115,40 @@ pub fn draw_property_manager_panel(
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
+                            None,
                             &sketches,
+                            &ref_planes,
+                            &ctrl.mesh,
                             &selection.selected_edges,
                             &selection.selected_faces,
                         ) {
                             cmd.preview_dirty = true;
                         }
 
-                        if let Some(ref err) = cmd.preview_error {
+                        if matches!(cmd.kind, FeatureKind::RefPlane { .. }) {
+                            ui.separator();
+                            if cmd
+                                .preview_ref_plane_frame(
+                                    &ctrl.resolved_planes,
+                                    ctrl.solid.as_ref(),
+                                )
+                                .is_some()
+                            {
+                                ui.colored_label(
+                                    CAD_GREEN,
+                                    RichText::new("OK: 3D-Ebenenvorschau aktiv - bereit fuer OK")
+                                        .small(),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(
+                                        "[!] Ebene nicht aufloesbar (Flaeche/Punkte/Eltern pruefen)",
+                                    )
+                                    .small(),
+                                );
+                            }
+                        } else if let Some(ref err) = cmd.preview_error {
                             ui.separator();
                             ui.colored_label(
                                 HAINBUCH_RED,
@@ -151,6 +191,14 @@ pub fn draw_property_manager_panel(
                             FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
                         )
                     })
+                    .map(|f| (f.id, f.name.clone()))
+                    .collect();
+                let ref_planes: Vec<(FeatureId, String)> = ctrl
+                    .doc
+                    .features
+                    .iter()
+                    .take_while(|f| f.id != fid)
+                    .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
                     .map(|f| (f.id, f.name.clone()))
                     .collect();
 
@@ -238,6 +286,7 @@ pub fn draw_property_manager_panel(
                     ctrl.begin_transaction(format!("Bearbeiten: {feat_name_for_tx}"), Some(fid));
                 }
 
+                let mesh_arc = ctrl.mesh.clone();
                 egui::ScrollArea::vertical()
                     .id_salt("existing_prop_scroll")
                     .show(ui, |ui| {
@@ -252,7 +301,10 @@ pub fn draw_property_manager_panel(
                             if draw_feature_kind_editor(
                                 ui,
                                 &mut node.kind,
+                                Some(fid),
                                 &sketches,
+                                &ref_planes,
+                                &mesh_arc,
                                 &selection.selected_edges,
                                 &selection.selected_faces,
                             ) {
@@ -358,11 +410,11 @@ fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
 
 pub fn draw_plane_editor(ui: &mut egui::Ui, plane: &mut PlaneRef) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Ebene:");
-        for b in [BasePlane::Front, BasePlane::Top, BasePlane::Right] {
+        for b in BasePlane::ALL_SIX {
             if ui
-                .selectable_label(plane.base == b, b.label().trim_start_matches("Ebene "))
+                .selectable_label(plane.base == b, b.short_label())
                 .clicked()
             {
                 plane.base = b;
@@ -384,7 +436,7 @@ pub fn draw_plane_editor(ui: &mut egui::Ui, plane: &mut PlaneRef) -> bool {
             .add(
                 egui::DragValue::new(&mut plane.angle_deg)
                     .speed(0.5)
-                    .range(-89.0..=89.0)
+                    .range(-180.0..=180.0)
                     .suffix("°"),
             )
             .changed();
@@ -422,17 +474,70 @@ fn draw_sketch_selector(
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_feature_kind_editor(
     ui: &mut egui::Ui,
     kind: &mut FeatureKind,
+    current_fid: Option<FeatureId>,
     sketches: &[(FeatureId, String)],
+    ref_planes: &[(FeatureId, String)],
+    mesh: &RenderMesh,
     selected_edges: &[u32],
     selected_faces: &[u32],
 ) -> bool {
     let mut changed = false;
     match kind {
-        FeatureKind::Sketch { plane, sketch } => {
-            changed |= draw_plane_editor(ui, plane);
+        FeatureKind::Sketch {
+            plane,
+            plane_feature_id,
+            sketch,
+        } => {
+            if !ref_planes.is_empty() || plane_feature_id.is_some() {
+                let bind_label = match plane_feature_id {
+                    None => format!("Standard ({})", plane.base.short_label()),
+                    Some(pid) => ref_planes
+                        .iter()
+                        .find(|(id, _)| *id == *pid)
+                        .map(|(id, n)| format!("Ref-Ebene #{id} {n}"))
+                        .unwrap_or_else(|| format!("Ref-Ebene #{pid}")),
+                };
+                ui.horizontal(|ui| {
+                    ui.label("Bezug:");
+                    egui::ComboBox::from_id_salt(("sk_ref_plane_cb", current_fid))
+                        .selected_text(bind_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(plane_feature_id, None, "Standard-Ebene (PlaneRef)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            for (pid, pname) in ref_planes {
+                                if ui
+                                    .selectable_value(
+                                        plane_feature_id,
+                                        Some(*pid),
+                                        format!("#{pid} {pname}"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+            if let Some(pid) = plane_feature_id {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(format!(
+                        "Parametrisch an Ref-Ebene #{pid} gebunden (folgt Versatz/Winkel)"
+                    ))
+                    .small(),
+                );
+            } else {
+                changed |= draw_plane_editor(ui, plane);
+            }
             ui.separator();
             ui.label(RichText::new("Skizzen-Elemente (mm):").strong());
             for ent in &mut sketch.entities {
@@ -740,8 +845,196 @@ fn draw_feature_kind_editor(
         FeatureKind::ImportedStep { path } => {
             ui.label(format!("Quelle: {}", path.display()));
         }
-        FeatureKind::RefPlane { plane } => {
-            changed |= draw_plane_editor(ui, plane);
+        FeatureKind::RefPlane {
+            plane,
+            definition,
+            visible,
+        } => {
+            changed |= ui.checkbox(visible, "Im 3D-Viewport sichtbar").changed();
+            ui.add_space(4.0);
+
+            let def = definition.get_or_insert_with(|| RefPlaneDef::OffsetAngle {
+                parent_plane_id: None,
+                base: plane.base,
+                offset_mm: plane.offset_mm,
+                angle_deg: plane.angle_deg,
+            });
+
+            let cur_mode: u8 = match def {
+                RefPlaneDef::OffsetAngle { .. } => 0,
+                RefPlaneDef::ParallelToFace { .. } => 1,
+                RefPlaneDef::ThroughThreePoints { .. } => 2,
+            };
+            ui.label(RichText::new("Definitionstyp:").small().strong());
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(cur_mode == 0, "Versatz/Winkel").clicked() && cur_mode != 0 {
+                    *def = RefPlaneDef::OffsetAngle {
+                        parent_plane_id: None,
+                        base: plane.base,
+                        offset_mm: plane.offset_mm,
+                        angle_deg: plane.angle_deg,
+                    };
+                    changed = true;
+                }
+                if ui.selectable_label(cur_mode == 1, "Parallel Flaeche").clicked() && cur_mode != 1
+                {
+                    let pick_f = selected_faces
+                        .last()
+                        .and_then(|&fid| mesh.faces.iter().find(|f| f.id == fid && f.is_planar))
+                        .or_else(|| mesh.faces.iter().find(|f| f.is_planar && f.normal[1] > 0.9))
+                        .or_else(|| mesh.faces.iter().find(|f| f.is_planar));
+                    let (fid, sig) = pick_f
+                        .map(|f| (f.id, FaceSignature::from(f)))
+                        .unwrap_or((0, FaceSignature::default()));
+                    *def = RefPlaneDef::ParallelToFace {
+                        face_id: fid,
+                        face_signature: sig,
+                        offset_mm: 15.0,
+                    };
+                    changed = true;
+                }
+                if ui.selectable_label(cur_mode == 2, "3 Punkte").clicked() && cur_mode != 2 {
+                    *def = RefPlaneDef::ThroughThreePoints {
+                        p1: [0.0, 0.0, 0.0],
+                        p2: [50.0, 0.0, 0.0],
+                        p3: [0.0, 40.0, 30.0],
+                    };
+                    changed = true;
+                }
+            });
+            ui.separator();
+
+            match def {
+                RefPlaneDef::OffsetAngle {
+                    parent_plane_id,
+                    base,
+                    offset_mm,
+                    angle_deg,
+                } => {
+                    let parent_lbl = match parent_plane_id {
+                        None => base.label().to_string(),
+                        Some(pid) => ref_planes
+                            .iter()
+                            .find(|(id, _)| *id == *pid)
+                            .map(|(id, n)| format!("#{id} {n}"))
+                            .unwrap_or_else(|| format!("Ref-Ebene #{pid}")),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Bezugsebene:");
+                        egui::ComboBox::from_id_salt(("rp_parent_cb", current_fid))
+                            .selected_text(parent_lbl)
+                            .show_ui(ui, |ui| {
+                                for bp in BasePlane::ALL_SIX {
+                                    let is_sel = parent_plane_id.is_none() && *base == bp;
+                                    if ui.selectable_label(is_sel, bp.label()).clicked() {
+                                        *parent_plane_id = None;
+                                        *base = bp;
+                                        plane.base = bp;
+                                        changed = true;
+                                    }
+                                }
+                                if !ref_planes.is_empty() {
+                                    ui.separator();
+                                    for (pid, pname) in ref_planes {
+                                        if Some(*pid) == current_fid {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                parent_plane_id,
+                                                Some(*pid),
+                                                format!("Ref #{pid}: {pname}"),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Versatz:");
+                        if ui
+                            .add(egui::DragValue::new(offset_mm).speed(0.5).suffix(" mm"))
+                            .changed()
+                        {
+                            plane.offset_mm = *offset_mm;
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Winkel:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(angle_deg)
+                                    .speed(0.5)
+                                    .range(-180.0..=180.0)
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            plane.angle_deg = *angle_deg;
+                            changed = true;
+                        }
+                    });
+                }
+                RefPlaneDef::ParallelToFace {
+                    face_id,
+                    face_signature,
+                    offset_mm,
+                } => {
+                    ui.label(
+                        RichText::new(format!("Referenzflaeche: #{face_id} (planar, Topologie-Name)"))
+                            .small(),
+                    );
+                    if let Some(&sfid) = selected_faces.last() {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_planar) {
+                            if ui
+                                .small_button(format!("Markierte Planflaeche #{sfid} uebernehmen"))
+                                .clicked()
+                            {
+                                *face_id = sfid;
+                                *face_signature = FaceSignature::from(fm);
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Tipp: Klicke eine planare Flaeche im 3D-Viewport.")
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Abstand:");
+                        if ui
+                            .add(egui::DragValue::new(offset_mm).speed(0.5).suffix(" mm"))
+                            .changed()
+                        {
+                            plane.offset_mm = *offset_mm;
+                            changed = true;
+                        }
+                    });
+                }
+                RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {
+                    for (lbl, pt) in [("P1", p1.as_mut()), ("P2", p2.as_mut()), ("P3", p3.as_mut())]
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(lbl).strong());
+                            changed |= ui.add(egui::DragValue::new(&mut pt[0]).prefix("X ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut pt[1]).prefix("Y ").speed(0.5)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut pt[2]).prefix("Z ").speed(0.5)).changed();
+                        });
+                    }
+                    if PlaneFrame::from_three_points(*p1, *p2, *p3).is_none() {
+                        ui.colored_label(
+                            HAINBUCH_RED,
+                            RichText::new("Punkte sind kollinear — keine Ebene definierbar").small(),
+                        );
+                    }
+                }
+            }
         }
         FeatureKind::RefAxis { origin, direction } => {
             ui.label("Ursprung (mm):");

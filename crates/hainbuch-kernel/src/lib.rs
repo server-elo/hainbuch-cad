@@ -475,6 +475,16 @@ impl PlaneFrame {
         }
     }
 
+    /// Back Plane (XY, normal -Z, right-handed: u x v == n).
+    pub fn back() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [-1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+        }
+    }
+
     /// SolidWorks Top Plane (XZ, normal +Y).
     pub fn top() -> Self {
         Self {
@@ -482,6 +492,16 @@ impl PlaneFrame {
             u_axis: [1.0, 0.0, 0.0],
             v_axis: [0.0, 0.0, -1.0],
             normal: [0.0, 1.0, 0.0],
+        }
+    }
+
+    /// Bottom Plane (XZ, normal -Y, right-handed: u x v == n).
+    pub fn bottom() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+            normal: [0.0, -1.0, 0.0],
         }
     }
 
@@ -495,6 +515,16 @@ impl PlaneFrame {
         }
     }
 
+    /// Left Plane (YZ, normal -X, right-handed: u x v == n).
+    pub fn left() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [0.0, 0.0, 1.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [-1.0, 0.0, 0.0],
+        }
+    }
+
     pub fn offset(&self, distance: f64) -> Self {
         Self {
             origin: [
@@ -504,6 +534,62 @@ impl PlaneFrame {
             ],
             ..*self
         }
+    }
+
+    /// Rotates the plane around its local U-axis by `angle_deg` degrees, preserving orthonormality.
+    pub fn rotated_around_u(&self, angle_deg: f64) -> Self {
+        if !angle_deg.is_finite() || angle_deg.abs() <= 1e-9 {
+            return *self;
+        }
+        let rad = angle_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let u = DVec3::from_array(self.u_axis).normalize_or_zero();
+        let v = DVec3::from_array(self.v_axis);
+        let n = DVec3::from_array(self.normal);
+        let new_v = (v * c + n * s).normalize_or_zero();
+        let new_n = u.cross(new_v).normalize_or_zero();
+        if new_v.length_squared() < 0.5 || new_n.length_squared() < 0.5 {
+            return *self;
+        }
+        Self {
+            origin: self.origin,
+            u_axis: u.to_array(),
+            v_axis: new_v.to_array(),
+            normal: new_n.to_array(),
+        }
+    }
+
+    /// Constructs a right-handed orthonormal plane from three non-collinear 3D points.
+    /// Origin = `p1`, +U = normalize(`p2 - p1`), +N = normalize((`p2 - p1`) x (`p3 - p1`)).
+    pub fn from_three_points(p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Option<Self> {
+        let a = DVec3::from_array(p1);
+        let b = DVec3::from_array(p2);
+        let c = DVec3::from_array(p3);
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            return None;
+        }
+        let d1 = b - a;
+        let d2 = c - a;
+        let l1 = d1.length();
+        let l2 = d2.length();
+        if l1 < 1e-6 || l2 < 1e-6 {
+            return None;
+        }
+        let u = d1 / l1;
+        let n_raw = d1.cross(d2);
+        let n_len = n_raw.length();
+        // Reject nearly collinear points (sin(theta) < 1e-5)
+        if n_len < 1e-5 * l1 * l2 {
+            return None;
+        }
+        let n = n_raw / n_len;
+        let v = n.cross(u).normalize();
+        Some(Self {
+            origin: p1,
+            u_axis: u.to_array(),
+            v_axis: v.to_array(),
+            normal: n.to_array(),
+        })
     }
 
     pub fn to_world(&self, u: f64, v: f64) -> DVec3 {
@@ -1425,5 +1511,35 @@ mod tests {
             "quarter section volume ratio should be 0.25, got {}",
             v_q / v_full
         );
+    }
+
+    #[test]
+    fn six_standard_plane_frames_and_three_points_are_right_handed_orthonormal() {
+        let frames = [
+            PlaneFrame::front(),
+            PlaneFrame::back(),
+            PlaneFrame::top(),
+            PlaneFrame::bottom(),
+            PlaneFrame::right(),
+            PlaneFrame::left(),
+            PlaneFrame::top().offset(25.0).rotated_around_u(37.5),
+            PlaneFrame::from_three_points([10.0, 0.0, 0.0], [20.0, 5.0, 0.0], [10.0, 0.0, 15.0])
+                .expect("valid 3-point plane"),
+        ];
+        for f in frames {
+            let u = DVec3::from_array(f.u_axis);
+            let v = DVec3::from_array(f.v_axis);
+            let n = DVec3::from_array(f.normal);
+            assert!((u.length() - 1.0).abs() < 1e-9);
+            assert!((v.length() - 1.0).abs() < 1e-9);
+            assert!((n.length() - 1.0).abs() < 1e-9);
+            assert!(u.dot(v).abs() < 1e-9);
+            assert!(u.dot(n).abs() < 1e-9);
+            assert!(v.dot(n).abs() < 1e-9);
+            assert!((u.cross(v) - n).length() < 1e-9, "must be right-handed: u x v == n");
+        }
+        // Collinear points must be rejected
+        assert!(PlaneFrame::from_three_points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [25.0, 0.0, 0.0]).is_none());
+        assert!(PlaneFrame::from_three_points([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [5.0, 6.0, 7.0]).is_none());
     }
 }
