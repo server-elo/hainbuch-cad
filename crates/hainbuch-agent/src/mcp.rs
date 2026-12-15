@@ -1,8 +1,9 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 15 typed CAD tools, live resources, transactional
-//! dry-run/auto-rollback safety, and inline `image/png` rendered 3D viewport feedback.
+//! Cursor, Codex, OpenCode): exposes 21 full-lifecycle typed CAD/DFM/FEM/CAM/Assembly/Drawing tools,
+//! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
+//! rendered 3D viewport feedback with optional Face ID visual badges.
 
 use crate::session::AgentSession;
 use serde_json::{json, Value};
@@ -21,15 +22,15 @@ const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
 
 ## Recommended Iterative CAD Workflow
 1. Start with `cad_new_part` (empty or `sample_flange`) or `cad_open`.
-2. Build geometry parametrically: `cad_add_sketch` -> `cad_add_feature(extrude_boss|extrude_cut|revolve_boss)`.
-3. Before referencing faces/edges (for `SketchOnFace`, `parallel_to_face`, `shell`, `fillet`, `chamfer`),
+2. Build geometry parametrically: `cad_add_sketch` / `cad_edit_sketch` -> `cad_add_feature(extrude_boss|extrude_cut|revolve_boss)`.
+3. Before referencing faces/edges (for `SketchOnFace`, `parallel_to_face`, `shell`, `fillet`, `chamfer`, `cad_measure`),
    ALWAYS call `cad_inspect_topology` with geometric filters (`planar_only`, `normal_hint`, `circular_only`)
-   instead of guessing numeric IDs.
-4. Use `dry_run: true` to test risky features (`fillet`, `shell`, `draft`) before committing.
+   or render with `cad_render_views(annotate_ids: true)` to see exact face IDs directly on the 3D PNG.
+4. Use `dry_run: true` to test risky features (`fillet`, `shell`, `draft`, sketch edits) before committing.
    By default `auto_rollback_on_error: true` guarantees a failed feature never corrupts the solid.
-5. After major steps, call `cad_render_views` (`preset: "quad"` or `"section_z"`) to visually inspect
-   the 3D B-Rep geometry directly via the returned inline PNG image.
-6. Verify engineering integrity with `cad_run_fem`, export drawings with `cad_generate_drawing`,
+5. Verify dimensions & manufacturability with `cad_measure`, `cad_dfm_check`, `cad_run_fem`, and `cad_cam_generate`.
+6. Build & verify multi-part assemblies via `cad_assembly_run` (6-DOF LM solver + collision check + BOM + STEP).
+7. Annotate engineering drawings via `cad_drawing_annotate`, export SVG/PDF/DXF via `cad_generate_drawing`,
    and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.stl`/`.iges`).
 "#;
 
@@ -190,10 +191,10 @@ impl McpServer {
     }
 }
 
-/// Complete JSON Schema catalog for all 15 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 21 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "cad_new_part",
             "description": "Create a fresh CAD part document (empty or sample_flange template) with optional name and engineering material.",
             "inputSchema": {
@@ -204,8 +205,8 @@ pub fn tool_definitions() -> Value {
                     "material": { "type": "string", "enum": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM"] }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_open",
             "description": "Open an existing Hainbuch CAD file (.hcad JSON or .hcproj portable ZIP package) and rebuild its OpenCASCADE B-Rep solid.",
             "inputSchema": {
@@ -215,8 +216,8 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Absolute or relative file path (.hcad or .hcproj)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_save",
             "description": "Save the active CAD part to a .hcad JSON file or self-contained .hcproj ZIP archive with SHA-256 manifest.",
             "inputSchema": {
@@ -226,16 +227,16 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Output file path ending in .hcad or .hcproj" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_get_state",
             "description": "Inspect the full active part state: mass properties, bounding box, SHA-256 geometry fingerprint, feature tree with dependencies, 6+ reference planes, parameters, and diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_inspect_topology",
             "description": "Query exact 3D OpenCASCADE B-Rep faces and edges with geometric filters (planar, cylindrical, circular, normal vector, Y range) so agents can select face/edge IDs deterministically.",
             "inputSchema": {
@@ -252,8 +253,8 @@ pub fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "default": 64 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_add_ref_plane",
             "description": "Create a parametric 3D reference plane (offset_angle with 2-axis tilt, parallel_to_face, midplane_between_faces, tangent_to_cylinder, or through_three_points).",
             "inputSchema": {
@@ -278,8 +279,8 @@ pub fn tool_definitions() -> Value {
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_add_sketch",
             "description": "Create a 2D parametric sketch on one of the 6 standard planes, a user RefPlane (plane_feature_id), or a 3D planar face (face_id). Supports circles, rectangles, constrained_rect, slots, polygons, closed polylines, lines, 3-point arcs, and geometric/dimensional constraints. Returns the solver DOF report.",
             "inputSchema": {
@@ -298,10 +299,33 @@ pub fn tool_definitions() -> Value {
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "cad_edit_sketch",
+            "description": "Edit an existing Sketch or SketchOnFace feature in-place (add_entities, add_constraints, remove_entity_ids, set_circle_radius, set_rect_dims, auto_infer_relations) with transactional dry-run and auto-rollback support.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["feature_id"],
+                "properties": {
+                    "feature_id": { "type": "integer", "description": "ID of an existing Sketch or SketchOnFace feature" },
+                    "add_entities": { "type": "array", "items": { "type": "object" } },
+                    "add_constraints": { "type": "array", "items": { "type": "object" } },
+                    "remove_entity_ids": { "type": "array", "items": { "type": "integer" } },
+                    "set_circle_radius": {
+                        "description": "Object or array of { entity_id?, radius|diameter } to resize existing circles"
+                    },
+                    "set_rect_dims": {
+                        "description": "Object or array of { entity_id?, width?, height?, cx?, cy? } to resize existing rectangles"
+                    },
+                    "auto_infer_relations": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "auto_rollback_on_error": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -310,6 +334,7 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "sketch_id": { "type": "integer" },
                     "depth_mm": { "type": "number" },
+                    "angle_deg": { "type": "number" },
                     "radius_mm": { "type": "number" },
                     "distance_mm": { "type": "number" },
                     "dist1_mm": { "type": "number" },
@@ -318,6 +343,8 @@ pub fn tool_definitions() -> Value {
                     "diameter_mm": { "type": "number" },
                     "edge_ids": { "type": "array", "items": { "type": "integer" } },
                     "remove_face_ids": { "type": "array", "items": { "type": "integer" } },
+                    "spine_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                    "cut": { "type": "boolean" },
                     "plane": { "type": "string" },
                     "symmetric": { "type": "boolean" },
                     "reverse": { "type": "boolean" },
@@ -327,8 +354,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": true
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_edit_feature",
             "description": "Modify an existing feature in the feature tree: suppress, unsuppress, rename, DAG-checked move, DAG-checked delete, or update parameters (set_fields).",
             "inputSchema": {
@@ -344,8 +371,8 @@ pub fn tool_definitions() -> Value {
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_set_parameter",
             "description": "Create or update a global parametric equation/variable and bind feature fields to expressions (e.g. 'H = 40', bind feature #2 depth_mm to 'H * 1.5').",
             "inputSchema": {
@@ -371,8 +398,8 @@ pub fn tool_definitions() -> Value {
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_undo_redo",
             "description": "Undo or redo the last committed CAD document mutation and rebuild the 3D solid.",
             "inputSchema": {
@@ -382,35 +409,163 @@ pub fn tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["undo", "redo"] }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "cad_measure",
+            "description": "Measure distance, delta, planar normal angle, parallel plane spacing, cylinder radius/diameter, and axis separation between two B-Rep faces or edges (or inspect a single face/edge).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "face_a": { "type": "integer", "description": "First face ID (from cad_inspect_topology or annotated render)" },
+                    "face_b": { "type": "integer", "description": "Second face ID" },
+                    "edge_a": { "type": "integer", "description": "First edge ID" },
+                    "edge_b": { "type": "integer", "description": "Second edge ID" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_dfm_check",
+            "description": "Run an automated Design-for-Manufacturability (DFM) audit on the active solid: stock vs bounding box, buy-to-fly ratio, detected cylindrical bores & radii, thin feature/small fillet risk flags, mass in grams, and actionable engineering recommendations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "stock_allowance_mm": { "type": "number", "default": 2.0 },
+                    "min_wall_mm": { "type": "number", "default": 1.5 },
+                    "min_fillet_mm": { "type": "number", "default": 0.5 },
+                    "max_hole_aspect_ratio": { "type": "number", "default": 6.0 }
+                }
+            }
+        }),
+        json!({
             "name": "cad_render_views",
-            "description": "Render the active 3D B-Rep solid headlessly (zero-GPU software rasterizer) and return BOTH metadata JSON and an inline PNG image (quad 4-view engineering sheet, single orthographic/isometric view, or true OpenCASCADE half-section).",
+            "description": "Render the active 3D B-Rep solid headlessly (zero-GPU 2x SSAA software rasterizer + DEFLATE-compressed PNG) and return BOTH metadata JSON and an inline PNG image. Enable annotate_ids to draw compact F1/F2/... face ID badges directly on visible faces.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "preset": { "type": "string", "enum": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"], "default": "quad" },
                     "width": { "type": "integer", "default": 960 },
                     "height": { "type": "integer", "default": 720 },
+                    "ssaa": { "type": "boolean", "default": true, "description": "Enable 2x super-sampled anti-aliasing" },
+                    "annotate_ids": { "type": "boolean", "default": false, "description": "Draw compact numbered face ID badges (F1, F2, ...) on visible faces" },
                     "output_path": { "type": "string", "description": "Optional file path to also save the rendered PNG on disk" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_run_fem",
-            "description": "Run linear-static 3D Finite Element Analysis (Conformal Tet4 via Gmsh or Voxel Hex8) and return von Mises stress, displacement, safety factor, and convergence warnings.",
+            "description": "Run linear-static 3D Finite Element Analysis (Conformal Tet4 or quadratic Tet10 via Gmsh, or Voxel Hex8) with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids), returning von Mises stress, displacement, safety factor, and convergence warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mesher": { "type": "string", "enum": ["auto", "tet4", "hex8"], "default": "auto" },
+                    "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 10 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
                     "load_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "top" },
+                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports" },
+                    "load_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for surface traction loads" },
                     "force_n": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "cad_assembly_run",
+            "description": "Build or inspect a multi-part 3D assembly (sample_chuck, custom components+mates, open .hcasm, or inspect active), run the 6-DOF Levenberg-Marquardt mate solver + OCCT collision check + BOM + mass/CoG, and optionally save .hcasm or export compound STEP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["sample_chuck", "custom", "open", "inspect"] },
+                    "name": { "type": "string" },
+                    "path": { "type": "string", "description": "Path to .hcasm file when mode='open'" },
+                    "components": { "type": "array", "items": { "type": "object" } },
+                    "mates": { "type": "array", "items": { "type": "object" } },
+                    "exploded_factor": { "type": "number", "default": 0.0 },
+                    "deflection": { "type": "number", "default": 0.28 },
+                    "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },
+                    "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_cam_generate",
+            "description": "Generate 2.5D/3-axis/3+2 CAM toolpaths and controller-specific NC G-code (Fanuc, Siemens 840D, Heidenhain TNC) on the active solid with swept-capsule safety verification and unverified-draft status flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "controller": { "type": "string", "enum": ["fanuc", "siemens_840d", "heidenhain"], "default": "fanuc" },
+                    "output_path": { "type": "string", "description": "Optional output file path for generated G-code (.nc/.mpf/.h)" },
+                    "stock_allowance_mm": { "type": "number", "default": 2.0 },
+                    "stepdown_mm": { "type": "number", "default": 6.0 },
+                    "stepover_ratio": { "type": "number", "default": 0.55 },
+                    "safe_z_mm": { "type": "number", "default": 15.0 },
+                    "enable_facing": { "type": "boolean", "default": true },
+                    "enable_contour_25d": { "type": "boolean", "default": true },
+                    "enable_drilling": { "type": "boolean", "default": true },
+                    "enable_3axis_surface": { "type": "boolean", "default": true },
+                    "enable_5axis_indexed": { "type": "boolean", "default": true },
+                    "include_gcode_preview": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_drawing_annotate",
+            "description": "Add manual manufacturing dimensions, ISO datum tags, or GD&T feature-control callouts to the active DrawingDocument and inspect SHA-256 fingerprint & approval status before exporting SVG/PDF/DXF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clear_existing": { "type": "boolean", "default": false },
+                    "title": { "type": "string" },
+                    "part_number": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "surface_finish": { "type": "string" },
+                    "general_tolerance": { "type": "string" },
+                    "sheet_size": { "type": "string", "enum": ["A4", "A3"] },
+                    "manual_dimensions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["x1_mm", "y1_mm", "x2_mm", "y2_mm"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["linear", "diameter", "radius", "angle"], "default": "linear" },
+                                "x1_mm": { "type": "number" },
+                                "y1_mm": { "type": "number" },
+                                "x2_mm": { "type": "number" },
+                                "y2_mm": { "type": "number" },
+                                "text_x_mm": { "type": "number" },
+                                "text_y_mm": { "type": "number" },
+                                "value_text": { "type": "string" },
+                                "tolerance_fit": { "type": "string" }
+                            }
+                        }
+                    },
+                    "datum_tags": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["letter", "x_mm", "y_mm"],
+                            "properties": {
+                                "letter": { "type": "string" },
+                                "x_mm": { "type": "number" },
+                                "y_mm": { "type": "number" }
+                            }
+                        }
+                    },
+                    "gdt_callouts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["symbol", "tolerance_mm"],
+                            "properties": {
+                                "symbol": { "type": "string", "enum": ["flatness", "parallelism", "perpendicularity", "concentricity", "runout", "position"] },
+                                "tolerance_mm": { "type": "number" },
+                                "datum": { "type": "string" },
+                                "note": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "cad_generate_drawing",
             "description": "Generate a 2D HLR engineering drawing (front, top, right, iso, optional OCCT section view) and export to SVG, PDF, or DXF.",
             "inputSchema": {
@@ -427,8 +582,8 @@ pub fn tool_definitions() -> Value {
                     "show_hidden_lines": { "type": "boolean", "default": true }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_export",
             "description": "Export the active 3D B-Rep solid to STEP (ISO 10303), STL mesh, IGES, or native OpenCASCADE BREP along with its SHA-256 geometry fingerprint.",
             "inputSchema": {
@@ -440,7 +595,7 @@ pub fn tool_definitions() -> Value {
                     "deflection": { "type": "number", "default": 0.1 }
                 }
             }
-        }
+        }),
     ])
 }
 
@@ -471,7 +626,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
 
         // 2. Create new empty part
         let r = srv
@@ -657,5 +812,624 @@ mod tests {
         assert!(step_path.exists());
         assert!(std::fs::metadata(&step_path).unwrap().len() > 200);
         let _ = std::fs::remove_file(&step_path);
+    }
+
+    fn call_json(srv: &mut McpServer, id: u64, name: &str, arguments: Value) -> (Value, Value) {
+        let resp = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .expect("tool reply");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+        let payload: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+        (resp, payload)
+    }
+
+    #[test]
+    fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
+        let mut srv = McpServer::default();
+
+        // 1. Verify all 21 unique tools in tools/list
+        let list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 21);
+        let names: std::collections::HashSet<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 21, "all 21 tool names must be unique");
+        for expected in [
+            "cad_edit_sketch",
+            "cad_measure",
+            "cad_dfm_check",
+            "cad_assembly_run",
+            "cad_cam_generate",
+            "cad_drawing_annotate",
+        ] {
+            assert!(names.contains(expected), "missing tool {expected}");
+        }
+
+        // 2. Build a 50x40x20 plate, then use cad_edit_sketch to resize to 80x40x20 & test dry_run/rollback
+        let (r, _) = call_json(
+            &mut srv,
+            2,
+            "cad_new_part",
+            json!({ "name": "Wave1Plate", "material": "6061" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, sk_p) = call_json(
+            &mut srv,
+            3,
+            "cad_add_sketch",
+            json!({
+                "name": "MainSketch",
+                "plane": "top",
+                "entities": [
+                    { "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 50.0, "height": 40.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let sk_id = sk_p["feature_id"].as_u64().unwrap();
+        let rect_eid = sk_p["extra"]["entities"][0]["id"].as_u64().unwrap();
+
+        let (r, ext_p) = call_json(
+            &mut srv,
+            4,
+            "cad_add_feature",
+            json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 20.0 }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!((ext_p["mass_properties"]["volume_mm3"].as_f64().unwrap() - 40_000.0).abs() < 10.0);
+
+        // 2a. Dry-run sketch edit -> must NOT change committed volume
+        let (r, dry_p) = call_json(
+            &mut srv,
+            5,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "set_rect_dims": { "entity_id": rect_eid, "width": 100.0, "height": 40.0 },
+                "dry_run": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(dry_p["dry_run"], true);
+        assert!((dry_p["mass_properties"]["volume_mm3"].as_f64().unwrap() - 80_000.0).abs() < 10.0);
+        assert!((srv.session.last_build.mass_props.volume_mm3 - 40_000.0).abs() < 10.0);
+
+        // 2b. Commit sketch edit: resize rect to 80x40 -> 80*40*20 = 64,000 mm^3
+        let (r, edit_p) = call_json(
+            &mut srv,
+            6,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "set_rect_dims": { "entity_id": rect_eid, "width": 80.0, "height": 40.0 },
+                "auto_infer_relations": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!((edit_p["mass_properties"]["volume_mm3"].as_f64().unwrap() - 64_000.0).abs() < 10.0);
+
+        // 2c. Invalid sketch edit (negative radius) -> must auto-rollback & preserve 64,000 mm^3 solid
+        let (r, _) = call_json(
+            &mut srv,
+            7,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "add_entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": -5.0 }],
+                "auto_rollback_on_error": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!((srv.session.last_build.mass_props.volume_mm3 - 64_000.0).abs() < 10.0);
+
+        // 2d. Add a circle, resize it with set_circle_radius, then remove it with remove_entity_ids
+        let (r, add_c) = call_json(
+            &mut srv,
+            8,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "add_entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 8.0, "construction": true }]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let circ_eid = add_c["extra"]["added_entities"][0]["id"].as_u64().unwrap();
+        let (r, _) = call_json(
+            &mut srv,
+            9,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "set_circle_radius": { "entity_id": circ_eid, "radius": 12.0 }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let (r, rem_p) = call_json(
+            &mut srv,
+            10,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_id,
+                "remove_entity_ids": [circ_eid]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(rem_p["extra"]["removed_entity_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_u64() == Some(circ_eid)));
+
+        // 3. cad_measure on parallel +Y and -Y faces (must measure exact 20.0 mm separation & 180 deg)
+        let (_, top_f) = call_json(
+            &mut srv,
+            11,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true, "normal_hint": [0.0, 1.0, 0.0] }),
+        );
+        let (_, bot_f) = call_json(
+            &mut srv,
+            12,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true, "normal_hint": [0.0, -1.0, 0.0] }),
+        );
+        let fid_top = top_f["faces"][0]["id"].as_u64().unwrap();
+        let fid_bot = bot_f["faces"][0]["id"].as_u64().unwrap();
+        let (r, meas_p) = call_json(
+            &mut srv,
+            13,
+            "cad_measure",
+            json!({ "face_a": fid_top, "face_b": fid_bot }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(meas_p["are_parallel"], true);
+        assert!(
+            (meas_p["parallel_plane_distance_mm"].as_f64().unwrap() - 20.0).abs() < 0.05,
+            "expected 20mm parallel plane distance, got {meas_p}"
+        );
+        assert!((meas_p["planar_normal_angle_deg"].as_f64().unwrap() - 180.0).abs() < 0.5);
+
+        // 4. Switch to sample_flange to test cylindrical measure, DFM, CAM, annotated render & drawing annotate
+        let (r, _) = call_json(
+            &mut srv,
+            14,
+            "cad_new_part",
+            json!({ "template": "sample_flange" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        // 4a. Measure two cylindrical faces (bore + outer cylinder)
+        let (_, cyl_topo) = call_json(
+            &mut srv,
+            15,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "cylindrical_only": true }),
+        );
+        let cyl_faces = cyl_topo["faces"].as_array().unwrap();
+        assert!(cyl_faces.len() >= 2);
+        let (r, cyl_meas) = call_json(
+            &mut srv,
+            16,
+            "cad_measure",
+            json!({
+                "face_a": cyl_faces[0]["id"],
+                "face_b": cyl_faces[1]["id"]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(cyl_meas["face_a"]["diameter_mm"].as_f64().unwrap() > 0.0);
+        assert!(cyl_meas["axis_separation_mm"].as_f64().is_some());
+
+        // 4b. cad_dfm_check
+        let (r, dfm_p) = call_json(&mut srv, 17, "cad_dfm_check", json!({}));
+        assert_eq!(r["result"]["isError"], false);
+        assert!(dfm_p["buy_to_fly_stock_ratio"].as_f64().unwrap() > 1.0);
+        assert!(dfm_p["mass_grams"].as_f64().unwrap() > 100.0);
+        assert!(dfm_p["detected_bore_count"].as_u64().unwrap() >= 1);
+        assert!(dfm_p["recommendations"].is_array());
+
+        // 4c. cad_render_views(annotate_ids=true, ssaa=true)
+        let (r, ren_p) = call_json(
+            &mut srv,
+            18,
+            "cad_render_views",
+            json!({
+                "preset": "iso",
+                "width": 480,
+                "height": 360,
+                "ssaa": true,
+                "annotate_ids": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(ren_p["annotate_ids"], true);
+        assert_eq!(ren_p["ssaa"], true);
+        let png_len = ren_p["png_bytes"].as_u64().unwrap() as usize;
+        assert!(
+            png_len * 4 < 480 * 360 * 3,
+            "compressed PNG should be >=4x smaller than raw RGB, got {png_len}"
+        );
+        let content_arr = r["result"]["content"].as_array().unwrap();
+        assert_eq!(content_arr.len(), 2);
+        assert!(content_arr[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+
+        // 4d. cad_cam_generate (Siemens 840D + write to file)
+        let nc_path = std::env::temp_dir().join("hainbuch_mcp_e2e_flange.mpf");
+        let _ = std::fs::remove_file(&nc_path);
+        let (r, cam_p) = call_json(
+            &mut srv,
+            19,
+            "cad_cam_generate",
+            json!({
+                "controller": "siemens_840d",
+                "output_path": nc_path.to_string_lossy()
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(cam_p["is_unverified_draft"], true);
+        assert!(cam_p["estimated_cycle_time_min"].as_f64().unwrap() > 0.0);
+        assert!(!cam_p["operations"].as_array().unwrap().is_empty());
+        assert!(nc_path.exists());
+        let nc_text = std::fs::read_to_string(&nc_path).unwrap();
+        assert!(nc_text.contains("G54") && nc_text.contains("M30"));
+        let _ = std::fs::remove_file(&nc_path);
+
+        // 4e. cad_drawing_annotate + cad_generate_drawing
+        let (r, ann_p) = call_json(
+            &mut srv,
+            20,
+            "cad_drawing_annotate",
+            json!({
+                "title": "Flansch DN110 Fertigung",
+                "part_number": "HB-1001-REV-B",
+                "revision": "B",
+                "manual_dimensions": [
+                    {
+                        "kind": "diameter",
+                        "x1_mm": 40.0,
+                        "y1_mm": 60.0,
+                        "x2_mm": 120.0,
+                        "y2_mm": 60.0,
+                        "value_text": "110.0",
+                        "tolerance_fit": "h6"
+                    }
+                ],
+                "datum_tags": [
+                    { "letter": "A", "x_mm": 80.0, "y_mm": 140.0 }
+                ],
+                "gdt_callouts": [
+                    { "symbol": "runout", "tolerance_mm": 0.01, "datum": "A", "note": "Spannkegel" }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(ann_p["manual_dimensions_count"], 1);
+        assert_eq!(ann_p["datum_tags_count"], 1);
+        assert_eq!(ann_p["gdt_callouts_count"], 1);
+        assert_eq!(ann_p["is_draft_unapproved"], true);
+        assert_eq!(ann_p["drawing_fingerprint_sha256"].as_str().unwrap().len(), 64);
+
+        let svg_path = std::env::temp_dir().join("hainbuch_mcp_e2e_annotated.svg");
+        let _ = std::fs::remove_file(&svg_path);
+        let (r, drw_p) = call_json(
+            &mut srv,
+            21,
+            "cad_generate_drawing",
+            json!({
+                "format": "svg",
+                "output_path": svg_path.to_string_lossy()
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(drw_p["manual_dimensions_count"], 1);
+        assert_eq!(drw_p["datum_tags_count"], 1);
+        assert_eq!(drw_p["gdt_callouts_count"], 1);
+        assert!(svg_path.exists());
+        let _ = std::fs::remove_file(&svg_path);
+
+        // 5. cad_assembly_run (sample_chuck + save .hcasm + export compound STEP)
+        let hcasm_path = std::env::temp_dir().join("hainbuch_mcp_e2e_chuck.hcasm");
+        let asm_step_path = std::env::temp_dir().join("hainbuch_mcp_e2e_chuck.step");
+        let _ = std::fs::remove_file(&hcasm_path);
+        let _ = std::fs::remove_file(&asm_step_path);
+        let (r, asm_p) = call_json(
+            &mut srv,
+            22,
+            "cad_assembly_run",
+            json!({
+                "mode": "sample_chuck",
+                "save_path": hcasm_path.to_string_lossy(),
+                "export_step_path": asm_step_path.to_string_lossy()
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(asm_p["component_count"], 4);
+        assert_eq!(asm_p["collision_count"], 0);
+        assert!(asm_p["total_mass_grams"].as_f64().unwrap() > 1000.0);
+        assert!(!asm_p["bom"].as_array().unwrap().is_empty());
+        assert!(hcasm_path.exists());
+        assert!(asm_step_path.exists());
+        let _ = std::fs::remove_file(&hcasm_path);
+        let _ = std::fs::remove_file(&asm_step_path);
+
+        // 5b. Custom 2-part assembly with Concentric + Distance mates
+        let (r, custom_asm) = call_json(
+            &mut srv,
+            23,
+            "cad_assembly_run",
+            json!({
+                "mode": "custom",
+                "name": "CustomBoxCylinder",
+                "components": [
+                    { "name": "BasePlate", "source": "box", "size_mm": [60.0, 15.0, 60.0], "fixed": true },
+                    { "name": "TopPin", "source": "cylinder", "diameter_mm": 20.0, "height_mm": 30.0, "translation_mm": [10.0, 25.0, -5.0], "fixed": false }
+                ],
+                "mates": [
+                    { "name": "AlignAxis", "comp_a": 1, "comp_b": 2, "type": "concentric", "axis": "y" },
+                    { "name": "SeatHeight", "comp_a": 1, "comp_b": 2, "type": "distance", "axis": "y", "distance_mm": 16.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(custom_asm["component_count"], 2);
+        assert_eq!(custom_asm["collision_count"], 0);
+        assert!(custom_asm["mate_residual_mm"].as_f64().unwrap() < 0.05);
+
+        // 6. Test Heidenhain & Fanuc CAM controllers as well
+        for ctrl in ["fanuc", "heidenhain"] {
+            let (r, c_p) = call_json(
+                &mut srv,
+                24,
+                "cad_cam_generate",
+                json!({ "controller": ctrl, "include_gcode_preview": true }),
+            );
+            assert_eq!(r["result"]["isError"], false, "CAM failed for {ctrl}");
+            assert_eq!(c_p["is_unverified_draft"], true);
+            assert!(c_p["gcode_lines"].as_u64().unwrap() > 10);
+        }
+    }
+
+    #[test]
+    fn mcp_e2e_wave3_revolve_cut_sweep_profile_and_fem_tet10_face_bcs() {
+        let mut srv = McpServer::default();
+
+        // 1. RevolveCut: create solid cylinder (R=30, H=40) then cut an inner annular groove via revolve_cut
+        let (r, _) = call_json(
+            &mut srv,
+            1,
+            "cad_new_part",
+            json!({ "name": "RevolveCutTest", "material": "42CrMo4" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, sk1) = call_json(
+            &mut srv,
+            2,
+            "cad_add_sketch",
+            json!({
+                "name": "BaseCyl",
+                "plane": "top",
+                "entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 30.0 }]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let sk1_id = sk1["feature_id"].as_u64().unwrap();
+
+        let (r, ext) = call_json(
+            &mut srv,
+            3,
+            "cad_add_feature",
+            json!({ "type": "extrude_boss", "sketch_id": sk1_id, "depth_mm": 40.0 }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let vol_before_cut = ext["mass_properties"]["volume_mm3"].as_f64().unwrap();
+
+        let (r, sk_cut) = call_json(
+            &mut srv,
+            4,
+            "cad_add_sketch",
+            json!({
+                "name": "GrooveProfile",
+                "plane": "front",
+                "entities": [
+                    { "type": "rectangle", "cx": 27.0, "cy": 20.0, "width": 10.0, "height": 8.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let sk_cut_id = sk_cut["feature_id"].as_u64().unwrap();
+
+        let (r, rc_p) = call_json(
+            &mut srv,
+            5,
+            "cad_add_feature",
+            json!({
+                "type": "revolve_cut",
+                "name": "OuterGroove",
+                "sketch_id": sk_cut_id,
+                "angle_deg": 360.0
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "revolve_cut failed: {rc_p}");
+        let rc_fid = rc_p["feature_id"].as_u64().unwrap();
+        let vol_after_360 = rc_p["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(
+            vol_after_360 < vol_before_cut - 1000.0,
+            "revolve_cut must reduce solid volume ({vol_after_360} vs {vol_before_cut})"
+        );
+
+        // Edit revolve_cut angle_deg to 180.0 -> volume should increase back halfway
+        let (r, rc_edit) = call_json(
+            &mut srv,
+            6,
+            "cad_edit_feature",
+            json!({
+                "feature_id": rc_fid,
+                "action": "set_fields",
+                "fields": { "angle_deg": 180.0 }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "edit revolve_cut failed: {rc_edit}");
+        let vol_after_180 = rc_edit["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(
+            vol_after_180 > vol_after_360 + 500.0 && vol_after_180 < vol_before_cut - 500.0,
+            "180-deg revolve_cut volume {vol_after_180} should be between {vol_after_360} and {vol_before_cut}"
+        );
+
+        // 2. SweepProfile: create fresh part and sweep a 10x10 square profile along a 3D spine
+        let (r, _) = call_json(
+            &mut srv,
+            7,
+            "cad_new_part",
+            json!({ "name": "SweepProfileTest", "material": "6061" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, sk_sw) = call_json(
+            &mut srv,
+            8,
+            "cad_add_sketch",
+            json!({
+                "name": "SquareSec",
+                "plane": "top",
+                "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 10.0, "height": 10.0 }]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let sk_sw_id = sk_sw["feature_id"].as_u64().unwrap();
+
+        let (r, sw_p) = call_json(
+            &mut srv,
+            9,
+            "cad_add_feature",
+            json!({
+                "type": "sweep_profile",
+                "name": "RailSweep",
+                "sketch_id": sk_sw_id,
+                "spine_points": [[0.0, 0.0, 0.0], [0.0, 40.0, 0.0], [30.0, 60.0, 0.0]],
+                "cut": false
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "sweep_profile failed: {sw_p}");
+        let sw_fid = sw_p["feature_id"].as_u64().unwrap();
+        let sw_vol = sw_p["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(sw_vol > 5000.0, "expected solid sweep volume > 5000 mm^3, got {sw_vol}");
+
+        // Edit sweep_profile spine_points to make it longer
+        let (r, sw_edit) = call_json(
+            &mut srv,
+            10,
+            "cad_edit_feature",
+            json!({
+                "feature_id": sw_fid,
+                "action": "set_fields",
+                "fields": {
+                    "spine_points": [[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [40.0, 90.0, 0.0]]
+                }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "edit sweep_profile failed: {sw_edit}");
+        let sw_vol2 = sw_edit["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(sw_vol2 > sw_vol + 1000.0, "longer spine must increase volume ({sw_vol2} vs {sw_vol})");
+
+        // 3. FEM with explicit B-Rep face BCs (fixed_face_ids & load_face_ids) + Tet10 mesher routing
+        let (r, _) = call_json(
+            &mut srv,
+            11,
+            "cad_new_part",
+            json!({ "name": "FemBlock", "material": "42CrMo4" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let (_, sk_b) = call_json(
+            &mut srv,
+            12,
+            "cad_add_sketch",
+            json!({
+                "plane": "top",
+                "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 40.0, "height": 20.0 }]
+            }),
+        );
+        let (_, _) = call_json(
+            &mut srv,
+            13,
+            "cad_add_feature",
+            json!({ "type": "extrude_boss", "sketch_id": sk_b["feature_id"], "depth_mm": 20.0 }),
+        );
+        let (_, bot_f) = call_json(
+            &mut srv,
+            14,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true, "normal_hint": [0.0, -1.0, 0.0] }),
+        );
+        let (_, top_f) = call_json(
+            &mut srv,
+            15,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true, "normal_hint": [0.0, 1.0, 0.0] }),
+        );
+        let fid_bot = bot_f["faces"][0]["id"].as_u64().unwrap();
+        let fid_top = top_f["faces"][0]["id"].as_u64().unwrap();
+
+        let (r, fem_hex) = call_json(
+            &mut srv,
+            16,
+            "cad_run_fem",
+            json!({
+                "mesher": "hex8",
+                "grid_resolution": 6,
+                "fixed_face_ids": [fid_bot],
+                "load_face_ids": [fid_top],
+                "force_n": [0.0, -2000.0, 0.0]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(fem_hex["ok"], true, "Hex8 face-BC FEM failed: {fem_hex}");
+        assert_eq!(fem_hex["fixed_face_ids"], json!([fid_bot]));
+        assert_eq!(fem_hex["load_face_ids"], json!([fid_top]));
+        assert!(fem_hex["max_von_mises_mpa"].as_f64().unwrap() > 0.0);
+
+        // Also test tet10 mesher routing (succeeds with Tet10 when Gmsh is installed, or reports MeshingFailed cleanly)
+        let (r, fem_t10) = call_json(
+            &mut srv,
+            17,
+            "cad_run_fem",
+            json!({
+                "mesher": "tet10",
+                "grid_resolution": 6,
+                "fixed_face_ids": [fid_bot],
+                "load_face_ids": [fid_top],
+                "force_n": [0.0, -2000.0, 0.0]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let status_str = fem_t10["status"].as_str().unwrap_or("");
+        assert!(
+            status_str == "Valid" || status_str == "MeshingFailed",
+            "unexpected tet10 FEM status: {fem_t10}"
+        );
+        if status_str == "Valid" {
+            assert!(
+                fem_t10["mesher_used"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Tet10"),
+                "expected Tet10 mesher label, got: {fem_t10}"
+            );
+        }
     }
 }

@@ -111,3 +111,29 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
   - Kompakte 5-Punkte-Menüleiste, strikter Schutz bestehender Skizzen (`active_sketch_id`) und direktes 3D-Drehen/Zoomen per Maus & Mac-Trackpad.
 - **5 Strenge CAD-Zuverlässigkeits-Fixes:**
   - Sofortiger Abbruch bei fehlgeschlagenen Linear-/Kreismuster-Instanzen (inkl. Instanznummer & `<= 256`-Schutz), kein stiller ID-Fallback bei `RefPlane`-Vorschau, explizite Flächenauswahl für `Shell` & `Skizze auf Fläche` sowie vollständige `NaN`/`Inf`/Grenzwert-Validierung über `hainbuch-sketch`, `hainbuch-core` und `occt_bridge.cpp`.
+
+---
+
+## Release 4.0 – Top-Industrie-Upgrade *(Umgesetzt)*
+
+Umfassende Härtung und industrielle Aufrüstung über alle 6 Crates (Kernel, 2D-Solver, Parametrischer Kern, Baugruppen, Zeichnung, FEM, CAM, Desktop-App & KI-Agenten-Plattform):
+
+- **OpenCASCADE-Kernel-Härtung & neue Industrie-Geometrie (`hainbuch-kernel`):**
+  - Vollständige Thread-Sicherheit durch durchgängige `g_occt_kernel_mutex`-Absicherung und `Standard_Failure`-Fehlerbehandlung über alle OCCT-Operationen (verifiziert im 16-Thread-Stresstest mit 0 Fehlern), sauberes Fehlercode-Mapping (`E_BOOLEAN_FAILED`, `E_INVALID_PARAM`, `E_OP_FAILED`) ohne Prefix-Leaks und Naht-/Degenerations-Schutz in `apply_chamfer_two_dist`.
+  - Zylindrische Konkavitäts-Erkennung (`FaceInfo::is_internal` & `axis_origin`) zur exakten Unterscheidung zwischen Innenbohrungen und Außenzapfen, exakte B-Rep-Minimalabstands- & Winkelmessung (`BrepSolid::measure_faces_distance` via `BRepExtrema_DistShapeShape`) sowie beliebige 3D-Profil-Sweeps (`BrepSolid::sweep_polygon` via `BRepOffsetAPI_MakePipeShell`).
+- **2D-Sketch-Solver der nächsten Generation (`hainbuch-sketch`):**
+  - Zusammenhängende Komponentenzerlegung (`DisjointSet`) + zeilenäquilibrierte gedämpfte **Householder-QR-Lösung** (ohne $J^T J$-Konditionsverlust), spaltenpivotisierte QR-Rang-Analyse und 2-Pass-MGS-Redundanzlokalisierung (100 Rechtecke / 600 Variablen in < 0,5 s).
+  - Singularitätsfreie `Real::atan2`-Winkel- und geglättete Tangential-Constraints, starre `Arc`-Radiengleichheit, ehrliche `Rectangle`/`Slot`-Validierung, deckungsgleiche Union-Find-Profil-Extraktion (`extract_profiles`) und Parameter-Bindungs-Hooks (`set_circle_radius`, `set_rectangle_dims`, `set_slot_dims`, `apply_named_dimensions`).
+- **Parametrischer Kern, Baugruppen & Projekt-Pakete (`hainbuch-core`):**
+  - Dynamische `through_all`-Tiefe aus der Bauteil-Diagonalen (schneidet auch 2000-mm-Bauteile vollständig), gecachte Grob-Tessellierung in `EvalState`, Inhalts-Hashing externer `ImportedStep`-Dateien für `RebuildCache`, vollständige globale Parameter-Bindungen (inkl. Skizzenmaße auf `sample_hainbuch_flange`), DAG-geschütztes Wiederaktivieren (`set_feature_suppressed_checked`) sowie neue 3D-Features **`FeatureKind::RevolveCut`** und **`FeatureKind::SweepProfile`**.
+  - Globale RREF-Jacobi-Nullraum-DOF-Analyse in `assembly.rs` (unfixierte 2-Teile-Kette meldet ehrlich 6 offene Freiheitsgrade), AABB-Broadphase vor OCCT-Kollisionsprüfung, unexplodierter `compound_solid`-STEP-Export, rekursive `SubAssembly`-Stücklisten sowie `.hcproj`-Einbettung von Baugruppen-STEPs.
+- **CAM, 2D-Zeichnungs-Parität & Quadratische Tet10-FEM (`hainbuch-core`):**
+  - **CAM:** Konkave Bohrungserkennung über `FaceInfo::is_internal` + ≥270°-Bogenfilter (exakt 7 Bohrungen auf dem Hainbuch-Flansch ohne Fehlklassifikation von Ø64-Nabe oder Passfeder-Radien), Helix-Zirkularfräsen (`HELIX-ZIRKULARFRAESEN`) für Großbohrungen, OP4-Kugelfräser mit Normalen-Versatz + Drop-Cutter-Gouge-Schutz sowie echte 3+2-Schwenkplanes auf lokalem `(u, v, n)`-Rahmen mit nicht-trivialen Winkeln in Siemens `CYCLE800` und Heidenhain `PLANE SPATIAL` + `M8`.
+  - **Zeichnungen:** Skalierungsunabhängiger Halbschnitt (`section_half_space`), echte 45°-ISO-Schnittschraffur über **SVG, PDF und DXF**, vollständige PDF/DXF-Parität für manuelle Maße, Bezüge, GD&T, Stückliste, Ballons mit Bezugslinien (echte DXF-`CIRCLE`/`TEXT`-Entitäten) und Mittellinien sowie echter Baugruppen-Werkstoff & Fingerabdruck.
+  - **FEM:** Exakte Außenflächen-Filterung (`count == 1`) für Tet4/Tet10-Flächenlasten, explizite B-Rep-Flächen-Randbedingungen (`fixed_face_ids`, `load_face_ids`), neue quadratische 10-Knoten-Tetraeder **`FemMesherKind::ConformalTet10Gmsh`** (`gmsh -3 -order 2`, 4-Punkt-Gauss-Quadratur, Timoshenko-Kragbalken < 10 % Fehler), 6-Komponenten-Spannungstensor-Mittelung, globaler Nearest-Node-Fallback und PCG-Budget 2500 Iterationen.
+- **Desktop-App 4.0 mit GGX-PBR, 3D-Overlays & Non-Blocking UX (`hainbuch-app`):**
+  - `wgpu`-GGX-Cook-Torrance-PBR-Shader mit Studio-Fresnel-Umgebungsreflexion, Hemisphären-AO und nativer 3D-FEM-Von-Mises-Heatmap + 3D-CAM-Werkzeugweg-Overlay direkt im Haupt-Viewport (strikt Naga-validiert).
+  - Sanfte Ease-in-out-Kameraübergänge, interaktive 3D-Zieh-Gizmos (`Extrude`/`RefPlane`/`SectionView`), korrigierte Parameter-Undo-Snapshots inkl. Werkstoff/Umbenennen/Ebenensichtbarkeit, PID-isoliertes Crash-Autosave mit Beenden-Bestätigung, ruckelfreies 2D-Zeichnungs-Ansichtsverschieben mit GD&T/Schraffur/Ballons, gedrosselte Ghost-Vorschau, nicht-blockierender FEM-Hintergrund-Worker sowie Desktop-Integration für **Tet10**, B-Rep-Flächen-Randbedingungen, **Rotationsschnitt** und **Profil-Sweep**.
+- **KI-Agenten-Plattform 4.0 (21 MCP-Tools & komprimiertes 2×-SSAA-Rendering, `hainbuch-agent`):**
+  - Pure-Rust RFC-1950/1951-DEFLATE-PNG-Encoder (~20× kleinere PNGs), vollständiger ASCII-5×7-Font, **2× SSAA** und **`annotate_ids`-Flächen-Badges (`F<id>`)** direkt im Zero-GPU-Renderer.
+  - Ausbau von 15 auf **21 MCP-Tools** (`cad_edit_sketch`, `cad_measure`, `cad_dfm_check`, `cad_assembly_run`, `cad_cam_generate`, `cad_drawing_annotate`) inklusive `revolve_cut`, `sweep_profile`, `tet10` & B-Rep-Flächen-BCs sowie `hainbuch-cli` `dfm`, `cam` und `render --annotate-ids/--no-ssaa`.

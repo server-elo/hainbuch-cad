@@ -8,7 +8,7 @@
 //! - `assembly/assembly.hcasm` – optional 6-DOF assembly document
 //! - `history/revisions.json`– consolidated revision audit trail
 
-use crate::assembly::AssemblyDocument;
+use crate::assembly::{AssemblyDocument, ComponentSource};
 use crate::drawing::{sha256_hex, DrawingDocument, DrawingRevisionEntry};
 use crate::{CoreError, FeatureKind, PartDocument};
 use serde::{Deserialize, Serialize};
@@ -70,33 +70,12 @@ impl ProjectPackage {
         let mut portable_part = self.part.clone();
         let mut used_import_names: BTreeMap<String, usize> = BTreeMap::new();
 
-        for feat in &mut portable_part.features {
-            if let FeatureKind::ImportedStep { path: src_path } = &mut feat.kind {
-                let raw_bytes = std::fs::read(&*src_path).map_err(|e| {
-                    CoreError::InvalidDocument(format!(
-                        "Externes STEP '{}' konnte fuer Projektpaket nicht gelesen werden: {e}",
-                        src_path.display()
-                    ))
-                })?;
-                let base_name = src_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("import_{}.step", feat.id));
-                let cnt = used_import_names.entry(base_name.clone()).or_insert(0);
-                let unique_name = if *cnt == 0 {
-                    base_name.clone()
-                } else {
-                    format!("{}_{}", *cnt, base_name)
-                };
-                *cnt += 1;
-
-                let rel_entry = format!("imports/{unique_name}");
-                inventory.insert(rel_entry.clone(), sha256_hex(&raw_bytes));
-                entries.push((rel_entry.clone(), raw_bytes));
-                *src_path = PathBuf::from(rel_entry);
-            }
-        }
+        embed_part_steps(
+            &mut portable_part,
+            &mut used_import_names,
+            &mut inventory,
+            &mut entries,
+        )?;
 
         let safe_part_name: String = self
             .project_name
@@ -132,8 +111,15 @@ impl ProjectPackage {
         };
 
         let assembly_entry = if let Some(ref asm) = self.assembly {
+            let mut portable_asm = asm.clone();
+            embed_assembly_steps(
+                &mut portable_asm,
+                &mut used_import_names,
+                &mut inventory,
+                &mut entries,
+            )?;
             let e = "assembly/assembly.hcasm".to_string();
-            let bytes = serde_json::to_vec_pretty(asm)?;
+            let bytes = serde_json::to_vec_pretty(&portable_asm)?;
             inventory.insert(e.clone(), sha256_hex(&bytes));
             entries.push((e.clone(), bytes));
             Some(e)
@@ -235,14 +221,7 @@ impl ProjectPackage {
         )?;
 
         // Remap portable `imports/<file>` references to extracted local paths
-        for feat in &mut part.features {
-            if let FeatureKind::ImportedStep { path: step_path } = &mut feat.kind {
-                let s = step_path.to_string_lossy().replace('\\', "/");
-                if let Some(fname) = s.strip_prefix("imports/") {
-                    *step_path = extract_dir.join("imports").join(fname);
-                }
-            }
-        }
+        remap_part_steps(&mut part, extract_dir);
 
         let drawing = if let Some(ref d_entry) = manifest.drawing_entry {
             if let Some(b) = files.get(d_entry) {
@@ -258,7 +237,11 @@ impl ProjectPackage {
 
         let assembly = if let Some(ref a_entry) = manifest.assembly_entry {
             if let Some(b) = files.get(a_entry) {
-                Some(serde_json::from_slice::<AssemblyDocument>(b)?)
+                let s = std::str::from_utf8(b)
+                    .map_err(|e| CoreError::InvalidDocument(format!("Assembly UTF-8: {e}")))?;
+                let mut asm = AssemblyDocument::from_json_str(s)?;
+                remap_assembly_steps(&mut asm, extract_dir);
+                Some(asm)
             } else {
                 None
             }
@@ -279,6 +262,118 @@ impl ProjectPackage {
             revisions,
             extracted_dir: Some(extract_dir.to_path_buf()),
         })
+    }
+}
+
+fn embed_step_file(
+    src_path: &mut PathBuf,
+    fallback_name: String,
+    used_import_names: &mut BTreeMap<String, usize>,
+    inventory: &mut BTreeMap<String, String>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), CoreError> {
+    let raw_bytes = std::fs::read(&*src_path).map_err(|e| {
+        CoreError::InvalidDocument(format!(
+            "Externes STEP '{}' konnte fuer Projektpaket nicht gelesen werden: {e}",
+            src_path.display()
+        ))
+    })?;
+    let base_name = src_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let cnt = used_import_names.entry(base_name.clone()).or_insert(0);
+    let unique_name = if *cnt == 0 {
+        base_name
+    } else {
+        format!("{}_{}", *cnt, base_name)
+    };
+    *cnt += 1;
+
+    let rel_entry = format!("imports/{unique_name}");
+    inventory.insert(rel_entry.clone(), sha256_hex(&raw_bytes));
+    entries.push((rel_entry.clone(), raw_bytes));
+    *src_path = PathBuf::from(rel_entry);
+    Ok(())
+}
+
+fn embed_part_steps(
+    part: &mut PartDocument,
+    used_import_names: &mut BTreeMap<String, usize>,
+    inventory: &mut BTreeMap<String, String>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), CoreError> {
+    for feat in &mut part.features {
+        if let FeatureKind::ImportedStep { path: src_path } = &mut feat.kind {
+            embed_step_file(
+                src_path,
+                format!("import_{}.step", feat.id),
+                used_import_names,
+                inventory,
+                entries,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn embed_assembly_steps(
+    asm: &mut AssemblyDocument,
+    used_import_names: &mut BTreeMap<String, usize>,
+    inventory: &mut BTreeMap<String, String>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), CoreError> {
+    for comp in &mut asm.components {
+        match &mut comp.source {
+            ComponentSource::StepFile { path: src_path } => {
+                embed_step_file(
+                    src_path,
+                    format!("asm_comp_{}.step", comp.id),
+                    used_import_names,
+                    inventory,
+                    entries,
+                )?;
+            }
+            ComponentSource::EmbeddedPart(part) => {
+                embed_part_steps(part, used_import_names, inventory, entries)?;
+            }
+            ComponentSource::SubAssembly(sub) => {
+                embed_assembly_steps(sub, used_import_names, inventory, entries)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remap_step_path(step_path: &mut PathBuf, extract_dir: &Path) {
+    let s = step_path.to_string_lossy().replace('\\', "/");
+    if let Some(fname) = s.strip_prefix("imports/") {
+        *step_path = extract_dir.join("imports").join(fname);
+    }
+}
+
+fn remap_part_steps(part: &mut PartDocument, extract_dir: &Path) {
+    for feat in &mut part.features {
+        if let FeatureKind::ImportedStep { path: step_path } = &mut feat.kind {
+            remap_step_path(step_path, extract_dir);
+        }
+    }
+}
+
+fn remap_assembly_steps(asm: &mut AssemblyDocument, extract_dir: &Path) {
+    for comp in &mut asm.components {
+        match &mut comp.source {
+            ComponentSource::StepFile { path: step_path } => {
+                remap_step_path(step_path, extract_dir);
+            }
+            ComponentSource::EmbeddedPart(part) => {
+                remap_part_steps(part, extract_dir);
+            }
+            ComponentSource::SubAssembly(sub) => {
+                remap_assembly_steps(sub, extract_dir);
+            }
+        }
     }
 }
 
@@ -491,6 +586,48 @@ mod tests {
             out.mass_props.volume_mm3,
             orig_vol
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn hcproj_embeds_assembly_step_files_and_rebuilds_after_source_deleted() {
+        let tmp_root = std::env::temp_dir().join("hainbuch_hcproj_asm_step_test");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let asm_step = tmp_root.join("normteil_bolzen.step");
+        let bolt = BrepSolid::make_box([12.0, 30.0, 12.0], [0.0, 0.0, 0.0]).unwrap();
+        bolt.export_step(&asm_step).unwrap();
+        let bolt_vol = bolt.mass_properties().volume_mm3;
+
+        let part = PartDocument::empty("EmptyPart");
+        let mut asm = AssemblyDocument::empty("BoltAsm");
+        asm.add_step_component(
+            "Bolzen",
+            "DIN-912",
+            asm_step.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6, 0.6, 0.65],
+        );
+
+        let pkg = ProjectPackage::from_part(part, None, Some(asm));
+        let hcproj_path = tmp_root.join("BoltAsm.hcproj");
+        let manifest = pkg.save_hcproj(&hcproj_path).expect("save .hcproj");
+        assert!(manifest.sha256_inventory.contains_key("imports/normteil_bolzen.step"));
+
+        // Delete original external STEP file
+        std::fs::remove_file(&asm_step).unwrap();
+        assert!(!asm_step.exists());
+
+        let extract_dir = tmp_root.join("extracted");
+        let loaded = ProjectPackage::open_hcproj(&hcproj_path, &extract_dir).expect("open .hcproj");
+        let loaded_asm = loaded.assembly.expect("assembly present");
+        let out = loaded_asm.solve_and_build(0.3);
+        assert_eq!(out.components.len(), 1);
+        assert!((out.components[0].volume_mm3 - bolt_vol).abs() < 2.0);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

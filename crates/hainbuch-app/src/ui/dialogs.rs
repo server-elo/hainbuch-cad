@@ -19,6 +19,8 @@ pub enum DialogAction {
     None,
     RecoverAutosave,
     DiscardAutosave,
+    SaveAndClose,
+    DiscardAndClose,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +34,7 @@ pub fn draw_dialogs(
     show_mass_modal: &mut bool,
     show_view_popup: &mut bool,
     show_recovery_prompt: &mut bool,
+    show_unsaved_close_confirm: &mut bool,
 ) -> DialogAction {
     let mut action = DialogAction::None;
 
@@ -132,7 +135,7 @@ pub fn draw_dialogs(
                         ("Isometrisch (7)", StandardView::Isometric),
                     ] {
                         if ui.button(lbl).clicked() {
-                            camera.set_standard_view(v);
+                            camera.transition_to_standard_view(v);
                             *show_view_popup = false;
                         }
                     }
@@ -180,7 +183,7 @@ pub fn draw_dialogs(
                     let proj = if sv.orthographic { "Ortho" } else { "Persp" };
                     ui.horizontal(|ui| {
                         if ui.button(format!("{} [{proj}]", sv.name)).clicked() {
-                            camera.apply_saved_view(sv);
+                            camera.transition_to_saved_view(sv);
                             *show_view_popup = false;
                         }
                         if ui.small_button("X").clicked() {
@@ -219,6 +222,39 @@ pub fn draw_dialogs(
                     {
                         *show_recovery_prompt = false;
                         action = DialogAction::DiscardAutosave;
+                    }
+                });
+            });
+    }
+
+    if *show_unsaved_close_confirm {
+        egui::Window::new("Ungespeicherte Aenderungen")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Das Bauteil '{}' enthaelt ungespeicherte Aenderungen. Moechten Sie vor dem Beenden speichern?",
+                    ctrl.doc.name
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Speichern & Beenden").strong().color(CAD_GREEN))
+                        .clicked()
+                    {
+                        *show_unsaved_close_confirm = false;
+                        action = DialogAction::SaveAndClose;
+                    }
+                    if ui
+                        .button(RichText::new("Ohne Speichern beenden").color(HAINBUCH_RED))
+                        .clicked()
+                    {
+                        *show_unsaved_close_confirm = false;
+                        action = DialogAction::DiscardAndClose;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        *show_unsaved_close_confirm = false;
                     }
                 });
             });

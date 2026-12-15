@@ -29,6 +29,7 @@
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
+#include <BRepOffsetAPI_MakePipeShell.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -74,12 +75,15 @@
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
+#include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Torus.hxx>
 #include <gp_Vec.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -152,34 +156,44 @@ static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(dx) || !is_valid_pos(dy) || !is_valid_pos(dz) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz)) {
         throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be finite and positive");
     }
-    BRepPrimAPI_MakeBox mk(gp_Pnt(ox, oy, oz), dx, dy, dz);
-    mk.Build();
-    if (!mk.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeBox failed");
+    try {
+        BRepPrimAPI_MakeBox mk(gp_Pnt(ox, oy, oz), dx, dy, dz);
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeBox failed");
+        }
+        return finalize_solid(mk.Shape(), "MakeBox");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeBox error: ") + ex.GetMessageString());
     }
-    return finalize_solid(mk.Shape(), "MakeBox");
 }
 
 std::unique_ptr<ShapeHandle> make_cylinder(
     double radius, double height,
     double ox, double oy, double oz,
     double ax, double ay, double az) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(radius) || !is_valid_pos(height) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
         !is_valid_dir(ax, ay, az)) {
         throw std::runtime_error("E_INVALID_INPUT|Cylinder radius, height, origin, and axis must be valid");
     }
-    gp_Ax2 axis(gp_Pnt(ox, oy, oz), gp_Dir(ax, ay, az));
-    BRepPrimAPI_MakeCylinder mk(axis, radius, height);
-    mk.Build();
-    if (!mk.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeCylinder failed");
+    try {
+        gp_Ax2 axis(gp_Pnt(ox, oy, oz), gp_Dir(ax, ay, az));
+        BRepPrimAPI_MakeCylinder mk(axis, radius, height);
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeCylinder failed");
+        }
+        return finalize_solid(mk.Shape(), "MakeCylinder");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeCylinder error: ") + ex.GetMessageString());
     }
-    return finalize_solid(mk.Shape(), "MakeCylinder");
 }
 
 std::unique_ptr<ShapeHandle> extrude_polygon(
@@ -190,6 +204,7 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     rust::Slice<const double> pts_xy,
     double depth,
     bool symmetric) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Polygon requires at least 3 2D points");
     }
@@ -204,34 +219,38 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
         }
     }
 
-    double shift = symmetric ? -0.5 * depth : 0.0;
-    BRepBuilderAPI_MakePolygon poly;
-    size_t n_pts = pts_xy.size() / 2;
-    for (size_t i = 0; i < n_pts; ++i) {
-        double x = pts_xy[2 * i];
-        double y = pts_xy[2 * i + 1];
-        double px = ox + x * ux + y * vx + shift * nx;
-        double py = oy + x * uy + y * vy + shift * ny;
-        double pz = oz + x * uz + y * vz + shift * nz;
-        poly.Add(gp_Pnt(px, py, pz));
-    }
-    poly.Close();
-    if (!poly.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePolygon failed");
-    }
+    try {
+        double shift = symmetric ? -0.5 * depth : 0.0;
+        BRepBuilderAPI_MakePolygon poly;
+        size_t n_pts = pts_xy.size() / 2;
+        for (size_t i = 0; i < n_pts; ++i) {
+            double x = pts_xy[2 * i];
+            double y = pts_xy[2 * i + 1];
+            double px = ox + x * ux + y * vx + shift * nx;
+            double py = oy + x * uy + y * vy + shift * ny;
+            double pz = oz + x * uz + y * vz + shift * nz;
+            poly.Add(gp_Pnt(px, py, pz));
+        }
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePolygon failed");
+        }
 
-    BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
-    if (!mk_face.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from polygon failed");
-    }
+        BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from polygon failed");
+        }
 
-    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
-    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
-    prism.Build();
-    if (!prism.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism failed");
+        gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+        BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism failed");
+        }
+        return finalize_solid(prism.Shape(), "ExtrudePolygon");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudePolygon error: ") + ex.GetMessageString());
     }
-    return finalize_solid(prism.Shape(), "ExtrudePolygon");
 }
 
 std::unique_ptr<ShapeHandle> extrude_circle(
@@ -242,6 +261,7 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double cx, double cy, double radius,
     double depth,
     bool symmetric) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(radius) || !std::isfinite(depth) || std::abs(depth) <= 1e-6 ||
         std::abs(depth) > MAX_CAD_DIM || !is_valid_coord(cx) || !is_valid_coord(cy) ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
@@ -249,27 +269,31 @@ std::unique_ptr<ShapeHandle> extrude_circle(
         throw std::runtime_error("E_INVALID_INPUT|Circle radius, center, depth, or plane frame is invalid");
     }
 
-    double shift = symmetric ? -0.5 * depth : 0.0;
-    gp_Pnt center(
-        ox + cx * ux + cy * vx + shift * nx,
-        oy + cx * uy + cy * vy + shift * ny,
-        oz + cx * uz + cy * vz + shift * nz);
-    gp_Ax2 ax2(center, gp_Dir(nx, ny, nz), gp_Dir(ux, uy, uz));
-    gp_Circ circ(ax2, radius);
-    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ);
-    TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
-    BRepBuilderAPI_MakeFace mk_face(wire, true);
-    if (!mk_face.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from circle failed");
-    }
+    try {
+        double shift = symmetric ? -0.5 * depth : 0.0;
+        gp_Pnt center(
+            ox + cx * ux + cy * vx + shift * nx,
+            oy + cx * uy + cy * vy + shift * ny,
+            oz + cx * uz + cy * vz + shift * nz);
+        gp_Ax2 ax2(center, gp_Dir(nx, ny, nz), gp_Dir(ux, uy, uz));
+        gp_Circ circ(ax2, radius);
+        TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ);
+        TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
+        BRepBuilderAPI_MakeFace mk_face(wire, true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from circle failed");
+        }
 
-    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
-    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
-    prism.Build();
-    if (!prism.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (circle) failed");
+        gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+        BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (circle) failed");
+        }
+        return finalize_solid(prism.Shape(), "ExtrudeCircle");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeCircle error: ") + ex.GetMessageString());
     }
-    return finalize_solid(prism.Shape(), "ExtrudeCircle");
 }
 
 std::unique_ptr<ShapeHandle> extrude_wire_segments(
@@ -281,6 +305,7 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     rust::Slice<const double> seg_coords,
     double depth,
     bool symmetric) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     size_t n_seg = seg_types.size();
     if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
         throw std::runtime_error("E_INVALID_INPUT|Invalid wire segment array for analytical extrusion");
@@ -296,57 +321,61 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
         }
     }
 
-    double shift = symmetric ? -0.5 * depth : 0.0;
-    auto to_pnt = [&](double x, double y) -> gp_Pnt {
-        return gp_Pnt(
-            ox + x * ux + y * vx + shift * nx,
-            oy + x * uy + y * vy + shift * ny,
-            oz + x * uz + y * vz + shift * nz);
-    };
+    try {
+        double shift = symmetric ? -0.5 * depth : 0.0;
+        auto to_pnt = [&](double x, double y) -> gp_Pnt {
+            return gp_Pnt(
+                ox + x * ux + y * vx + shift * nx,
+                oy + x * uy + y * vy + shift * ny,
+                oz + x * uz + y * vz + shift * nz);
+        };
 
-    BRepBuilderAPI_MakeWire mk_wire;
-    for (size_t i = 0; i < n_seg; ++i) {
-        double x0 = seg_coords[6 * i + 0];
-        double y0 = seg_coords[6 * i + 1];
-        double xm = seg_coords[6 * i + 2];
-        double ym = seg_coords[6 * i + 3];
-        double x1 = seg_coords[6 * i + 4];
-        double y1 = seg_coords[6 * i + 5];
+        BRepBuilderAPI_MakeWire mk_wire;
+        for (size_t i = 0; i < n_seg; ++i) {
+            double x0 = seg_coords[6 * i + 0];
+            double y0 = seg_coords[6 * i + 1];
+            double xm = seg_coords[6 * i + 2];
+            double ym = seg_coords[6 * i + 3];
+            double x1 = seg_coords[6 * i + 4];
+            double y1 = seg_coords[6 * i + 5];
 
-        gp_Pnt p0 = to_pnt(x0, y0);
-        gp_Pnt p1 = to_pnt(x1, y1);
-        if (p0.Distance(p1) < 1e-6) {
-            continue;
-        }
-
-        if (seg_types[i] == 1) {
-            gp_Pnt pm = to_pnt(xm, ym);
-            GC_MakeArcOfCircle arc(p0, pm, p1);
-            if (!arc.IsDone()) {
-                throw std::runtime_error("E_OPERATION_FAILED|OCCT GC_MakeArcOfCircle failed (collinear or degenerate arc)");
+            gp_Pnt p0 = to_pnt(x0, y0);
+            gp_Pnt p1 = to_pnt(x1, y1);
+            if (p0.Distance(p1) < 1e-6) {
+                continue;
             }
-            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(arc.Value());
-            mk_wire.Add(edge);
-        } else {
-            TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(p0, p1);
-            mk_wire.Add(edge);
-        }
-    }
 
-    if (!mk_wire.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeWire (analytical segments) failed");
+            if (seg_types[i] == 1) {
+                gp_Pnt pm = to_pnt(xm, ym);
+                GC_MakeArcOfCircle arc(p0, pm, p1);
+                if (!arc.IsDone()) {
+                    throw std::runtime_error("E_OPERATION_FAILED|OCCT GC_MakeArcOfCircle failed (collinear or degenerate arc)");
+                }
+                TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(arc.Value());
+                mk_wire.Add(edge);
+            } else {
+                TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(p0, p1);
+                mk_wire.Add(edge);
+            }
+        }
+
+        if (!mk_wire.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeWire (analytical segments) failed");
+        }
+        BRepBuilderAPI_MakeFace mk_face(mk_wire.Wire(), true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from analytical wire failed");
+        }
+        gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
+        BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (analytical wire) failed");
+        }
+        return finalize_solid(prism.Shape(), "ExtrudeWire");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeWire error: ") + ex.GetMessageString());
     }
-    BRepBuilderAPI_MakeFace mk_face(mk_wire.Wire(), true);
-    if (!mk_face.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from analytical wire failed");
-    }
-    gp_Vec prism_vec(nx * depth, ny * depth, nz * depth);
-    BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
-    prism.Build();
-    if (!prism.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (analytical wire) failed");
-    }
-    return finalize_solid(prism.Shape(), "ExtrudeWire");
 }
 
 std::unique_ptr<ShapeHandle> revolve_polygon(
@@ -357,6 +386,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     double ax_ox, double ax_oy, double ax_oz,
     double ax_dx, double ax_dy, double ax_dz,
     double angle_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Revolve profile requires at least 3 2D points");
     }
@@ -371,30 +401,34 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
             throw std::runtime_error("E_INVALID_INPUT|Revolve polygon contains non-finite coordinate");
         }
     }
-    BRepBuilderAPI_MakePolygon poly;
-    size_t n_pts = pts_xy.size() / 2;
-    for (size_t i = 0; i < n_pts; ++i) {
-        double x = pts_xy[2 * i];
-        double y = pts_xy[2 * i + 1];
-        poly.Add(gp_Pnt(
-            ox + x * ux + y * vx,
-            oy + x * uy + y * vy,
-            oz + x * uz + y * vz));
-    }
-    poly.Close();
-    BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
-    if (!mk_face.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace for revolve failed");
-    }
+    try {
+        BRepBuilderAPI_MakePolygon poly;
+        size_t n_pts = pts_xy.size() / 2;
+        for (size_t i = 0; i < n_pts; ++i) {
+            double x = pts_xy[2 * i];
+            double y = pts_xy[2 * i + 1];
+            poly.Add(gp_Pnt(
+                ox + x * ux + y * vx,
+                oy + x * uy + y * vy,
+                oz + x * uz + y * vz));
+        }
+        poly.Close();
+        BRepBuilderAPI_MakeFace mk_face(poly.Wire(), true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace for revolve failed");
+        }
 
-    gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
-    double angle_rad = angle_deg * M_PI / 180.0;
-    BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, angle_rad, true);
-    revol.Build();
-    if (!revol.IsDone()) {
-        throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeRevol failed");
+        gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
+        double angle_rad = angle_deg * M_PI / 180.0;
+        BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, angle_rad, true);
+        revol.Build();
+        if (!revol.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeRevol failed");
+        }
+        return finalize_solid(revol.Shape(), "RevolvePolygon");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvePolygon error: ") + ex.GetMessageString());
     }
-    return finalize_solid(revol.Shape(), "RevolvePolygon");
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
@@ -603,6 +637,7 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
     rust::Slice<const double> heights,
     rust::Slice<const double> radii,
     bool ruled) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (heights.size() < 2 || heights.size() != radii.size()) {
         throw std::runtime_error("E_INVALID_INPUT|Loft requires at least 2 matching height/radius sections");
     }
@@ -642,6 +677,7 @@ std::unique_ptr<ShapeHandle> mirror_shape(
     double ox, double oy, double oz,
     double nx, double ny, double nz,
     bool fuse_with_original) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     try {
         gp_Trsf trsf;
         gp_Ax2 mirror_plane(gp_Pnt(ox, oy, oz), gp_Dir(nx, ny, nz));
@@ -670,6 +706,7 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
     rust::Slice<const double> spine_xyz,
     double profile_radius,
     double inner_radius) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     size_t n_pts = spine_xyz.size() / 3;
     if (n_pts < 2 || (spine_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
@@ -748,6 +785,110 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
         return finalize_solid(result, "SweepPipe");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Sweep error: ") + ex.GetMessageString());
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_sweep_polygon(
+    rust::Slice<const double> spine_xyz,
+    rust::Slice<const double> profile_xy) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    size_t n_spine = spine_xyz.size() / 3;
+    if (n_spine < 2 || (spine_xyz.size() % 3) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
+    }
+    size_t n_prof = profile_xy.size() / 2;
+    if (n_prof < 3 || (profile_xy.size() % 2) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|Sweep polygon profile requires at least 3 2D points");
+    }
+    for (size_t i = 0; i < spine_xyz.size(); ++i) {
+        if (!is_valid_coord(spine_xyz[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Sweep spine contains non-finite coordinate");
+        }
+    }
+    for (size_t i = 0; i < profile_xy.size(); ++i) {
+        if (!is_valid_coord(profile_xy[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Sweep profile contains non-finite coordinate");
+        }
+    }
+
+    try {
+        TopoDS_Wire spine_wire;
+        gp_Pnt p0(spine_xyz[0], spine_xyz[1], spine_xyz[2]);
+        gp_Pnt start_pt = p0;
+        gp_Vec tangent;
+
+        if (n_spine == 2) {
+            gp_Pnt p1(spine_xyz[3], spine_xyz[4], spine_xyz[5]);
+            if (p0.Distance(p1) < 1e-6) {
+                throw std::runtime_error("E_INVALID_INPUT|Sweep spine start and end points coincide");
+            }
+            tangent = gp_Vec(p0, p1);
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(p0, p1);
+            spine_wire = BRepBuilderAPI_MakeWire(e);
+        } else {
+            TColgp_Array1OfPnt arr(1, static_cast<int>(n_spine));
+            for (size_t i = 0; i < n_spine; ++i) {
+                arr.SetValue(
+                    static_cast<int>(i + 1),
+                    gp_Pnt(spine_xyz[3 * i], spine_xyz[3 * i + 1], spine_xyz[3 * i + 2]));
+            }
+            GeomAPI_PointsToBSpline bsp(arr, 2, 3, GeomAbs_C2, 1e-3);
+            if (!bsp.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine fit failed");
+            }
+            Handle(Geom_BSplineCurve) curve = bsp.Curve();
+            curve->D1(curve->FirstParameter(), start_pt, tangent);
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(curve);
+            spine_wire = BRepBuilderAPI_MakeWire(e);
+        }
+
+        if (tangent.Magnitude() < 1e-6) {
+            tangent = gp_Vec(0.0, 1.0, 0.0);
+        }
+        gp_Ax2 profile_ax(start_pt, gp_Dir(tangent));
+        gp_Vec u_vec(profile_ax.XDirection());
+        gp_Vec v_vec(profile_ax.YDirection());
+
+        BRepBuilderAPI_MakePolygon poly;
+        for (size_t i = 0; i < n_prof; ++i) {
+            double x = profile_xy[2 * i];
+            double y = profile_xy[2 * i + 1];
+            if (i == n_prof - 1 && n_prof > 3) {
+                double dx0 = x - profile_xy[0];
+                double dy0 = y - profile_xy[1];
+                if (dx0 * dx0 + dy0 * dy0 < 1e-12) {
+                    continue;
+                }
+            }
+            gp_Pnt pt(
+                start_pt.X() + x * u_vec.X() + y * v_vec.X(),
+                start_pt.Y() + x * u_vec.Y() + y * v_vec.Y(),
+                start_pt.Z() + x * u_vec.Z() + y * v_vec.Z());
+            poly.Add(pt);
+        }
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT Sweep polygon profile wire failed");
+        }
+        TopoDS_Wire profile_wire = poly.Wire();
+
+        BRepOffsetAPI_MakePipeShell pipe(spine_wire);
+        pipe.SetMode(false); // Corrected Frenet prevents sudden twists on straight/inflected paths
+        pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
+        pipe.Add(profile_wire, false, true);
+        if (!pipe.IsReady()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePipeShell not ready");
+        }
+        pipe.Build();
+        if (!pipe.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePipeShell failed (check bend radius vs profile size)");
+        }
+        if (!pipe.MakeSolid()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePipeShell failed to build closed solid");
+        }
+        return finalize_solid(pipe.Shape(), "SweepPolygon");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SweepPolygon error: ") + ex.GetMessageString());
     }
 }
 
@@ -904,6 +1045,7 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
     rust::Slice<const uint32_t> section_point_counts,
     rust::Slice<const double> all_xyz,
     bool ruled) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (section_point_counts.size() < 2) {
         throw std::runtime_error("E_INVALID_INPUT|Multi-profile Loft requires at least 2 sections");
     }
@@ -937,6 +1079,7 @@ std::unique_ptr<ShapeHandle> make_loft_polygons(
 }
 
 std::unique_ptr<ShapeHandle> copy_shape(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Copy: Quellgeometrie ist leer");
     }
@@ -951,6 +1094,7 @@ TessellationResult tessellate_shape(
     const ShapeHandle& shape,
     double linear_deflection,
     double angular_deflection) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     TessellationResult out;
     if (shape.shape.IsNull()) {
         return out;
@@ -982,7 +1126,11 @@ TessellationResult tessellate_shape(
         fmeta.nz = 1.0f;
         fmeta.is_planar = false;
         fmeta.is_cylindrical = false;
+        fmeta.is_internal = false;
         fmeta.radius = 0.0;
+        fmeta.axis_ox = 0.0f;
+        fmeta.axis_oy = 0.0f;
+        fmeta.axis_oz = 0.0f;
         fmeta.surface_type = 6;
         Bnd_Box fbox;
         BRepBndLib::Add(face, fbox, false);
@@ -1025,6 +1173,38 @@ TessellationResult tessellate_shape(
             fmeta.nx = static_cast<float>(dir.X());
             fmeta.ny = static_cast<float>(dir.Y());
             fmeta.nz = static_cast<float>(dir.Z());
+
+            // Project face centroid onto the cylinder axis for a stable, bounded axis origin
+            gp_Pnt axis_loc = cyl.Location();
+            gp_Vec ax_vec(dir);
+            double axial_proj = gp_Vec(axis_loc, com).Dot(ax_vec);
+            gp_Pnt axis_mid(
+                axis_loc.X() + ax_vec.X() * axial_proj,
+                axis_loc.Y() + ax_vec.Y() * axial_proj,
+                axis_loc.Z() + ax_vec.Z() * axial_proj);
+            fmeta.axis_ox = static_cast<float>(axis_mid.X());
+            fmeta.axis_oy = static_cast<float>(axis_mid.Y());
+            fmeta.axis_oz = static_cast<float>(axis_mid.Z());
+
+            // Determine concavity (concave internal bore/hole vs convex external boss/shaft):
+            // evaluate parametric surface normal at UV midpoint, flip if face is TopAbs_REVERSED,
+            // and test dot product against the outward radial vector from the cylinder axis.
+            double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+            BRepTools::UVBounds(face, umin, umax, vmin, vmax);
+            double umid = 0.5 * (umin + umax);
+            double vmid = 0.5 * (vmin + vmax);
+            gp_Pnt pt_mid;
+            gp_Vec du, dv;
+            surf.D1(umid, vmid, pt_mid, du, dv);
+            gp_Vec n_surf = du.Crossed(dv);
+            if (face.Orientation() == TopAbs_REVERSED) {
+                n_surf.Reverse();
+            }
+            gp_Vec rel(axis_loc, pt_mid);
+            gp_Vec radial = rel - ax_vec * rel.Dot(ax_vec);
+            if (n_surf.Magnitude() > 1e-12 && radial.Magnitude() > 1e-12) {
+                fmeta.is_internal = (n_surf.Dot(radial) < 0.0);
+            }
         }
         out.faces.push_back(fmeta);
 
@@ -1180,6 +1360,7 @@ TessellationResult tessellate_shape(
 }
 
 MassPropsResult compute_mass_props(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     MassPropsResult out{};
     if (shape.shape.IsNull()) {
         return out;
@@ -1228,6 +1409,7 @@ static void silence_occt_stdout() {
 }
 
 void export_step_file(const ShapeHandle& shape, rust::Str path) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
     }
@@ -1245,6 +1427,7 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
     std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
     silence_occt_stdout();
     STEPControl_Reader reader;
@@ -1262,6 +1445,7 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
 }
 
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STL");
     }
@@ -1276,6 +1460,7 @@ void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection
 }
 
 void export_iges_file(const ShapeHandle& shape, rust::Str path) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to IGES");
     }
@@ -1291,6 +1476,7 @@ void export_iges_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 void export_brep_file(const ShapeHandle& shape, rust::Str path) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to BREP");
     }
@@ -1301,6 +1487,7 @@ void export_brep_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 rust::String export_brep_ascii(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot serialize empty shape to BREP");
     }
@@ -1318,6 +1505,7 @@ std::unique_ptr<ShapeHandle> transform_shape(
     const ShapeHandle& shape,
     double tx, double ty, double tz,
     double rx_deg, double ry_deg, double rz_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot transform empty shape");
     }
@@ -1344,6 +1532,7 @@ std::unique_ptr<ShapeHandle> transform_shape(
 std::unique_ptr<ShapeHandle> combine_compound(
     const ShapeHandle& a,
     const ShapeHandle& b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     BRep_Builder builder;
     TopoDS_Compound comp;
     builder.MakeCompound(comp);
@@ -1359,6 +1548,7 @@ std::unique_ptr<ShapeHandle> combine_compound(
 CollisionResult check_collision(
     const ShapeHandle& a,
     const ShapeHandle& b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     CollisionResult res{};
     res.min_distance_mm = 1e9;
     res.interferes = false;
@@ -1452,6 +1642,7 @@ HlrProjectionResult project_hlr_view(
     double dir_x, double dir_y, double dir_z,
     double up_x, double up_y, double up_z,
     double deflection) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     HlrProjectionResult out{};
     if (shape.shape.IsNull()) {
         return out;
@@ -1497,6 +1688,7 @@ HlrProjectionResult project_hlr_view(
 rust::Vec<uint8_t> classify_points_in_solid(
     const ShapeHandle& shape,
     rust::Slice<const double> pts_xyz) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     rust::Vec<uint8_t> out;
     size_t n = pts_xyz.size() / 3;
     out.reserve(n);
@@ -1530,26 +1722,24 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
 
     BRepFilletAPI_MakeChamfer mk(shape.shape);
     int added = 0;
+    auto add_edge = [&](int idx) {
+        if (idx < 1 || idx > edge_map.Extent()) return;
+        const TopoDS_Edge& e = TopoDS::Edge(edge_map(idx));
+        if (BRep_Tool::Degenerated(e)) return;
+        if (!edge_face_map.Contains(e)) return;
+        const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
+        if (faces.Extent() >= 2 && !faces.First().IsSame(faces.Last())) {
+            mk.Add(dist1, dist2, e, TopoDS::Face(faces.First()));
+            added++;
+        }
+    };
     if (edge_ids.empty()) {
         for (int i = 1; i <= edge_map.Extent(); ++i) {
-            const TopoDS_Edge& e = TopoDS::Edge(edge_map(i));
-            const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
-            if (!faces.IsEmpty()) {
-                mk.Add(dist1, dist2, e, TopoDS::Face(faces.First()));
-                added++;
-            }
+            add_edge(i);
         }
     } else {
         for (uint32_t id : edge_ids) {
-            int idx = static_cast<int>(id);
-            if (idx >= 1 && idx <= edge_map.Extent()) {
-                const TopoDS_Edge& e = TopoDS::Edge(edge_map(idx));
-                const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
-                if (!faces.IsEmpty()) {
-                    mk.Add(dist1, dist2, e, TopoDS::Face(faces.First()));
-                    added++;
-                }
-            }
+            add_edge(static_cast<int>(id));
         }
     }
     if (added == 0) {
@@ -1569,6 +1759,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
 FaceFrameResult get_planar_face_frame(
     const ShapeHandle& shape,
     uint32_t face_id) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     FaceFrameResult res{};
     res.valid = false;
     if (shape.shape.IsNull()) {
@@ -1625,6 +1816,7 @@ FaceFrameResult get_cylindrical_face_tangent(
     const ShapeHandle& shape,
     uint32_t face_id,
     double angle_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     FaceFrameResult res{};
     res.valid = false;
     if (shape.shape.IsNull() || !std::isfinite(angle_deg)) {
@@ -1697,6 +1889,87 @@ FaceFrameResult get_cylindrical_face_tangent(
     return res;
 }
 
+FaceMeasureFfiResult measure_min_distance(
+    const ShapeHandle& shape,
+    uint32_t face_a,
+    uint32_t face_b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    FaceMeasureFfiResult res{};
+    res.valid = false;
+    res.has_angle = false;
+    res.angle_deg = 0.0;
+    if (shape.shape.IsNull()) {
+        return res;
+    }
+    TopTools_IndexedMapOfShape face_map;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+    int idx_a = static_cast<int>(face_a);
+    int idx_b = static_cast<int>(face_b);
+    if (idx_a < 1 || idx_a > face_map.Extent() || idx_b < 1 || idx_b > face_map.Extent()) {
+        return res;
+    }
+    const TopoDS_Face& fa = TopoDS::Face(face_map(idx_a));
+    const TopoDS_Face& fb = TopoDS::Face(face_map(idx_b));
+
+    try {
+        BRepExtrema_DistShapeShape dist(fa, fb);
+        if (!dist.IsDone() || dist.NbSolution() == 0) {
+            return res;
+        }
+        res.valid = true;
+        res.min_distance_mm = dist.Value();
+        gp_Pnt p1 = dist.PointOnShape1(1);
+        gp_Pnt p2 = dist.PointOnShape2(1);
+        res.p1_x = p1.X();
+        res.p1_y = p1.Y();
+        res.p1_z = p1.Z();
+        res.p2_x = p2.X();
+        res.p2_y = p2.Y();
+        res.p2_z = p2.Z();
+
+        // Extract planar normal or rotational axis direction for angle computation
+        auto extract_dir = [](const TopoDS_Face& f, gp_Dir& out_dir, bool& is_plane) -> bool {
+            BRepAdaptor_Surface surf(f, true);
+            switch (surf.GetType()) {
+                case GeomAbs_Plane: {
+                    out_dir = surf.Plane().Axis().Direction();
+                    if (f.Orientation() == TopAbs_REVERSED) {
+                        out_dir.Reverse();
+                    }
+                    is_plane = true;
+                    return true;
+                }
+                case GeomAbs_Cylinder:
+                    out_dir = surf.Cylinder().Axis().Direction();
+                    is_plane = false;
+                    return true;
+                case GeomAbs_Cone:
+                    out_dir = surf.Cone().Axis().Direction();
+                    is_plane = false;
+                    return true;
+                case GeomAbs_Torus:
+                    out_dir = surf.Torus().Axis().Direction();
+                    is_plane = false;
+                    return true;
+                default:
+                    return false;
+            }
+        };
+
+        gp_Dir da, db;
+        bool plane_a = false, plane_b = false;
+        if (extract_dir(fa, da, plane_a) && extract_dir(fb, db, plane_b)) {
+            double abs_dot = std::clamp(std::abs(da.Dot(db)), 0.0, 1.0);
+            double rad = (plane_a == plane_b) ? std::acos(abs_dot) : std::asin(abs_dot);
+            res.has_angle = true;
+            res.angle_deg = rad * 180.0 / M_PI;
+        }
+    } catch (const Standard_Failure&) {
+        res.valid = false;
+    }
+    return res;
+}
+
 HlrProjectionResult section_slice_2d(
     const ShapeHandle& shape,
     double ox, double oy, double oz,
@@ -1704,6 +1977,7 @@ HlrProjectionResult section_slice_2d(
     double vx, double vy, double vz,
     double nx, double ny, double nz,
     double deflection) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     HlrProjectionResult out{};
     if (shape.shape.IsNull()) {
         return out;

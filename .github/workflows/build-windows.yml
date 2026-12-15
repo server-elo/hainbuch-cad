@@ -53,7 +53,7 @@ jobs:
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-cli.exe" "$outDir\hainbuch-cli.exe"
           Copy-Item "assets\HainbuchCAD.ico" "$outDir\HainbuchCAD.ico"
 
-          # Bundle Gmsh binary next to HainbuchCAD.exe for conformal Tet4 FEM meshing
+          # Bundle Gmsh binary next to HainbuchCAD.exe for conformal Tet4/Tet10 FEM meshing
           $gmshCand = @(
             (Join-Path $occtBin "gmsh.exe"),
             (Join-Path $envRoot "Scripts\gmsh.exe"),
@@ -140,10 +140,12 @@ jobs:
             ## Hainbuch CAD ${{ github.ref_name }} — Windows 64-Bit (Native OpenCASCADE + Rust)
             - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
             - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (`HainbuchCAD.exe` + alle OpenCASCADE-DLLs)
-            - **Neu in v3.2.0 (KI-Agenten-Plattform MCP + CLI, Aufgeraeumte SOLIDWORKS-UX, Trackpad/Maus-Navigation & 5 Strenge CAD-Zuverlaessigkeits-Fixes):**
-              - **Offizielle KI-Agenten-Schnittstelle (`hainbuch-mcp.exe` + `hainbuch-cli.exe`):** Im Installer und Portable-ZIP enthalten! Vollstaendiger MCP `2024-11-05` JSON-RPC-2.0-Server mit 15 typisierten CAD-Werkzeugen, Topologie-Abfrage, Dry-Run & Auto-Rollback sowie Zero-GPU Multi-View-PNG-Renderer (`image/png`) fuer multimodale KI-Agenten (`AGENTS.md`, `docs/AI_AGENT_GUIDE.md`).
-              - **Aufgeraeumte SOLIDWORKS-Bedienung & Navigation:** Kompaktes 5-Punkte-Menue (`Datei | Skizze | Features | Evaluieren | Engineering`), strikter Schutz bestehender Skizzen vor unbeabsichtigter Bearbeitung sowie fluessige Links-Ziehen-Rotation, Shift-Verschieben und Scroll/Pinch-Zoom (`+/-`).
-              - **5 Strenge CAD-Zuverlaessigkeits-Fixes:** Muster-Operationen brechen bei fehlgeschlagenen Instanzen sofort mit Instanznummer ab (Limit `<= 256`); Referenzebenen-Vorschau faellt bei fehlender/mehrdeutiger Signatur nie auf veraltete Flaechen-IDs zurueck; `Shell` und `Skizze auf Flaeche` verlangen explizite Benutzerauswahl ohne stille Fallbacks; systematische `NaN`/`Inf`/Grenzwert-Validierung ueber Sketch, Core und OpenCASCADE-C++-Kernel.
+            - **Neu in v4.0.0 (Top-Industrie-Upgrade — GGX-PBR, Quadratische Tet10-FEM, Householder-QR-Skizzierer, 3+2-CAM, Volle PDF/DXF-Paritaet & 21 KI-Agenten-MCP-Tools):**
+              - **OpenCASCADE-Kernel & Geometrie (`hainbuch-kernel`):** 100% Thread-sichere OCCT-Operationen (16-Thread-Stresstest verifiziert), exakte B-Rep-Flaechenabstands-/Winkelmessung (`BRepExtrema_DistShapeShape`), `is_internal`-Bohrungserkennung sowie beliebige 3D-Profil-Sweeps (`BRepOffsetAPI_MakePipeShell`), `RevolveCut` & dynamisches `through_all`.
+              - **2D-Skizzierer & Baugruppen (`hainbuch-sketch`, `hainbuch-core`):** Komponenten-zerlegter Householder-QR-AD-Solver mit singularitaetsfreien `atan2`-Winkel-Constraints, starren Boegen, Skizzen-Parameterbindungen, globaler 6-DOF-Baugruppen-Nullraumanalyse, AABB-Broadphase & `.hcproj`-Baugruppen-STEP-Einbettung.
+              - **Engineering (FEM, CAM, Zeichnung):** Quadratische **Tet10-FEM** (`gmsh -3 -order 2`) mit B-Rep-Flaechen-Randbedingungen (`fixed_face_ids`/`load_face_ids`) & exakter Aussenflaechen-Lastverteilung; **CAM** mit interner Bohrungserkennung, Helix-Zirkularfraesen, OP4-Gouge-Schutz sowie echten 3+2-Schwenkwinkeln fuer Siemens 840D (`CYCLE800`) und Heidenhain TNC (`PLANE SPATIAL` + `M8`); **2D-Zeichnung** mit echter 45°-Schnittschraffur und voller PDF/DXF-Paritaet (Masse, Datums, GD&T, BOM, Ballons & Mittellinien).
+              - **Desktop-App 4.0 (`HainbuchCAD.exe`):** `wgpu` GGX-PBR + Studio-Fresnel-Shading, 3D-FEM-Von-Mises-Heatmap & 3D-CAM-Werkzeugweg-Overlay im Viewport, sanfte Kamera-Uebergaenge, interaktive 3D-Zieh-Gizmos, nicht-blockierender FEM-Worker, PID-sicheres Autosave und ruckelfreies 2D-Zeichnungs-Verschieben.
+              - **KI-Agenten-Plattform 4.0 (`hainbuch-mcp.exe` + `hainbuch-cli.exe`):** Ausgebaut auf **21 typisierte MCP-Werkzeuge** (neu: `cad_edit_sketch`, `cad_measure`, `cad_dfm_check`, `cad_assembly_run`, `cad_cam_generate`, `cad_drawing_annotate`, `revolve_cut`, `sweep_profile`, `tet10`) sowie ~20x komprimiertes 2x-SSAA-PNG-Rendering mit optionalen `F<id>`-Flaechen-Badges (`AGENTS.md`, `docs/AI_AGENT_GUIDE.md`).
           files: |
             dist/Hainbuch-CAD-Setup.exe
             dist/Hainbuch-CAD-Portable-Win64.zip

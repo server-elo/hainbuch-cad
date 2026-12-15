@@ -4,16 +4,21 @@
 
 use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, PartDocument, PlaneRef,
-    RefPlaneDef, ResolvedRefPlane,
+    RebuildCache, RefPlaneDef, ResolvedRefPlane,
 };
 use hainbuch_kernel::{BrepSolid, PlaneFrame, RenderMesh};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingFeatureType {
     ExtrudeBoss,
     ExtrudeCut,
     RevolveBoss,
+    RevolveCut,
+    SweepProfile,
     HoleWizard,
     BoltCircle,
     Fillet,
@@ -35,6 +40,8 @@ impl PendingFeatureType {
             PendingFeatureType::ExtrudeBoss => "LINEAR AUSTRAGEN (BOSS)",
             PendingFeatureType::ExtrudeCut => "LINEAR AUSGESCHNITTEN (CUT)",
             PendingFeatureType::RevolveBoss => "ROTATION (REVOLVE)",
+            PendingFeatureType::RevolveCut => "ROTATIONSSCHNITT (REVOLVE CUT)",
+            PendingFeatureType::SweepProfile => "PROFIL-SWEEP",
             PendingFeatureType::HoleWizard => "BOHRUNGSASSISTENT (ISO)",
             PendingFeatureType::BoltCircle => "LOCHKREIS-MUSTER",
             PendingFeatureType::Fillet => "VERRUNDUNG (FILLET)",
@@ -55,6 +62,7 @@ impl PendingFeatureType {
         matches!(
             self,
             PendingFeatureType::ExtrudeCut
+                | PendingFeatureType::RevolveCut
                 | PendingFeatureType::HoleWizard
                 | PendingFeatureType::BoltCircle
                 | PendingFeatureType::Shell
@@ -85,6 +93,9 @@ pub struct PendingFeatureCmd {
     pub preview_plane_frame: Option<PlaneFrame>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
+    dirty_since: Option<Instant>,
+    has_initial_preview: bool,
+    rebuild_cache: RebuildCache,
 }
 
 impl PendingFeatureCmd {
@@ -120,6 +131,21 @@ impl PendingFeatureCmd {
                 FeatureKind::RevolveBoss {
                     sketch_id: sk_id,
                     angle_deg: 360.0,
+                },
+            ),
+            PendingFeatureType::RevolveCut => (
+                "Rotationsschnitt".into(),
+                FeatureKind::RevolveCut {
+                    sketch_id: sk_id,
+                    angle_deg: 360.0,
+                },
+            ),
+            PendingFeatureType::SweepProfile => (
+                "Profil-Sweep".into(),
+                FeatureKind::SweepProfile {
+                    sketch_id: sk_id,
+                    spine_points: vec![[0.0, 0.0, 0.0], [0.0, 35.0, 0.0], [25.0, 65.0, 0.0]],
+                    cut: false,
                 },
             ),
             PendingFeatureType::HoleWizard => (
@@ -259,6 +285,9 @@ impl PendingFeatureCmd {
             preview_plane_frame: None,
             preview_revision: 500_000,
             preview_error: None,
+            dirty_since: None,
+            has_initial_preview: false,
+            rebuild_cache: RebuildCache::default(),
         }
     }
 
@@ -289,6 +318,9 @@ impl PendingFeatureCmd {
             preview_plane_frame: None,
             preview_revision: 500_000,
             preview_error: None,
+            dirty_since: None,
+            has_initial_preview: false,
+            rebuild_cache: RebuildCache::default(),
         }
     }
 
@@ -404,30 +436,38 @@ impl PendingFeatureCmd {
     }
 
     /// Recomputes live 3D Ghost Preview mesh or cached `RefPlane` frame ONLY when `preview_dirty`
-    /// is true (never mutates `doc`, never re-tessellates OCCT per frame!).
+    /// is true, with a 60ms debounce cooldown during rapid slider/gizmo dragging and an internal
+    /// incremental `RebuildCache` (never mutates `doc`, never cold-rebuilds upstream features!).
+    ///
+    /// Returns `true` if a debounced preview rebuild is still pending (caller should schedule a short repaint).
     pub fn update_preview_if_needed(
         &mut self,
         doc: &PartDocument,
         resolved_planes: &[ResolvedRefPlane],
         solid: Option<&BrepSolid>,
         existing_mesh: Option<&RenderMesh>,
-    ) {
+    ) -> bool {
         if !self.preview_enabled {
             self.preview_mesh = None;
             self.preview_plane_frame = None;
-            return;
+            self.dirty_since = None;
+            return false;
         }
         if !self.preview_dirty {
-            return;
+            self.dirty_since = None;
+            return false;
         }
-        self.preview_dirty = false;
-        self.preview_error = None;
 
+        // RefPlane preview is pure O(1) frame math - always update immediately with zero lag
         if let FeatureKind::RefPlane {
             plane, definition, ..
         } = &self.kind
         {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.preview_error = None;
             self.preview_mesh = None;
+            self.has_initial_preview = true;
             self.preview_plane_frame = match definition {
                 Some(def) => def.resolve_preview_with_mesh(resolved_planes, solid, existing_mesh),
                 None => Some(plane.to_frame()),
@@ -436,8 +476,28 @@ impl PendingFeatureCmd {
                 self.preview_error =
                     Some("Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)".into());
             }
-            return;
+            return false;
         }
+
+        // 60ms debounce for interactive dragging after initial preview has rendered
+        if self.has_initial_preview {
+            let now = Instant::now();
+            match self.dirty_since {
+                None => {
+                    self.dirty_since = Some(now);
+                    return true;
+                }
+                Some(t0) if now.duration_since(t0) < PREVIEW_DEBOUNCE => {
+                    return true;
+                }
+                Some(_) => {}
+            }
+        }
+
+        self.preview_dirty = false;
+        self.dirty_since = None;
+        self.preview_error = None;
+        self.has_initial_preview = true;
 
         if let FeatureKind::Shell {
             remove_face_ids, ..
@@ -450,7 +510,7 @@ impl PendingFeatureCmd {
                     "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken (kein automatischer Fallback)"
                         .into(),
                 );
-                return;
+                return false;
             }
         }
 
@@ -458,7 +518,7 @@ impl PendingFeatureCmd {
         let mut scratch = doc.clone();
         scratch.rollback_count = None;
         let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
-        let out = scratch.rebuild(0.28);
+        let out = scratch.rebuild_incremental(&mut self.rebuild_cache, 0.28);
         if let Some(diag) = out.diagnostics.iter().find(|d| d.feature_id == fid) {
             self.preview_error = Some(diag.message.clone());
             self.preview_mesh = None;
@@ -468,6 +528,7 @@ impl PendingFeatureCmd {
         } else {
             self.preview_mesh = None;
         }
+        false
     }
 }
 

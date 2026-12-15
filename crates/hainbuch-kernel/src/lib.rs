@@ -19,7 +19,11 @@ mod ffi {
         nz: f32,
         is_planar: bool,
         is_cylindrical: bool,
+        is_internal: bool,
         radius: f64,
+        axis_ox: f32,
+        axis_oy: f32,
+        axis_oz: f32,
         surface_type: u8,
         bmin_x: f32,
         bmin_y: f32,
@@ -120,6 +124,20 @@ mod ffi {
         nx: f64,
         ny: f64,
         nz: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FaceMeasureFfiResult {
+        valid: bool,
+        min_distance_mm: f64,
+        p1_x: f64,
+        p1_y: f64,
+        p1_z: f64,
+        p2_x: f64,
+        p2_y: f64,
+        p2_z: f64,
+        has_angle: bool,
+        angle_deg: f64,
     }
 
     unsafe extern "C++" {
@@ -291,6 +309,11 @@ mod ffi {
             inner_radius: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn make_sweep_polygon(
+            spine_xyz: &[f64],
+            profile_xy: &[f64],
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         #[allow(clippy::too_many_arguments)]
         fn apply_draft_angle(
             shape: &ShapeHandle,
@@ -369,6 +392,12 @@ mod ffi {
             angle_deg: f64,
         ) -> FaceFrameResult;
 
+        fn measure_min_distance(
+            shape: &ShapeHandle,
+            face_a: u32,
+            face_b: u32,
+        ) -> FaceMeasureFfiResult;
+
         #[allow(clippy::too_many_arguments)]
         fn section_slice_2d(
             shape: &ShapeHandle,
@@ -437,9 +466,20 @@ pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
             "E_INVALID_SHAPE" => Some(KernelErrorCode::InvalidShape),
             "E_NO_SOLID" => Some(KernelErrorCode::NoSolid),
             "E_ZERO_VOLUME" => Some(KernelErrorCode::ZeroVolume),
-            "E_INVALID_INPUT" => Some(KernelErrorCode::InvalidInput),
+            "E_INVALID_INPUT" | "E_INVALID_PARAM" => Some(KernelErrorCode::InvalidInput),
             "E_IO" => Some(KernelErrorCode::Io),
-            "E_OPERATION_FAILED" => Some(KernelErrorCode::OperationFailed),
+            "E_OPERATION_FAILED" | "E_OP_FAILED" | "E_BOOLEAN_FAILED" => {
+                Some(KernelErrorCode::OperationFailed)
+            }
+            other
+                if other.starts_with("E_")
+                    && other.len() > 2
+                    && other
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_') =>
+            {
+                Some(KernelErrorCode::OperationFailed)
+            }
             _ => None,
         };
         if let Some(c) = code {
@@ -754,7 +794,11 @@ pub struct FaceInfo {
     pub normal: [f32; 3],
     pub is_planar: bool,
     pub is_cylindrical: bool,
+    #[serde(default)]
+    pub is_internal: bool,
     pub radius_mm: f64,
+    #[serde(default)]
+    pub axis_origin: [f32; 3],
     #[serde(default)]
     pub surface_type: SurfaceKind,
     #[serde(default)]
@@ -1053,6 +1097,24 @@ impl BrepSolid {
         })
     }
 
+    /// Sweeps any closed 2D polygon profile along a 3D spine wire using OCCT `BRepOffsetAPI_MakePipeShell`.
+    pub fn sweep_polygon(
+        spine_xyz: &[[f64; 3]],
+        profile_2d: &[[f64; 2]],
+    ) -> Result<Self, KernelError> {
+        let mut flat_spine = Vec::with_capacity(spine_xyz.len() * 3);
+        for p in spine_xyz {
+            flat_spine.extend_from_slice(p);
+        }
+        let mut flat_profile = Vec::with_capacity(profile_2d.len() * 2);
+        for p in profile_2d {
+            flat_profile.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_sweep_polygon(&flat_spine, &flat_profile)?,
+        })
+    }
+
     pub fn draft(&self, neutral_plane: PlaneFrame, angle_deg: f64) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::apply_draft_angle(
@@ -1143,7 +1205,9 @@ impl BrepSolid {
                 normal: [f.nx, f.ny, f.nz],
                 is_planar: f.is_planar,
                 is_cylindrical: f.is_cylindrical,
+                is_internal: f.is_internal,
                 radius_mm: f.radius,
+                axis_origin: [f.axis_ox, f.axis_oy, f.axis_oz],
                 surface_type: SurfaceKind::from_u8(f.surface_type),
                 bbox_min: [f.bmin_x, f.bmin_y, f.bmin_z],
                 bbox_max: [f.bmax_x, f.bmax_y, f.bmax_z],
@@ -1359,6 +1423,21 @@ impl BrepSolid {
         })
     }
 
+    /// Computes exact B-Rep minimum distance, closest witness points, and planar/axis angle
+    /// between two faces (1-based face IDs) using OCCT `BRepExtrema_DistShapeShape`.
+    pub fn measure_faces_distance(&self, face_a: u32, face_b: u32) -> Option<FaceMeasureResult> {
+        let r = ffi::measure_min_distance(&self.inner, face_a, face_b);
+        if !r.valid {
+            return None;
+        }
+        Some(FaceMeasureResult {
+            min_distance_mm: r.min_distance_mm,
+            p1: [r.p1_x, r.p1_y, r.p1_z],
+            p2: [r.p2_x, r.p2_y, r.p2_z],
+            angle_deg: if r.has_angle { Some(r.angle_deg) } else { None },
+        })
+    }
+
     pub fn section_slice_2d(&self, plane: PlaneFrame, deflection: f64) -> HlrView2D {
         let r = ffi::section_slice_2d(
             &self.inner,
@@ -1423,6 +1502,14 @@ pub struct CollisionReport {
     pub interference_volume_mm3: f64,
     pub point_a: [f64; 3],
     pub point_b: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FaceMeasureResult {
+    pub min_distance_mm: f64,
+    pub p1: [f64; 3],
+    pub p2: [f64; 3],
+    pub angle_deg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1694,5 +1781,297 @@ mod tests {
         assert!(bx.linear_pattern(2, f64::NAN, 1, 10.0).is_err());
         assert!(bx.circular_pattern([0.0; 3], [0.0, 0.0, 0.0], 4, 360.0).is_err());
         assert!(bx.circular_pattern([0.0; 3], [0.0, 1.0, 0.0], 300, 360.0).is_err());
+    }
+
+    #[test]
+    fn parse_kernel_message_maps_boolean_invalid_param_and_op_failed() {
+        let e_bool = parse_kernel_message("E_BOOLEAN_FAILED|Fuse failed at instance #2");
+        assert_eq!(e_bool.code, KernelErrorCode::OperationFailed);
+        assert_eq!(e_bool.message, "Fuse failed at instance #2");
+        assert!(!e_bool.message.contains("E_"));
+
+        let e_param = parse_kernel_message("E_INVALID_PARAM|Chamfer distance must be > 0");
+        assert_eq!(e_param.code, KernelErrorCode::InvalidInput);
+        assert_eq!(e_param.message, "Chamfer distance must be > 0");
+        assert!(!e_param.message.contains("E_"));
+
+        let e_op = parse_kernel_message("E_OP_FAILED|Asymmetric chamfer failed");
+        assert_eq!(e_op.code, KernelErrorCode::OperationFailed);
+        assert_eq!(e_op.message, "Asymmetric chamfer failed");
+        assert!(!e_op.message.contains("E_"));
+
+        // Any future/unknown E_*| prefix must also never leak raw prefix to UI/MCP
+        let e_future = parse_kernel_message("E_FUTURE_CODE|clean message");
+        assert_eq!(e_future.code, KernelErrorCode::OperationFailed);
+        assert_eq!(e_future.message, "clean message");
+    }
+
+    #[test]
+    fn cylinder_concavity_distinguishes_outer_boss_from_inner_bore() {
+        // Flanged cylinder (R=45, H=25) with axial through-hole (R=15)
+        let flange = BrepSolid::make_cylinder(45.0, 25.0, [10.0, 0.0, -5.0], [0.0, 1.0, 0.0])
+            .expect("flange");
+        let bore = BrepSolid::make_cylinder(15.0, 60.0, [10.0, -15.0, -5.0], [0.0, 1.0, 0.0])
+            .expect("bore");
+        let part = flange.cut(&bore).expect("cut through-bore");
+
+        let mesh = part.tessellate(0.2, 0.25);
+        let outer = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && (f.radius_mm - 45.0).abs() < 1e-2)
+            .expect("outer cylindrical face");
+        let inner = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && (f.radius_mm - 15.0).abs() < 1e-2)
+            .expect("inner bore cylindrical face");
+
+        assert!(
+            !outer.is_internal,
+            "outer cylinder boss must have is_internal == false"
+        );
+        assert!(
+            inner.is_internal,
+            "inner cylindrical bore must have is_internal == true"
+        );
+        // Both axis origins must lie on the cylinder axis (x=10, z=-5) and axially within [0, 25]
+        assert!((outer.axis_origin[0] - 10.0).abs() < 1e-2);
+        assert!((outer.axis_origin[2] + 5.0).abs() < 1e-2);
+        assert!((inner.axis_origin[0] - 10.0).abs() < 1e-2);
+        assert!((inner.axis_origin[2] + 5.0).abs() < 1e-2);
+        assert!(inner.axis_origin[1] >= -1e-2 && inner.axis_origin[1] <= 25.0 + 1e-2);
+
+        // Two-distance chamfer on a cylinder with seam edges must cleanly skip seams
+        let chamfered = part.chamfer_two_dist(&[], 1.0, 2.0).expect("chamfer cylinder edges");
+        assert!(chamfered.mass_properties().volume_mm3 < part.mass_properties().volume_mm3);
+    }
+
+    #[test]
+    fn measure_faces_distance_returns_exact_brep_distance_and_angle() {
+        let bx = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let mesh = bx.tessellate(0.2, 0.25);
+        let top = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+        let bottom = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] < -0.9)
+            .expect("bottom face");
+        let right = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] > 0.9)
+            .expect("right face");
+
+        // Opposite parallel faces -> exact 20mm distance, 0 deg angle
+        let par = bx
+            .measure_faces_distance(top.id, bottom.id)
+            .expect("parallel measure");
+        assert!(
+            (par.min_distance_mm - 20.0).abs() < 1e-4,
+            "expected 20mm, got {}",
+            par.min_distance_mm
+        );
+        let p_dist = DVec3::from_array(par.p1).distance(DVec3::from_array(par.p2));
+        assert!((p_dist - 20.0).abs() < 1e-4);
+        assert!(
+            (par.angle_deg.expect("angle") - 0.0).abs() < 1e-3,
+            "parallel faces must report 0 deg, got {:?}",
+            par.angle_deg
+        );
+
+        // Adjacent orthogonal faces -> 0mm distance, 90 deg angle
+        let perp = bx
+            .measure_faces_distance(top.id, right.id)
+            .expect("perp measure");
+        assert!(perp.min_distance_mm < 1e-4);
+        assert!(
+            (perp.angle_deg.expect("angle") - 90.0).abs() < 1e-3,
+            "orthogonal faces must report 90 deg, got {:?}",
+            perp.angle_deg
+        );
+
+        // 45-degree chamfer face vs top face -> 45 deg angle
+        let ch = bx.chamfer(&[], 3.0).expect("chamfer box");
+        let cmesh = ch.tessellate(0.2, 0.25);
+        let c_top = cmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99)
+            .expect("chamfered top");
+        let c_bevel = cmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.6 && f.normal[1] < 0.8 && f.normal[0] > 0.6)
+            .expect("45 deg bevel");
+        let bevel_m = ch
+            .measure_faces_distance(c_top.id, c_bevel.id)
+            .expect("bevel measure");
+        assert!(
+            (bevel_m.angle_deg.expect("angle") - 45.0).abs() < 1e-2,
+            "45 deg chamfer must report 45 deg, got {:?}",
+            bevel_m.angle_deg
+        );
+
+        // Coaxial outer cylinder (R=30) vs inner bore (R=12) -> exact 18mm wall thickness & 0 deg
+        let outer = BrepSolid::make_cylinder(30.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner = BrepSolid::make_cylinder(12.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let ring = outer.cut(&inner).unwrap();
+        let rmesh = ring.tessellate(0.2, 0.25);
+        let f_out = rmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal)
+            .expect("outer cyl");
+        let f_in = rmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("inner bore");
+        let wall = ring
+            .measure_faces_distance(f_out.id, f_in.id)
+            .expect("wall thickness");
+        assert!(
+            (wall.min_distance_mm - 18.0).abs() < 1e-3,
+            "expected 18mm wall thickness, got {}",
+            wall.min_distance_mm
+        );
+        assert!((wall.angle_deg.expect("angle") - 0.0).abs() < 1e-3);
+
+        // Invalid face IDs must return None
+        assert!(bx.measure_faces_distance(0, 1).is_none());
+        assert!(bx.measure_faces_distance(1, 9999).is_none());
+    }
+
+    #[test]
+    fn sweep_polygon_builds_valid_watertight_solid() {
+        // 1) Rectangular profile (10 x 6 mm = 60 mm²) along straight 50 mm spine -> exact 3000 mm³
+        let rect = [[-5.0, -3.0], [5.0, -3.0], [5.0, 3.0], [-5.0, 3.0]];
+        let straight_spine = [[0.0, 0.0, 0.0], [0.0, 50.0, 0.0]];
+        let straight = BrepSolid::sweep_polygon(&straight_spine, &rect).expect("straight sweep");
+        let s_props = straight.mass_properties();
+        assert_eq!(s_props.num_solids, 1);
+        assert!(
+            (s_props.volume_mm3 - 3000.0).abs() < 1.0,
+            "straight sweep volume expected 3000 mm³, got {}",
+            s_props.volume_mm3
+        );
+
+        // 2) Hexagonal profile along a smooth 3D curved spine
+        let mut hex = Vec::with_capacity(6);
+        let r = 6.0_f64;
+        for i in 0..6 {
+            let a = (i as f64) * std::f64::consts::PI / 3.0;
+            hex.push([r * a.cos(), r * a.sin()]);
+        }
+        let curved_spine = [
+            [0.0, 0.0, 0.0],
+            [0.0, 30.0, 5.0],
+            [15.0, 60.0, 15.0],
+            [35.0, 85.0, 20.0],
+        ];
+        let curved = BrepSolid::sweep_polygon(&curved_spine, &hex).expect("curved hex sweep");
+        let c_props = curved.mass_properties();
+        assert_eq!(c_props.num_solids, 1);
+        // Hex area = (3*sqrt(3)/2)*r^2 ≈ 93.53 mm²; path length ≈ 95 mm -> volume ≈ 8800 mm³
+        assert!(
+            c_props.volume_mm3 > 7_000.0 && c_props.volume_mm3 < 12_000.0,
+            "unexpected curved sweep volume: {}",
+            c_props.volume_mm3
+        );
+        let c_mesh = curved.tessellate(0.25, 0.3);
+        assert!(!c_mesh.positions.is_empty());
+        assert!(!c_mesh.indices.is_empty());
+        assert!(c_mesh.faces.len() >= 8);
+
+        // Invalid inputs must error cleanly
+        assert!(BrepSolid::sweep_polygon(&[[0.0, 0.0, 0.0]], &rect).is_err());
+        assert!(BrepSolid::sweep_polygon(&straight_spine, &[[0.0, 0.0], [1.0, 0.0]]).is_err());
+        assert!(
+            BrepSolid::sweep_polygon(&[[f64::NAN, 0.0, 0.0], [0.0, 10.0, 0.0]], &rect).is_err()
+        );
+    }
+
+    #[test]
+    fn parallel_16_thread_occt_stress_test() {
+        let handles: Vec<_> = (0..16)
+            .map(|tid| {
+                std::thread::spawn(move || -> Result<(), String> {
+                    for iter in 0..2 {
+                        let scale = 1.0 + (tid as f64) * 0.05 + (iter as f64) * 0.02;
+                        let base = BrepSolid::make_box(
+                            [30.0 * scale, 20.0 * scale, 30.0 * scale],
+                            [-15.0 * scale, 0.0, -15.0 * scale],
+                        )
+                        .map_err(|e| format!("t{tid} make_box: {e}"))?;
+                        let bore = BrepSolid::make_cylinder(
+                            6.0 * scale,
+                            40.0 * scale,
+                            [0.0, -10.0 * scale, 0.0],
+                            [0.0, 1.0, 0.0],
+                        )
+                        .map_err(|e| format!("t{tid} make_cylinder: {e}"))?;
+                        let cut = base
+                            .cut(&bore)
+                            .map_err(|e| format!("t{tid} cut: {e}"))?;
+                        let filleted = cut
+                            .fillet(&[], 1.0 * scale)
+                            .map_err(|e| format!("t{tid} fillet: {e}"))?;
+
+                        let mesh = filleted.tessellate(0.3, 0.35);
+                        if mesh.faces.is_empty() || mesh.indices.is_empty() {
+                            return Err(format!("t{tid} empty tessellation"));
+                        }
+                        let props = filleted.mass_properties();
+                        if props.volume_mm3 <= 0.0 || props.num_solids < 1 {
+                            return Err(format!("t{tid} invalid mass props"));
+                        }
+
+                        // HLR projection
+                        let hlr = filleted.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.35);
+                        if hlr.visible.is_empty() {
+                            return Err(format!("t{tid} empty HLR"));
+                        }
+
+                        // Collision check
+                        let shifted = base
+                            .transformed([10.0 * scale, 0.0, 0.0], [0.0, 0.0, 0.0])
+                            .map_err(|e| format!("t{tid} transform: {e}"))?;
+                        let col = filleted.check_collision(&shifted);
+                        if !col.interferes {
+                            return Err(format!("t{tid} expected interference"));
+                        }
+
+                        // Distance measure + point classification + section slice
+                        if mesh.faces.len() >= 2 {
+                            let m = filleted
+                                .measure_faces_distance(mesh.faces[0].id, mesh.faces[1].id)
+                                .ok_or_else(|| format!("t{tid} measure_faces_distance None"))?;
+                            if !m.min_distance_mm.is_finite() {
+                                return Err(format!("t{tid} non-finite distance"));
+                            }
+                        }
+                        let pts = filleted.classify_points_in_solid(&[[0.0, 5.0 * scale, 0.0]]);
+                        if pts != vec![false] {
+                            return Err(format!("t{tid} bore center should be outside solid"));
+                        }
+                        let slice = filleted.section_slice_2d(PlaneFrame::front(), 0.3);
+                        if slice.visible.is_empty() {
+                            return Err(format!("t{tid} empty section slice"));
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+
+        for (idx, h) in handles.into_iter().enumerate() {
+            let res = h.join().unwrap_or_else(|_| panic!("worker thread {idx} panicked"));
+            assert!(res.is_ok(), "worker thread {idx} failed: {:?}", res.err());
+        }
     }
 }

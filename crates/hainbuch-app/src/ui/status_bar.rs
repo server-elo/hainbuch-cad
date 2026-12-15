@@ -13,6 +13,8 @@ pub fn draw_status_bar(
     ctx: &egui::Context,
     ctrl: &DocumentController,
     pending_cmd: Option<&PendingFeatureCmd>,
+    awaiting_sketch_plane: bool,
+    worker_busy_label: Option<&str>,
     tool: ViewportTool,
     selection: &SelectionEngine,
     bvh: &MeshBvh,
@@ -23,7 +25,23 @@ pub fn draw_status_bar(
         .exact_height(26.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if let Some(cmd) = pending_cmd {
+                if let Some(job_lbl) = worker_busy_label {
+                    ui.colored_label(
+                        CAD_BLUE,
+                        RichText::new(format!("RECHNET: {job_lbl}..."))
+                            .strong()
+                            .small(),
+                    );
+                    ui.separator();
+                }
+                if awaiting_sketch_plane {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new("SKIZZE: Ebene oder Planflaeche waehlen (Esc = Abbrechen)")
+                            .strong()
+                            .small(),
+                    );
+                } else if let Some(cmd) = pending_cmd {
                     ui.colored_label(
                         HAINBUCH_RED,
                         RichText::new(format!("BEFEHL: {}", cmd.cmd_type.title_de()))

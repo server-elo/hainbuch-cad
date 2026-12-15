@@ -1,20 +1,26 @@
-//! Stateful transactional CAD session providing 15 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 21 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
-use crate::render::{encode_base64, render_part_png, RenderViewPreset};
+use crate::render::{
+    encode_base64, render_part_png_with_options, RenderOptions, RenderViewPreset,
+};
+use hainbuch_core::assembly::{AssemblyDocument, MateAnchor, MateAxis, MateKind};
+use hainbuch_core::cam::{generate_cam_program, CamConfig, CamVerificationStatus, PostProcessor};
 use hainbuch_core::drawing::{
-    compute_part_model_fingerprint, export_drawing_dxf, export_drawing_pdf, generate_drawing,
-    render_drawing_svg, DrawingDocument, SheetSize,
+    compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
+    export_drawing_pdf, generate_drawing, render_drawing_svg, DatumTag, DrawingDocument,
+    GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind, SheetSize,
 };
 use hainbuch_core::fem::{run_fem_analysis, BoundarySide, FemConfig, FemMesherKind};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::{
     BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature, FeatureId, FeatureKind,
     MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefPlaneDef, Severity,
-    UndoHistory,
+    SurfaceKind, UndoHistory,
 };
-use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint};
+use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Structured outcome of a single agent tool call.
@@ -63,6 +69,7 @@ pub struct AgentSession {
     pub last_build: RebuildOutput,
     pub deflection: f64,
     pub last_drawing: Option<DrawingDocument>,
+    pub last_assembly: Option<AssemblyDocument>,
 }
 
 impl Default for AgentSession {
@@ -83,6 +90,7 @@ impl AgentSession {
             last_build,
             deflection: 0.22,
             last_drawing: None,
+            last_assembly: None,
         }
     }
 
@@ -97,6 +105,7 @@ impl AgentSession {
             last_build,
             deflection: 0.22,
             last_drawing: None,
+            last_assembly: None,
         }
     }
 
@@ -106,7 +115,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 15 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 21 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -116,12 +125,18 @@ impl AgentSession {
             "cad_inspect_topology" => self.tool_inspect_topology(args),
             "cad_add_ref_plane" => self.tool_add_ref_plane(args),
             "cad_add_sketch" => self.tool_add_sketch(args),
+            "cad_edit_sketch" => self.tool_edit_sketch(args),
             "cad_add_feature" => self.tool_add_feature(args),
             "cad_edit_feature" => self.tool_edit_feature(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
+            "cad_measure" => self.tool_measure(args),
+            "cad_dfm_check" => self.tool_dfm_check(args),
             "cad_render_views" => self.tool_render_views(args),
             "cad_run_fem" => self.tool_run_fem(args),
+            "cad_assembly_run" => self.tool_assembly_run(args),
+            "cad_cam_generate" => self.tool_cam_generate(args),
+            "cad_drawing_annotate" => self.tool_drawing_annotate(args),
             "cad_generate_drawing" => self.tool_generate_drawing(args),
             "cad_export" => self.tool_export(args),
             _ => ToolResult::err(format!("Unknown CAD tool '{name}'"), json!({})),
@@ -319,19 +334,32 @@ impl AgentSession {
             .unwrap_or(false);
         let failed = new_feature_failed || new_err_count > prev_err_count;
 
-        if dry_run {
-            return Ok((
-                created_id,
+        let solve_report_json = created_id.and_then(|fid| {
+            test_out.sketch_reports.get(&fid).map(|rep| {
                 json!({
-                    "ok": !failed,
-                    "dry_run": true,
-                    "committed": false,
-                    "feature_id": created_id,
-                    "extra": extra,
-                    "mass_properties": Self::mass_props_json(&test_out),
-                    "diagnostics": Self::diagnostics_json(&test_out),
-                }),
-            ));
+                    "status": format!("{:?}", rep.status),
+                    "degrees_of_freedom": rep.degrees_of_freedom,
+                    "max_residual": rep.max_residual,
+                    "conflicting_constraints": rep.conflicting_constraints,
+                    "redundant_constraints": rep.redundant_constraints,
+                })
+            })
+        });
+
+        if dry_run {
+            let mut resp = json!({
+                "ok": !failed,
+                "dry_run": true,
+                "committed": false,
+                "feature_id": created_id,
+                "extra": extra,
+                "mass_properties": Self::mass_props_json(&test_out),
+                "diagnostics": Self::diagnostics_json(&test_out),
+            });
+            if let Some(sr) = solve_report_json {
+                resp["solve_report"] = sr;
+            }
+            return Ok((created_id, resp));
         }
 
         if failed && auto_rollback {
@@ -351,19 +379,20 @@ impl AgentSession {
         self.doc = working;
         self.last_build = test_out;
 
-        Ok((
-            created_id,
-            json!({
-                "ok": !failed,
-                "dry_run": false,
-                "committed": true,
-                "rolled_back": false,
-                "feature_id": created_id,
-                "extra": extra,
-                "mass_properties": Self::mass_props_json(&self.last_build),
-                "diagnostics": Self::diagnostics_json(&self.last_build),
-            }),
-        ))
+        let mut resp = json!({
+            "ok": !failed,
+            "dry_run": false,
+            "committed": true,
+            "rolled_back": false,
+            "feature_id": created_id,
+            "extra": extra,
+            "mass_properties": Self::mass_props_json(&self.last_build),
+            "diagnostics": Self::diagnostics_json(&self.last_build),
+        });
+        if let Some(sr) = solve_report_json {
+            resp["solve_report"] = sr;
+        }
+        Ok((created_id, resp))
     }
 
     // -------------------------------------------------------------------------
@@ -565,7 +594,9 @@ impl AgentSession {
                         "surface_type": format!("{:?}", f.surface_type),
                         "is_planar": f.is_planar,
                         "is_cylindrical": f.is_cylindrical,
+                        "is_internal": f.is_internal,
                         "radius_mm": f.radius_mm,
+                        "axis_origin_mm": f.axis_origin,
                         "area_mm2": f.area_mm2,
                         "centroid_mm": f.centroid,
                         "normal": f.normal,
@@ -806,184 +837,14 @@ impl AgentSession {
             .unwrap_or(true);
 
         let mut sketch = Sketch2D::new();
-        let mut created_entities: Vec<Value> = Vec::new();
-
-        if let Some(ents) = args.get("entities").and_then(|v| v.as_array()) {
-            for (idx, item) in ents.iter().enumerate() {
-                let kind = item
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let construction = item
-                    .get("construction")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                match kind {
-                    "circle" => {
-                        let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let radius = match item.get("radius").and_then(|v| v.as_f64()) {
-                            Some(r) => r,
-                            None => match item.get("diameter").and_then(|v| v.as_f64()) {
-                                Some(d) => d * 0.5,
-                                None => {
-                                    return ToolResult::err(
-                                        format!("Entity #{idx} (circle) requires 'radius' or 'diameter'"),
-                                        json!({}),
-                                    );
-                                }
-                            },
-                        };
-                        if !radius.is_finite() || radius <= 0.0 {
-                            return ToolResult::err(
-                                format!("Entity #{idx} (circle): radius must be finite and > 0"),
-                                json!({}),
-                            );
-                        }
-                        let eid = sketch.add_circle(cx, cy, radius, construction);
-                        created_entities.push(json!({ "index": idx, "type": "circle", "id": eid }));
-                    }
-                    "rectangle" => {
-                        let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let Some(width) = item.get("width").and_then(|v| v.as_f64()) else {
-                            return ToolResult::err(format!("Entity #{idx} (rectangle) requires 'width'"), json!({}));
-                        };
-                        let Some(height) = item.get("height").and_then(|v| v.as_f64()) else {
-                            return ToolResult::err(format!("Entity #{idx} (rectangle) requires 'height'"), json!({}));
-                        };
-                        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                            return ToolResult::err(format!("Entity #{idx} (rectangle): width and height must be > 0"), json!({}));
-                        }
-                        let eid = sketch.add_rectangle(cx, cy, width, height, construction);
-                        created_entities.push(json!({ "index": idx, "type": "rectangle", "id": eid }));
-                    }
-                    "constrained_rect" => {
-                        let x0 = item.get("x0").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let y0 = item.get("y0").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let Some(width) = item.get("width").and_then(|v| v.as_f64()) else {
-                            return ToolResult::err(format!("Entity #{idx} (constrained_rect) requires 'width'"), json!({}));
-                        };
-                        let Some(height) = item.get("height").and_then(|v| v.as_f64()) else {
-                            return ToolResult::err(format!("Entity #{idx} (constrained_rect) requires 'height'"), json!({}));
-                        };
-                        let ids = sketch.add_constrained_rect(x0, y0, width, height);
-                        created_entities.push(json!({ "index": idx, "type": "constrained_rect", "line_ids": ids }));
-                    }
-                    "slot" => {
-                        let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(-10.0);
-                        let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
-                        let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let width = item.get("width").and_then(|v| v.as_f64()).unwrap_or(8.0);
-                        if !width.is_finite() || width <= 0.0 {
-                            return ToolResult::err(format!("Entity #{idx} (slot): width must be > 0"), json!({}));
-                        }
-                        let eid = sketch.add_slot(x1, y1, x2, y2, width, construction);
-                        created_entities.push(json!({ "index": idx, "type": "slot", "id": eid }));
-                    }
-                    "polygon" => {
-                        let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let radius = item
-                            .get("radius")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(20.0);
-                        let sides = item.get("sides").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
-                        let ids = sketch.add_polygon(cx, cy, radius, sides, construction);
-                        created_entities.push(json!({ "index": idx, "type": "polygon", "line_ids": ids }));
-                    }
-                    "point" => {
-                        let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let fixed = item.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let eid = sketch.add_point(x, y, fixed);
-                        created_entities.push(json!({ "index": idx, "type": "point", "id": eid }));
-                    }
-                    "line" => {
-                        let (p1, p2) = if let (Some(a), Some(b)) = (
-                            item.get("start_id").and_then(|v| v.as_u64()),
-                            item.get("end_id").and_then(|v| v.as_u64()),
-                        ) {
-                            (a as EntityId, b as EntityId)
-                        } else {
-                            let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
-                            let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            (sketch.add_point(x1, y1, false), sketch.add_point(x2, y2, false))
-                        };
-                        let eid = sketch.add_line(p1, p2, construction);
-                        created_entities.push(json!({
-                            "index": idx, "type": "line", "id": eid, "start_id": p1, "end_id": p2
-                        }));
-                    }
-                    "polyline_closed" => {
-                        let Some(pts_arr) = item.get("points").and_then(|v| v.as_array()) else {
-                            return ToolResult::err(
-                                format!("Entity #{idx} (polyline_closed) requires 'points': [[x,y], ...]"),
-                                json!({}),
-                            );
-                        };
-                        if pts_arr.len() < 3 {
-                            return ToolResult::err(
-                                format!("Entity #{idx} (polyline_closed) requires >= 3 points"),
-                                json!({}),
-                            );
-                        }
-                        let mut pt_ids = Vec::with_capacity(pts_arr.len());
-                        for p in pts_arr {
-                            let Some(pair) = p.as_array() else {
-                                return ToolResult::err("Each point must be [x, y]", json!({}));
-                            };
-                            if pair.len() != 2 {
-                                return ToolResult::err("Each point must have 2 coordinates", json!({}));
-                            }
-                            let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) else {
-                                return ToolResult::err("Point coordinates must be numbers", json!({}));
-                            };
-                            pt_ids.push(sketch.add_point(x, y, false));
-                        }
-                        let mut line_ids = Vec::with_capacity(pt_ids.len());
-                        for i in 0..pt_ids.len() {
-                            line_ids.push(sketch.add_line(
-                                pt_ids[i],
-                                pt_ids[(i + 1) % pt_ids.len()],
-                                construction,
-                            ));
-                        }
-                        created_entities.push(json!({
-                            "index": idx, "type": "polyline_closed", "point_ids": pt_ids, "line_ids": line_ids
-                        }));
-                    }
-                    "arc_3pt" => {
-                        let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let xm = item.get("xm").and_then(|v| v.as_f64()).unwrap_or(5.0);
-                        let ym = item.get("ym").and_then(|v| v.as_f64()).unwrap_or(5.0);
-                        let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
-                        let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        match sketch.add_arc_3pt(x1, y1, xm, ym, x2, y2, construction) {
-                            Some(eid) => {
-                                created_entities.push(json!({ "index": idx, "type": "arc_3pt", "id": eid }));
-                            }
-                            None => {
-                                return ToolResult::err(
-                                    format!("Entity #{idx} (arc_3pt): 3 points are collinear or invalid"),
-                                    json!({}),
-                                );
-                            }
-                        }
-                    }
-                    other => {
-                        return ToolResult::err(
-                            format!("Unknown sketch entity type '{other}'"),
-                            json!({ "valid": ["circle", "rectangle", "constrained_rect", "slot", "polygon", "point", "line", "polyline_closed", "arc_3pt"] }),
-                        );
-                    }
-                }
+        let created_entities = if let Some(ents) = args.get("entities").and_then(|v| v.as_array()) {
+            match add_sketch_entities_from_json(&mut sketch, ents) {
+                Ok(v) => v,
+                Err(msg) => return ToolResult::err(msg, json!({})),
             }
-        }
+        } else {
+            Vec::new()
+        };
 
         if let Some(cons) = args.get("constraints").and_then(|v| v.as_array()) {
             for (idx, c) in cons.iter().enumerate() {
@@ -1053,20 +914,283 @@ impl AgentSession {
             Ok((Some(fid), json!({ "entities": created_entities })))
         });
         match result {
-            Ok((fid, mut payload)) => {
-                if let Some(id) = fid {
-                    if let Some(rep) = self.last_build.sketch_reports.get(&id) {
-                        payload["solve_report"] = json!({
-                            "status": format!("{:?}", rep.status),
-                            "degrees_of_freedom": rep.degrees_of_freedom,
-                            "max_residual": rep.max_residual,
-                            "conflicting_constraints": rep.conflicting_constraints,
-                            "redundant_constraints": rep.redundant_constraints,
-                        });
+            Ok((_fid, payload)) => ToolResult::ok(payload),
+            Err(err_res) => err_res,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 7b: cad_edit_sketch
+    // -------------------------------------------------------------------------
+    fn tool_edit_sketch(&mut self, args: &Value) -> ToolResult {
+        let Some(fid) = args
+            .get("feature_id")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as FeatureId)
+        else {
+            return ToolResult::err("Missing required 'feature_id'", json!({}));
+        };
+        let dry_run = args
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_rollback = args
+            .get("auto_rollback_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let args_cloned = args.clone();
+
+        match self.run_transactional(dry_run, auto_rollback, move |doc| {
+            let feat = doc
+                .feature_mut(fid)
+                .ok_or_else(|| format!("Feature #{fid} not found"))?;
+            let sketch = match &mut feat.kind {
+                FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                    sketch
+                }
+                _ => {
+                    return Err(format!(
+                        "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
+                        feat.name
+                    ));
+                }
+            };
+
+            let mut removed_ids: Vec<EntityId> = Vec::new();
+            if let Some(rem_arr) = args_cloned
+                .get("remove_entity_ids")
+                .and_then(|v| v.as_array())
+            {
+                let mut to_remove: HashSet<EntityId> = rem_arr
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|n| n as EntityId))
+                    .collect();
+                // Cascade removal for entities referencing removed points
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for ent in &sketch.entities {
+                        if to_remove.contains(&ent.id()) {
+                            continue;
+                        }
+                        let refs_removed = match *ent {
+                            SketchEntity::Line { start, end, .. } => {
+                                to_remove.contains(&start) || to_remove.contains(&end)
+                            }
+                            SketchEntity::Circle { center, .. } => to_remove.contains(&center),
+                            SketchEntity::Arc {
+                                center, start, end, ..
+                            } => {
+                                to_remove.contains(&center)
+                                    || to_remove.contains(&start)
+                                    || to_remove.contains(&end)
+                            }
+                            _ => false,
+                        };
+                        if refs_removed {
+                            to_remove.insert(ent.id());
+                            changed = true;
+                        }
                     }
                 }
-                ToolResult::ok(payload)
+                let before_len = sketch.entities.len();
+                sketch.entities.retain(|e| {
+                    if to_remove.contains(&e.id()) {
+                        removed_ids.push(e.id());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let _ = before_len;
+                sketch
+                    .constraints
+                    .retain(|c| !constraint_refs_any(c, &to_remove));
             }
+
+            let mut added_entities = Vec::new();
+            if let Some(ents) = args_cloned.get("add_entities").and_then(|v| v.as_array()) {
+                added_entities = add_sketch_entities_from_json(sketch, ents)?;
+            }
+
+            let mut updated_circles = Vec::new();
+            if let Some(sc_val) = args_cloned.get("set_circle_radius") {
+                let items: Vec<&Value> = if let Some(arr) = sc_val.as_array() {
+                    arr.iter().collect()
+                } else if sc_val.is_object() {
+                    vec![sc_val]
+                } else {
+                    return Err("'set_circle_radius' must be an object or array of objects".into());
+                };
+                for item in items {
+                    let target_id = item
+                        .get("entity_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as EntityId)
+                        .or_else(|| {
+                            sketch.entities.iter().find_map(|e| match *e {
+                                SketchEntity::Circle { id, .. } => Some(id),
+                                _ => None,
+                            })
+                        })
+                        .ok_or("set_circle_radius: no matching circle entity found")?;
+                    let new_r = match item.get("radius").and_then(|v| v.as_f64()) {
+                        Some(r) => r,
+                        None => match item.get("diameter").and_then(|v| v.as_f64()) {
+                            Some(d) => d * 0.5,
+                            None => {
+                                return Err(
+                                    "set_circle_radius requires 'radius' or 'diameter'".into()
+                                );
+                            }
+                        },
+                    };
+                    if !new_r.is_finite() || new_r <= 0.0 {
+                        return Err(format!(
+                            "set_circle_radius: radius must be finite and > 0 (got {new_r})"
+                        ));
+                    }
+                    let mut found = false;
+                    for ent in &mut sketch.entities {
+                        if let SketchEntity::Circle { id, radius, .. } = ent {
+                            if *id == target_id {
+                                *radius = new_r;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        return Err(format!("Circle entity #{target_id} not found in sketch #{fid}"));
+                    }
+                    // Keep any existing Radius constraint on this circle synchronized
+                    for c in &mut sketch.constraints {
+                        if let SketchConstraint::Radius { circle, value, .. } = c {
+                            if *circle == target_id {
+                                *value = new_r;
+                            }
+                        }
+                    }
+                    updated_circles.push(json!({ "entity_id": target_id, "radius": new_r }));
+                }
+            }
+
+            let mut updated_rects = Vec::new();
+            if let Some(sr_val) = args_cloned.get("set_rect_dims") {
+                let items: Vec<&Value> = if let Some(arr) = sr_val.as_array() {
+                    arr.iter().collect()
+                } else if sr_val.is_object() {
+                    vec![sr_val]
+                } else {
+                    return Err("'set_rect_dims' must be an object or array of objects".into());
+                };
+                for item in items {
+                    let target_id = item
+                        .get("entity_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as EntityId)
+                        .or_else(|| {
+                            sketch.entities.iter().find_map(|e| match *e {
+                                SketchEntity::Rectangle { id, .. } => Some(id),
+                                _ => None,
+                            })
+                        })
+                        .ok_or("set_rect_dims: no matching rectangle entity found")?;
+                    let mut found = false;
+                    for ent in &mut sketch.entities {
+                        if let SketchEntity::Rectangle {
+                            id,
+                            cx,
+                            cy,
+                            width,
+                            height,
+                            ..
+                        } = ent
+                        {
+                            if *id == target_id {
+                                if let Some(w) = item.get("width").and_then(|v| v.as_f64()) {
+                                    if !w.is_finite() || w <= 0.0 {
+                                        return Err(format!("set_rect_dims: invalid width {w}"));
+                                    }
+                                    *width = w;
+                                }
+                                if let Some(h) = item.get("height").and_then(|v| v.as_f64()) {
+                                    if !h.is_finite() || h <= 0.0 {
+                                        return Err(format!("set_rect_dims: invalid height {h}"));
+                                    }
+                                    *height = h;
+                                }
+                                if let Some(x) = item.get("cx").and_then(|v| v.as_f64()) {
+                                    if !x.is_finite() {
+                                        return Err(format!("set_rect_dims: invalid cx {x}"));
+                                    }
+                                    *cx = x;
+                                }
+                                if let Some(y) = item.get("cy").and_then(|v| v.as_f64()) {
+                                    if !y.is_finite() {
+                                        return Err(format!("set_rect_dims: invalid cy {y}"));
+                                    }
+                                    *cy = y;
+                                }
+                                updated_rects.push(json!({
+                                    "entity_id": target_id,
+                                    "cx": *cx,
+                                    "cy": *cy,
+                                    "width": *width,
+                                    "height": *height,
+                                }));
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        return Err(format!(
+                            "Rectangle entity #{target_id} not found in sketch #{fid}"
+                        ));
+                    }
+                }
+            }
+
+            let mut added_constraints = 0usize;
+            if let Some(cons) = args_cloned.get("add_constraints").and_then(|v| v.as_array()) {
+                for (idx, c) in cons.iter().enumerate() {
+                    add_sketch_constraint_from_json(sketch, c)
+                        .map_err(|msg| format!("Constraint #{idx}: {msg}"))?;
+                    added_constraints += 1;
+                }
+            }
+
+            if args_cloned
+                .get("auto_infer_relations")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sketch.infer_relations(0.5, 2.0);
+            }
+
+            let validation_errs = sketch.validate_inputs();
+            if !validation_errs.is_empty() {
+                return Err(format!(
+                    "Sketch validation failed: {}",
+                    validation_errs.join("; ")
+                ));
+            }
+
+            Ok((
+                Some(fid),
+                json!({
+                    "added_entities": added_entities,
+                    "removed_entity_ids": removed_ids,
+                    "updated_circles": updated_circles,
+                    "updated_rects": updated_rects,
+                    "added_constraints": added_constraints,
+                    "entity_count": sketch.entities.len(),
+                    "constraint_count": sketch.constraints.len(),
+                }),
+            ))
+        }) {
+            Ok((_fid, payload)) => ToolResult::ok(payload),
             Err(err_res) => err_res,
         }
     }
@@ -1201,6 +1325,47 @@ impl AgentSession {
                 Ok(FeatureKind::RevolveBoss {
                     sketch_id,
                     angle_deg,
+                })
+            }
+            "revolve_cut" => {
+                let sketch_id = args
+                    .get("sketch_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as FeatureId)
+                    .or_else(last_sketch_id)
+                    .ok_or("revolve_cut requires 'sketch_id'")?;
+                let angle_deg = args
+                    .get("angle_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(360.0);
+                Ok(FeatureKind::RevolveCut {
+                    sketch_id,
+                    angle_deg,
+                })
+            }
+            "sweep_profile" => {
+                let sketch_id = args
+                    .get("sketch_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as FeatureId)
+                    .or_else(last_sketch_id)
+                    .ok_or("sweep_profile requires 'sketch_id'")?;
+                let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) else {
+                    return Err("sweep_profile requires 'spine_points': [[x,y,z], ...]".into());
+                };
+                if arr.len() < 2 {
+                    return Err("sweep_profile requires at least 2 'spine_points'".into());
+                }
+                let mut pts = Vec::with_capacity(arr.len());
+                for p in arr {
+                    let v = parse_vec3_opt(Some(p))
+                        .ok_or("Every spine point must be a [x, y, z] triple")?;
+                    pts.push(v);
+                }
+                Ok(FeatureKind::SweepProfile {
+                    sketch_id,
+                    spine_points: pts,
+                    cut: args.get("cut").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
             }
             "hole_wizard" => Ok(FeatureKind::HoleWizard {
@@ -1463,7 +1628,7 @@ impl AgentSession {
                 })
             }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step"
             )),
         }
     }
@@ -1659,8 +1824,13 @@ impl AgentSession {
         };
         let width = (args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32).clamp(160, 2048);
         let height = (args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32).clamp(120, 2048);
+        let ssaa = args.get("ssaa").and_then(|v| v.as_bool()).unwrap_or(true);
+        let annotate_ids = args
+            .get("annotate_ids")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
-        let png_bytes = render_part_png(
+        let png_bytes = render_part_png_with_options(
             self.last_build.solid.as_ref(),
             &self.last_build.mesh,
             &self.last_build.mass_props,
@@ -1668,6 +1838,7 @@ impl AgentSession {
             preset,
             width,
             height,
+            RenderOptions { ssaa, annotate_ids },
         );
 
         let saved_path = if let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) {
@@ -1692,6 +1863,8 @@ impl AgentSession {
                 "preset": preset_str,
                 "width": width,
                 "height": height,
+                "ssaa": ssaa,
+                "annotate_ids": annotate_ids,
                 "png_bytes": png_bytes.len(),
                 "output_path": saved_path,
                 "mass_properties": Self::mass_props_json(&self.last_build),
@@ -1714,7 +1887,10 @@ impl AgentSession {
         }
         if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
             cfg.mesher = match m.to_ascii_lowercase().as_str() {
-                "tet4" | "gmsh" | "conformal" => FemMesherKind::ConformalTet4Gmsh,
+                "tet4" | "gmsh" | "conformal" | "conformal_tet4" => {
+                    FemMesherKind::ConformalTet4Gmsh
+                }
+                "tet10" | "quadratic" | "conformal_tet10" => FemMesherKind::ConformalTet10Gmsh,
                 "hex8" | "voxel" => FemMesherKind::VoxelHex8,
                 _ => FemMesherKind::AutoConformalTet4,
             };
@@ -1728,6 +1904,14 @@ impl AgentSession {
             if let Some(side) = parse_boundary_side(ls) {
                 cfg.load_side = side;
             }
+        }
+        let fixed_face_ids = parse_u32_vec(args.get("fixed_face_ids"));
+        if !fixed_face_ids.is_empty() {
+            cfg.fixed_face_ids = fixed_face_ids;
+        }
+        let load_face_ids = parse_u32_vec(args.get("load_face_ids"));
+        if !load_face_ids.is_empty() {
+            cfg.load_face_ids = load_face_ids;
         }
         if let Some(fvec) = parse_vec3_opt(args.get("force_n")) {
             cfg.force_n = fvec;
@@ -1743,6 +1927,8 @@ impl AgentSession {
             "ok": res.converged && matches!(res.status, hainbuch_core::fem::FemStatus::Valid),
             "status": format!("{:?}", res.status),
             "mesher_used": res.mesher_used,
+            "fixed_face_ids": cfg.fixed_face_ids,
+            "load_face_ids": cfg.load_face_ids,
             "num_elements": res.num_elements,
             "num_nodes": res.num_nodes,
             "num_dofs": res.num_dofs,
@@ -1778,12 +1964,14 @@ impl AgentSession {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
 
-        let mut drw_cfg = DrawingDocument::default();
-        drw_cfg.title = args
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.doc.name)
-            .to_string();
+        let mut drw_cfg = self.last_drawing.clone().unwrap_or_else(|| {
+            let mut d = DrawingDocument::default();
+            d.title = self.doc.name.clone();
+            d
+        });
+        if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
+            drw_cfg.title = t.to_string();
+        }
         if let Some(pn) = args.get("part_number").and_then(|v| v.as_str()) {
             drw_cfg.part_number = pn.to_string();
         }
@@ -1811,6 +1999,12 @@ impl AgentSession {
             self.last_build.mass_grams,
             &drw_cfg,
         );
+        let model_fp = self.model_fingerprint().unwrap_or_default();
+        let drawing_fp = compute_drawing_fingerprint(&drw_cfg, &model_fp);
+        let is_approved = drw_cfg.is_approved_for_state(&model_fp);
+        let manual_dims_count = drw_cfg.manual_dimensions.len();
+        let datum_tags_count = drw_cfg.datum_tags.len();
+        let gdt_callouts_count = drw_cfg.gdt_callouts.len();
         self.last_drawing = Some(drw_cfg);
 
         let p = PathBuf::from(out_path);
@@ -1856,9 +2050,1451 @@ impl AgentSession {
             "bytes_written": bytes_written,
             "view_count": drw_out.views.len(),
             "auto_dimensions_count": drw_out.dimensions.len(),
-            "model_fingerprint_sha256": self.model_fingerprint(),
-            "is_draft_unapproved": true,
+            "manual_dimensions_count": manual_dims_count,
+            "datum_tags_count": datum_tags_count,
+            "gdt_callouts_count": gdt_callouts_count,
+            "model_fingerprint_sha256": model_fp,
+            "drawing_fingerprint_sha256": drawing_fp,
+            "is_approved": is_approved,
+            "is_draft_unapproved": !is_approved,
         }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 16: cad_measure
+    // -------------------------------------------------------------------------
+    fn tool_measure(&self, args: &Value) -> ToolResult {
+        if self.last_build.solid.is_none() {
+            return ToolResult::err("No valid 3D solid available for measurement", json!({}));
+        }
+        let mesh = &self.last_build.mesh;
+        let face_a_id = args.get("face_a").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let face_b_id = args.get("face_b").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let edge_a_id = args.get("edge_a").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let edge_b_id = args.get("edge_b").and_then(|v| v.as_u64()).map(|n| n as u32);
+
+        let f64_vec3 = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+        let v3_sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let v3_dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let v3_cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let v3_len = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let v3_norm = |a: [f64; 3]| -> [f64; 3] {
+            let l = v3_len(a);
+            if l > 1e-12 {
+                [a[0] / l, a[1] / l, a[2] / l]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        };
+        let bbox_mid = |bmin: [f32; 3], bmax: [f32; 3]| {
+            [
+                0.5 * (bmin[0] + bmax[0]) as f64,
+                0.5 * (bmin[1] + bmax[1]) as f64,
+                0.5 * (bmin[2] + bmax[2]) as f64,
+            ]
+        };
+
+        // Case 1: Face-to-Face
+        if let (Some(fa_id), Some(fb_id)) = (face_a_id, face_b_id) {
+            let Some(fa) = mesh.faces.iter().find(|f| f.id == fa_id) else {
+                return ToolResult::err(format!("face_a #{fa_id} not found"), json!({}));
+            };
+            let Some(fb) = mesh.faces.iter().find(|f| f.id == fb_id) else {
+                return ToolResult::err(format!("face_b #{fb_id} not found"), json!({}));
+            };
+            let pa = f64_vec3(fa.centroid);
+            let pb = f64_vec3(fb.centroid);
+            let delta = v3_sub(pb, pa);
+            let centroid_dist = v3_len(delta);
+            let na = v3_norm(f64_vec3(fa.normal));
+            let nb = v3_norm(f64_vec3(fb.normal));
+
+            let mut planar_angle_deg: Option<f64> = None;
+            let mut parallel_plane_dist: Option<f64> = None;
+            let mut are_parallel: Option<bool> = None;
+            let mut are_perpendicular: Option<bool> = None;
+            if fa.is_planar && fb.is_planar {
+                let d = v3_dot(na, nb).clamp(-1.0, 1.0);
+                planar_angle_deg = Some(d.acos().to_degrees());
+                let par = d.abs() > 0.9995;
+                are_parallel = Some(par);
+                are_perpendicular = Some(d.abs() < 0.005);
+                if par {
+                    parallel_plane_dist = Some(v3_dot(delta, na).abs());
+                }
+            }
+
+            let mut axis_angle_deg: Option<f64> = None;
+            let mut axis_separation_mm: Option<f64> = None;
+            let mut are_coaxial: Option<bool> = None;
+            if fa.is_cylindrical && fb.is_cylindrical {
+                let ca = if v3_len(f64_vec3(fa.axis_origin)) > 1e-6 || fa.axis_origin != [0.0, 0.0, 0.0] {
+                    f64_vec3(fa.axis_origin)
+                } else {
+                    bbox_mid(fa.bbox_min, fa.bbox_max)
+                };
+                let cb = if v3_len(f64_vec3(fb.axis_origin)) > 1e-6 || fb.axis_origin != [0.0, 0.0, 0.0] {
+                    f64_vec3(fb.axis_origin)
+                } else {
+                    bbox_mid(fb.bbox_min, fb.bbox_max)
+                };
+                let dc = v3_sub(cb, ca);
+                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
+                axis_angle_deg = Some(dot_ax.acos().to_degrees());
+                let cross = v3_cross(na, nb);
+                let cross_len = v3_len(cross);
+                let sep = if cross_len < 1e-4 {
+                    // Parallel axes: perpendicular distance between the two lines
+                    let along = v3_dot(dc, na);
+                    let perp = [
+                        dc[0] - along * na[0],
+                        dc[1] - along * na[1],
+                        dc[2] - along * na[2],
+                    ];
+                    v3_len(perp)
+                } else {
+                    // Skew axes: exact shortest distance between two 3D lines
+                    v3_dot(dc, cross).abs() / cross_len
+                };
+                axis_separation_mm = Some(sep);
+                are_coaxial = Some(cross_len < 1e-4 && sep < 1e-2);
+            } else if fa.is_planar && fb.is_cylindrical {
+                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
+                axis_angle_deg = Some(dot_ax.acos().to_degrees());
+            } else if fa.is_cylindrical && fb.is_planar {
+                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
+                axis_angle_deg = Some(dot_ax.acos().to_degrees());
+            }
+
+            let brep_dist = self
+                .last_build
+                .solid
+                .as_ref()
+                .and_then(|s| s.measure_faces_distance(fa.id, fb.id));
+
+            return ToolResult::ok(json!({
+                "ok": true,
+                "mode": "face_to_face",
+                "face_a": {
+                    "id": fa.id,
+                    "surface_type": format!("{:?}", fa.surface_type),
+                    "is_planar": fa.is_planar,
+                    "is_cylindrical": fa.is_cylindrical,
+                    "is_internal": fa.is_internal,
+                    "area_mm2": fa.area_mm2,
+                    "radius_mm": if fa.is_cylindrical { Some(fa.radius_mm) } else { None },
+                    "diameter_mm": if fa.is_cylindrical { Some(fa.radius_mm * 2.0) } else { None },
+                    "centroid_mm": pa,
+                    "normal": na,
+                },
+                "face_b": {
+                    "id": fb.id,
+                    "surface_type": format!("{:?}", fb.surface_type),
+                    "is_planar": fb.is_planar,
+                    "is_cylindrical": fb.is_cylindrical,
+                    "is_internal": fb.is_internal,
+                    "area_mm2": fb.area_mm2,
+                    "radius_mm": if fb.is_cylindrical { Some(fb.radius_mm) } else { None },
+                    "diameter_mm": if fb.is_cylindrical { Some(fb.radius_mm * 2.0) } else { None },
+                    "centroid_mm": pb,
+                    "normal": nb,
+                },
+                "delta_mm": delta,
+                "centroid_distance_mm": centroid_dist,
+                "min_brep_distance_mm": brep_dist.as_ref().map(|d| d.min_distance_mm),
+                "closest_point_a_mm": brep_dist.as_ref().map(|d| d.p1),
+                "closest_point_b_mm": brep_dist.as_ref().map(|d| d.p2),
+                "planar_normal_angle_deg": planar_angle_deg,
+                "are_parallel": are_parallel,
+                "are_perpendicular": are_perpendicular,
+                "parallel_plane_distance_mm": parallel_plane_dist,
+                "axis_angle_deg": axis_angle_deg,
+                "axis_separation_mm": axis_separation_mm,
+                "are_coaxial": are_coaxial,
+            }));
+        }
+
+        // Case 2: Edge-to-Edge
+        if let (Some(ea_id), Some(eb_id)) = (edge_a_id, edge_b_id) {
+            let Some(ea) = mesh.edges.iter().find(|e| e.id == ea_id) else {
+                return ToolResult::err(format!("edge_a #{ea_id} not found"), json!({}));
+            };
+            let Some(eb) = mesh.edges.iter().find(|e| e.id == eb_id) else {
+                return ToolResult::err(format!("edge_b #{eb_id} not found"), json!({}));
+            };
+            let pa = f64_vec3(ea.midpoint);
+            let pb = f64_vec3(eb.midpoint);
+            let delta = v3_sub(pb, pa);
+            let dist = v3_len(delta);
+            let ta = v3_norm(f64_vec3(ea.tangent));
+            let tb = v3_norm(f64_vec3(eb.tangent));
+            let tangent_angle_deg = if v3_len(ta) > 0.5 && v3_len(tb) > 0.5 {
+                Some(v3_dot(ta, tb).clamp(-1.0, 1.0).acos().to_degrees())
+            } else {
+                None
+            };
+            let center_sep = if ea.is_circular && eb.is_circular {
+                let ca = bbox_mid(ea.bbox_min, ea.bbox_max);
+                let cb = bbox_mid(eb.bbox_min, eb.bbox_max);
+                Some(v3_len(v3_sub(cb, ca)))
+            } else {
+                None
+            };
+
+            return ToolResult::ok(json!({
+                "ok": true,
+                "mode": "edge_to_edge",
+                "edge_a": {
+                    "id": ea.id,
+                    "curve_type": format!("{:?}", ea.curve_type),
+                    "is_circular": ea.is_circular,
+                    "length_mm": ea.length_mm,
+                    "radius_mm": if ea.is_circular { Some(ea.radius_mm) } else { None },
+                    "diameter_mm": if ea.is_circular { Some(ea.radius_mm * 2.0) } else { None },
+                    "midpoint_mm": pa,
+                    "tangent": ta,
+                },
+                "edge_b": {
+                    "id": eb.id,
+                    "curve_type": format!("{:?}", eb.curve_type),
+                    "is_circular": eb.is_circular,
+                    "length_mm": eb.length_mm,
+                    "radius_mm": if eb.is_circular { Some(eb.radius_mm) } else { None },
+                    "diameter_mm": if eb.is_circular { Some(eb.radius_mm * 2.0) } else { None },
+                    "midpoint_mm": pb,
+                    "tangent": tb,
+                },
+                "delta_mm": delta,
+                "centroid_distance_mm": dist,
+                "tangent_angle_deg": tangent_angle_deg,
+                "axis_separation_mm": center_sep,
+            }));
+        }
+
+        // Case 3: Mixed Face-to-Edge
+        if let (Some(f_id), Some(e_id)) = (
+            face_a_id.or(face_b_id),
+            edge_a_id.or(edge_b_id),
+        ) {
+            let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
+                return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
+            };
+            let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
+                return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
+            };
+            let pf = f64_vec3(f.centroid);
+            let pe = f64_vec3(e.midpoint);
+            let delta = v3_sub(pe, pf);
+            let nf = v3_norm(f64_vec3(f.normal));
+            let plane_dist = if f.is_planar {
+                Some(v3_dot(delta, nf).abs())
+            } else {
+                None
+            };
+            return ToolResult::ok(json!({
+                "ok": true,
+                "mode": "face_to_edge",
+                "face_id": f.id,
+                "edge_id": e.id,
+                "delta_mm": delta,
+                "centroid_distance_mm": v3_len(delta),
+                "parallel_plane_distance_mm": plane_dist,
+                "face_radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
+                "edge_radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
+            }));
+        }
+
+        // Case 4: Single Face or Single Edge inspection
+        if let Some(f_id) = face_a_id.or(face_b_id) {
+            let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
+                return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
+            };
+            return ToolResult::ok(json!({
+                "ok": true,
+                "mode": "single_face",
+                "face_id": f.id,
+                "surface_type": format!("{:?}", f.surface_type),
+                "is_planar": f.is_planar,
+                "is_cylindrical": f.is_cylindrical,
+                "area_mm2": f.area_mm2,
+                "radius_mm": if f.is_cylindrical { Some(f.radius_mm) } else { None },
+                "diameter_mm": if f.is_cylindrical { Some(f.radius_mm * 2.0) } else { None },
+                "centroid_mm": f64_vec3(f.centroid),
+                "normal": v3_norm(f64_vec3(f.normal)),
+            }));
+        }
+        if let Some(e_id) = edge_a_id.or(edge_b_id) {
+            let Some(e) = mesh.edges.iter().find(|x| x.id == e_id) else {
+                return ToolResult::err(format!("Edge #{e_id} not found"), json!({}));
+            };
+            return ToolResult::ok(json!({
+                "ok": true,
+                "mode": "single_edge",
+                "edge_id": e.id,
+                "curve_type": format!("{:?}", e.curve_type),
+                "is_circular": e.is_circular,
+                "length_mm": e.length_mm,
+                "radius_mm": if e.is_circular { Some(e.radius_mm) } else { None },
+                "diameter_mm": if e.is_circular { Some(e.radius_mm * 2.0) } else { None },
+                "midpoint_mm": f64_vec3(e.midpoint),
+                "tangent": v3_norm(f64_vec3(e.tangent)),
+            }));
+        }
+
+        ToolResult::err(
+            "cad_measure requires face_a/face_b or edge_a/edge_b",
+            json!({}),
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 17: cad_dfm_check
+    // -------------------------------------------------------------------------
+    fn tool_dfm_check(&self, args: &Value) -> ToolResult {
+        if self.last_build.solid.is_none() {
+            return ToolResult::err("No valid 3D solid available for DFM check", json!({}));
+        }
+        let mp = &self.last_build.mass_props;
+        let mesh = &self.last_build.mesh;
+        let stock_allow = args
+            .get("stock_allowance_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.0)
+            .clamp(0.0, 25.0);
+        let min_wall_mm = args
+            .get("min_wall_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.5)
+            .max(0.1);
+        let min_fillet_mm = args
+            .get("min_fillet_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.5)
+            .max(0.05);
+        let max_hole_aspect = args
+            .get("max_hole_aspect_ratio")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(6.0)
+            .max(1.0);
+
+        let dx = (mp.bbox_max[0] - mp.bbox_min[0]).max(0.0);
+        let dy = (mp.bbox_max[1] - mp.bbox_min[1]).max(0.0);
+        let dz = (mp.bbox_max[2] - mp.bbox_min[2]).max(0.0);
+        let stock_dx = dx + 2.0 * stock_allow;
+        let stock_dy = dy + stock_allow;
+        let stock_dz = dz + 2.0 * stock_allow;
+
+        let part_vol = mp.volume_mm3.max(1e-6);
+        let bbox_vol = (dx * dy * dz).max(1e-6);
+        let stock_vol = (stock_dx * stock_dy * stock_dz).max(1e-6);
+        let buy_to_fly_bbox = bbox_vol / part_vol;
+        let buy_to_fly_stock = stock_vol / part_vol;
+        let removal_pct = ((1.0 - (part_vol / stock_vol)).clamp(0.0, 1.0)) * 100.0;
+        let density = self.doc.material.density_g_cm3();
+        let stock_mass_g = stock_vol * 1e-3 * density;
+
+        // Deduplicate detected cylindrical bores / cylindrical surfaces
+        struct CylCluster {
+            face_ids: Vec<u32>,
+            center: [f64; 3],
+            axis: [f64; 3],
+            radius_mm: f64,
+            depth_mm: f64,
+            is_likely_bore: bool,
+        }
+        let mut cyls: Vec<CylCluster> = Vec::new();
+        let mut small_surface_radii: Vec<(u32, f64, String)> = Vec::new();
+
+        for f in &mesh.faces {
+            if matches!(f.surface_type, SurfaceKind::Cylinder | SurfaceKind::Torus)
+                && f.radius_mm > 1e-4
+                && f.radius_mm < min_fillet_mm
+            {
+                small_surface_radii.push((f.id, f.radius_mm, format!("{:?}", f.surface_type)));
+            }
+            if !f.is_cylindrical || !f.radius_mm.is_finite() || f.radius_mm <= 1e-4 {
+                continue;
+            }
+            let cx = 0.5 * (f.bbox_min[0] + f.bbox_max[0]) as f64;
+            let cy = 0.5 * (f.bbox_min[1] + f.bbox_max[1]) as f64;
+            let cz = 0.5 * (f.bbox_min[2] + f.bbox_max[2]) as f64;
+            let ax = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
+            let ax_len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt().max(1e-9);
+            let axis = [ax[0] / ax_len, ax[1] / ax_len, ax[2] / ax_len];
+            let span_x = (f.bbox_max[0] - f.bbox_min[0]).abs() as f64;
+            let span_y = (f.bbox_max[1] - f.bbox_min[1]).abs() as f64;
+            let span_z = (f.bbox_max[2] - f.bbox_min[2]).abs() as f64;
+            let depth = (span_x * axis[0].abs() + span_y * axis[1].abs() + span_z * axis[2].abs()).max(0.1);
+            let is_likely_bore = f.is_internal && f.radius_mm >= min_fillet_mm;
+
+            if let Some(ex) = cyls.iter_mut().find(|c| {
+                let dc = ((c.center[0] - cx).powi(2)
+                    + (c.center[1] - cy).powi(2)
+                    + (c.center[2] - cz).powi(2))
+                .sqrt();
+                let dot = (c.axis[0] * axis[0] + c.axis[1] * axis[1] + c.axis[2] * axis[2]).abs();
+                dc < 1.5 && dot > 0.96 && (c.radius_mm - f.radius_mm).abs() < 0.25
+            }) {
+                ex.face_ids.push(f.id);
+                ex.depth_mm = ex.depth_mm.max(depth);
+            } else {
+                cyls.push(CylCluster {
+                    face_ids: vec![f.id],
+                    center: [cx, cy, cz],
+                    axis,
+                    radius_mm: f.radius_mm,
+                    depth_mm: depth,
+                    is_likely_bore,
+                });
+            }
+        }
+
+        let mut risk_flags: Vec<Value> = Vec::new();
+        let mut recommendations: Vec<String> = Vec::new();
+        let mut score: i32 = 100;
+
+        // 1. Multiple solids / rebuild errors
+        if mp.num_solids > 1 {
+            score -= 20;
+            risk_flags.push(json!({
+                "severity": "high",
+                "category": "topology",
+                "code": "MULTIPLE_SOLIDS",
+                "message": format!("Part contains {} disjoint solid bodies", mp.num_solids),
+                "value": mp.num_solids,
+            }));
+            recommendations.push(
+                "Unite disjoint solid bodies into a single watertight solid or model them as separate assembly components."
+                    .into(),
+            );
+        }
+        if self.last_build.has_errors() {
+            score -= 25;
+            risk_flags.push(json!({
+                "severity": "high",
+                "category": "rebuild",
+                "code": "REBUILD_ERRORS",
+                "message": "Active feature tree has unresolved CAD rebuild errors",
+            }));
+            recommendations.push("Resolve all feature-tree diagnostics before releasing to CAM/manufacturing.".into());
+        }
+
+        // 2. Buy-to-fly material utilization check
+        if buy_to_fly_stock > 5.0 {
+            score -= 15;
+            risk_flags.push(json!({
+                "severity": "medium",
+                "category": "material_efficiency",
+                "code": "HIGH_BUY_TO_FLY",
+                "message": format!(
+                    "High buy-to-fly ratio ({buy_to_fly_stock:.2}:1, {removal_pct:.1}% chip removal)"
+                ),
+                "value": buy_to_fly_stock,
+            }));
+            recommendations.push(format!(
+                "Consider near-net-shape stock, casting/forging, or splitting into welded/bolted sub-parts (stock buy-to-fly = {buy_to_fly_stock:.2}:1)."
+            ));
+        } else if buy_to_fly_stock > 3.0 {
+            score -= 6;
+            risk_flags.push(json!({
+                "severity": "low",
+                "category": "material_efficiency",
+                "code": "MODERATE_BUY_TO_FLY",
+                "message": format!(
+                    "Moderate buy-to-fly ratio ({buy_to_fly_stock:.2}:1, {removal_pct:.1}% chip removal)"
+                ),
+                "value": buy_to_fly_stock,
+            }));
+        }
+
+        // 3. Thin part / Shell / Rib feature thickness checks
+        let min_bbox_dim = dx.min(dy).min(dz);
+        if min_bbox_dim < min_wall_mm {
+            score -= 15;
+            risk_flags.push(json!({
+                "severity": "high",
+                "category": "thin_feature",
+                "code": "THIN_OVERALL_SECTION",
+                "message": format!(
+                    "Minimum part bounding dimension ({min_bbox_dim:.2} mm) is below {min_wall_mm:.2} mm minimum wall threshold"
+                ),
+                "value": min_bbox_dim,
+            }));
+            recommendations.push(format!(
+                "Increase overall section thickness above {min_wall_mm:.2} mm to prevent machining chatter and distortion."
+            ));
+        }
+        let mut has_edge_relief = false;
+        for f in &self.doc.features {
+            if f.suppressed {
+                continue;
+            }
+            match &f.kind {
+                FeatureKind::Shell { thickness_mm, .. } if *thickness_mm < min_wall_mm => {
+                    score -= 15;
+                    risk_flags.push(json!({
+                        "severity": "high",
+                        "category": "thin_feature",
+                        "code": "THIN_SHELL_WALL",
+                        "message": format!(
+                            "Shell feature '{}' (#{}) has wall thickness {:.2} mm < {:.2} mm",
+                            f.name, f.id, thickness_mm, min_wall_mm
+                        ),
+                        "value": thickness_mm,
+                    }));
+                    recommendations.push(format!(
+                        "Increase Shell '{}' thickness from {:.2} mm to at least {:.2} mm.",
+                        f.name, thickness_mm, min_wall_mm
+                    ));
+                }
+                FeatureKind::Rib { thickness_mm, .. } if *thickness_mm < min_wall_mm => {
+                    score -= 10;
+                    risk_flags.push(json!({
+                        "severity": "medium",
+                        "category": "thin_feature",
+                        "code": "THIN_RIB",
+                        "message": format!(
+                            "Rib feature '{}' (#{}) has thickness {:.2} mm < {:.2} mm",
+                            f.name, f.id, thickness_mm, min_wall_mm
+                        ),
+                        "value": thickness_mm,
+                    }));
+                    recommendations.push(format!(
+                        "Thicken Rib '{}' to >= {:.2} mm for CNC stability.",
+                        f.name, min_wall_mm
+                    ));
+                }
+                FeatureKind::Fillet { radius_mm, .. } => {
+                    has_edge_relief = true;
+                    if *radius_mm < min_fillet_mm {
+                        score -= 10;
+                        risk_flags.push(json!({
+                            "severity": "medium",
+                            "category": "small_fillet",
+                            "code": "SMALL_FILLET_RADIUS",
+                            "message": format!(
+                                "Fillet '{}' (#{}) radius {:.2} mm < {:.2} mm minimum tooling threshold",
+                                f.name, f.id, radius_mm, min_fillet_mm
+                            ),
+                            "value": radius_mm,
+                        }));
+                        recommendations.push(format!(
+                            "Increase Fillet '{}' radius to >= {:.2} mm to avoid fragile micro-endmills.",
+                            f.name, min_fillet_mm
+                        ));
+                    }
+                }
+                FeatureKind::Chamfer { .. } | FeatureKind::AsymmetricChamfer { .. } => {
+                    has_edge_relief = true;
+                }
+                _ => {}
+            }
+        }
+
+        if !small_surface_radii.is_empty() {
+            let min_r = small_surface_radii
+                .iter()
+                .map(|x| x.1)
+                .fold(f64::INFINITY, f64::min);
+            score -= 8;
+            risk_flags.push(json!({
+                "severity": "medium",
+                "category": "small_fillet",
+                "code": "SMALL_BREP_RADIUS",
+                "message": format!(
+                    "Detected {} curved face(s) with radius below {:.2} mm (min R={:.2} mm)",
+                    small_surface_radii.len(),
+                    min_fillet_mm,
+                    min_r
+                ),
+                "value": min_r,
+            }));
+        }
+
+        // 4. Cylindrical bore checks (micro-drills & deep-hole aspect ratio)
+        let mut bores_json = Vec::new();
+        for c in &cyls {
+            let dia = c.radius_mm * 2.0;
+            let aspect = c.depth_mm / dia.max(1e-6);
+            bores_json.push(json!({
+                "face_ids": c.face_ids,
+                "radius_mm": c.radius_mm,
+                "diameter_mm": dia,
+                "depth_mm": c.depth_mm,
+                "depth_to_diameter_ratio": aspect,
+                "axis": c.axis,
+                "center_mm": c.center,
+                "is_likely_bore": c.is_likely_bore,
+            }));
+            if c.is_likely_bore {
+                if dia < 2.0 {
+                    score -= 12;
+                    risk_flags.push(json!({
+                        "severity": "medium",
+                        "category": "micro_bore",
+                        "code": "SMALL_BORE_DIAMETER",
+                        "message": format!("Small bore D={dia:.2} mm (< 2.0 mm micro-drill risk)"),
+                        "value": dia,
+                    }));
+                    recommendations.push(format!(
+                        "Widen small bore D={dia:.2} mm to >= 2.5 mm if functionally permissible."
+                    ));
+                }
+                if aspect > max_hole_aspect {
+                    score -= 12;
+                    risk_flags.push(json!({
+                        "severity": "medium",
+                        "category": "deep_bore",
+                        "code": "DEEP_HOLE_ASPECT_RATIO",
+                        "message": format!(
+                            "Deep bore D={dia:.2} mm x {:.1} mm (L/D={aspect:.1} > {max_hole_aspect:.1})",
+                            c.depth_mm
+                        ),
+                        "value": aspect,
+                    }));
+                    recommendations.push(format!(
+                        "Bore D={dia:.2} mm has L/D={aspect:.1}; plan G83 peck drilling with through-spindle coolant or reduce depth."
+                    ));
+                }
+            }
+        }
+
+        // 5. Deburring / sharp edge relief recommendation
+        if !has_edge_relief && !mesh.edges.is_empty() {
+            score -= 4;
+            risk_flags.push(json!({
+                "severity": "low",
+                "category": "edge_condition",
+                "code": "NO_EDGE_RELIEF",
+                "message": "No Fillet or Chamfer features found; sharp machined edges require manual deburring",
+            }));
+            recommendations.push(
+                "Add 0.5-1.0 mm chamfers or fillets on exposed functional edges for safety and assembly lead-in."
+                    .into(),
+            );
+        }
+
+        // 6. Machinability notice for hard alloys
+        if matches!(
+            self.doc.material,
+            MaterialKind::TitaniumTi6Al4V | MaterialKind::Stainless304
+        ) {
+            recommendations.push(format!(
+                "{} exhibits low thermal conductivity / work hardening — use rigid clamping, climb milling, and high-pressure coolant.",
+                self.doc.material.name()
+            ));
+        }
+
+        let clamped_score = score.clamp(0, 100);
+        let grade = match clamped_score {
+            90..=100 => "A",
+            75..=89 => "B",
+            60..=74 => "C",
+            _ => "D",
+        };
+        let high_risk_count = risk_flags
+            .iter()
+            .filter(|f| f.get("severity").and_then(|v| v.as_str()) == Some("high"))
+            .count();
+
+        ToolResult::ok(json!({
+            "ok": true,
+            "passed": high_risk_count == 0,
+            "dfm_score": clamped_score,
+            "grade": grade,
+            "part_name": self.doc.name,
+            "material": format!("{:?}", self.doc.material),
+            "material_label": self.doc.material.name(),
+            "mass_grams": self.last_build.mass_grams,
+            "stock_mass_grams": stock_mass_g,
+            "part_bbox_mm": [dx, dy, dz],
+            "stock_bbox_mm": [stock_dx, stock_dy, stock_dz],
+            "stock_allowance_mm": stock_allow,
+            "part_volume_mm3": mp.volume_mm3,
+            "bbox_volume_mm3": bbox_vol,
+            "stock_volume_mm3": stock_vol,
+            "buy_to_fly_bbox_ratio": buy_to_fly_bbox,
+            "buy_to_fly_stock_ratio": buy_to_fly_stock,
+            "material_removal_pct": removal_pct,
+            "detected_cylindrical_features": bores_json,
+            "detected_bore_count": cyls.iter().filter(|c| c.is_likely_bore).count(),
+            "risk_flags": risk_flags,
+            "recommendations": recommendations,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 18: cad_assembly_run
+    // -------------------------------------------------------------------------
+    fn tool_assembly_run(&mut self, args: &Value) -> ToolResult {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                if args.get("components").is_some() {
+                    "custom"
+                } else if args.get("path").is_some() {
+                    "open"
+                } else {
+                    "sample_chuck"
+                }
+            });
+
+        let mut asm = match mode.to_ascii_lowercase().as_str() {
+            "sample_chuck" | "sample" | "chuck" => AssemblyDocument::sample_hainbuch_chuck_assembly(),
+            "inspect" => match self.last_assembly.clone() {
+                Some(a) => a,
+                None => {
+                    return ToolResult::err(
+                        "No active assembly in session; run mode='sample_chuck', 'custom', or 'open' first",
+                        json!({}),
+                    );
+                }
+            },
+            "open" => {
+                let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+                    return ToolResult::err("mode='open' requires 'path' (.hcasm)", json!({}));
+                };
+                match AssemblyDocument::load_from_file(&PathBuf::from(path_str)) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return ToolResult::err(format!("Failed to load assembly: {e}"), json!({}));
+                    }
+                }
+            }
+            "custom" => {
+                let asm_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("AgentAssembly");
+                let mut doc = AssemblyDocument::empty(asm_name);
+                let Some(comps) = args.get("components").and_then(|v| v.as_array()) else {
+                    return ToolResult::err("mode='custom' requires 'components' array", json!({}));
+                };
+                for (idx, c) in comps.iter().enumerate() {
+                    let cname = c
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Component")
+                        .to_string();
+                    let pn = c
+                        .get("part_number")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("PART-{:03}", idx + 1));
+                    let translation = parse_vec3_opt(c.get("translation_mm")).unwrap_or([0.0, 0.0, 0.0]);
+                    let rotation = parse_vec3_opt(c.get("rotation_deg")).unwrap_or([0.0, 0.0, 0.0]);
+                    let fixed = c.get("fixed").and_then(|v| v.as_bool()).unwrap_or(idx == 0);
+                    let color = parse_vec3_opt(c.get("color"))
+                        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                        .unwrap_or([0.72, 0.76, 0.80]);
+                    let src = c
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("active_part");
+
+                    match src.to_ascii_lowercase().as_str() {
+                        "active_part" | "current" => {
+                            doc.add_part_component(
+                                cname,
+                                pn,
+                                self.doc.clone(),
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        "sample_flange" | "flange" => {
+                            doc.add_part_component(
+                                cname,
+                                pn,
+                                PartDocument::sample_hainbuch_flange(),
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        "box" => {
+                            let sz = parse_vec3_opt(c.get("size_mm")).unwrap_or([40.0, 20.0, 40.0]);
+                            let mut part = PartDocument::empty(&cname);
+                            if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
+                                if let Some(m) = parse_material(ms) {
+                                    part.material = m;
+                                }
+                            }
+                            let mut sk = Sketch2D::new();
+                            sk.add_rectangle(0.0, 0.0, sz[0].max(0.5), sz[2].max(0.5), false);
+                            let sid = part.push_feature(
+                                "BoxSketch",
+                                FeatureKind::Sketch {
+                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                                    plane_feature_id: None,
+                                    sketch: sk,
+                                },
+                            );
+                            part.push_feature(
+                                "BoxExtrude",
+                                FeatureKind::ExtrudeBoss {
+                                    sketch_id: sid,
+                                    depth_mm: sz[1].max(0.5),
+                                    symmetric: false,
+                                    reverse: false,
+                                },
+                            );
+                            doc.add_part_component(
+                                cname,
+                                pn,
+                                part,
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        "cylinder" => {
+                            let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                            let height = c.get("height_mm").and_then(|v| v.as_f64()).unwrap_or(40.0);
+                            let mut part = PartDocument::empty(&cname);
+                            if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
+                                if let Some(m) = parse_material(ms) {
+                                    part.material = m;
+                                }
+                            }
+                            let mut sk = Sketch2D::new();
+                            sk.add_circle(0.0, 0.0, (dia * 0.5).max(0.5), false);
+                            let sid = part.push_feature(
+                                "CylSketch",
+                                FeatureKind::Sketch {
+                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                                    plane_feature_id: None,
+                                    sketch: sk,
+                                },
+                            );
+                            part.push_feature(
+                                "CylExtrude",
+                                FeatureKind::ExtrudeBoss {
+                                    sketch_id: sid,
+                                    depth_mm: height.max(0.5),
+                                    symmetric: false,
+                                    reverse: false,
+                                },
+                            );
+                            doc.add_part_component(
+                                cname,
+                                pn,
+                                part,
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        "hcad_path" => {
+                            let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
+                                return ToolResult::err(
+                                    format!("Component #{idx} source='hcad_path' requires 'path'"),
+                                    json!({}),
+                                );
+                            };
+                            let part = match PartDocument::load_from_file(&PathBuf::from(p)) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    return ToolResult::err(
+                                        format!("Component #{idx}: failed to load '{p}': {e}"),
+                                        json!({}),
+                                    );
+                                }
+                            };
+                            doc.add_part_component(
+                                cname,
+                                pn,
+                                part,
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        "step_path" => {
+                            let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
+                                return ToolResult::err(
+                                    format!("Component #{idx} source='step_path' requires 'path'"),
+                                    json!({}),
+                                );
+                            };
+                            doc.add_step_component(
+                                cname,
+                                pn,
+                                PathBuf::from(p),
+                                translation,
+                                rotation,
+                                fixed,
+                                color,
+                            );
+                        }
+                        other => {
+                            return ToolResult::err(
+                                format!("Component #{idx}: unknown source '{other}'"),
+                                json!({ "valid": ["active_part", "sample_flange", "box", "cylinder", "hcad_path", "step_path"] }),
+                            );
+                        }
+                    }
+                }
+
+                if let Some(mates) = args.get("mates").and_then(|v| v.as_array()) {
+                    for (idx, m) in mates.iter().enumerate() {
+                        let mname = m
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("Mate_{}", idx + 1));
+                        let (Some(ca), Some(cb)) = (
+                            m.get("comp_a").and_then(|v| v.as_u64()).map(|n| n as u32),
+                            m.get("comp_b").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        ) else {
+                            return ToolResult::err(
+                                format!("Mate #{idx} requires integer 'comp_a' and 'comp_b'"),
+                                json!({}),
+                            );
+                        };
+                        let mkind = match parse_mate_kind(m) {
+                            Ok(k) => k,
+                            Err(msg) => {
+                                return ToolResult::err(format!("Mate #{idx}: {msg}"), json!({}));
+                            }
+                        };
+                        let anchor_a = parse_mate_anchor(m.get("anchor_a"));
+                        let anchor_b = parse_mate_anchor(m.get("anchor_b"));
+                        doc.add_geometric_mate(mname, ca, cb, mkind, anchor_a, anchor_b);
+                    }
+                }
+                doc
+            }
+            other => {
+                return ToolResult::err(
+                    format!("Unknown assembly mode '{other}'"),
+                    json!({ "valid": ["sample_chuck", "custom", "open", "inspect"] }),
+                );
+            }
+        };
+
+        if let Some(exp) = args.get("exploded_factor").and_then(|v| v.as_f64()) {
+            asm.exploded_factor = exp.clamp(0.0, 3.0);
+        }
+
+        let defl = args
+            .get("deflection")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.28)
+            .clamp(0.05, 2.0);
+        let build = asm.solve_and_build(defl);
+
+        let saved_hcasm_path = if let Some(sp) = args.get("save_path").and_then(|v| v.as_str()) {
+            let p = PathBuf::from(sp);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = asm.save_to_file(&p) {
+                return ToolResult::err(format!("Failed to save .hcasm: {e}"), json!({}));
+            }
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let exported_step_path =
+            if let Some(ep) = args.get("export_step_path").and_then(|v| v.as_str()) {
+                let Some(ref compound) = build.compound_solid else {
+                    return ToolResult::err(
+                        "Cannot export STEP: assembly produced no compound solid",
+                        json!({}),
+                    );
+                };
+                let p = PathBuf::from(ep);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Err(e) = compound.export_step(&p) {
+                    return ToolResult::err(format!("Failed to export assembly STEP: {e}"), json!({}));
+                }
+                Some(p.to_string_lossy().to_string())
+            } else {
+                None
+            };
+
+        let comps_json: Vec<Value> = build
+            .components
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "part_number": c.part_number,
+                    "translation_mm": c.translation_mm,
+                    "rotation_deg": c.rotation_deg,
+                    "mass_grams": c.mass_grams,
+                    "volume_mm3": c.volume_mm3,
+                    "interferes": c.interferes,
+                    "dof_status": build.dof_status.get(&c.id).map(|d| format!("{d:?}")),
+                })
+            })
+            .collect();
+
+        let pairwise_clearances: Vec<Value> = build
+            .collisions
+            .iter()
+            .map(|col| {
+                json!({
+                    "comp_a_id": col.comp_a_id,
+                    "comp_a_name": col.comp_a_name,
+                    "comp_b_id": col.comp_b_id,
+                    "comp_b_name": col.comp_b_name,
+                    "interferes": col.report.interferes,
+                    "min_distance_mm": col.report.min_distance_mm,
+                    "interference_volume_mm3": col.report.interference_volume_mm3,
+                })
+            })
+            .collect();
+        let collisions_json: Vec<Value> = pairwise_clearances
+            .iter()
+            .filter(|v| v.get("interferes").and_then(|b| b.as_bool()) == Some(true))
+            .cloned()
+            .collect();
+
+        let asm_name = asm.name.clone();
+        self.last_assembly = Some(asm);
+
+        ToolResult::ok(json!({
+            "ok": true,
+            "assembly_name": asm_name,
+            "solve_status": format!("{:?}", build.solve_status),
+            "total_remaining_dof": build.total_remaining_dof,
+            "mate_residual_mm": build.mate_residual_mm,
+            "mate_angular_residual_deg": build.mate_angular_residual_deg,
+            "component_count": comps_json.len(),
+            "components": comps_json,
+            "mate_diagnostics": build.mate_diagnostics,
+            "collision_count": collisions_json.len(),
+            "collisions": collisions_json,
+            "pairwise_clearances": pairwise_clearances,
+            "min_clearance_mm": build.min_clearance_mm,
+            "total_mass_grams": build.total_mass_grams,
+            "center_of_gravity_mm": build.center_of_gravity_mm,
+            "bom": build.bom,
+            "has_compound_solid": build.compound_solid.is_some(),
+            "saved_hcasm_path": saved_hcasm_path,
+            "exported_step_path": exported_step_path,
+            "diagnostics": build.diagnostics,
+            "elapsed_ms": build.elapsed_ms,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 19: cad_cam_generate
+    // -------------------------------------------------------------------------
+    fn tool_cam_generate(&self, args: &Value) -> ToolResult {
+        if self.last_build.solid.is_none() {
+            return ToolResult::err(
+                "No valid 3D solid available for CAM toolpath generation",
+                json!({}),
+            );
+        }
+        let controller_str = args
+            .get("controller")
+            .and_then(|v| v.as_str())
+            .unwrap_or("fanuc");
+        let post = match controller_str.trim().to_ascii_lowercase().as_str() {
+            "fanuc" | "iso" | "iso_fanuc" => PostProcessor::IsoFanuc,
+            "siemens_840d" | "siemens" | "sinumerik" | "840d" => PostProcessor::Siemens840D,
+            "heidenhain" | "heidenhain_tnc" | "tnc" | "tnc640" => PostProcessor::HeidenhainTnc,
+            other => {
+                return ToolResult::err(
+                    format!("Unknown CAM controller '{other}'"),
+                    json!({ "valid": ["fanuc", "siemens_840d", "heidenhain"] }),
+                );
+            }
+        };
+
+        let mut cfg = CamConfig::default();
+        cfg.post_processor = post;
+        if let Some(v) = args.get("stock_allowance_mm").and_then(|v| v.as_f64()) {
+            cfg.stock_allowance_mm = v.clamp(0.0, 15.0);
+        }
+        if let Some(v) = args.get("stepdown_mm").and_then(|v| v.as_f64()) {
+            cfg.stepdown_mm = v.clamp(0.5, 25.0);
+        }
+        if let Some(v) = args.get("stepover_ratio").and_then(|v| v.as_f64()) {
+            cfg.stepover_ratio = v.clamp(0.15, 0.85);
+        }
+        if let Some(v) = args.get("safe_z_mm").and_then(|v| v.as_f64()) {
+            cfg.safe_z_mm = v.clamp(5.0, 100.0);
+        }
+        if let Some(v) = args.get("enable_facing").and_then(|v| v.as_bool()) {
+            cfg.enable_facing = v;
+        }
+        if let Some(v) = args.get("enable_contour_25d").and_then(|v| v.as_bool()) {
+            cfg.enable_contour_25d = v;
+        }
+        if let Some(v) = args.get("enable_drilling").and_then(|v| v.as_bool()) {
+            cfg.enable_drilling = v;
+        }
+        if let Some(v) = args.get("enable_3axis_surface").and_then(|v| v.as_bool()) {
+            cfg.enable_3axis_surface = v;
+        }
+        if let Some(v) = args.get("enable_5axis_indexed").and_then(|v| v.as_bool()) {
+            cfg.enable_5axis_indexed = v;
+        }
+
+        let res = generate_cam_program(
+            &self.doc,
+            &self.last_build.mesh,
+            &self.last_build.mass_props,
+            &cfg,
+        );
+
+        let output_path = if let Some(op) = args.get("output_path").and_then(|v| v.as_str()) {
+            let p = PathBuf::from(op);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = std::fs::write(&p, res.gcode.as_bytes()) {
+                return ToolResult::err(format!("Failed to write G-code file: {e}"), json!({}));
+            }
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let op_specs: [(u8, &str, usize); 5] = [
+            (1, "2.5D Facing", 0),
+            (2, "2.5D Contour Roughing", 1),
+            (3, "Drilling Cycle", 3),
+            (4, "3-Axis Surface Finishing", 2),
+            (5, "5-Axis 3+2 Indexed", 4),
+        ];
+        let mut operations = Vec::new();
+        for (op_idx, op_name, tool_idx) in op_specs {
+            let cut_segs = res
+                .segments
+                .iter()
+                .filter(|s| s.op_index == op_idx && !s.rapid)
+                .count();
+            let rapid_segs = res
+                .segments
+                .iter()
+                .filter(|s| s.op_index == op_idx && s.rapid)
+                .count();
+            if cut_segs + rapid_segs > 0 {
+                let tool = res.tools.get(tool_idx);
+                operations.push(json!({
+                    "op_index": op_idx,
+                    "name": op_name,
+                    "tool_number": tool.map(|t| t.number),
+                    "tool_name": tool.map(|t| t.name.as_str()),
+                    "diameter_mm": tool.map(|t| t.diameter_mm),
+                    "rpm": tool.map(|t| t.rpm),
+                    "feed_mm_min": tool.map(|t| t.feed_mm_min),
+                    "cut_segments": cut_segs,
+                    "rapid_segments": rapid_segs,
+                    "total_segments": cut_segs + rapid_segs,
+                }));
+            }
+        }
+
+        let is_unverified_draft = matches!(
+            res.safety.verification_status,
+            CamVerificationStatus::UnverifiedDraft
+        );
+        let gcode_lines = res.gcode.lines().count();
+        let gcode_preview = if args
+            .get("include_gcode_preview")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            Some(
+                res.gcode
+                    .lines()
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            None
+        };
+
+        ToolResult::ok(json!({
+            "ok": true,
+            "controller": controller_str,
+            "controller_label": post.label(),
+            "file_ext": post.file_ext(),
+            "is_unverified_draft": is_unverified_draft,
+            "verification_status": format!("{:?}", res.safety.verification_status),
+            "disclaimer": res.safety.disclaimer,
+            "operations": operations,
+            "estimated_cycle_time_min": res.estimated_time_min,
+            "total_cut_length_mm": res.total_cut_length_mm,
+            "total_rapid_length_mm": res.total_rapid_length_mm,
+            "total_segments": res.segments.len(),
+            "detected_holes": res.detected_holes,
+            "detected_tilted_faces": res.detected_tilted_faces,
+            "stock_min_mm": res.stock_min,
+            "stock_max_mm": res.stock_max,
+            "safety_report": {
+                "envelope_checks_passed": res.safety.envelope_checks_passed,
+                "travel_violations": res.safety.travel_violations,
+                "rapid_collisions": res.safety.rapid_collisions,
+                "holder_collisions": res.safety.holder_collisions,
+                "fixture_collisions": res.safety.fixture_collisions,
+                "postprocessor_warnings": res.safety.postprocessor_warnings,
+                "removed_volume_cm3": res.safety.removed_volume_cm3,
+            },
+            "gcode_lines": gcode_lines,
+            "gcode_bytes": res.gcode.len(),
+            "gcode_preview": gcode_preview,
+            "output_path": output_path,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 20: cad_drawing_annotate
+    // -------------------------------------------------------------------------
+    fn tool_drawing_annotate(&mut self, args: &Value) -> ToolResult {
+        let mut drw = self.last_drawing.clone().unwrap_or_else(|| {
+            let mut d = DrawingDocument::default();
+            d.title = self.doc.name.clone();
+            d
+        });
+
+        if args
+            .get("clear_existing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            drw.manual_dimensions.clear();
+            drw.datum_tags.clear();
+            drw.gdt_callouts.clear();
+        }
+
+        if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
+            drw.title = t.to_string();
+        }
+        if let Some(pn) = args.get("part_number").and_then(|v| v.as_str()) {
+            drw.part_number = pn.to_string();
+        }
+        if let Some(rev) = args.get("revision").and_then(|v| v.as_str()) {
+            drw.revision = rev.to_string();
+        }
+        if let Some(sf) = args.get("surface_finish").and_then(|v| v.as_str()) {
+            drw.surface_finish = sf.to_string();
+        }
+        if let Some(gt) = args.get("general_tolerance").and_then(|v| v.as_str()) {
+            drw.general_tolerance = gt.to_string();
+        }
+        if let Some(sz) = args.get("sheet_size").and_then(|v| v.as_str()) {
+            drw.sheet_size = match sz.to_ascii_uppercase().as_str() {
+                "A3" | "A3LANDSCAPE" => SheetSize::A3Landscape,
+                _ => SheetSize::A4Landscape,
+            };
+        }
+
+        let mut added_dims = 0usize;
+        if let Some(dims) = args.get("manual_dimensions").and_then(|v| v.as_array()) {
+            let mut next_id = drw
+                .manual_dimensions
+                .iter()
+                .map(|m| m.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            for (idx, d) in dims.iter().enumerate() {
+                let kind_str = d.get("kind").and_then(|v| v.as_str()).unwrap_or("linear");
+                let kind = match kind_str.to_ascii_lowercase().as_str() {
+                    "linear" => ManualDimensionKind::Linear,
+                    "diameter" | "dia" => ManualDimensionKind::Diameter,
+                    "radius" | "rad" => ManualDimensionKind::Radius,
+                    "angle" => ManualDimensionKind::Angle,
+                    other => {
+                        return ToolResult::err(
+                            format!("manual_dimensions[{idx}]: unknown kind '{other}'"),
+                            json!({ "valid": ["linear", "diameter", "radius", "angle"] }),
+                        );
+                    }
+                };
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    d.get("x1_mm").and_then(|v| v.as_f64()),
+                    d.get("y1_mm").and_then(|v| v.as_f64()),
+                    d.get("x2_mm").and_then(|v| v.as_f64()),
+                    d.get("y2_mm").and_then(|v| v.as_f64()),
+                ) else {
+                    return ToolResult::err(
+                        format!(
+                            "manual_dimensions[{idx}] requires numeric x1_mm, y1_mm, x2_mm, y2_mm"
+                        ),
+                        json!({}),
+                    );
+                };
+                let text_x = d
+                    .get("text_x_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5 * (x1 + x2));
+                let text_y = d
+                    .get("text_y_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5 * (y1 + y2) - 4.0);
+                let value_text = d
+                    .get("value_text")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{:.2}", (x2 - x1).hypot(y2 - y1)));
+                let tolerance_fit = d
+                    .get("tolerance_fit")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                drw.manual_dimensions.push(ManualDimension {
+                    id: next_id,
+                    kind,
+                    x1_mm: x1,
+                    y1_mm: y1,
+                    x2_mm: x2,
+                    y2_mm: y2,
+                    text_x_mm: text_x,
+                    text_y_mm: text_y,
+                    value_text,
+                    tolerance_fit,
+                });
+                next_id += 1;
+                added_dims += 1;
+            }
+        }
+
+        let mut added_datums = 0usize;
+        if let Some(tags) = args.get("datum_tags").and_then(|v| v.as_array()) {
+            for (idx, t) in tags.iter().enumerate() {
+                let Some(letter) = t.get("letter").and_then(|v| v.as_str()) else {
+                    return ToolResult::err(
+                        format!("datum_tags[{idx}] requires 'letter'"),
+                        json!({}),
+                    );
+                };
+                let (Some(x), Some(y)) = (
+                    t.get("x_mm").and_then(|v| v.as_f64()),
+                    t.get("y_mm").and_then(|v| v.as_f64()),
+                ) else {
+                    return ToolResult::err(
+                        format!("datum_tags[{idx}] requires numeric 'x_mm' and 'y_mm'"),
+                        json!({}),
+                    );
+                };
+                drw.datum_tags.push(DatumTag {
+                    letter: letter.trim().to_uppercase(),
+                    x_mm: x,
+                    y_mm: y,
+                });
+                added_datums += 1;
+            }
+        }
+
+        let mut added_gdt = 0usize;
+        if let Some(gdts) = args.get("gdt_callouts").and_then(|v| v.as_array()) {
+            for (idx, g) in gdts.iter().enumerate() {
+                let sym_str = g
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("flatness");
+                let symbol = match sym_str.to_ascii_lowercase().as_str() {
+                    "flatness" | "flat" => GdtSymbol::Flatness,
+                    "parallelism" | "par" => GdtSymbol::Parallelism,
+                    "perpendicularity" | "perp" => GdtSymbol::Perpendicularity,
+                    "concentricity" | "conc" => GdtSymbol::Concentricity,
+                    "runout" | "run" => GdtSymbol::Runout,
+                    "position" | "pos" => GdtSymbol::Position,
+                    other => {
+                        return ToolResult::err(
+                            format!("gdt_callouts[{idx}]: unknown symbol '{other}'"),
+                            json!({ "valid": ["flatness", "parallelism", "perpendicularity", "concentricity", "runout", "position"] }),
+                        );
+                    }
+                };
+                let Some(tol) = g.get("tolerance_mm").and_then(|v| v.as_f64()) else {
+                    return ToolResult::err(
+                        format!("gdt_callouts[{idx}] requires numeric 'tolerance_mm'"),
+                        json!({}),
+                    );
+                };
+                if !tol.is_finite() || tol <= 0.0 {
+                    return ToolResult::err(
+                        format!("gdt_callouts[{idx}]: tolerance_mm must be finite and > 0"),
+                        json!({}),
+                    );
+                }
+                let datum = g
+                    .get("datum")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_uppercase();
+                let note = g
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                drw.gdt_callouts.push(GdtCallout {
+                    symbol,
+                    tolerance_mm: tol,
+                    datum,
+                    note,
+                });
+                added_gdt += 1;
+            }
+        }
+
+        let model_fp = self.model_fingerprint().unwrap_or_default();
+        let drawing_fp = compute_drawing_fingerprint(&drw, &model_fp);
+        let invalidation_reason = drw.approval_invalidation_reason(&model_fp);
+        let is_approved = invalidation_reason.is_none();
+
+        let payload = json!({
+            "ok": true,
+            "title": drw.title,
+            "part_number": drw.part_number,
+            "revision": drw.revision,
+            "sheet_size": format!("{:?}", drw.sheet_size),
+            "surface_finish": drw.surface_finish,
+            "general_tolerance": drw.general_tolerance,
+            "added": {
+                "manual_dimensions": added_dims,
+                "datum_tags": added_datums,
+                "gdt_callouts": added_gdt,
+            },
+            "manual_dimensions_count": drw.manual_dimensions.len(),
+            "datum_tags_count": drw.datum_tags.len(),
+            "gdt_callouts_count": drw.gdt_callouts.len(),
+            "manual_dimensions": drw.manual_dimensions,
+            "datum_tags": drw.datum_tags,
+            "gdt_callouts": drw.gdt_callouts,
+            "model_fingerprint_sha256": model_fp,
+            "drawing_fingerprint_sha256": drawing_fp,
+            "is_approved": is_approved,
+            "is_draft_unapproved": !is_approved,
+            "approval_invalidation_reason": invalidation_reason,
+        });
+        self.last_drawing = Some(drw);
+        ToolResult::ok(payload)
     }
 
     // -------------------------------------------------------------------------
@@ -1981,6 +3617,297 @@ fn parse_u32_vec(v: Option<&Value>) -> Vec<u32> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_mate_axis(s: &str) -> Option<MateAxis> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "x" | "+x" | "-x" => Some(MateAxis::X),
+        "y" | "+y" | "-y" => Some(MateAxis::Y),
+        "z" | "+z" | "-z" => Some(MateAxis::Z),
+        _ => None,
+    }
+}
+
+fn parse_mate_anchor(v: Option<&Value>) -> Option<MateAnchor> {
+    let obj = v?.as_object()?;
+    let origin_mm = parse_vec3_opt(obj.get("origin_mm"))?;
+    let axis = parse_vec3_opt(obj.get("axis"))?;
+    Some(MateAnchor::new(origin_mm, axis))
+}
+
+fn parse_mate_kind(m: &Value) -> Result<MateKind, String> {
+    let kind = m
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or("missing mate 'type'")?
+        .to_ascii_lowercase();
+    let axis = parse_mate_axis(m.get("axis").and_then(|v| v.as_str()).unwrap_or("y"))
+        .ok_or("invalid mate 'axis' (expected x|y|z)")?;
+    match kind.as_str() {
+        "rigid" => Ok(MateKind::Rigid {
+            offset_mm: parse_vec3_opt(m.get("offset_mm")).unwrap_or([0.0, 0.0, 0.0]),
+        }),
+        "coincident" => Ok(MateKind::Coincident {
+            axis,
+            offset_mm: m.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        }),
+        "concentric" => Ok(MateKind::Concentric { axis }),
+        "distance" => Ok(MateKind::Distance {
+            axis,
+            distance_mm: m
+                .get("distance_mm")
+                .and_then(|v| v.as_f64())
+                .ok_or("distance mate requires 'distance_mm'")?,
+        }),
+        "revolute" => Ok(MateKind::Revolute {
+            axis,
+            axial_offset_mm: m
+                .get("axial_offset_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+        }),
+        "slider" | "prismatic" => Ok(MateKind::Slider {
+            axis,
+            angle_deg: m.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        }),
+        "parallel" => Ok(MateKind::Parallel { axis }),
+        "perpendicular" => Ok(MateKind::Perpendicular { axis }),
+        "angle" => Ok(MateKind::Angle {
+            axis,
+            angle_deg: m
+                .get("angle_deg")
+                .and_then(|v| v.as_f64())
+                .ok_or("angle mate requires 'angle_deg'")?,
+        }),
+        "limit_distance" => Ok(MateKind::LimitDistance {
+            axis,
+            min_mm: m.get("min_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            max_mm: m.get("max_mm").and_then(|v| v.as_f64()).unwrap_or(50.0),
+        }),
+        "gear_ratio" | "gear" => Ok(MateKind::GearRatio {
+            axis,
+            ratio: m.get("ratio").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        }),
+        other => Err(format!(
+            "unknown mate type '{other}' (rigid|coincident|concentric|distance|revolute|slider|parallel|perpendicular|angle|limit_distance|gear_ratio)"
+        )),
+    }
+}
+
+fn constraint_refs_any(c: &SketchConstraint, removed: &HashSet<EntityId>) -> bool {
+    match *c {
+        SketchConstraint::Fixed { point, .. } => removed.contains(&point),
+        SketchConstraint::Coincident { a, b, .. }
+        | SketchConstraint::Horizontal { a, b, .. }
+        | SketchConstraint::Vertical { a, b, .. }
+        | SketchConstraint::Distance { a, b, .. }
+        | SketchConstraint::HorizontalDistance { a, b, .. }
+        | SketchConstraint::VerticalDistance { a, b, .. } => {
+            removed.contains(&a) || removed.contains(&b)
+        }
+        SketchConstraint::Radius { circle, .. } => removed.contains(&circle),
+        SketchConstraint::Parallel { line_a, line_b, .. }
+        | SketchConstraint::Perpendicular { line_a, line_b, .. }
+        | SketchConstraint::EqualLength { line_a, line_b, .. }
+        | SketchConstraint::Angle { line_a, line_b, .. } => {
+            removed.contains(&line_a) || removed.contains(&line_b)
+        }
+        SketchConstraint::EqualRadius {
+            circle_a, circle_b, ..
+        }
+        | SketchConstraint::Concentric {
+            circle_a, circle_b, ..
+        } => removed.contains(&circle_a) || removed.contains(&circle_b),
+        SketchConstraint::TangentLineCircle { line, circle, .. } => {
+            removed.contains(&line) || removed.contains(&circle)
+        }
+        SketchConstraint::Symmetric {
+            a, b, axis_line, ..
+        } => removed.contains(&a) || removed.contains(&b) || removed.contains(&axis_line),
+    }
+}
+
+fn add_sketch_entities_from_json(
+    sketch: &mut Sketch2D,
+    ents: &[Value],
+) -> Result<Vec<Value>, String> {
+    let mut created_entities: Vec<Value> = Vec::new();
+    for (idx, item) in ents.iter().enumerate() {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let construction = item
+            .get("construction")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        match kind {
+            "circle" => {
+                let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let radius = match item.get("radius").and_then(|v| v.as_f64()) {
+                    Some(r) => r,
+                    None => match item.get("diameter").and_then(|v| v.as_f64()) {
+                        Some(d) => d * 0.5,
+                        None => {
+                            return Err(format!(
+                                "Entity #{idx} (circle) requires 'radius' or 'diameter'"
+                            ));
+                        }
+                    },
+                };
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(format!(
+                        "Entity #{idx} (circle): radius must be finite and > 0"
+                    ));
+                }
+                let eid = sketch.add_circle(cx, cy, radius, construction);
+                created_entities.push(json!({ "index": idx, "type": "circle", "id": eid }));
+            }
+            "rectangle" => {
+                let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let Some(width) = item.get("width").and_then(|v| v.as_f64()) else {
+                    return Err(format!("Entity #{idx} (rectangle) requires 'width'"));
+                };
+                let Some(height) = item.get("height").and_then(|v| v.as_f64()) else {
+                    return Err(format!("Entity #{idx} (rectangle) requires 'height'"));
+                };
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                    return Err(format!(
+                        "Entity #{idx} (rectangle): width and height must be > 0"
+                    ));
+                }
+                let eid = sketch.add_rectangle(cx, cy, width, height, construction);
+                created_entities.push(json!({ "index": idx, "type": "rectangle", "id": eid }));
+            }
+            "constrained_rect" => {
+                let x0 = item.get("x0").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y0 = item.get("y0").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let Some(width) = item.get("width").and_then(|v| v.as_f64()) else {
+                    return Err(format!("Entity #{idx} (constrained_rect) requires 'width'"));
+                };
+                let Some(height) = item.get("height").and_then(|v| v.as_f64()) else {
+                    return Err(format!(
+                        "Entity #{idx} (constrained_rect) requires 'height'"
+                    ));
+                };
+                let ids = sketch.add_constrained_rect(x0, y0, width, height);
+                created_entities
+                    .push(json!({ "index": idx, "type": "constrained_rect", "line_ids": ids }));
+            }
+            "slot" => {
+                let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(-10.0);
+                let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
+                let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let width = item.get("width").and_then(|v| v.as_f64()).unwrap_or(8.0);
+                if !width.is_finite() || width <= 0.0 {
+                    return Err(format!("Entity #{idx} (slot): width must be > 0"));
+                }
+                let eid = sketch.add_slot(x1, y1, x2, y2, width, construction);
+                created_entities.push(json!({ "index": idx, "type": "slot", "id": eid }));
+            }
+            "polygon" => {
+                let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let radius = item
+                    .get("radius")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(20.0);
+                let sides = item.get("sides").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                let ids = sketch.add_polygon(cx, cy, radius, sides, construction);
+                created_entities
+                    .push(json!({ "index": idx, "type": "polygon", "line_ids": ids }));
+            }
+            "point" => {
+                let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = item.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let fixed = item.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let eid = sketch.add_point(x, y, fixed);
+                created_entities.push(json!({ "index": idx, "type": "point", "id": eid }));
+            }
+            "line" => {
+                let (p1, p2) = if let (Some(a), Some(b)) = (
+                    item.get("start_id").and_then(|v| v.as_u64()),
+                    item.get("end_id").and_then(|v| v.as_u64()),
+                ) {
+                    (a as EntityId, b as EntityId)
+                } else {
+                    let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
+                    let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    (
+                        sketch.add_point(x1, y1, false),
+                        sketch.add_point(x2, y2, false),
+                    )
+                };
+                let eid = sketch.add_line(p1, p2, construction);
+                created_entities.push(json!({
+                    "index": idx, "type": "line", "id": eid, "start_id": p1, "end_id": p2
+                }));
+            }
+            "polyline_closed" => {
+                let Some(pts_arr) = item.get("points").and_then(|v| v.as_array()) else {
+                    return Err(format!(
+                        "Entity #{idx} (polyline_closed) requires 'points': [[x,y], ...]"
+                    ));
+                };
+                if pts_arr.len() < 3 {
+                    return Err(format!(
+                        "Entity #{idx} (polyline_closed) requires >= 3 points"
+                    ));
+                }
+                let mut pt_ids = Vec::with_capacity(pts_arr.len());
+                for p in pts_arr {
+                    let Some(pair) = p.as_array() else {
+                        return Err("Each point must be [x, y]".into());
+                    };
+                    if pair.len() != 2 {
+                        return Err("Each point must have 2 coordinates".into());
+                    }
+                    let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                        return Err("Point coordinates must be numbers".into());
+                    };
+                    pt_ids.push(sketch.add_point(x, y, false));
+                }
+                let mut line_ids = Vec::with_capacity(pt_ids.len());
+                for i in 0..pt_ids.len() {
+                    line_ids.push(sketch.add_line(
+                        pt_ids[i],
+                        pt_ids[(i + 1) % pt_ids.len()],
+                        construction,
+                    ));
+                }
+                created_entities.push(json!({
+                    "index": idx, "type": "polyline_closed", "point_ids": pt_ids, "line_ids": line_ids
+                }));
+            }
+            "arc_3pt" => {
+                let x1 = item.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y1 = item.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let xm = item.get("xm").and_then(|v| v.as_f64()).unwrap_or(5.0);
+                let ym = item.get("ym").and_then(|v| v.as_f64()).unwrap_or(5.0);
+                let x2 = item.get("x2").and_then(|v| v.as_f64()).unwrap_or(10.0);
+                let y2 = item.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                match sketch.add_arc_3pt(x1, y1, xm, ym, x2, y2, construction) {
+                    Some(eid) => {
+                        created_entities
+                            .push(json!({ "index": idx, "type": "arc_3pt", "id": eid }));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Entity #{idx} (arc_3pt): 3 points are collinear or invalid"
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Unknown sketch entity type '{other}' (valid: circle, rectangle, constrained_rect, slot, polygon, point, line, polyline_closed, arc_3pt)"
+                ));
+            }
+        }
+    }
+    Ok(created_entities)
 }
 
 fn add_sketch_constraint_from_json(sk: &mut Sketch2D, c: &Value) -> Result<(), String> {
@@ -2138,6 +4065,24 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::LoftConic { top_dia_mm, .. }, "top_dia_mm") => *top_dia_mm = as_f64()?,
         (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => *height_mm = as_f64()?,
         (FeatureKind::RevolveBoss { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
+        (FeatureKind::RevolveCut { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
+        (FeatureKind::SweepProfile { cut, .. }, "cut") => *cut = as_bool()?,
+        (FeatureKind::SweepProfile { spine_points, .. }, "spine_points") => {
+            let arr = val
+                .as_array()
+                .ok_or("Field 'spine_points' expects an array of [x, y, z] points")?;
+            if arr.len() < 2 {
+                return Err("Field 'spine_points' requires at least 2 points".into());
+            }
+            let mut pts = Vec::with_capacity(arr.len());
+            for p in arr {
+                pts.push(
+                    parse_vec3_opt(Some(p))
+                        .ok_or("Every spine point must be a [x, y, z] triple")?,
+                );
+            }
+            *spine_points = pts;
+        }
         (FeatureKind::Draft { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
         (FeatureKind::LinearPattern { count_x, .. }, "count_x") => *count_x = as_u32()?,
         (FeatureKind::LinearPattern { count_z, .. }, "count_z") => *count_z = as_u32()?,

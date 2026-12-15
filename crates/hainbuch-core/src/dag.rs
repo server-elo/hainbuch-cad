@@ -41,7 +41,8 @@ impl DependencyGraph {
                     }
                 }
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
-                | FeatureKind::RevolveBoss { sketch_id, .. } => {
+                | FeatureKind::RevolveBoss { sketch_id, .. }
+                | FeatureKind::SweepProfile { sketch_id, .. } => {
                     produces_solid = true;
                     if existing_ids.contains(sketch_id) {
                         p.push(*sketch_id);
@@ -50,7 +51,8 @@ impl DependencyGraph {
                         p.push(base);
                     }
                 }
-                FeatureKind::ExtrudeCut { sketch_id, .. } => {
+                FeatureKind::ExtrudeCut { sketch_id, .. }
+                | FeatureKind::RevolveCut { sketch_id, .. } => {
                     produces_solid = true;
                     if existing_ids.contains(sketch_id) {
                         p.push(*sketch_id);
@@ -188,7 +190,7 @@ impl DependencyGraph {
             | FeatureKind::MultiSketchLoft { .. }
             | FeatureKind::Rib { .. }
             | FeatureKind::ImportedStep { .. } => true,
-            FeatureKind::SweepPipe { cut, .. } => !*cut,
+            FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
     }
@@ -197,6 +199,7 @@ impl DependencyGraph {
     pub fn requires_base_body(kind: &FeatureKind) -> bool {
         match kind {
             FeatureKind::ExtrudeCut { .. }
+            | FeatureKind::RevolveCut { .. }
             | FeatureKind::HoleWizard { .. }
             | FeatureKind::CircularHolePattern { .. }
             | FeatureKind::Fillet { .. }
@@ -207,6 +210,7 @@ impl DependencyGraph {
             | FeatureKind::Draft { .. }
             | FeatureKind::LinearPattern { .. }
             | FeatureKind::CircularBodyPattern { .. }
+            | FeatureKind::BooleanCombine { .. }
             | FeatureKind::SketchOnFace { .. } => true,
             FeatureKind::RefPlane {
                 definition:
@@ -215,13 +219,13 @@ impl DependencyGraph {
                     | Some(RefPlaneDef::TangentToCylinder { .. }),
                 ..
             } => true,
-            FeatureKind::SweepPipe { cut, .. } => *cut,
+            FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => *cut,
             _ => false,
         }
     }
 
     /// Returns true if this feature anchors topological face/edge references to its parent solid.
-    fn has_topological_body_ref(kind: &FeatureKind) -> bool {
+    pub(crate) fn has_topological_body_ref(kind: &FeatureKind) -> bool {
         match kind {
             FeatureKind::SketchOnFace { .. } => true,
             FeatureKind::RefPlane {
@@ -278,7 +282,9 @@ impl DependencyGraph {
                 } => vec![*pid],
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
-                | FeatureKind::RevolveBoss { sketch_id, .. } => vec![*sketch_id],
+                | FeatureKind::RevolveBoss { sketch_id, .. }
+                | FeatureKind::RevolveCut { sketch_id, .. }
+                | FeatureKind::SweepProfile { sketch_id, .. } => vec![*sketch_id],
                 FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.clone(),
                 FeatureKind::BooleanCombine {
                     secondary_sketch_id,
@@ -364,7 +370,9 @@ impl DependencyGraph {
                 } => *parent_plane_id == Some(id),
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
-                | FeatureKind::RevolveBoss { sketch_id, .. } => *sketch_id == id,
+                | FeatureKind::RevolveBoss { sketch_id, .. }
+                | FeatureKind::RevolveCut { sketch_id, .. }
+                | FeatureKind::SweepProfile { sketch_id, .. } => *sketch_id == id,
                 FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.contains(&id),
                 FeatureKind::BooleanCombine {
                     secondary_sketch_id,

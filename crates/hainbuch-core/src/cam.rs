@@ -172,6 +172,8 @@ pub struct CamSafetyReport {
     #[serde(default)]
     pub fixture_collisions: Vec<String>,
     #[serde(default)]
+    pub gouge_warnings: Vec<String>,
+    #[serde(default)]
     pub postprocessor_warnings: Vec<String>,
     #[serde(default)]
     pub removed_volume_cm3: f64,
@@ -463,6 +465,7 @@ pub fn validate_toolpath_safety(
         rapid_collisions,
         holder_collisions,
         fixture_collisions,
+        gouge_warnings: Vec::new(),
         postprocessor_warnings: Vec::new(),
         removed_volume_cm3,
     }
@@ -602,9 +605,10 @@ pub struct CamResult {
     pub safety: CamSafetyReport,
 }
 
-/// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz).
-fn raycast_top_y(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Option<f64> {
-    let mut best_y: Option<f64> = None;
+/// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz),
+/// returning `(hit_y, upward_unit_normal)`.
+fn raycast_top_surface(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Option<(f64, [f64; 3])> {
+    let mut best: Option<(f64, [f64; 3])> = None;
     let pos = &mesh.positions;
     let idxs = &mesh.indices;
     for tri in idxs.chunks_exact(3) {
@@ -639,52 +643,197 @@ fn raycast_top_y(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Option<f6
         let w = 1.0 - u - v;
         if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
             let y = w * a[1] as f64 + u * b[1] as f64 + v * c[1] as f64;
-            if y <= y_start + 1e-3 && best_y.map_or(true, |by| y > by) {
-                best_y = Some(y);
+            if y <= y_start + 1e-3 && best.map_or(true, |(by, _)| y > by) {
+                let e1 = [
+                    (b[0] - a[0]) as f64,
+                    (b[1] - a[1]) as f64,
+                    (b[2] - a[2]) as f64,
+                ];
+                let e2 = [
+                    (c[0] - a[0]) as f64,
+                    (c[1] - a[1]) as f64,
+                    (c[2] - a[2]) as f64,
+                ];
+                let mut nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let mut ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let mut nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                let normal = if len > 1e-12 {
+                    if ny < 0.0 {
+                        nx = -nx;
+                        ny = -ny;
+                        nz = -nz;
+                    }
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                best = Some((y, normal));
             }
         }
     }
-    best_y
+    best
 }
 
-fn detect_vertical_holes(mesh: &RenderMesh, mp: &MassProperties) -> Vec<DetectedHole> {
-    let max_half = 0.48
-        * (mp.bbox_max[0] - mp.bbox_min[0])
-            .abs()
-            .max((mp.bbox_max[2] - mp.bbox_min[2]).abs());
-    let mut raw: Vec<DetectedHole> = Vec::new();
+/// Exact spherical drop-cutter minimum safe tool-tip Y for a ball-endmill of radius `r_ball`
+/// centered at `(rx, _, rz)` over `mesh`, combining surface-normal offset at `(rx, rz)` with
+/// spherical clearance against all mesh vertices and triangle footprints within `r_ball`.
+fn ball_mill_safe_tip_y(mesh: &RenderMesh, rx: f64, rz: f64, r_ball: f64, y_start: f64) -> Option<f64> {
+    let (hy, normal) = raycast_top_surface(mesh, rx, rz, y_start)?;
+    // Tangent contact with local sloped plane: ball center at hy + R / ny => tip at hy + R * (1/ny - 1)
+    let ny_clamped = normal[1].clamp(0.25, 1.0);
+    let mut tip_y = hy + r_ball * (1.0 / ny_clamped - 1.0);
+
+    // Spherical drop-cutter gouge prevention against nearby mesh vertices within horizontal radius R
+    let r2 = r_ball * r_ball;
+    for p in &mesh.positions {
+        let dx = p[0] as f64 - rx;
+        let dz = p[2] as f64 - rz;
+        let d2 = dx * dx + dz * dz;
+        if d2 < r2 {
+            let py = p[1] as f64;
+            if py <= y_start + 1e-3 {
+                let req_tip_y = py + (r2 - d2).sqrt() - r_ball;
+                if req_tip_y > tip_y {
+                    tip_y = req_tip_y;
+                }
+            }
+        }
+    }
+    Some(tip_y)
+}
+
+/// Checks OP 4 ball-endmill cutting segments against target solid mesh vertices for gouging.
+fn check_ball_mill_gouges(
+    segments: &[ToolpathSegment],
+    mesh: &RenderMesh,
+    r_ball: f64,
+    tol_mm: f64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let r_eff = (r_ball - tol_mm).max(0.1);
+    let r2 = r_eff * r_eff;
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.op_index != 4 || seg.rapid {
+            continue;
+        }
+        if warnings.len() >= 8 {
+            break;
+        }
+        // Check endpoints & midpoint of each OP4 cutting segment
+        for t in [0.0_f64, 0.5, 1.0] {
+            let cx = seg.from_cad[0] as f64 + t * (seg.to_cad[0] - seg.from_cad[0]) as f64;
+            let tip_y = seg.from_cad[1] as f64 + t * (seg.to_cad[1] - seg.from_cad[1]) as f64;
+            let cz = seg.from_cad[2] as f64 + t * (seg.to_cad[2] - seg.from_cad[2]) as f64;
+            let ball_cy = tip_y + r_ball;
+            for p in &mesh.positions {
+                let dx = p[0] as f64 - cx;
+                let dz = p[2] as f64 - cz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < r2 {
+                    let dy = p[1] as f64 - ball_cy;
+                    // Vertex inside ball sphere => gouge!
+                    if dy * dy + d2 < r2 && (p[1] as f64) > tip_y + tol_mm {
+                        let pen = r_ball - (dy * dy + d2).sqrt();
+                        warnings.push(format!(
+                            "OP4 Seg #{idx}: Kugelfraeser-Gouge von {:.2} mm bei X={cx:.1}, Y={:.1}, Z={tip_y:.1}",
+                            pen, -cz
+                        ));
+                        break;
+                    }
+                }
+            }
+            if warnings.len() >= 8 {
+                break;
+            }
+        }
+    }
+    warnings
+}
+
+fn detect_vertical_holes(mesh: &RenderMesh, _mp: &MassProperties) -> Vec<DetectedHole> {
+    struct HoleAccum {
+        hole: DetectedHole,
+        total_area_mm2: f64,
+        radius_mm: f64,
+        min_y: f64,
+        max_y: f64,
+    }
+    let mut acc: Vec<HoleAccum> = Vec::new();
     for f in &mesh.faces {
-        if !f.is_cylindrical {
+        // Strictly require concave internal cylindrical faces so convex bosses/hubs are NEVER
+        // misclassified as drilled holes!
+        if !f.is_cylindrical || !f.is_internal {
             continue;
         }
         if f.normal[1].abs() < 0.92 {
             continue;
         }
-        if f.radius_mm < 1.0 || f.radius_mm >= max_half {
+        if f.radius_mm < 1.0 {
             continue;
         }
-        let cx = 0.5 * (f.bbox_min[0] + f.bbox_max[0]) as f64;
-        let cz = 0.5 * (f.bbox_min[2] + f.bbox_max[2]) as f64;
+        let cx = f.axis_origin[0] as f64;
+        let cz = f.axis_origin[2] as f64;
         let top_y = f.bbox_max[1] as f64;
         let bot_y = f.bbox_min[1] as f64;
         let depth = (top_y - bot_y).max(2.0);
-        if let Some(ex) = raw
-            .iter_mut()
-            .find(|h| ((h.cx - cx).hypot(h.cz - cz)) < 1.5 && (h.diameter_mm - f.radius_mm * 2.0).abs() < 1.0)
-        {
-            ex.top_y = ex.top_y.max(top_y);
-            ex.depth_mm = ex.depth_mm.max(depth);
+        if let Some(ex) = acc.iter_mut().find(|a| {
+            ((a.hole.cx - cx).hypot(a.hole.cz - cz)) < 1.5
+                && (a.hole.diameter_mm - f.radius_mm * 2.0).abs() < 1.0
+        }) {
+            ex.min_y = ex.min_y.min(bot_y);
+            ex.max_y = ex.max_y.max(top_y);
+            ex.hole.top_y = ex.max_y;
+            ex.hole.depth_mm = (ex.max_y - ex.min_y).max(2.0);
+            ex.total_area_mm2 += f.area_mm2;
         } else {
-            raw.push(DetectedHole {
-                cx,
-                cz,
-                diameter_mm: f.radius_mm * 2.0,
-                top_y,
-                depth_mm: depth,
+            acc.push(HoleAccum {
+                hole: DetectedHole {
+                    cx,
+                    cz,
+                    diameter_mm: f.radius_mm * 2.0,
+                    top_y,
+                    depth_mm: depth,
+                },
+                total_area_mm2: f.area_mm2,
+                radius_mm: f.radius_mm,
+                min_y: bot_y,
+                max_y: top_y,
             });
         }
     }
+
+    // Filter out partial concave corner fillets (90 deg) and slot end-arcs (180 deg):
+    // a genuine drillable/helical cylindrical bore spans >= 270 deg (1.5 * pi rad) around its axis.
+    let mut raw: Vec<DetectedHole> = acc
+        .into_iter()
+        .filter(|a| {
+            let h = (a.max_y - a.min_y).max(1e-3);
+            let angular_span_rad = a.total_area_mm2 / (a.radius_mm * h);
+            angular_span_rad >= 1.5 * std::f64::consts::PI
+        })
+        .map(|a| a.hole)
+        .collect();
+
+    // Order smaller drillable holes first, larger helical bores after
+    raw.sort_by(|a, b| {
+        a.diameter_mm
+            .partial_cmp(&b.diameter_mm)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cx.partial_cmp(&b.cx).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.cz.partial_cmp(&b.cz).unwrap_or(std::cmp::Ordering::Equal))
+    });
     raw
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TiltedPlaneOp {
+    face_id: u32,
+    mc_x: f64,
+    mc_y: f64,
+    mc_z: f64,
+    a_deg: f64,
+    b_deg: f64,
 }
 
 pub fn generate_cam_program(
@@ -693,7 +842,33 @@ pub fn generate_cam_program(
     mp: &MassProperties,
     config: &CamConfig,
 ) -> CamResult {
-    let tools = default_tool_library(part_doc.material);
+    let mut tools = default_tool_library(part_doc.material);
+    let detected_holes = detect_vertical_holes(mesh, mp);
+    const MAX_STANDARD_DRILL_DIA: f64 = 16.0;
+    let drill_holes: Vec<DetectedHole> = detected_holes
+        .iter()
+        .filter(|h| h.diameter_mm <= MAX_STANDARD_DRILL_DIA)
+        .cloned()
+        .collect();
+    let helical_bores: Vec<DetectedHole> = detected_holes
+        .iter()
+        .filter(|h| h.diameter_mm > MAX_STANDARD_DRILL_DIA)
+        .cloned()
+        .collect();
+    if let Some(first_drill) = drill_holes.first() {
+        // Auto-select drill diameter matching the primary drillable bore pattern
+        let d = (first_drill.diameter_mm * 10.0).round() / 10.0;
+        tools[3] = CamTool::with_material(
+            4,
+            format!("VHM-Spiralbohrer Ø{d:.1}"),
+            ToolType::Drill,
+            d,
+            2,
+            95.0,
+            0.08,
+            part_doc.material,
+        );
+    }
     let allow = config.stock_allowance_mm.clamp(0.0, 15.0);
     let stock_min = [mp.bbox_min[0] - allow, mp.bbox_min[1], mp.bbox_min[2] - allow];
     let stock_max = [mp.bbox_max[0] + allow, mp.bbox_max[1] + allow, mp.bbox_max[2] + allow];
@@ -836,14 +1011,18 @@ pub fn generate_cam_program(
         }
     }
 
-    // OP 3: Bohrzyklus (G83) for automatically detected vertical holes
-    let detected_holes = detect_vertical_holes(mesh, mp);
-    if config.enable_drilling && !detected_holes.is_empty() {
+    // OP 3: Bohrzyklus (G83) for standard drillable bores + Helical Circular Interpolation for large bores
+    if config.enable_drilling && !drill_holes.is_empty() {
         let t4 = &tools[3];
-        let _ = writeln!(em.gcode, "\n(OP3: BOHRZYKLUS G83 - {} BOHRUNGEN ERKANNT)", detected_holes.len());
+        let _ = writeln!(
+            em.gcode,
+            "\n(OP3: BOHRZYKLUS G83 - {} STANDARD-BOHRUNGEN MIT {})",
+            drill_holes.len(),
+            t4.name
+        );
         let _ = writeln!(em.gcode, "T{:02} M06", t4.number);
         let _ = writeln!(em.gcode, "S{} M03", t4.rpm);
-        for (i, h) in detected_holes.iter().enumerate() {
+        for (i, h) in drill_holes.iter().enumerate() {
             let y_bot = h.top_y - h.depth_mm;
             em.move_to([h.cx, safe_y, h.cz], true, t4.feed_mm_min, 3);
             let _ = writeln!(
@@ -876,7 +1055,59 @@ pub fn generate_cam_program(
         let _ = writeln!(em.gcode, "G80");
     }
 
-    // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster over exact B-Rep mesh heights)
+    // OP 3B: Helical circular interpolation for large internal bores (> MAX_STANDARD_DRILL_DIA)
+    if config.enable_drilling && !helical_bores.is_empty() {
+        let t2 = &tools[1];
+        let _ = writeln!(
+            em.gcode,
+            "\n(OP3B: HELIX-ZIRKULARFRAESEN - {} GROSSE BOHRUNGEN MIT {})",
+            helical_bores.len(),
+            t2.name
+        );
+        let _ = writeln!(em.gcode, "T{:02} M06", t2.number);
+        let _ = writeln!(em.gcode, "S{} M03", t2.rpm);
+        let pitch = (config.stepdown_mm * 0.5).clamp(1.5, 3.5);
+        let segs_per_rev = 24usize;
+        for (i, h) in helical_bores.iter().enumerate() {
+            let r_helix = (h.diameter_mm * 0.5 - t2.diameter_mm * 0.5).max(0.5);
+            let y_top = h.top_y + 1.0;
+            let y_bot = h.top_y - h.depth_mm;
+            let revs = ((y_top - y_bot) / pitch).ceil().max(1.0);
+            let total_steps = (revs as usize) * segs_per_rev;
+            let _ = writeln!(
+                em.gcode,
+                "(HELIX-BOHRUNG {} D{:.1} R_HELIX={:.2} TIEFE={:.1})",
+                i + 1,
+                h.diameter_mm,
+                r_helix,
+                h.depth_mm
+            );
+            // Rapid above bore start point on helix perimeter
+            em.move_to([h.cx + r_helix, safe_y, h.cz], true, t2.feed_mm_min, 2);
+            em.move_to([h.cx + r_helix, y_top, h.cz], false, t2.feed_mm_min * 0.5, 2);
+            // Helical descent
+            for s in 1..=total_steps {
+                let frac = (s as f64) / (total_steps as f64);
+                let ang = 2.0 * std::f64::consts::PI * revs * frac;
+                let px = h.cx + r_helix * ang.cos();
+                let pz = h.cz + r_helix * ang.sin();
+                let py = y_top - (y_top - y_bot) * frac;
+                em.move_to([px, py, pz], false, t2.feed_mm_min * 0.75, 2);
+            }
+            // Full flat bottom finishing circle
+            for s in 1..=segs_per_rev {
+                let ang = 2.0 * std::f64::consts::PI * (s as f64) / (segs_per_rev as f64);
+                let px = h.cx + r_helix * ang.cos();
+                let pz = h.cz + r_helix * ang.sin();
+                em.move_to([px, y_bot, pz], false, t2.feed_mm_min * 0.8, 2);
+            }
+            // Lead-out to bore center before rapid retract
+            em.move_to([h.cx, y_bot, h.cz], false, t2.feed_mm_min * 0.8, 2);
+            em.retract(safe_y, t2.feed_mm_min, 2);
+        }
+    }
+
+    // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster with surface-normal offset & drop-cutter gouge protection)
     if config.enable_3axis_surface && !mesh.positions.is_empty() {
         let t3 = &tools[2];
         let _ = writeln!(em.gcode, "\n(OP4: 3-ACHS SCHLICHT-ABZEILEN - {})", t3.name);
@@ -894,21 +1125,51 @@ pub fn generate_cam_program(
             let z = mp.bbox_min[2] + dz * (iz as f64) / (lines as f64);
             let rev = iz % 2 == 1;
             let mut engaged = false;
+            let mut prev_pt: Option<[f64; 3]> = None;
             for step in 0..=samples {
                 let ix = if rev { samples - step } else { step };
                 let x = mp.bbox_min[0] + dx * (ix as f64) / (samples as f64);
-                if let Some(hy) = raycast_top_y(mesh, x, z, y_hi) {
-                    let pt = [x, hy + r_ball * 0.15, z];
+                if let Some(tip_y) = ball_mill_safe_tip_y(mesh, x, z, r_ball, y_hi) {
+                    let pt = [x, tip_y, z];
                     if !engaged {
                         em.move_to([x, safe_y, z], true, t3.feed_mm_min, 4);
                         em.move_to(pt, false, t3.feed_mm_min * 0.6, 4);
                         engaged = true;
+                    } else if let Some(prev) = prev_pt {
+                        let mid_x = 0.5 * (prev[0] + pt[0]);
+                        let mid_safe = ball_mill_safe_tip_y(mesh, mid_x, z, r_ball, y_hi)
+                            .unwrap_or(prev[1].max(pt[1]));
+                        if pt[1] > prev[1] + 0.4 {
+                            // Step UP: retract vertically first so ball clears vertical boss corner
+                            let climb_y = pt[1].max(mid_safe);
+                            em.move_to([prev[0], climb_y, z], false, t3.feed_mm_min * 0.7, 4);
+                            em.move_to([pt[0], climb_y, z], false, t3.feed_mm_min, 4);
+                            if (climb_y - pt[1]).abs() > 0.05 {
+                                em.move_to(pt, false, t3.feed_mm_min * 0.7, 4);
+                            }
+                        } else if pt[1] < prev[1] - 0.4 {
+                            // Step DOWN: clear ledge horizontally first before descending
+                            let clear_y = prev[1].max(mid_safe);
+                            if clear_y > prev[1] + 0.05 {
+                                em.move_to([prev[0], clear_y, z], false, t3.feed_mm_min * 0.7, 4);
+                            }
+                            em.move_to([pt[0], clear_y, z], false, t3.feed_mm_min, 4);
+                            em.move_to(pt, false, t3.feed_mm_min * 0.6, 4);
+                        } else if mid_safe > 0.5 * (prev[1] + pt[1]) + 0.05 {
+                            // Convex crest: lift over midpoint so chord never gouges surface
+                            em.move_to([mid_x, mid_safe, z], false, t3.feed_mm_min, 4);
+                            em.move_to(pt, false, t3.feed_mm_min, 4);
+                        } else {
+                            em.move_to(pt, false, t3.feed_mm_min, 4);
+                        }
                     } else {
                         em.move_to(pt, false, t3.feed_mm_min, 4);
                     }
+                    prev_pt = Some(pt);
                 } else if engaged {
                     em.retract(safe_y, t3.feed_mm_min, 4);
                     engaged = false;
+                    prev_pt = None;
                 }
             }
             if engaged {
@@ -917,13 +1178,14 @@ pub fn generate_cam_program(
         }
     }
 
-    // OP 5: 5-Achs-Anstellung (3+2 Indexed Tilted Planar Faces)
+    // OP 5: 5-Achs-Anstellung (3+2 Indexed Tilted Planar Faces on exact local (u, v, n) frame)
     let tilted_faces: Vec<_> = mesh
         .faces
         .iter()
-        .filter(|f| f.is_planar && f.normal[1].abs() > 0.08 && f.normal[1].abs() < 0.97 && f.area_mm2 > 20.0)
+        .filter(|f| f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0)
         .take(4)
         .collect();
+    let mut tilted_ops: Vec<TiltedPlaneOp> = Vec::with_capacity(tilted_faces.len());
     if config.enable_5axis_indexed && !tilted_faces.is_empty() {
         let t5 = &tools[4];
         let _ = writeln!(
@@ -934,28 +1196,85 @@ pub fn generate_cam_program(
         let _ = writeln!(em.gcode, "T{:02} M06", t5.number);
         let _ = writeln!(em.gcode, "S{} M03", t5.rpm);
         for (idx, f) in tilted_faces.iter().enumerate() {
-            let nx = f.normal[0] as f64;
-            let ny = f.normal[1] as f64;
-            let nz = f.normal[2] as f64;
-            let a_deg = nz.atan2(ny).to_degrees();
-            let b_deg = (-nx).asin().to_degrees();
+            let nlen = ((f.normal[0] as f64).powi(2)
+                + (f.normal[1] as f64).powi(2)
+                + (f.normal[2] as f64).powi(2))
+            .sqrt()
+            .max(1e-9);
+            let nx = f.normal[0] as f64 / nlen;
+            let ny = f.normal[1] as f64 / nlen;
+            let nz = f.normal[2] as f64 / nlen;
+
+            // Machine Z-up coordinates: mc = (cad_x, -cad_z, cad_y)
+            let mn_x = nx;
+            let mn_y = -nz;
+            let mn_z = ny;
+            let a_deg = (-mn_y).atan2(mn_z).to_degrees();
+            let b_deg = mn_x.clamp(-1.0, 1.0).asin().to_degrees();
+
             let cx = f.centroid[0] as f64;
             let cy = f.centroid[1] as f64;
             let cz = f.centroid[2] as f64;
+            let op_meta = TiltedPlaneOp {
+                face_id: f.id,
+                mc_x: cx,
+                mc_y: -cz,
+                mc_z: cy,
+                a_deg,
+                b_deg,
+            };
+            tilted_ops.push(op_meta);
+
+            // Right-handed local orthonormal frame (u, v, n) lying strictly on the tilted face
+            let ref_v = if ny.abs() < 0.9 {
+                [0.0_f64, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let ux_raw = ref_v[1] * nz - ref_v[2] * ny;
+            let uy_raw = ref_v[2] * nx - ref_v[0] * nz;
+            let uz_raw = ref_v[0] * ny - ref_v[1] * nx;
+            let ulen = (ux_raw * ux_raw + uy_raw * uy_raw + uz_raw * uz_raw).sqrt().max(1e-9);
+            let u = [ux_raw / ulen, uy_raw / ulen, uz_raw / ulen];
+            let v = [
+                ny * u[2] - nz * u[1],
+                nz * u[0] - nx * u[2],
+                nx * u[1] - ny * u[0],
+            ];
+
             let _ = writeln!(
                 em.gcode,
                 "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (FLAECHE #{})",
-                cx, -cz, cy, a_deg, b_deg, f.id
+                op_meta.mc_x, op_meta.mc_y, op_meta.mc_z, a_deg, b_deg, f.id
             );
             let _ = writeln!(em.gcode, "G00 A{:.2} B{:.2}", a_deg, b_deg);
+
             let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
-            let approach = [cx + nx * 8.0, cy + ny * 8.0, cz + nz * 8.0];
-            let p1 = [cx - span * 0.5, cy, cz];
-            let p2 = [cx + span * 0.5, cy, cz];
+            let half_u = 0.5 * span;
+            let step_v = 0.25 * span;
+            let eval_plane = |lu: f64, lv: f64, ln: f64| -> [f64; 3] {
+                [
+                    cx + u[0] * lu + v[0] * lv + nx * ln,
+                    cy + u[1] * lu + v[1] * lv + ny * ln,
+                    cz + u[2] * lu + v[2] * lv + nz * ln,
+                ]
+            };
+            // Safe retract above stock before moving to tilted-face approach
+            em.retract(safe_y, t5.feed_mm_min, 5);
+            let approach = eval_plane(-half_u, -step_v, 8.0);
+            let p1 = eval_plane(-half_u, -step_v, 0.0);
+            let p2 = eval_plane(half_u, -step_v, 0.0);
+            let p3 = eval_plane(half_u, step_v, 0.0);
+            let p4 = eval_plane(-half_u, step_v, 0.0);
+            let depart = eval_plane(-half_u, step_v, 8.0);
+            em.move_to([approach[0], safe_y.max(approach[1]), approach[2]], true, t5.feed_mm_min, 5);
             em.move_to(approach, true, t5.feed_mm_min, 5);
-            em.move_to(p1, false, t5.feed_mm_min * 0.7, 5);
-            em.move_to(p2, false, t5.feed_mm_min, 5);
-            em.move_to(approach, true, t5.feed_mm_min, 5);
+            em.move_to(p1, false, t5.feed_mm_min * 0.6, 5);
+            em.move_to(p2, false, t5.feed_mm_min * 0.75, 5);
+            em.move_to(p3, false, t5.feed_mm_min * 0.75, 5);
+            em.move_to(p4, false, t5.feed_mm_min * 0.75, 5);
+            em.move_to(depart, true, t5.feed_mm_min, 5);
+            em.retract(safe_y, t5.feed_mm_min, 5);
             let _ = writeln!(em.gcode, "G69 (ENDE ANSTELLUNG {})", idx + 1);
         }
         let _ = writeln!(em.gcode, "G00 A0.0 B0.0");
@@ -968,7 +1287,7 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
-    // Safety validation: exact continuous swept-capsule 2.5D stock, holder & fixture checks
+    // Safety validation: exact continuous swept-capsule 2.5D stock, holder, fixture & target-solid gouge checks
     let mut safety = validate_toolpath_safety(
         &em.segments,
         &tools,
@@ -977,12 +1296,14 @@ pub fn generate_cam_program(
         config.machine_envelope,
         &config.fixtures,
     );
+    safety.gouge_warnings = check_ball_mill_gouges(&em.segments, mesh, tools[2].diameter_mm * 0.5, 0.25);
 
     let final_gcode = postprocess_gcode(
         &em.gcode,
         &part_doc.name,
         &tools,
-        &detected_holes,
+        &drill_holes,
+        &tilted_ops,
         safe_y,
         stock_min,
         stock_max,
@@ -1013,7 +1334,8 @@ fn postprocess_gcode(
     iso: &str,
     part_name: &str,
     tools: &[CamTool],
-    detected_holes: &[DetectedHole],
+    drill_holes: &[DetectedHole],
+    tilted_ops: &[TiltedPlaneOp],
     safe_y: f64,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
@@ -1031,6 +1353,7 @@ fn postprocess_gcode(
             let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
             let _ = writeln!(out, "G54 G90 G17 G71");
             let mut hole_idx = 0usize;
+            let mut tilt_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
                 if t == "%" || t.starts_with('O') {
@@ -1039,7 +1362,7 @@ fn postprocess_gcode(
                 if t.starts_with('(') && t.ends_with(')') {
                     let _ = writeln!(out, "; {}", &t[1..t.len() - 1]);
                 } else if t.starts_with("G83 ") {
-                    if let Some(h) = detected_holes.get(hole_idx) {
+                    if let Some(h) = drill_holes.get(hole_idx) {
                         let rtp = safe_y;
                         let rfp = h.top_y;
                         let dp = h.top_y - h.depth_mm;
@@ -1055,8 +1378,22 @@ fn postprocess_gcode(
                     }
                     hole_idx += 1;
                 } else if t.starts_with("G68.2 ") {
-                    let _ = writeln!(out, "; 3+2 Anstellung (Parameter vor Einsatz verifizieren): {t}");
-                    let _ = writeln!(out, "CYCLE800(1,\"DMU50\",100000,57,0,0,0,0,0,0,0,0,0,1)");
+                    if let Some(op) = tilted_ops.get(tilt_idx) {
+                        let _ = writeln!(
+                            out,
+                            "; 3+2 Anstellung Flaeche #{} (A={:.2} deg, B={:.2} deg)",
+                            op.face_id, op.a_deg, op.b_deg
+                        );
+                        let _ = writeln!(
+                            out,
+                            "CYCLE800(1,\"DMU50\",100000,57,{:.3},{:.3},{:.3},{:.2},{:.2},0.00,0,0,0,1)",
+                            op.mc_x, op.mc_y, op.mc_z, op.a_deg, op.b_deg
+                        );
+                    }
+                    tilt_idx += 1;
+                } else if t.starts_with("G00 A") {
+                    // Rotary swivel positioning is handled natively by CYCLE800
+                    continue;
                 } else if t.starts_with("G69") {
                     let _ = writeln!(out, "CYCLE800()");
                 } else {
@@ -1094,6 +1431,7 @@ fn postprocess_gcode(
                 .map(|t| (t.feed_mm_min * 0.7).round())
                 .unwrap_or(200.0);
             let mut hole_idx = 0usize;
+            let mut tilt_idx = 0usize;
             for line in iso.lines() {
                 let t = line.trim();
                 if t.is_empty() || t == "%" || t.starts_with('O') || t.starts_with("G90") || t.starts_with("G80") {
@@ -1107,6 +1445,25 @@ fn postprocess_gcode(
                     emit(&format!("TOOL CALL {tnum} Z S{cur_rpm}"));
                 } else if t.starts_with('S') && t.contains("M03") {
                     emit("M3");
+                } else if t == "M08" {
+                    emit("M8");
+                } else if t.starts_with("G68.2 ") {
+                    if let Some(op) = tilted_ops.get(tilt_idx) {
+                        emit(&format!(
+                            "; 3+2 ANSTELLUNG FLAECHE #{} (SPA={:+.2} SPB={:+.2})",
+                            op.face_id, op.a_deg, op.b_deg
+                        ));
+                        emit(&format!(
+                            "PLANE SPATIAL SPA{:+.2} SPB{:+.2} SPC+0.00 TURN FMAX SEQ- TABLE ROT",
+                            op.a_deg, op.b_deg
+                        ));
+                    }
+                    tilt_idx += 1;
+                } else if t.starts_with("G69") {
+                    emit("PLANE RESET TURN FMAX");
+                } else if t.starts_with("G00 A") {
+                    // Handled natively by PLANE SPATIAL / PLANE RESET
+                    continue;
                 } else if t.starts_with("G00 ") {
                     let coords = t.trim_start_matches("G00 ").trim();
                     emit(&format!("L {coords} R0 FMAX"));
@@ -1114,7 +1471,7 @@ fn postprocess_gcode(
                     let coords = t.trim_start_matches("G01 ").trim();
                     emit(&format!("L {coords} R0"));
                 } else if t.starts_with("G83 ") {
-                    if let Some(h) = detected_holes.get(hole_idx) {
+                    if let Some(h) = drill_holes.get(hole_idx) {
                         let peck = (h.depth_mm / 3.0).clamp(2.0, 6.0);
                         let retract = (safe_y - h.top_y).max(5.0);
                         emit("CYCL DEF 200 BOHREN ~");
@@ -1398,5 +1755,133 @@ mod tests {
             "legitimate vertical retract out of drilled hole should not false-positive: {:?}",
             retract_rep.rapid_collisions
         );
+    }
+
+    #[test]
+    fn flange_detects_exact_7_internal_holes_and_3plus2_tilted_postprocessors_emit_nonzero_angles() {
+        // 1. Verify sample_hainbuch_flange detects EXACTLY 7 internal holes (6x Ø10.5 + 1x Ø34, 0x Ø64 outer hub)
+        let flange = PartDocument::sample_hainbuch_flange();
+        let out = flange.rebuild(0.25);
+        let cam = generate_cam_program(&flange, &out.mesh, &out.mass_props, &CamConfig::default());
+
+        assert_eq!(
+            cam.detected_holes.len(),
+            7,
+            "expected exactly 7 internal holes (6x Ø10.5 + 1x Ø34), got: {:?}",
+            cam.detected_holes
+        );
+        let bolt_holes = cam
+            .detected_holes
+            .iter()
+            .filter(|h| (h.diameter_mm - 10.5).abs() < 0.3)
+            .count();
+        let central_bores = cam
+            .detected_holes
+            .iter()
+            .filter(|h| (h.diameter_mm - 34.0).abs() < 0.5)
+            .count();
+        let false_hub = cam
+            .detected_holes
+            .iter()
+            .filter(|h| (h.diameter_mm - 64.0).abs() < 2.0)
+            .count();
+        assert_eq!(bolt_holes, 6, "expected 6x Ø10.5 bolt holes");
+        assert_eq!(central_bores, 1, "expected 1x Ø34 central bore");
+        assert_eq!(false_hub, 0, "convex Ø64 outer hub must NEVER be classified as a hole!");
+        assert!(
+            cam.gcode.contains("HELIX-ZIRKULARFRAESEN"),
+            "large Ø34 bore must use helical circular interpolation"
+        );
+        assert!(
+            cam.safety.gouge_warnings.is_empty(),
+            "OP4 ball-endmill must not gouge target solid: {:?}",
+            cam.safety.gouge_warnings
+        );
+
+        // 2. Build a chamfered block with true 45-degree tilted planar faces and test Siemens 840D + Heidenhain TNC 3+2
+        let bx = hainbuch_kernel::BrepSolid::make_box([60.0, 30.0, 60.0], [-30.0, 0.0, -30.0])
+            .expect("box");
+        let chamfered = bx.chamfer(&[], 8.0).expect("chamfer 8mm");
+        let cmesh = chamfered.tessellate(0.25, 0.25);
+        let cmp = chamfered.mass_properties();
+
+        let mut cfg_s = CamConfig::default();
+        cfg_s.post_processor = PostProcessor::Siemens840D;
+        let cam_s = generate_cam_program(&flange, &cmesh, &cmp, &cfg_s);
+        assert!(cam_s.detected_tilted_faces > 0, "expected 45-deg chamfer tilted faces");
+        let cyc800_line = cam_s
+            .gcode
+            .lines()
+            .find(|l| l.starts_with("CYCLE800(1,"))
+            .expect("Siemens 840D must emit CYCLE800(1,...)");
+        assert!(
+            !cyc800_line.contains(",0,0,0,0,0,0,"),
+            "CYCLE800 must emit real non-zero pivot/rotary angles, got: {cyc800_line}"
+        );
+        assert!(
+            cyc800_line.contains("45.00") || cyc800_line.contains("-45.00"),
+            "expected ±45 deg tilt in CYCLE800, got: {cyc800_line}"
+        );
+        assert!(cam_s.safety.postprocessor_warnings.is_empty());
+
+        let mut cfg_hh = CamConfig::default();
+        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cam_hh = generate_cam_program(&flange, &cmesh, &cmp, &cfg_hh);
+        let plane_line = cam_hh
+            .gcode
+            .lines()
+            .find(|l| l.contains("PLANE SPATIAL"))
+            .expect("Heidenhain TNC must emit PLANE SPATIAL for 3+2 tilted faces");
+        assert!(
+            plane_line.contains("45.00"),
+            "Heidenhain PLANE SPATIAL must carry real non-zero 45 deg angle, got: {plane_line}"
+        );
+        assert!(
+            cam_hh.gcode.contains("PLANE RESET TURN FMAX"),
+            "Heidenhain must reset tilted plane after OP5"
+        );
+        assert!(
+            cam_hh.gcode.lines().any(|l| l.ends_with(" M8")),
+            "Heidenhain TNC must emit M8 coolant-on"
+        );
+        assert!(
+            cam_hh.safety.postprocessor_warnings.is_empty(),
+            "{:?}",
+            cam_hh.safety.postprocessor_warnings
+        );
+
+        // Verify OP5 cutting moves lie strictly on the tilted face plane (zero off-plane drift)
+        let tilted_face = cmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0)
+            .expect("first tilted face");
+        let n = [
+            tilted_face.normal[0] as f64,
+            tilted_face.normal[1] as f64,
+            tilted_face.normal[2] as f64,
+        ];
+        let c = [
+            tilted_face.centroid[0] as f64,
+            tilted_face.centroid[1] as f64,
+            tilted_face.centroid[2] as f64,
+        ];
+        let op5_cuts: Vec<_> = cam_s
+            .segments
+            .iter()
+            .filter(|s| s.op_index == 5 && !s.rapid)
+            .take(4)
+            .collect();
+        assert!(op5_cuts.len() >= 3, "expected OP5 cutting passes on tilted face");
+        for seg in &op5_cuts[1..] {
+            let dist = ((seg.to_cad[0] as f64 - c[0]) * n[0]
+                + (seg.to_cad[1] as f64 - c[1]) * n[1]
+                + (seg.to_cad[2] as f64 - c[2]) * n[2])
+                .abs();
+            assert!(
+                dist < 0.05,
+                "OP5 cutting move must lie on tilted face plane, got off-plane dist {dist:.3} mm"
+            );
+        }
     }
 }

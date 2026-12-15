@@ -119,6 +119,24 @@ impl DocumentController {
         Some(tx.label)
     }
 
+    /// Marks the active transaction as modified without forcing a full 3D rebuild (e.g. metadata rename).
+    pub fn mark_tx_modified_metadata(&mut self) {
+        if let Some(ref mut tx) = self.active_tx {
+            tx.modified = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Pushes a pre-captured `PartDocument` snapshot as ONE atomic Undo step (used when a UI widget
+    /// mutates `self.doc` directly before returning `changed = true`).
+    pub fn push_undo_snapshot(&mut self, snapshot: PartDocument) {
+        if self.active_tx.is_some() {
+            self.commit_transaction();
+        }
+        self.undo.push(snapshot);
+        self.dirty = true;
+    }
+
     /// Pushes one atomic Undo checkpoint (committing any open transaction first) and marks dirty.
     pub fn push_undo_atomic(&mut self) {
         if self.active_tx.is_some() {
@@ -287,5 +305,27 @@ mod tests {
             !ctrl.undo.can_undo(),
             "20 drags inside 1 transaction must produce exactly 1 undo step"
         );
+    }
+
+    #[test]
+    fn undo_snapshot_before_parameter_edit_restores_previous_value() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        ctrl.doc.set_parameter("Test_D", "100", "mm", "Initial");
+        ctrl.rebuild_no_autosave();
+        assert_eq!(ctrl.resolved_parameters.get("Test_D").copied(), Some(100.0));
+
+        // Capture pre-mutation snapshot BEFORE mutating doc (matches ui_parameters workflow)
+        let pre_snap = ctrl.doc.clone();
+        ctrl.doc.set_parameter("Test_D", "145", "mm", "Geaendert");
+        ctrl.push_undo_snapshot(pre_snap);
+        ctrl.rebuild_no_autosave();
+        assert_eq!(ctrl.resolved_parameters.get("Test_D").copied(), Some(145.0));
+
+        // Single undo must restore exact prior parameter value 100.0 (not 145.0!)
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.resolved_parameters.get("Test_D").copied(), Some(100.0));
+        // Redo must restore 145.0
+        assert!(ctrl.redo_step());
+        assert_eq!(ctrl.resolved_parameters.get("Test_D").copied(), Some(145.0));
     }
 }

@@ -417,8 +417,8 @@ impl Sketch2D {
     /// Catches NaN/Infinity, zero/negative dimensions, excessive coordinates, and stale entity IDs.
     pub fn validate_inputs(&self) -> Vec<String> {
         let mut errs = Vec::new();
-        let ok_coord = |v: f64| v.is_finite() && v.abs() <= MAX_SKETCH_DIM_MM;
-        let ok_pos = |v: f64| v.is_finite() && v > 1e-4 && v <= MAX_SKETCH_DIM_MM;
+        let ok_coord = is_valid_coord;
+        let ok_pos = is_valid_pos_dim;
 
         let mut points: HashSet<EntityId> = HashSet::new();
         let mut lines: HashSet<EntityId> = HashSet::new();
@@ -988,6 +988,215 @@ impl Sketch2D {
             }
         }
         false
+    }
+
+    /// Validated dimensional constraint update for parametric global-parameter bindings.
+    /// Rejects non-finite, negative (for Distance/Radius), or out-of-range values.
+    pub fn set_constraint_value(&mut self, cid: ConstraintId, value: f64) -> bool {
+        for c in &mut self.constraints {
+            if c.id() != cid {
+                continue;
+            }
+            match c {
+                SketchConstraint::Distance { value: v, .. } => {
+                    if !value.is_finite() || value < 0.0 || value > MAX_SKETCH_DIM_MM {
+                        return false;
+                    }
+                    *v = value;
+                    return true;
+                }
+                SketchConstraint::HorizontalDistance { value: v, .. }
+                | SketchConstraint::VerticalDistance { value: v, .. } => {
+                    if !is_valid_coord(value) {
+                        return false;
+                    }
+                    *v = value;
+                    return true;
+                }
+                SketchConstraint::Radius { value: v, .. } => {
+                    if !is_valid_pos_dim(value) {
+                        return false;
+                    }
+                    *v = value;
+                    return true;
+                }
+                SketchConstraint::Angle { angle_deg, .. } => {
+                    if !value.is_finite() || value.abs() > 360.0 {
+                        return false;
+                    }
+                    *angle_deg = value;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Validated radius update on a `SketchEntity::Circle` for parametric bindings.
+    pub fn set_circle_radius(&mut self, eid: EntityId, radius: f64) -> bool {
+        if !is_valid_pos_dim(radius) {
+            return false;
+        }
+        for e in &mut self.entities {
+            if let SketchEntity::Circle { id, radius: r, .. } = e {
+                if *id == eid {
+                    *r = radius;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Validated width/height update on a `SketchEntity::Rectangle` for parametric bindings.
+    pub fn set_rectangle_dims(&mut self, eid: EntityId, width: f64, height: f64) -> bool {
+        if !is_valid_pos_dim(width) || !is_valid_pos_dim(height) {
+            return false;
+        }
+        for e in &mut self.entities {
+            if let SketchEntity::Rectangle {
+                id,
+                width: w,
+                height: h,
+                ..
+            } = e
+            {
+                if *id == eid {
+                    *w = width;
+                    *h = height;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Validated geometry update on a `SketchEntity::Slot` for parametric bindings.
+    pub fn set_slot_dims(
+        &mut self,
+        eid: EntityId,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        width: f64,
+    ) -> bool {
+        if !is_valid_slot(x1, y1, x2, y2, width) {
+            return false;
+        }
+        for e in &mut self.entities {
+            if let SketchEntity::Slot {
+                id,
+                x1: sx1,
+                y1: sy1,
+                x2: sx2,
+                y2: sy2,
+                width: sw,
+                ..
+            } = e
+            {
+                if *id == eid {
+                    *sx1 = x1;
+                    *sy1 = y1;
+                    *sx2 = x2;
+                    *sy2 = y2;
+                    *sw = width;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Applies named dimensional overrides from a parameter map.
+    ///
+    /// Supported key formats:
+    /// - `"c:<cid>"` or `"constraint:<cid>"` -> [`Self::set_constraint_value`]
+    /// - `"circle:<eid>.radius"` or `"e:<eid>.radius"` -> [`Self::set_circle_radius`]
+    /// - `"rect:<eid>.width"` / `"rect:<eid>.height"` / `"e:<eid>.width"` / `"e:<eid>.height"`
+    /// - `"slot:<eid>.width"`
+    ///
+    /// Returns the number of dimensions successfully updated.
+    pub fn apply_named_dimensions(&mut self, map: &HashMap<String, f64>) -> usize {
+        let mut applied = 0usize;
+        for (key, &val) in map {
+            if let Some(rest) = key
+                .strip_prefix("c:")
+                .or_else(|| key.strip_prefix("constraint:"))
+            {
+                if let Ok(cid) = rest.parse::<ConstraintId>() {
+                    if self.set_constraint_value(cid, val) {
+                        applied += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some((prefix_id, field)) = key.split_once('.') {
+                if let Some(rest) = prefix_id
+                    .strip_prefix("circle:")
+                    .or_else(|| prefix_id.strip_prefix("e:"))
+                {
+                    if field == "radius" {
+                        if let Ok(eid) = rest.parse::<EntityId>() {
+                            if self.set_circle_radius(eid, val) {
+                                applied += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Some(rest) = prefix_id
+                    .strip_prefix("rect:")
+                    .or_else(|| prefix_id.strip_prefix("e:"))
+                {
+                    if (field == "width" || field == "height") && is_valid_pos_dim(val) {
+                        if let Ok(eid) = rest.parse::<EntityId>() {
+                            let mut matched = false;
+                            for e in &mut self.entities {
+                                if let SketchEntity::Rectangle {
+                                    id, width, height, ..
+                                } = e
+                                {
+                                    if *id == eid {
+                                        if field == "width" {
+                                            *width = val;
+                                        } else {
+                                            *height = val;
+                                        }
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched {
+                                applied += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(rest) = prefix_id
+                    .strip_prefix("slot:")
+                    .or_else(|| prefix_id.strip_prefix("e:"))
+                {
+                    if field == "width" && is_valid_pos_dim(val) {
+                        if let Ok(eid) = rest.parse::<EntityId>() {
+                            for e in &mut self.entities {
+                                if let SketchEntity::Slot { id, width, .. } = e {
+                                    if *id == eid {
+                                        *width = val;
+                                        applied += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        applied
     }
 
     /// Splits a line entity into two connected lines at the projection of `(px, py)` onto the segment.
@@ -1730,7 +1939,46 @@ impl Sketch2D {
             }
         };
 
-        let mut compiled = Vec::with_capacity(self.constraints.len());
+        let mut compiled = Vec::with_capacity(self.constraints.len() + self.entities.len());
+
+        // Implicit rigid-arc invariants: every Arc automatically enforces
+        // |start - center|^2 - |end - center|^2 = 0 so arcs never drift off-radius during solving.
+        for ent in &self.entities {
+            if let SketchEntity::Arc {
+                center, start, end, ..
+            } = *ent
+            {
+                if let (Some(pc), Some(ps), Some(pe)) =
+                    (resolve_pt(center), resolve_pt(start), resolve_pt(end))
+                {
+                    let kind = CC::ArcEqualRadius {
+                        center: pc,
+                        start: ps,
+                        end: pe,
+                    };
+                    let locals = collect_cc_locals(&kind);
+                    let emit = if !locals.is_empty() {
+                        locals.len() <= NV
+                    } else if let (PSlot::Fixed(c), PSlot::Fixed(s), PSlot::Fixed(e)) =
+                        (pc, ps, pe)
+                    {
+                        let r_s2 = (s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2);
+                        let r_e2 = (e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2);
+                        (r_s2 - r_e2).abs() > 1e-6
+                    } else {
+                        false
+                    };
+                    if emit {
+                        compiled.push(Compiled {
+                            id: None,
+                            kind,
+                            locals,
+                        });
+                    }
+                }
+            }
+        }
+
         for c in &self.constraints {
             let cid = c.id();
             let kind_opt = match *c {
@@ -1900,13 +2148,17 @@ impl Sketch2D {
                         resolve_pt(b0),
                         resolve_pt(b1),
                     ) {
-                        (Some(p0), Some(p1), Some(q0), Some(q1)) => Some(CC::Angle {
-                            p0,
-                            p1,
-                            q0,
-                            q1,
-                            cos_target: angle_deg.to_radians().cos(),
-                        }),
+                        (Some(p0), Some(p1), Some(q0), Some(q1)) => {
+                            let (sin_target, cos_target) = angle_deg.to_radians().sin_cos();
+                            Some(CC::Angle {
+                                p0,
+                                p1,
+                                q0,
+                                q1,
+                                sin_target,
+                                cos_target,
+                            })
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -1923,7 +2175,7 @@ impl Sketch2D {
                     continue;
                 }
                 compiled.push(Compiled {
-                    id: cid,
+                    id: Some(cid),
                     kind,
                     locals,
                 });
@@ -1938,77 +2190,283 @@ impl Sketch2D {
         }
     }
 
-    /// Runs a damped Gauss-Newton (Levenberg-Marquardt) constraint solver using exact
-    /// forward-mode AD sparse Jacobians and rank-based DOF classification.
+    /// Runs a connected-component damped Gauss-Newton (Levenberg-Marquardt) constraint solver
+    /// using exact forward-mode AD sparse Jacobians, Householder QR least squares (no `J^T J`
+    /// condition squaring), and QR rank-based DOF classification.
     pub fn solve(&mut self) -> SolveReport {
         let sys = self.build_system();
         let mut x_vec = sys.x0.clone();
         let n = x_vec.len();
+        let tol = 1e-6;
 
-        let x_initial = x_vec.clone();
-        let (r0, _) = sys.residuals(&x_vec);
-        let m = r0.len();
+        // Validate self-contained parametric primitives (Rectangle, Slot) for honest status.
+        let mut invalid_primitives: HashSet<EntityId> = HashSet::new();
+        for ent in &self.entities {
+            match *ent {
+                SketchEntity::Rectangle {
+                    id,
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    ..
+                } if !is_valid_rectangle(cx, cy, width, height) => {
+                    invalid_primitives.insert(id);
+                }
+                SketchEntity::Slot {
+                    id,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    ..
+                } if !is_valid_slot(x1, y1, x2, y2, width) => {
+                    invalid_primitives.insert(id);
+                }
+                _ => {}
+            }
+        }
+
+        // Decompose the constraint graph into independent connected components of variables.
+        let mut dsu = DisjointSet::new(n);
+        let mut const_compiled: Vec<usize> = Vec::new();
+        for (c_idx, c) in sys.compiled.iter().enumerate() {
+            if c.locals.is_empty() {
+                const_compiled.push(c_idx);
+            } else {
+                let first = c.locals[0];
+                for &v in &c.locals[1..] {
+                    dsu.union(first, v);
+                }
+            }
+        }
+
+        let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
+        let mut comp_vars: Vec<Vec<usize>> = Vec::new();
+        let mut comp_compiled: Vec<Vec<usize>> = Vec::new();
+        let mut global_to_local = vec![0usize; n];
+
+        for (g, local_slot) in global_to_local.iter_mut().enumerate() {
+            let root = dsu.find(g);
+            let comp_id = match root_to_comp.get(&root) {
+                Some(&cid) => cid,
+                None => {
+                    let cid = comp_vars.len();
+                    root_to_comp.insert(root, cid);
+                    comp_vars.push(Vec::new());
+                    comp_compiled.push(Vec::new());
+                    cid
+                }
+            };
+            let local_idx = comp_vars[comp_id].len();
+            *local_slot = local_idx;
+            comp_vars[comp_id].push(g);
+        }
+
+        for (c_idx, c) in sys.compiled.iter().enumerate() {
+            if let Some(&first) = c.locals.first() {
+                let root = dsu.find(first);
+                let comp_id = root_to_comp[&root];
+                comp_compiled[comp_id].push(c_idx);
+            }
+        }
+
+        let mut var_status = vec![SolveStatus::UnderDefined; n];
         let mut iterations = 0usize;
+        let mut total_rank = 0usize;
+        let mut total_equations = 0usize;
+        let mut max_res = 0.0_f64;
+        let mut conflicting_constraints: Vec<ConstraintId> = Vec::new();
+        let mut redundant_constraints: Vec<ConstraintId> = Vec::new();
 
-        if n > 0 && m > 0 {
-            let initial_cost: f64 = r0.iter().map(|v| v * v).sum();
-            let mut lambda = 1e-4_f64;
+        // Solve each connected component independently with damped Householder QR.
+        for comp_id in 0..comp_vars.len() {
+            let vars = &comp_vars[comp_id];
+            let c_indices = &comp_compiled[comp_id];
+            let nc = vars.len();
+            if c_indices.is_empty() {
+                for &g in vars {
+                    var_status[g] = SolveStatus::UnderDefined;
+                }
+                continue;
+            }
 
-            for iter in 0..100 {
-                iterations = iter + 1;
-                let (r, _) = sys.residuals(&x_vec);
-                let max_res = r.iter().map(|v| v.abs()).fold(0.0, f64::max);
-                if max_res < 1e-9 {
-                    break;
+            let x_comp_init: Vec<f64> = vars.iter().map(|&g| x_vec[g]).collect();
+            let (mut r_comp, _) = sys.residuals_subset(&x_vec, c_indices);
+            let mc = r_comp.len();
+            let initial_cost: f64 = r_comp.iter().map(|v| v * v).sum();
+            let mut cost_cur = initial_cost;
+            let mut lambda = 1e-6_f64;
+            let mut comp_iters = 0usize;
+            let mut jac_cache: Option<Vec<Vec<(usize, f64)>>> = None;
+            let mut x_best_comp = x_comp_init.clone();
+
+            if mc > 0 {
+                for iter in 0..100 {
+                    let cur_max = r_comp.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                    if cur_max < 1e-9 {
+                        break;
+                    }
+                    comp_iters = iter + 1;
+
+                    let jac_local = jac_cache.get_or_insert_with(|| {
+                        sys.jacobian_subset_local(&x_vec, c_indices, &global_to_local)
+                    });
+
+                    // Row equilibration: scale each equation by 1 / ||J_i||_2 so angular (rad),
+                    // linear (mm), and squared-radius (mm^2) rows share uniform geometric scale
+                    // in both the damped QR step and the backtracking merit function.
+                    let row_weights: Vec<f64> = jac_local
+                        .iter()
+                        .map(|row| {
+                            let rn = sparse_dot(row, row).sqrt();
+                            if rn > 1e-9 {
+                                (1.0 / rn).clamp(1e-6, 1e6)
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    let jac_scaled: Vec<Vec<(usize, f64)>> = jac_local
+                        .iter()
+                        .zip(row_weights.iter())
+                        .map(|(row, &w)| row.iter().map(|&(c, v)| (c, v * w)).collect())
+                        .collect();
+                    let r_scaled: Vec<f64> = r_comp
+                        .iter()
+                        .zip(row_weights.iter())
+                        .map(|(&ri, &w)| ri * w)
+                        .collect();
+                    let merit_cur: f64 = r_scaled.iter().map(|v| v * v).sum();
+
+                    if let Some(dx) = solve_damped_qr(mc, nc, &jac_scaled, &r_scaled, lambda) {
+                        let mut accepted = false;
+                        let mut alpha = 1.0_f64;
+                        for _ls in 0..6 {
+                            for (k, &g) in vars.iter().enumerate() {
+                                x_vec[g] = x_best_comp[k] + alpha * dx[k];
+                            }
+                            let (r_try, _) = sys.residuals_subset(&x_vec, c_indices);
+                            let merit_new: f64 = r_try
+                                .iter()
+                                .zip(row_weights.iter())
+                                .map(|(&ri, &w)| {
+                                    let s = ri * w;
+                                    s * s
+                                })
+                                .sum();
+                            if merit_new.is_finite() && merit_new < merit_cur {
+                                for (k, &g) in vars.iter().enumerate() {
+                                    x_best_comp[k] = x_vec[g];
+                                }
+                                cost_cur = r_try.iter().map(|v| v * v).sum();
+                                r_comp = r_try;
+                                jac_cache = None;
+                                lambda = if alpha >= 1.0 {
+                                    (lambda * 0.3).max(1e-12)
+                                } else {
+                                    (lambda * 0.5).max(1e-12)
+                                };
+                                accepted = true;
+                                break;
+                            }
+                            alpha *= 0.5;
+                        }
+                        if accepted {
+                            let new_max = r_comp.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                            if new_max < 1e-9 {
+                                break;
+                            }
+                        } else {
+                            for (k, &g) in vars.iter().enumerate() {
+                                x_vec[g] = x_best_comp[k];
+                            }
+                            lambda = (lambda * 5.0).min(1e6);
+                        }
+                    } else {
+                        lambda = (lambda * 10.0).min(1e6);
+                    }
                 }
 
-                let jac_rows = sys.jacobian_sparse(&x_vec);
+                if !cost_cur.is_finite() || cost_cur > initial_cost {
+                    for (k, &g) in vars.iter().enumerate() {
+                        x_vec[g] = x_comp_init[k];
+                    }
+                }
+            }
 
-                let mut a = vec![0.0_f64; n * n];
-                let mut b = vec![0.0_f64; n];
-                for (i, row) in jac_rows.iter().enumerate() {
-                    let ri = r[i];
-                    for &(col_j, val_j) in row {
-                        b[col_j] -= val_j * ri;
-                        for &(col_k, val_k) in row {
-                            if col_k >= col_j {
-                                a[col_j * n + col_k] += val_j * val_k;
+            iterations = iterations.max(comp_iters);
+
+            let (r_fin, owners_fin) = sys.residuals_subset(&x_vec, c_indices);
+            let mc_fin = r_fin.len();
+            let comp_max_res = r_fin.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            max_res = max_res.max(comp_max_res);
+            total_equations += mc_fin;
+
+            let jac_fin = sys.jacobian_subset_local(&x_vec, c_indices, &global_to_local);
+            let comp_rank = matrix_rank_qr(mc_fin, nc, &jac_fin);
+            total_rank += comp_rank;
+
+            let comp_dof = (nc as i32) - (comp_rank as i32);
+            let comp_redundant = mc_fin.saturating_sub(comp_rank);
+
+            if comp_redundant > 0 {
+                for rcid in redundant_constraint_ids(&jac_fin, &owners_fin) {
+                    if !redundant_constraints.contains(&rcid) {
+                        redundant_constraints.push(rcid);
+                    }
+                }
+            }
+            if comp_max_res > tol {
+                for (&val, &owner) in r_fin.iter().zip(owners_fin.iter()) {
+                    if val.abs() > tol {
+                        if let Some(cid) = owner {
+                            if !conflicting_constraints.contains(&cid) {
+                                conflicting_constraints.push(cid);
                             }
                         }
                     }
                 }
-                for j in 0..n {
-                    a[j * n + j] += lambda;
-                    for k in 0..j {
-                        a[j * n + k] = a[k * n + j];
-                    }
-                }
+            }
 
-                if let Some(dx) = solve_linear_system(n, &mut a, &mut b) {
-                    let mut x_try = x_vec.clone();
-                    for j in 0..n {
-                        x_try[j] += dx[j];
-                    }
-                    let (r_try, _) = sys.residuals(&x_try);
-                    let cost_old: f64 = r.iter().map(|v| v * v).sum();
-                    let cost_new: f64 = r_try.iter().map(|v| v * v).sum();
-                    if cost_new.is_finite() && cost_new < cost_old {
-                        x_vec = x_try;
-                        lambda = (lambda * 0.3).max(1e-9);
-                    } else {
-                        lambda = (lambda * 5.0).min(1e6);
-                    }
+            let comp_status = if comp_max_res > tol {
+                if comp_redundant > 0 {
+                    SolveStatus::Inconsistent
                 } else {
-                    lambda = (lambda * 10.0).min(1e6);
+                    SolveStatus::NotConverged
+                }
+            } else if comp_redundant > 0 {
+                SolveStatus::OverDefined
+            } else if comp_dof == 0 {
+                SolveStatus::FullyDefined
+            } else {
+                SolveStatus::UnderDefined
+            };
+            for &g in vars {
+                var_status[g] = comp_status;
+            }
+        }
+
+        // Evaluate 0-variable equations (constraints whose referenced points are all fixed).
+        if !const_compiled.is_empty() {
+            let (r_const, owners_const) = sys.residuals_subset(&x_vec, &const_compiled);
+            total_equations += r_const.len();
+            for (&val, &owner) in r_const.iter().zip(owners_const.iter()) {
+                max_res = max_res.max(val.abs());
+                if let Some(cid) = owner {
+                    if !redundant_constraints.contains(&cid) {
+                        redundant_constraints.push(cid);
+                    }
+                    if val.abs() > tol && !conflicting_constraints.contains(&cid) {
+                        conflicting_constraints.push(cid);
+                    }
                 }
             }
+        }
 
-            let (r_post, _) = sys.residuals(&x_vec);
-            let final_cost: f64 = r_post.iter().map(|v| v * v).sum();
-            if !final_cost.is_finite() || final_cost > initial_cost {
-                x_vec = x_initial;
-            }
-
+        // Write solved coordinates and radii back to entities.
+        if n > 0 {
             for ent in &mut self.entities {
                 match ent {
                     SketchEntity::Point { id, x, y, .. } => {
@@ -2027,47 +2485,15 @@ impl Sketch2D {
             }
         }
 
-        let (r_final, owners) = sys.residuals(&x_vec);
-        let max_res = r_final.iter().map(|v| v.abs()).fold(0.0, f64::max);
-        let tol = 1e-6;
-
-        let (rank, jac_rows_final) = if n > 0 && m > 0 {
-            let rows = sys.jacobian_sparse(&x_vec);
-            let mut dense = vec![0.0_f64; m * n];
-            for (i, row) in rows.iter().enumerate() {
-                for &(c, v) in row {
-                    dense[i * n + c] = v;
-                }
-            }
-            (matrix_rank(m, n, &dense), rows)
-        } else {
-            (0, Vec::new())
-        };
+        let m = total_equations;
+        let rank = total_rank;
         let dof = (n as i32) - (rank as i32);
         let redundant_equations = m.saturating_sub(rank);
 
-        let redundant_constraints = if redundant_equations > 0 && !jac_rows_final.is_empty() {
-            redundant_constraint_ids(&jac_rows_final, &owners, n)
-        } else if redundant_equations > 0 {
-            // Case n == 0 && m > 0: all remaining equations are redundant
-            let mut ids = Vec::new();
-            for &cid in &owners {
-                if !ids.contains(&cid) {
-                    ids.push(cid);
-                }
-            }
-            ids
-        } else {
-            Vec::new()
-        };
-
-        let mut conflicting_constraints = Vec::new();
-        let status = if max_res > tol {
-            for (val, cid) in r_final.iter().zip(owners.iter()) {
-                if val.abs() > tol && !conflicting_constraints.contains(cid) {
-                    conflicting_constraints.push(*cid);
-                }
-            }
+        let status = if !invalid_primitives.is_empty() {
+            max_res = max_res.max(1.0);
+            SolveStatus::Inconsistent
+        } else if max_res > tol {
             if redundant_equations > 0 {
                 SolveStatus::Inconsistent
             } else {
@@ -2081,11 +2507,8 @@ impl Sketch2D {
             SolveStatus::UnderDefined
         };
 
-        // Per-entity SolidWorks Blue/Black/Amber/Red status
-        let mut constrained_entities: HashSet<EntityId> = HashSet::new();
-        for c in &self.constraints {
-            collect_constraint_entities(c, &mut constrained_entities);
-        }
+        // Per-entity SolidWorks Blue/Black/Amber/Red status derived from component status
+        // and explicit conflict/redundancy attribution.
         let mut conflicting_entities: HashSet<EntityId> = HashSet::new();
         if !conflicting_constraints.is_empty() {
             for c in &self.constraints {
@@ -2094,48 +2517,78 @@ impl Sketch2D {
                 }
             }
         }
+        let mut redundant_entities: HashSet<EntityId> = HashSet::new();
+        if !redundant_constraints.is_empty() {
+            for c in &self.constraints {
+                if redundant_constraints.contains(&c.id()) {
+                    collect_constraint_entities(c, &mut redundant_entities);
+                }
+            }
+        }
+
+        let point_status = |pid: EntityId| -> SolveStatus {
+            let base = if let Some(&idx) = sys.var_map_pt.get(&pid) {
+                merge_solve_status(var_status[idx], var_status[idx + 1])
+            } else {
+                SolveStatus::FullyDefined
+            };
+            if conflicting_entities.contains(&pid) {
+                SolveStatus::Inconsistent
+            } else if redundant_entities.contains(&pid) {
+                merge_solve_status(base, SolveStatus::OverDefined)
+            } else {
+                base
+            }
+        };
 
         let mut entity_status = HashMap::new();
         for ent in &self.entities {
             let eid = ent.id();
-            let st = match status {
-                SolveStatus::NotConverged => SolveStatus::NotConverged,
-                SolveStatus::Inconsistent => {
-                    if conflicting_entities.contains(&eid) {
+            let mut st = match *ent {
+                SketchEntity::Point { id, fixed, .. } => {
+                    if fixed {
+                        if conflicting_entities.contains(&id) {
+                            SolveStatus::Inconsistent
+                        } else if redundant_entities.contains(&id) {
+                            SolveStatus::OverDefined
+                        } else {
+                            SolveStatus::FullyDefined
+                        }
+                    } else {
+                        point_status(id)
+                    }
+                }
+                SketchEntity::Line { start, end, .. } => {
+                    merge_solve_status(point_status(start), point_status(end))
+                }
+                SketchEntity::Circle { id, center, .. } => {
+                    let cs = point_status(center);
+                    let rs = sys
+                        .var_map_rad
+                        .get(&id)
+                        .map(|&idx| var_status[idx])
+                        .unwrap_or(SolveStatus::UnderDefined);
+                    merge_solve_status(cs, rs)
+                }
+                SketchEntity::Arc {
+                    center, start, end, ..
+                } => merge_solve_status(
+                    merge_solve_status(point_status(center), point_status(start)),
+                    point_status(end),
+                ),
+                SketchEntity::Rectangle { id, .. } | SketchEntity::Slot { id, .. } => {
+                    if invalid_primitives.contains(&id) {
                         SolveStatus::Inconsistent
-                    } else if matches!(
-                        ent,
-                        SketchEntity::Point { fixed: true, .. }
-                            | SketchEntity::Rectangle { .. }
-                            | SketchEntity::Slot { .. }
-                    ) {
-                        SolveStatus::FullyDefined
                     } else {
-                        SolveStatus::UnderDefined
+                        SolveStatus::FullyDefined
                     }
                 }
-                SolveStatus::OverDefined => {
-                    if constrained_entities.contains(&eid) {
-                        SolveStatus::OverDefined
-                    } else if matches!(
-                        ent,
-                        SketchEntity::Point { fixed: true, .. }
-                            | SketchEntity::Rectangle { .. }
-                            | SketchEntity::Slot { .. }
-                    ) {
-                        SolveStatus::FullyDefined
-                    } else {
-                        SolveStatus::UnderDefined
-                    }
-                }
-                SolveStatus::FullyDefined => SolveStatus::FullyDefined,
-                SolveStatus::UnderDefined => match ent {
-                    SketchEntity::Point { fixed: true, .. }
-                    | SketchEntity::Rectangle { .. }
-                    | SketchEntity::Slot { .. } => SolveStatus::FullyDefined,
-                    _ => SolveStatus::UnderDefined,
-                },
             };
+            if conflicting_entities.contains(&eid) {
+                st = SolveStatus::Inconsistent;
+            } else if redundant_entities.contains(&eid) {
+                st = merge_solve_status(st, SolveStatus::OverDefined);
+            }
             entity_status.insert(eid, st);
         }
 
@@ -2169,13 +2622,17 @@ impl Sketch2D {
                 SketchEntity::Circle {
                     id, center, radius, ..
                 } => {
-                    if let Some([cx, cy]) = self.point_coords(center) {
-                        profiles.push(ClosedProfile2D::Circle {
-                            entity_id: id,
-                            cx,
-                            cy,
-                            radius,
-                        });
+                    if is_valid_pos_dim(radius) {
+                        if let Some([cx, cy]) = self.point_coords(center) {
+                            if is_valid_coord(cx) && is_valid_coord(cy) {
+                                profiles.push(ClosedProfile2D::Circle {
+                                    entity_id: id,
+                                    cx,
+                                    cy,
+                                    radius,
+                                });
+                            }
+                        }
                     }
                 }
                 SketchEntity::Rectangle {
@@ -2186,6 +2643,9 @@ impl Sketch2D {
                     height,
                     ..
                 } => {
+                    if !is_valid_rectangle(cx, cy, width, height) {
+                        continue;
+                    }
                     let hw = width * 0.5;
                     let hh = height * 0.5;
                     profiles.push(ClosedProfile2D::Polygon {
@@ -2207,6 +2667,9 @@ impl Sketch2D {
                     width,
                     ..
                 } => {
+                    if !is_valid_slot(x1, y1, x2, y2, width) {
+                        continue;
+                    }
                     let dx = x2 - x1;
                     let dy = y2 - y1;
                     let len = (dx * dx + dy * dy).sqrt();
@@ -2312,35 +2775,136 @@ impl Sketch2D {
             .collect();
 
         if !pieces.is_empty() {
+            // Coincident-aware Union-Find vertex merging:
+            // 1) Merge points linked by SketchConstraint::Coincident
+            // 2) Merge piece endpoints within geometric coincidence tolerance (1e-3 mm)
+            const COINCIDENT_TOL_MM: f64 = 1e-3;
+            let mut pt_to_idx: HashMap<EntityId, usize> = HashMap::new();
+            let mut pt_xy: Vec<[f64; 2]> = Vec::new();
+            let mut pt_fixed: Vec<bool> = Vec::new();
+            for ent in &self.entities {
+                if let SketchEntity::Point {
+                    id, x, y, fixed, ..
+                } = *ent
+                {
+                    if x.is_finite() && y.is_finite() {
+                        let idx = pt_xy.len();
+                        pt_to_idx.insert(id, idx);
+                        pt_xy.push([x, y]);
+                        pt_fixed.push(fixed);
+                    }
+                }
+            }
+
+            let mut dsu = DisjointSet::new(pt_xy.len());
+            for c in &self.constraints {
+                if let SketchConstraint::Coincident { a, b, .. } = *c {
+                    if let (Some(&ia), Some(&ib)) = (pt_to_idx.get(&a), pt_to_idx.get(&b)) {
+                        dsu.union(ia, ib);
+                    }
+                }
+            }
+
+            // Sweep-line geometric coincidence merge across all piece endpoints
+            let mut endpoint_indices: Vec<usize> = Vec::with_capacity(pieces.len() * 2);
+            let mut seen_ep: HashSet<usize> = HashSet::new();
+            for p in &pieces {
+                let (s, e) = p.endpoints();
+                for pid in [s, e] {
+                    if let Some(&idx) = pt_to_idx.get(&pid) {
+                        if seen_ep.insert(idx) {
+                            endpoint_indices.push(idx);
+                        }
+                    }
+                }
+            }
+            endpoint_indices.sort_by(|&a, &b| {
+                pt_xy[a][0]
+                    .partial_cmp(&pt_xy[b][0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for a_pos in 0..endpoint_indices.len() {
+                let ia = endpoint_indices[a_pos];
+                let pa = pt_xy[ia];
+                for &ib in &endpoint_indices[(a_pos + 1)..] {
+                    let pb = pt_xy[ib];
+                    let dx = pb[0] - pa[0];
+                    if dx > COINCIDENT_TOL_MM {
+                        break;
+                    }
+                    let dy = pb[1] - pa[1];
+                    if dx.hypot(dy) <= COINCIDENT_TOL_MM {
+                        dsu.union(ia, ib);
+                    }
+                }
+            }
+
+            // Pick one watertight canonical coordinate per merged vertex cluster
+            // (preferring a fixed point when present).
+            let mut canon_coords: HashMap<usize, ([f64; 2], bool)> = HashMap::new();
+            for idx in 0..pt_xy.len() {
+                let root = dsu.find(idx);
+                let is_fixed = pt_fixed[idx];
+                canon_coords
+                    .entry(root)
+                    .and_modify(|(xy, was_fixed)| {
+                        if is_fixed && !*was_fixed {
+                            *xy = pt_xy[idx];
+                            *was_fixed = true;
+                        }
+                    })
+                    .or_insert((pt_xy[idx], is_fixed));
+            }
+
+            let piece_roots: Vec<Option<(usize, usize)>> = pieces
+                .iter()
+                .map(|p| {
+                    let (s, e) = p.endpoints();
+                    let rs = dsu.find(*pt_to_idx.get(&s)?);
+                    let re = dsu.find(*pt_to_idx.get(&e)?);
+                    if rs == re {
+                        None
+                    } else {
+                        Some((rs, re))
+                    }
+                })
+                .collect();
+
             let mut used = vec![false; pieces.len()];
             for i in 0..pieces.len() {
                 if used[i] {
                     continue;
                 }
-                let (s0, mut cur) = pieces[i].endpoints();
+                let Some((s0, mut cur)) = piece_roots[i] else {
+                    used[i] = true;
+                    continue;
+                };
                 used[i] = true;
-                let mut chain: Vec<(EdgePiece, bool)> = vec![(pieces[i].clone(), false)];
+                let mut chain: Vec<(EdgePiece, bool, usize, usize)> =
+                    vec![(pieces[i].clone(), false, s0, cur)];
                 let mut closed = cur == s0;
 
                 while !closed {
                     let mut found = None;
-                    for (j, p) in pieces.iter().enumerate() {
+                    for j in 0..pieces.len() {
                         if used[j] {
                             continue;
                         }
-                        let (sj, ej) = p.endpoints();
+                        let Some((sj, ej)) = piece_roots[j] else {
+                            continue;
+                        };
                         if sj == cur {
-                            found = Some((j, ej, false));
+                            found = Some((j, cur, ej, false));
                             break;
                         } else if ej == cur {
-                            found = Some((j, sj, true));
+                            found = Some((j, cur, sj, true));
                             break;
                         }
                     }
-                    if let Some((j, next_pt, reversed)) = found {
+                    if let Some((j, from_r, next_r, reversed)) = found {
                         used[j] = true;
-                        chain.push((pieces[j].clone(), reversed));
-                        cur = next_pt;
+                        chain.push((pieces[j].clone(), reversed, from_r, next_r));
+                        cur = next_r;
                         if cur == s0 {
                             closed = true;
                         }
@@ -2350,14 +2914,14 @@ impl Sketch2D {
                 }
 
                 if closed && !chain.is_empty() {
-                    let has_arc = chain.iter().any(|(p, _)| matches!(p, EdgePiece::Arc { .. }));
-                    let eids: Vec<EntityId> = chain.iter().map(|(p, _)| p.id()).collect();
+                    let has_arc = chain
+                        .iter()
+                        .any(|(p, _, _, _)| matches!(p, EdgePiece::Arc { .. }));
+                    let eids: Vec<EntityId> = chain.iter().map(|(p, _, _, _)| p.id()).collect();
                     if !has_arc && chain.len() >= 3 {
                         let mut pts = Vec::with_capacity(chain.len());
-                        for (p, rev) in &chain {
-                            let (s, e) = p.endpoints();
-                            let pid = if *rev { e } else { s };
-                            if let Some(xy) = self.point_coords(pid) {
+                        for (_, _, from_r, _) in &chain {
+                            if let Some(&(xy, _)) = canon_coords.get(from_r) {
                                 pts.push(xy);
                             }
                         }
@@ -2370,12 +2934,11 @@ impl Sketch2D {
                     } else {
                         let mut segs = Vec::with_capacity(chain.len());
                         let mut valid = true;
-                        for (p, rev) in &chain {
+                        for (p, rev, from_r, to_r) in &chain {
                             match *p {
-                                EdgePiece::Line { start, end, .. } => {
-                                    let (p0, p1) = if *rev { (end, start) } else { (start, end) };
-                                    if let (Some(a), Some(b)) =
-                                        (self.point_coords(p0), self.point_coords(p1))
+                                EdgePiece::Line { .. } => {
+                                    if let (Some(&(a, _)), Some(&(b, _))) =
+                                        (canon_coords.get(from_r), canon_coords.get(to_r))
                                     {
                                         segs.push(WireSegment2D::Line { start: a, end: b });
                                     } else {
@@ -2383,19 +2946,14 @@ impl Sketch2D {
                                     }
                                 }
                                 EdgePiece::Arc {
-                                    center,
-                                    start,
-                                    end,
-                                    ccw,
-                                    ..
+                                    center, ccw, ..
                                 } => {
-                                    if let (Some(c), Some(a0), Some(b0)) = (
+                                    if let (Some(c), Some(&(a, _)), Some(&(b, _))) = (
                                         self.point_coords(center),
-                                        self.point_coords(start),
-                                        self.point_coords(end),
+                                        canon_coords.get(from_r),
+                                        canon_coords.get(to_r),
                                     ) {
-                                        let (a, b, dir_ccw) =
-                                            if *rev { (b0, a0, !ccw) } else { (a0, b0, ccw) };
+                                        let dir_ccw = if *rev { !ccw } else { ccw };
                                         let mid = arc_midpoint(c, a, b, dir_ccw);
                                         segs.push(WireSegment2D::Arc3Pt {
                                             start: a,
@@ -2513,47 +3071,199 @@ fn collect_constraint_entities(c: &SketchConstraint, out: &mut HashSet<EntityId>
     }
 }
 
-fn solve_linear_system(n: usize, a: &mut [f64], b: &mut [f64]) -> Option<Vec<f64>> {
-    for i in 0..n {
-        let mut pivot = i;
-        let mut max_val = a[i * n + i].abs();
-        for r in (i + 1)..n {
-            let v = a[r * n + i].abs();
-            if v > max_val {
-                max_val = v;
-                pivot = r;
+fn is_valid_coord(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_SKETCH_DIM_MM
+}
+
+fn is_valid_pos_dim(v: f64) -> bool {
+    v.is_finite() && v > 1e-4 && v <= MAX_SKETCH_DIM_MM
+}
+
+fn is_valid_rectangle(cx: f64, cy: f64, width: f64, height: f64) -> bool {
+    is_valid_coord(cx) && is_valid_coord(cy) && is_valid_pos_dim(width) && is_valid_pos_dim(height)
+}
+
+fn is_valid_slot(x1: f64, y1: f64, x2: f64, y2: f64, width: f64) -> bool {
+    is_valid_coord(x1)
+        && is_valid_coord(y1)
+        && is_valid_coord(x2)
+        && is_valid_coord(y2)
+        && is_valid_pos_dim(width)
+        && (x2 - x1).hypot(y2 - y1).is_finite()
+}
+
+fn status_severity(s: SolveStatus) -> u8 {
+    match s {
+        SolveStatus::FullyDefined => 0,
+        SolveStatus::UnderDefined => 1,
+        SolveStatus::OverDefined => 2,
+        SolveStatus::NotConverged => 3,
+        SolveStatus::Inconsistent => 4,
+    }
+}
+
+fn merge_solve_status(a: SolveStatus, b: SolveStatus) -> SolveStatus {
+    if status_severity(a) >= status_severity(b) {
+        a
+    } else {
+        b
+    }
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] = self.rank[ra].saturating_add(1);
+        }
+    }
+}
+
+/// Solves the damped least-squares step `min ||J dx + r||^2 + lambda ||dx||^2`
+/// via column-major Householder QR on the augmented `(mc + nc) x nc` system
+/// `[J; sqrt(lambda) * I] dx ≈ [-r; 0]`, avoiding condition-number squaring of `J^T J`.
+fn solve_damped_qr(
+    mc: usize,
+    nc: usize,
+    jac_rows: &[Vec<(usize, f64)>],
+    r: &[f64],
+    lambda: f64,
+) -> Option<Vec<f64>> {
+    if nc == 0 {
+        return Some(Vec::new());
+    }
+    let rows = mc + nc;
+    let mu = lambda.max(1e-18).sqrt();
+
+    // Column-major storage: element (row, col) is at a[col * rows + row].
+    let mut a = vec![0.0_f64; nc * rows];
+    for (i, row) in jac_rows.iter().enumerate() {
+        for &(col, val) in row {
+            a[col * rows + i] = val;
+        }
+    }
+    for j in 0..nc {
+        a[j * rows + (mc + j)] = mu;
+    }
+
+    let mut rhs = vec![0.0_f64; rows];
+    for i in 0..mc {
+        rhs[i] = -r[i];
+    }
+
+    let mut u = vec![0.0_f64; mc + 1];
+    for k in 0..nc {
+        // By induction, rows > mc + k in column k are identically zero.
+        let len = mc + 1;
+        let col_k_base = k * rows + k;
+
+        let mut scale = 0.0_f64;
+        for t in 0..len {
+            let v = a[col_k_base + t].abs();
+            if v > scale {
+                scale = v;
             }
         }
-        if max_val < 1e-12 {
+        if scale < 1e-15 {
             return None;
         }
-        if pivot != i {
-            for c in i..n {
-                a.swap(i * n + c, pivot * n + c);
-            }
-            b.swap(i, pivot);
+        let mut sum_sq = 0.0_f64;
+        for t in 0..len {
+            let s = a[col_k_base + t] / scale;
+            sum_sq += s * s;
         }
-        let diag = a[i * n + i];
-        for r in (i + 1)..n {
-            let factor = a[r * n + i] / diag;
-            if factor.abs() < 1e-15 {
-                continue;
+        let norm = scale * sum_sq.sqrt();
+        let a_kk = a[col_k_base];
+        let alpha = if a_kk >= 0.0 { -norm } else { norm };
+        let v0 = a_kk - alpha;
+        if v0.abs() < 1e-30 {
+            return None;
+        }
+
+        u[0] = 1.0;
+        let mut u_sq = 1.0;
+        let inv_v0 = 1.0 / v0;
+        for t in 1..len {
+            let ut = a[col_k_base + t] * inv_v0;
+            u[t] = ut;
+            u_sq += ut * ut;
+        }
+        let tau = 2.0 / u_sq;
+        a[col_k_base] = alpha;
+
+        for j in (k + 1)..nc {
+            let col_j_base = j * rows + k;
+            let mut dot = 0.0;
+            for t in 0..len {
+                dot += u[t] * a[col_j_base + t];
             }
-            for c in i..n {
-                a[r * n + c] -= factor * a[i * n + c];
+            let s = tau * dot;
+            if s != 0.0 {
+                for t in 0..len {
+                    a[col_j_base + t] -= s * u[t];
+                }
             }
-            b[r] -= factor * b[i];
+        }
+
+        let mut dot_rhs = 0.0;
+        for t in 0..len {
+            dot_rhs += u[t] * rhs[k + t];
+        }
+        let s_rhs = tau * dot_rhs;
+        if s_rhs != 0.0 {
+            for t in 0..len {
+                rhs[k + t] -= s_rhs * u[t];
+            }
         }
     }
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for c in (i + 1)..n {
-            sum -= a[i * n + c] * x[c];
+
+    let mut dx = vec![0.0_f64; nc];
+    for k in (0..nc).rev() {
+        let diag = a[k * rows + k];
+        if diag.abs() < 1e-14 || !diag.is_finite() {
+            return None;
         }
-        x[i] = sum / a[i * n + i];
+        let mut sum = rhs[k];
+        for j in (k + 1)..nc {
+            sum -= a[j * rows + k] * dx[j];
+        }
+        let val = sum / diag;
+        if !val.is_finite() {
+            return None;
+        }
+        dx[k] = val;
     }
-    Some(x)
+    Some(dx)
 }
 
 #[derive(Clone, Copy)]
@@ -2642,12 +3352,19 @@ enum CC {
         p1: PSlot,
         q0: PSlot,
         q1: PSlot,
+        sin_target: f64,
         cos_target: f64,
+    },
+    /// Implicit rigid-arc invariant: `|start - center|^2 - |end - center|^2 = 0`.
+    ArcEqualRadius {
+        center: PSlot,
+        start: PSlot,
+        end: PSlot,
     },
 }
 
 struct Compiled {
-    id: ConstraintId,
+    id: Option<ConstraintId>,
     kind: CC,
     locals: Vec<usize>,
 }
@@ -2714,6 +3431,11 @@ fn collect_cc_locals(kind: &CC) -> Vec<usize> {
             push_pt_slot(&mut locals, b);
             push_pt_slot(&mut locals, q0);
             push_pt_slot(&mut locals, q1);
+        }
+        CC::ArcEqualRadius { center, start, end } => {
+            push_pt_slot(&mut locals, center);
+            push_pt_slot(&mut locals, start);
+            push_pt_slot(&mut locals, end);
         }
     }
     locals
@@ -2856,8 +3578,10 @@ fn eval_cc<T: Real>(
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
             let len = (dx * dx + dy * dy).sqrt().max_c(1e-6);
-            let dist = ((c_pt[0] - p0[0]) * dy - (c_pt[1] - p0[1]) * dx).abs() / len;
-            out.push(dist - rad(r_idx));
+            let signed_dist = ((c_pt[0] - p0[0]) * dy - (c_pt[1] - p0[1]) * dx) / len;
+            let r = rad(r_idx);
+            let denom = T::cst(2.0) * r.max_c(1.0);
+            out.push((signed_dist * signed_dist - r * r) / denom);
         }
         CC::Symmetric {
             ref a,
@@ -2887,6 +3611,7 @@ fn eval_cc<T: Real>(
             ref p1,
             ref q0,
             ref q1,
+            sin_target,
             cos_target,
         } => {
             let p0 = pt(p0);
@@ -2897,16 +3622,43 @@ fn eval_cc<T: Real>(
             let uy = p1[1] - p0[1];
             let vx = q1[0] - q0[0];
             let vy = q1[1] - q0[1];
-            let lu = (ux * ux + uy * uy).sqrt().max_c(1e-6);
-            let lv = (vx * vx + vy * vy).sqrt().max_c(1e-6);
-            let cos_actual = (ux * vx + uy * vy) / (lu * lv);
-            out.push(cos_actual - T::cst(cos_target));
+            let dot = ux * vx + uy * vy;
+            let cross = ux * vy - uy * vx;
+            let c0 = T::cst(cos_target);
+            let s0 = T::cst(sin_target);
+            let s_diff = cross * c0 - dot * s0;
+            let c_diff = dot * c0 + cross * s0;
+            out.push(s_diff.atan2(c_diff));
+        }
+        CC::ArcEqualRadius {
+            ref center,
+            ref start,
+            ref end,
+        } => {
+            let pc = pt(center);
+            let ps = pt(start);
+            let pe = pt(end);
+            let dsx = ps[0] - pc[0];
+            let dsy = ps[1] - pc[1];
+            let dex = pe[0] - pc[0];
+            let dey = pe[1] - pc[1];
+            out.push((dsx * dsx + dsy * dsy) - (dex * dex + dey * dey));
         }
     }
 }
 
 impl System {
-    pub(crate) fn residuals(&self, vars: &[f64]) -> (Vec<f64>, Vec<ConstraintId>) {
+    #[cfg(test)]
+    pub(crate) fn residuals(&self, vars: &[f64]) -> (Vec<f64>, Vec<Option<ConstraintId>>) {
+        let all: Vec<usize> = (0..self.compiled.len()).collect();
+        self.residuals_subset(vars, &all)
+    }
+
+    pub(crate) fn residuals_subset(
+        &self,
+        vars: &[f64],
+        compiled_indices: &[usize],
+    ) -> (Vec<f64>, Vec<Option<ConstraintId>>) {
         let pt = |slot: &PSlot| -> [f64; 2] {
             match *slot {
                 PSlot::Fixed(p) => p,
@@ -2914,10 +3666,11 @@ impl System {
             }
         };
         let rad = |r: usize| -> f64 { vars[r] };
-        let mut res = Vec::with_capacity(self.compiled.len() * 2);
-        let mut owners = Vec::with_capacity(self.compiled.len() * 2);
+        let mut res = Vec::with_capacity(compiled_indices.len() * 2);
+        let mut owners = Vec::with_capacity(compiled_indices.len() * 2);
         let mut tmp = Vec::with_capacity(2);
-        for c in &self.compiled {
+        for &idx in compiled_indices {
+            let c = &self.compiled[idx];
             tmp.clear();
             eval_cc(&c.kind, &pt, &rad, &mut tmp);
             for v in &tmp {
@@ -2928,10 +3681,23 @@ impl System {
         (res, owners)
     }
 
+    #[cfg(test)]
     pub(crate) fn jacobian_sparse(&self, vars: &[f64]) -> Vec<Vec<(usize, f64)>> {
-        let mut rows = Vec::with_capacity(self.compiled.len() * 2);
+        let all: Vec<usize> = (0..self.compiled.len()).collect();
+        let identity: Vec<usize> = (0..vars.len()).collect();
+        self.jacobian_subset_local(vars, &all, &identity)
+    }
+
+    pub(crate) fn jacobian_subset_local(
+        &self,
+        vars: &[f64],
+        compiled_indices: &[usize],
+        global_to_local: &[usize],
+    ) -> Vec<Vec<(usize, f64)>> {
+        let mut rows = Vec::with_capacity(compiled_indices.len() * 2);
         let mut tmp = Vec::with_capacity(2);
-        for c in &self.compiled {
+        for &idx in compiled_indices {
+            let c = &self.compiled[idx];
             let locals = &c.locals;
             let pt = |slot: &PSlot| -> [Dual; 2] {
                 match *slot {
@@ -2954,7 +3720,7 @@ impl System {
                 for (k, &g) in locals.iter().enumerate() {
                     let dv = dval.d[k];
                     if dv != 0.0 {
-                        row.push((g, dv));
+                        row.push((global_to_local[g], dv));
                     }
                 }
                 row.sort_unstable_by_key(|&(col, _)| col);
@@ -3067,26 +3833,38 @@ fn sparse_sub_scaled(a: &[(usize, f64)], b: &[(usize, f64)], scale: f64) -> Vec<
 
 fn redundant_constraint_ids(
     rows: &[Vec<(usize, f64)>],
-    owners: &[ConstraintId],
-    _n: usize,
+    owners: &[Option<ConstraintId>],
 ) -> Vec<ConstraintId> {
     let mut basis: Vec<Vec<(usize, f64)>> = Vec::new();
     let mut out = Vec::new();
-    for (row, &cid) in rows.iter().zip(owners.iter()) {
+    for (row, &owner) in rows.iter().zip(owners.iter()) {
         let orig_norm = sparse_dot(row, row).sqrt();
-        let mut rem = row.clone();
-        for q in &basis {
-            let proj = sparse_dot(&rem, q);
-            if proj != 0.0 {
-                rem = sparse_sub_scaled(&rem, q, proj);
+        if orig_norm <= 1e-12 {
+            if let Some(cid) = owner {
+                if !out.contains(&cid) {
+                    out.push(cid);
+                }
+            }
+            continue;
+        }
+        let mut rem: Vec<(usize, f64)> = row.iter().map(|&(c, v)| (c, v / orig_norm)).collect();
+        // Two-pass Modified Gram-Schmidt for full orthogonality on row-normalized Jacobian rows.
+        for _pass in 0..2 {
+            for q in &basis {
+                let proj = sparse_dot(&rem, q);
+                if proj != 0.0 {
+                    rem = sparse_sub_scaled(&rem, q, proj);
+                }
             }
         }
         let rem_norm = sparse_dot(&rem, &rem).sqrt();
-        if rem_norm < 1e-8 * orig_norm.max(1.0) {
-            if !out.contains(&cid) {
-                out.push(cid);
+        if rem_norm < 1e-8 {
+            if let Some(cid) = owner {
+                if !out.contains(&cid) {
+                    out.push(cid);
+                }
             }
-        } else if rem_norm > 0.0 {
+        } else {
             let inv = 1.0 / rem_norm;
             for (_, v) in &mut rem {
                 *v *= inv;
@@ -3099,11 +3877,10 @@ fn redundant_constraint_ids(
 }
 
 #[cfg(test)]
-fn compute_jacobian(
-    x: &[f64],
-    m: usize,
-    eval: &dyn Fn(&[f64]) -> (Vec<f64>, Vec<ConstraintId>),
-) -> Vec<f64> {
+type ResidualEvalFn<'a> = dyn Fn(&[f64]) -> (Vec<f64>, Vec<Option<ConstraintId>>) + 'a;
+
+#[cfg(test)]
+fn compute_jacobian(x: &[f64], m: usize, eval: &ResidualEvalFn<'_>) -> Vec<f64> {
     let n = x.len();
     let mut jac = vec![0.0_f64; m * n];
     let mut x_pert = x.to_vec();
@@ -3123,43 +3900,99 @@ fn compute_jacobian(
     jac
 }
 
-fn matrix_rank(m: usize, n: usize, mat: &[f64]) -> usize {
-    if m == 0 || n == 0 {
+/// Computes the numerical rank of an `mc x nc` sparse Jacobian block via
+/// row-normalized, column-pivoted Householder QR factorization.
+fn matrix_rank_qr(mc: usize, nc: usize, jac_rows: &[Vec<(usize, f64)>]) -> usize {
+    if mc == 0 || nc == 0 {
         return 0;
     }
-    let mut work = mat.to_vec();
-    let max_entry = work.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let tol = 1e-9 * max_entry.max(1.0);
+    let mut a = vec![0.0_f64; nc * mc];
+    for (i, row) in jac_rows.iter().enumerate() {
+        let row_norm = sparse_dot(row, row).sqrt();
+        if row_norm > 1e-12 {
+            let inv = 1.0 / row_norm;
+            for &(col, val) in row {
+                a[col * mc + i] = val * inv;
+            }
+        }
+    }
+
+    let mut max_col_norm = 0.0_f64;
+    for j in 0..nc {
+        let base = j * mc;
+        let mut s = 0.0;
+        for i in 0..mc {
+            let v = a[base + i];
+            s += v * v;
+        }
+        let nrm = s.sqrt();
+        if nrm > max_col_norm {
+            max_col_norm = nrm;
+        }
+    }
+    if max_col_norm <= 1e-12 {
+        return 0;
+    }
+    let tol = 1e-8 * max_col_norm.max(1.0);
+    let max_rank = mc.min(nc);
+    let mut u = vec![0.0_f64; mc];
     let mut rank = 0usize;
-    for col in 0..n {
-        if rank >= m {
+
+    for k in 0..max_rank {
+        let mut best_col = k;
+        let mut best_sq = 0.0_f64;
+        for j in k..nc {
+            let base = j * mc;
+            let mut s = 0.0;
+            for i in k..mc {
+                let v = a[base + i];
+                s += v * v;
+            }
+            if s > best_sq {
+                best_sq = s;
+                best_col = j;
+            }
+        }
+        let norm = best_sq.sqrt();
+        if norm <= tol {
             break;
         }
-        let mut pivot = rank;
-        let mut max_val = work[rank * n + col].abs();
-        for r in (rank + 1)..m {
-            let v = work[r * n + col].abs();
-            if v > max_val {
-                max_val = v;
-                pivot = r;
+        if best_col != k {
+            for i in k..mc {
+                a.swap(k * mc + i, best_col * mc + i);
             }
         }
-        if max_val <= tol {
-            continue;
+
+        let len = mc - k;
+        let col_k_base = k * mc + k;
+        let a_kk = a[col_k_base];
+        let alpha = if a_kk >= 0.0 { -norm } else { norm };
+        let v0 = a_kk - alpha;
+        if v0.abs() < 1e-30 {
+            break;
         }
-        if pivot != rank {
-            for c in col..n {
-                work.swap(rank * n + c, pivot * n + c);
-            }
+        u[0] = 1.0;
+        let mut u_sq = 1.0;
+        let inv_v0 = 1.0 / v0;
+        for t in 1..len {
+            let ut = a[col_k_base + t] * inv_v0;
+            u[t] = ut;
+            u_sq += ut * ut;
         }
-        let diag = work[rank * n + col];
-        for r in (rank + 1)..m {
-            let factor = work[r * n + col] / diag;
-            if factor.abs() < 1e-15 {
-                continue;
+        let tau = 2.0 / u_sq;
+        a[col_k_base] = alpha;
+
+        for j in (k + 1)..nc {
+            let col_j_base = j * mc + k;
+            let mut dot = 0.0;
+            for t in 0..len {
+                dot += u[t] * a[col_j_base + t];
             }
-            for c in col..n {
-                work[r * n + c] -= factor * work[rank * n + c];
+            let s = tau * dot;
+            if s != 0.0 {
+                for t in 0..len {
+                    a[col_j_base + t] -= s * u[t];
+                }
             }
         }
         rank += 1;
@@ -3330,6 +4163,7 @@ mod tests {
         let l3 = sk.add_line(p4, p5, false);
         let c1 = sk.add_circle(9.5, -6.5, 11.2, false);
         let c2 = sk.add_circle(12.1, -8.3, 7.4, false);
+        let _arc = sk.add_arc(p1, p2, p3, true, false);
 
         sk.add_constraint(SketchConstraint::Fixed {
             id: 0,
@@ -3659,6 +4493,426 @@ mod tests {
         let mut sk4 = Sketch2D::new();
         sk4.add_circle(0.0, 0.0, 20.0, false);
         assert!(sk4.validate_inputs().is_empty(), "Valid sketch must pass validation");
+    }
+
+    #[test]
+    fn angle_0_90_180_deg_converge_without_singularity() {
+        let cases: &[(f64, [f64; 2], [f64; 2])] = &[
+            // (target_deg, initial_p3, expected_p3)
+            (0.0, [15.0, 10.0], [20.0, 0.0]),
+            (0.0, [19.9, 0.25], [20.0, 0.0]),
+            (90.0, [15.0, 10.0], [0.0, 20.0]),
+            (180.0, [-15.0, 10.0], [-20.0, 0.0]),
+            (180.0, [-19.9, 0.25], [-20.0, 0.0]),
+            (180.0, [10.0, 15.0], [-20.0, 0.0]),
+        ];
+
+        for &(target_deg, init_p3, expected_p3) in cases {
+            let mut sk = Sketch2D::new();
+            let p0 = sk.add_point(0.0, 0.0, true);
+            let p1 = sk.add_point(20.0, 0.0, true);
+            let p3 = sk.add_point(init_p3[0], init_p3[1], false);
+            let la = sk.add_line(p0, p1, false);
+            let lb = sk.add_line(p0, p3, false);
+
+            sk.add_constraint(SketchConstraint::Distance {
+                id: 0,
+                a: p0,
+                b: p3,
+                value: 20.0,
+            });
+            sk.add_constraint(SketchConstraint::Angle {
+                id: 0,
+                line_a: la,
+                line_b: lb,
+                angle_deg: target_deg,
+            });
+
+            let rep = sk.solve();
+            assert_eq!(
+                rep.status,
+                SolveStatus::FullyDefined,
+                "angle={target_deg}, init={init_p3:?}, rep={rep:?}"
+            );
+            assert!(
+                rep.iterations < 15,
+                "angle={target_deg}, init={init_p3:?} took {} iters (expected < 15)",
+                rep.iterations
+            );
+            assert!(
+                rep.max_residual < 1e-6,
+                "angle={target_deg} residual={}",
+                rep.max_residual
+            );
+            let got = sk.point_coords(p3).unwrap();
+            assert!(
+                (got[0] - expected_p3[0]).abs() < 1e-4 && (got[1] - expected_p3[1]).abs() < 1e-4,
+                "angle={target_deg}, init={init_p3:?}: got={got:?}, expected={expected_p3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arc_preserves_equal_start_end_radius_during_solve() {
+        let mut sk = Sketch2D::new();
+        // Center fixed at origin; start initially at R=20, end perturbed off-radius to (0, 31)
+        let pc = sk.add_point(0.0, 0.0, true);
+        let ps = sk.add_point(20.0, 2.0, false);
+        let pe = sk.add_point(2.0, 31.0, false);
+        let _arc = sk.add_arc(pc, ps, pe, true, false);
+
+        // Constrain start to (25, 0) and end to be vertically aligned with center (x = 0)
+        // Implicit ArcEqualRadius must automatically pull end to (0, 25) so |ps-pc| == |pe-pc|!
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: pc,
+            b: ps,
+        });
+        sk.add_constraint(SketchConstraint::Distance {
+            id: 0,
+            a: pc,
+            b: ps,
+            value: 25.0,
+        });
+        sk.add_constraint(SketchConstraint::Vertical {
+            id: 0,
+            a: pc,
+            b: pe,
+        });
+
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert_eq!(rep.degrees_of_freedom, 0);
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+
+        let c = sk.point_coords(pc).unwrap();
+        let s = sk.point_coords(ps).unwrap();
+        let e = sk.point_coords(pe).unwrap();
+        let rs = (s[0] - c[0]).hypot(s[1] - c[1]);
+        let re = (e[0] - c[0]).hypot(e[1] - c[1]);
+        assert!((rs - 25.0).abs() < 1e-5, "rs={rs}");
+        assert!((re - 25.0).abs() < 1e-5, "re={re}");
+        assert!((rs - re).abs() < 1e-7, "arc radius drifted: rs={rs} re={re}");
+    }
+
+    #[test]
+    fn extract_profiles_closes_loop_joined_by_coincident_constraints() {
+        // 1) Four separate line segments (8 distinct point IDs) joined by Coincident constraints
+        let mut sk = Sketch2D::new();
+        let a0 = sk.add_point(0.0, 0.0, true);
+        let a1 = sk.add_point(50.0, 1.0, false);
+        let b0 = sk.add_point(52.0, -1.0, false);
+        let b1 = sk.add_point(51.0, 30.0, false);
+        let c0 = sk.add_point(49.0, 32.0, false);
+        let c1 = sk.add_point(-1.0, 29.0, false);
+        let d0 = sk.add_point(1.0, 31.0, false);
+        let d1 = sk.add_point(2.0, -2.0, false);
+
+        sk.add_line(a0, a1, false);
+        sk.add_line(b0, b1, false);
+        sk.add_line(c1, c0, false); // deliberately reversed segment direction
+        sk.add_line(d0, d1, false);
+
+        sk.add_constraint(SketchConstraint::Coincident { id: 0, a: a1, b: b0 });
+        sk.add_constraint(SketchConstraint::Coincident { id: 0, a: b1, b: c0 });
+        sk.add_constraint(SketchConstraint::Coincident { id: 0, a: c1, b: d0 });
+        sk.add_constraint(SketchConstraint::Coincident { id: 0, a: d1, b: a0 });
+        sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: a0, b: a1 });
+        sk.add_constraint(SketchConstraint::Vertical { id: 0, a: b0, b: b1 });
+        sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: c1, b: c0 });
+        sk.add_constraint(SketchConstraint::Vertical { id: 0, a: d0, b: d1 });
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: a0,
+            b: a1,
+            value: 50.0,
+        });
+        sk.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: a0,
+            b: d0,
+            value: 30.0,
+        });
+
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+
+        let profiles = sk.extract_profiles();
+        assert_eq!(profiles.len(), 1, "coincident-joined loop must extract 1 profile");
+        match &profiles[0] {
+            ClosedProfile2D::Polygon { points, .. } => {
+                assert_eq!(points.len(), 4);
+            }
+            other => panic!("expected Polygon, got {other:?}"),
+        }
+
+        // 2) Geometric coincidence tolerance (<= 1e-3 mm) without explicit Coincident constraints
+        let mut sk_geo = Sketch2D::new();
+        let p0 = sk_geo.add_point(0.0, 0.0, false);
+        let p1 = sk_geo.add_point(40.0, 0.0, false);
+        let p2 = sk_geo.add_point(40.0005, 0.0, false);
+        let p3 = sk_geo.add_point(40.0, 20.0, false);
+        let p4 = sk_geo.add_point(40.0, 20.0004, false);
+        let p5 = sk_geo.add_point(0.0, 20.0, false);
+        let p6 = sk_geo.add_point(-0.0004, 20.0, false);
+        let p7 = sk_geo.add_point(0.0, -0.0005, false);
+        sk_geo.add_line(p0, p1, false);
+        sk_geo.add_line(p2, p3, false);
+        sk_geo.add_line(p4, p5, false);
+        sk_geo.add_line(p6, p7, false);
+        let geo_profiles = sk_geo.extract_profiles();
+        assert_eq!(geo_profiles.len(), 1, "geometrically coincident loop must close");
+
+        // 3) Mixed Line + Arc loop joined by Coincident constraints -> watertight WireLoop
+        let mut sk_arc = Sketch2D::new();
+        let pc = sk_arc.add_point(0.0, 0.0, true);
+        let l_start = sk_arc.add_point(-10.0, 0.0, true);
+        let l_end = sk_arc.add_point(10.0, 0.0, true);
+        let a_start = sk_arc.add_point(10.0, 0.0, false);
+        let a_end = sk_arc.add_point(-10.0, 0.0, false);
+        sk_arc.add_line(l_start, l_end, false);
+        sk_arc.add_arc(pc, a_start, a_end, true, false);
+        sk_arc.add_constraint(SketchConstraint::Coincident {
+            id: 0,
+            a: l_end,
+            b: a_start,
+        });
+        sk_arc.add_constraint(SketchConstraint::Coincident {
+            id: 0,
+            a: a_end,
+            b: l_start,
+        });
+        let arc_profiles = sk_arc.extract_profiles();
+        assert_eq!(arc_profiles.len(), 1);
+        match &arc_profiles[0] {
+            ClosedProfile2D::WireLoop { segments, .. } => {
+                assert_eq!(segments.len(), 2);
+                let (s0_end, s1_start) = match (&segments[0], &segments[1]) {
+                    (WireSegment2D::Line { end, .. }, WireSegment2D::Arc3Pt { start, .. }) => {
+                        (*end, *start)
+                    }
+                    _ => panic!("expected Line + Arc3Pt"),
+                };
+                assert_eq!(s0_end, s1_start, "wire segments must share exact endpoints");
+            }
+            other => panic!("expected WireLoop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connected_components_large_sketch_solves_fast() {
+        let mut sk = Sketch2D::new();
+        // 100 independent constrained rectangles => n = 600 variables, m = 600 equations
+        for k in 0..100 {
+            let ox = (k as f64) * 100.0;
+            sk.add_constrained_rect(ox, 0.0, 50.0, 30.0);
+        }
+        for ent in &mut sk.entities {
+            if let SketchEntity::Point {
+                x, y, fixed: false, ..
+            } = ent
+            {
+                *x += 4.5;
+                *y -= 3.25;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let rep = sk.solve();
+        let elapsed = t0.elapsed();
+        assert_eq!(rep.num_variables, 600);
+        assert_eq!(rep.num_equations, 600);
+        assert_eq!(rep.rank, 600);
+        assert_eq!(rep.degrees_of_freedom, 0);
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+        assert!(
+            elapsed.as_secs_f64() < 0.5,
+            "connected components solver took {:?} (expected < 0.5s)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn tangent_line_circle_smooth_convergence() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 12.0, false);
+        let p1 = sk.add_point(40.0, 12.0, false);
+        let line = sk.add_line(p0, p1, false);
+        let c = sk.add_circle(20.0, 0.0, 20.0, false);
+
+        // Fix circle center and radius; constrain line horizontal with fixed x endpoints
+        let center_id = match sk.entities.iter().find(|e| e.id() == c).unwrap() {
+            SketchEntity::Circle { center, .. } => *center,
+            _ => unreachable!(),
+        };
+        sk.set_point_fixed(center_id, true);
+        sk.add_constraint(SketchConstraint::Radius {
+            id: 0,
+            circle: c,
+            value: 20.0,
+        });
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p0,
+            b: p1,
+        });
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: center_id,
+            b: p0,
+            value: -20.0,
+        });
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: center_id,
+            b: p1,
+            value: 20.0,
+        });
+        sk.add_constraint(SketchConstraint::TangentLineCircle {
+            id: 0,
+            line,
+            circle: c,
+        });
+
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+        let y_line = sk.point_coords(p0).unwrap()[1];
+        assert!((y_line.abs() - 20.0).abs() < 1e-5, "y_line={y_line}");
+    }
+
+    #[test]
+    fn rectangle_and_slot_honest_status_and_validation() {
+        let mut sk = Sketch2D::new();
+        let r_id = sk.add_rectangle(0.0, 0.0, 60.0, 40.0, false);
+        let s_id = sk.add_slot(-10.0, 0.0, 10.0, 0.0, 8.0, false);
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert_eq!(rep.entity_status.get(&r_id), Some(&SolveStatus::FullyDefined));
+        assert_eq!(rep.entity_status.get(&s_id), Some(&SolveStatus::FullyDefined));
+
+        // Corrupt rectangle width directly -> solve() must honestly report Inconsistent
+        if let SketchEntity::Rectangle { width, .. } = &mut sk.entities[0] {
+            *width = -5.0;
+        }
+        assert!(!sk.validate_inputs().is_empty());
+        let rep_bad = sk.solve();
+        assert_eq!(rep_bad.status, SolveStatus::Inconsistent);
+        assert_eq!(
+            rep_bad.entity_status.get(&r_id),
+            Some(&SolveStatus::Inconsistent)
+        );
+        assert_eq!(
+            rep_bad.entity_status.get(&s_id),
+            Some(&SolveStatus::FullyDefined)
+        );
+        // Invalid rectangle must be excluded from profile extraction
+        assert_eq!(sk.extract_profiles().len(), 1);
+    }
+
+    #[test]
+    fn parameter_dimension_hooks_update_and_validate() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(30.0, 0.0, false);
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p0,
+            b: p1,
+        });
+        let cid_len = sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 30.0,
+        });
+        let c_id = sk.add_circle(0.0, 0.0, 10.0, false);
+        let r_id = sk.add_rectangle(0.0, 0.0, 40.0, 20.0, false);
+
+        assert!(sk.set_constraint_value(cid_len, 75.0));
+        assert!(!sk.set_constraint_value(cid_len, f64::NAN));
+        assert!(sk.set_circle_radius(c_id, 18.5));
+        assert!(!sk.set_circle_radius(c_id, -2.0));
+        assert!(sk.set_rectangle_dims(r_id, 90.0, 45.0));
+        assert!(!sk.set_rectangle_dims(r_id, 0.0, 45.0));
+
+        let mut map = HashMap::new();
+        map.insert(format!("c:{cid_len}"), 120.0);
+        map.insert(format!("circle:{c_id}.radius"), 22.0);
+        map.insert(format!("rect:{r_id}.width"), 100.0);
+        map.insert(format!("rect:{r_id}.height"), 55.0);
+        assert_eq!(sk.apply_named_dimensions(&map), 4);
+
+        let _ = sk.solve();
+        assert!((sk.point_coords(p1).unwrap()[0] - 120.0).abs() < 1e-6);
+        match sk.entities.iter().find(|e| e.id() == c_id).unwrap() {
+            SketchEntity::Circle { radius, .. } => assert!((*radius - 22.0).abs() < 1e-9),
+            _ => unreachable!(),
+        }
+        match sk.entities.iter().find(|e| e.id() == r_id).unwrap() {
+            SketchEntity::Rectangle { width, height, .. } => {
+                assert!((*width - 100.0).abs() < 1e-9);
+                assert!((*height - 55.0).abs() < 1e-9);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn disjoint_components_isolate_status_and_conflicts() {
+        let mut sk = Sketch2D::new();
+        // Component 1: conflicting point p_bad
+        let p_fix1 = sk.add_point(0.0, 0.0, true);
+        let p_bad = sk.add_point(10.0, 0.0, false);
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p_fix1,
+            b: p_bad,
+            value: 20.0,
+        });
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p_fix1,
+            b: p_bad,
+            value: 40.0,
+        });
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: p_fix1,
+            b: p_bad,
+        });
+
+        // Component 2: healthy constrained point p_good (perturbed)
+        let p_fix2 = sk.add_point(100.0, 0.0, true);
+        let p_good = sk.add_point(112.0, 9.0, false);
+        sk.add_constraint(SketchConstraint::HorizontalDistance {
+            id: 0,
+            a: p_fix2,
+            b: p_good,
+            value: 35.0,
+        });
+        sk.add_constraint(SketchConstraint::VerticalDistance {
+            id: 0,
+            a: p_fix2,
+            b: p_good,
+            value: 15.0,
+        });
+
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::Inconsistent);
+        assert_eq!(
+            rep.entity_status.get(&p_bad),
+            Some(&SolveStatus::Inconsistent)
+        );
+        assert_eq!(
+            rep.entity_status.get(&p_good),
+            Some(&SolveStatus::FullyDefined)
+        );
+        // Healthy component still solved to exact target despite sibling conflict!
+        let good_xy = sk.point_coords(p_good).unwrap();
+        assert!((good_xy[0] - 135.0).abs() < 1e-6);
+        assert!((good_xy[1] - 15.0).abs() < 1e-6);
     }
 }
 

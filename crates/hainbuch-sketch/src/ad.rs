@@ -32,8 +32,10 @@ pub(crate) trait Real:
     #[allow(dead_code)]
     fn val(self) -> f64;
     fn sqrt(self) -> Self;
+    #[allow(dead_code)]
     fn abs(self) -> Self;
     fn max_c(self, c: f64) -> Self;
+    fn atan2(self, other: Self) -> Self;
 }
 
 impl Real for f64 {
@@ -51,6 +53,9 @@ impl Real for f64 {
     }
     fn max_c(self, c: f64) -> Self {
         if self < c { c } else { self }
+    }
+    fn atan2(self, other: Self) -> Self {
+        f64::atan2(self, other)
     }
 }
 
@@ -134,6 +139,18 @@ impl Real for Dual {
     fn max_c(self, c: f64) -> Self {
         if self.v < c { Self::cst(c) } else { self }
     }
+    fn atan2(self, other: Self) -> Self {
+        let v = self.v.atan2(other.v);
+        let r2 = other.v * other.v + self.v * self.v;
+        let mut d = [0.0; NV];
+        if r2 >= 1e-30 {
+            let inv = 1.0 / r2;
+            for i in 0..NV {
+                d[i] = (other.v * self.d[i] - self.v * other.d[i]) * inv;
+            }
+        }
+        Self { v, d }
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +167,18 @@ mod tests {
         assert!((z.d[1] - 0.8).abs() < 1e-12);
         assert!(z.d[2].abs() < 1e-12);
         assert!((<f64 as Real>::cst(2.0).val() - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dual_atan2_derivatives() {
+        let x = Dual::var(3.0, 0);
+        let y = Dual::var(4.0, 1);
+        let a = y.atan2(x);
+        assert!((a.val() - 4.0_f64.atan2(3.0)).abs() < 1e-12);
+        // d(atan2(y,x))/dx = -y / (x^2 + y^2) = -4/25
+        // d(atan2(y,x))/dy =  x / (x^2 + y^2) =  3/25
+        assert!((a.d[0] - (-4.0 / 25.0)).abs() < 1e-12);
+        assert!((a.d[1] - (3.0 / 25.0)).abs() < 1e-12);
+        assert!(a.d[2].abs() < 1e-12);
     }
 }

@@ -17,6 +17,7 @@ struct MassPropsResult;
 struct CollisionResult;
 struct HlrProjectionResult;
 struct FaceFrameResult;
+struct FaceMeasureFfiResult;
 
 struct ShapeHandle {
     TopoDS_Shape shape;
@@ -116,6 +117,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
     double profile_radius,
     double inner_radius);
 
+std::unique_ptr<ShapeHandle> make_sweep_polygon(
+    rust::Slice<const double> spine_xyz,
+    rust::Slice<const double> profile_xy);
+
 std::unique_ptr<ShapeHandle> apply_draft_angle(
     const ShapeHandle& shape,
     double ox, double oy, double oz,
@@ -174,6 +179,11 @@ FaceFrameResult get_cylindrical_face_tangent(
     const ShapeHandle& shape,
     uint32_t face_id,
     double angle_deg);
+
+FaceMeasureFfiResult measure_min_distance(
+    const ShapeHandle& shape,
+    uint32_t face_a,
+    uint32_t face_b);
 
 HlrProjectionResult section_slice_2d(
     const ShapeHandle& shape,

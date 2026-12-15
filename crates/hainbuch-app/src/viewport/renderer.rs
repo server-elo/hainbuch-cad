@@ -57,7 +57,7 @@ struct MeshVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     face_id: u32,
-    _pad: u32,
+    stress_norm: f32,
 }
 
 #[repr(C)]
@@ -77,7 +77,7 @@ struct CadUniforms {
     base_color: [f32; 4],       // rgb + alpha
     cap_color: [f32; 4],        // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
     hover_counts: [u32; 4],     // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
-    cap_body_flags: [u32; 4],   // x=num_cap_faces, y=body_selected (0/1), z=0, w=0
+    cap_body_flags: [u32; 4],   // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=0
     sel_faces: [[u32; 4]; 16],  // 64 selected face IDs (packed as 16 x vec4<u32>)
     sel_edges: [[u32; 4]; 16],  // 64 selected edge IDs (packed as 16 x vec4<u32>)
     cap_faces: [[u32; 4]; 16],  // 64 section-cap face IDs (packed as 16 x vec4<u32>)
@@ -133,6 +133,7 @@ struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) face_id: u32,
+    @location(3) stress_norm: f32,
 };
 
 struct VsOut {
@@ -140,70 +141,177 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_norm: vec3<f32>,
     @location(2) @interpolate(flat) face_id: u32,
+    @location(3) stress_norm: f32,
 };
 
+fn fem_heatmap_rgb(t_raw: f32) -> vec3<f32> {
+    let t = clamp(t_raw, 0.0, 1.0);
+    let c0 = vec3<f32>(0.08, 0.24, 0.78);
+    let c1 = vec3<f32>(0.06, 0.72, 0.88);
+    let c2 = vec3<f32>(0.14, 0.78, 0.34);
+    let c3 = vec3<f32>(0.98, 0.82, 0.10);
+    let c4 = vec3<f32>(0.90, 0.12, 0.14);
+    if (t < 0.25) {
+        return mix(c0, c1, t * 4.0);
+    } else if (t < 0.50) {
+        return mix(c1, c2, (t - 0.25) * 4.0);
+    } else if (t < 0.75) {
+        return mix(c2, c3, (t - 0.50) * 4.0);
+    }
+    return mix(c3, c4, (t - 0.75) * 4.0);
+}
+
+fn ggx_distribution(ndoth: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+fn smith_geom_schlick(ndotv: f32, ndotl: f32, rough: f32) -> f32 {
+    let k = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+    let gv = ndotv / (ndotv * (1.0 - k) + k + 1e-5);
+    let gl = ndotl / (ndotl * (1.0 - k) + k + 1e-5);
+    return gv * gl;
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let m2 = m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+}
+
+fn studio_env_sample(refl_dir: vec3<f32>) -> vec3<f32> {
+    let y = clamp(refl_dir.y, -1.0, 1.0);
+    let zenith = vec3<f32>(0.88, 0.92, 0.98);
+    let horizon = vec3<f32>(0.98, 0.99, 1.00);
+    let ground = vec3<f32>(0.34, 0.38, 0.44);
+    var env = mix(ground, horizon, smoothstep(-0.35, 0.08, y));
+    env = mix(env, zenith, smoothstep(0.08, 0.75, y));
+    // Softbox studio reflection bands for realistic machined-steel sheen
+    let softbox1 = smoothstep(0.72, 0.94, dot(refl_dir, normalize(vec3<f32>(0.45, 0.82, 0.36))));
+    let softbox2 = smoothstep(0.78, 0.96, dot(refl_dir, normalize(vec3<f32>(-0.72, 0.46, -0.52))));
+    return env + vec3<f32>(0.55) * softbox1 + vec3<f32>(0.30) * softbox2;
+}
+
+fn pbr_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l_dir: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metalness: f32,
+    rough: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let ndotl = max(dot(n, l_dir), 0.0);
+    if (ndotl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ndotv = max(dot(n, v), 0.001);
+    let h = normalize(l_dir + v);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    let alpha = rough * rough;
+    let ndf = ggx_distribution(ndoth, alpha);
+    let geom = smith_geom_schlick(ndotv, ndotl, rough);
+    let fres = fresnel_schlick(vdoth, f0);
+
+    let spec = (ndf * geom * fres) / (4.0 * ndotv * ndotl + 0.001);
+    let kd = (vec3<f32>(1.0) - fres) * (1.0 - metalness);
+    let diff = kd * albedo / 3.14159265;
+    return (diff + spec) * radiance * ndotl;
+}
+
 @vertex
-fn vs_main(in: VsIn) -> VsOut {
-    var out: VsOut;
-    out.clip_pos = u.view_proj * vec4<f32>(in.pos, 1.0);
-    out.world_pos = in.pos;
-    out.world_norm = normalize(in.normal);
-    out.face_id = in.face_id;
-    return out;
+fn vs_main(v_in: VsIn) -> VsOut {
+    var v_out: VsOut;
+    v_out.clip_pos = u.view_proj * vec4<f32>(v_in.pos, 1.0);
+    v_out.world_pos = v_in.pos;
+    v_out.world_norm = normalize(v_in.normal);
+    v_out.face_id = v_in.face_id;
+    v_out.stress_norm = v_in.stress_norm;
+    return v_out;
 }
 
 @fragment
-fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    var n = normalize(in.world_norm);
+fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    var n = normalize(f_in.world_norm);
     if (!front_facing) {
         n = -n;
     }
-    let v = normalize(u.eye_pos.xyz - in.world_pos);
+    let v = normalize(u.eye_pos.xyz - f_in.world_pos);
+    let ndotv = max(dot(n, v), 0.001);
 
-    // 3-point CAD studio lighting
     let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.45));
     let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.50));
-    let rim_dir = normalize(vec3<f32>(0.10, -0.50, -0.85));
-
-    let diff_key = max(dot(n, key_dir), 0.0);
-    let diff_fill = max(dot(n, fill_dir), 0.0);
-    let diff_rim = max(dot(n, rim_dir), 0.0);
-
-    let h_key = normalize(key_dir + v);
-    let spec = pow(max(dot(n, h_key), 0.0), 48.0) * 0.38;
-    let hemi = mix(vec3<f32>(0.26, 0.29, 0.34), vec3<f32>(0.44, 0.48, 0.54), n.y * 0.5 + 0.5);
+    let rim_dir = normalize(vec3<f32>(0.10, -0.45, -0.88));
 
     var albedo = u.base_color.rgb;
     var alpha = u.base_color.a;
+    var metalness: f32 = 0.62;
+    var rough: f32 = 0.28;
 
     if (u.cap_color.w > 0.5) {
         // Live PropertyManager ghost preview mesh
-        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.0);
-        let ghost_lit = mix(albedo * (hemi + diff_key * 0.6), vec3<f32>(1.0, 0.96, 0.75), fresnel * 0.35);
+        let fresnel = pow(1.0 - ndotv, 2.0);
+        let diff_key = max(dot(n, key_dir), 0.0);
+        let hemi = mix(vec3<f32>(0.32, 0.36, 0.42), vec3<f32>(0.56, 0.60, 0.66), n.y * 0.5 + 0.5);
+        let ghost_lit = mix(albedo * (hemi + diff_key * 0.62), vec3<f32>(1.0, 0.96, 0.78), fresnel * 0.38);
         return vec4<f32>(clamp(ghost_lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
 
-    let is_cap = contains_id(u.cap_faces, u.cap_body_flags.x, in.face_id);
-    if (is_cap) {
+    let is_cap = contains_id(u.cap_faces, u.cap_body_flags.x, f_in.face_id);
+    if (u.cap_body_flags.z != 0u && f_in.stress_norm >= 0.0) {
+        // FEM Von-Mises Stress Heatmap mode
+        albedo = fem_heatmap_rgb(f_in.stress_norm);
+        metalness = 0.12;
+        rough = 0.42;
+    } else if (is_cap) {
         // True OpenCASCADE section cap face with subtle ISO 45-deg cross-hatch shading
-        let hatch_coord = (in.world_pos.x + in.world_pos.y + in.world_pos.z) * 0.85;
+        let hatch_coord = (f_in.world_pos.x + f_in.world_pos.y + f_in.world_pos.z) * 0.85;
         let stripe = smoothstep(0.42, 0.55, abs(fract(hatch_coord) - 0.5));
         albedo = mix(u.cap_color.rgb * 0.78, u.cap_color.rgb * 1.12, stripe);
+        metalness = 0.18;
+        rough = 0.48;
     } else if (!front_facing) {
         albedo = vec3<f32>(0.36, 0.48, 0.62);
+        metalness = 0.25;
+        rough = 0.45;
     }
 
     if (u.cap_body_flags.y != 0u) {
         albedo = mix(albedo, vec3<f32>(0.12, 0.55, 0.96), 0.35);
     }
-    if (contains_id(u.sel_faces, u.hover_counts.z, in.face_id)) {
+    if (contains_id(u.sel_faces, u.hover_counts.z, f_in.face_id)) {
         albedo = mix(albedo, vec3<f32>(0.14, 0.54, 0.96), 0.60);
-    } else if (in.face_id != 0u && in.face_id == u.hover_counts.x) {
-        albedo = mix(albedo, vec3<f32>(0.98, 0.56, 0.12), 0.48);
+        metalness = 0.22;
+        rough = 0.32;
+    } else if (f_in.face_id != 0u && f_in.face_id == u.hover_counts.x) {
+        albedo = mix(albedo, vec3<f32>(0.98, 0.56, 0.12), 0.50);
+        metalness = 0.22;
+        rough = 0.32;
     }
 
-    let lit = albedo * (hemi + diff_key * 0.68 + diff_fill * 0.28 + diff_rim * 0.14) + vec3<f32>(spec);
-    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    let f0 = mix(vec3<f32>(0.04), albedo, metalness);
+    var lo = pbr_light(n, v, key_dir, vec3<f32>(2.45, 2.42, 2.36), albedo, metalness, rough, f0);
+    lo = lo + pbr_light(n, v, fill_dir, vec3<f32>(1.05, 1.12, 1.24), albedo, metalness, rough, f0);
+    lo = lo + pbr_light(n, v, rim_dir, vec3<f32>(0.72, 0.78, 0.90), albedo, metalness, rough, f0);
+
+    // Subtle hemisphere AO + procedural studio environment reflection + clearcoat grazing Fresnel
+    let hemi_ao = 0.58 + 0.42 * (n.y * 0.5 + 0.5);
+    let refl_dir = reflect(-v, n);
+    let env_col = studio_env_sample(refl_dir);
+    let env_fres = fresnel_schlick(ndotv, f0);
+    let env_diff = albedo * (1.0 - metalness) * mix(vec3<f32>(0.34, 0.38, 0.44), vec3<f32>(0.58, 0.63, 0.70), n.y * 0.5 + 0.5);
+    let env_spec = env_col * env_fres * (1.0 - rough * 0.55) * 0.58;
+    let clearcoat = pow(1.0 - ndotv, 4.0) * 0.16 * env_col;
+
+    let color_lin = (env_diff + env_spec + clearcoat) * hemi_ao + lo;
+    // Soft ACES-like filmic shoulder so bright studio highlights stay crisp without harsh clipping
+    let mapped = color_lin / (color_lin + vec3<f32>(0.42));
+    let final_rgb = clamp(mapped * 1.18, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(final_rgb, alpha);
 }
 "#;
 
@@ -355,7 +463,12 @@ pub struct CadGpuResources {
     planes_quad_vert_count: u32,
     uploaded_planes_hash: u64,
 
+    cam_line_vbuf: Option<wgpu::Buffer>,
+    cam_line_vert_count: u32,
+    uploaded_cam_revision: u64,
+
     uploaded_revision: u64,
+    uploaded_fem_revision: u64,
 }
 
 impl CadGpuResources {
@@ -445,6 +558,11 @@ impl CadGpuResources {
                                 format: wgpu::VertexFormat::Uint32,
                                 offset: 24,
                                 shader_location: 2,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
+                                offset: 28,
+                                shader_location: 3,
                             },
                         ],
                     }],
@@ -630,7 +748,11 @@ impl CadGpuResources {
             planes_quad_vbuf: None,
             planes_quad_vert_count: 0,
             uploaded_planes_hash: 0,
+            cam_line_vbuf: None,
+            cam_line_vert_count: 0,
+            uploaded_cam_revision: 0,
             uploaded_revision: 0,
+            uploaded_fem_revision: 0,
         }
     }
 
@@ -639,27 +761,40 @@ impl CadGpuResources {
         device: &wgpu::Device,
         mesh: &RenderMesh,
         revision: u64,
+        fem_stress: Option<&[f32]>,
+        fem_max_mpa: f32,
+        fem_revision: u64,
     ) {
-        if self.uploaded_revision == revision {
+        if self.uploaded_revision == revision && self.uploaded_fem_revision == fem_revision {
             return;
         }
         self.uploaded_revision = revision;
+        self.uploaded_fem_revision = fem_revision;
 
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             self.mesh_vbuf = None;
             self.mesh_ibuf = None;
             self.mesh_index_count = 0;
         } else {
+            let inv_max = if fem_max_mpa > 1e-6 {
+                1.0 / fem_max_mpa
+            } else {
+                0.0
+            };
+            let stress_slice = fem_stress.filter(|s| s.len() == mesh.positions.len());
             let verts: Vec<MeshVertex> = mesh
                 .positions
                 .iter()
                 .zip(mesh.normals.iter())
                 .zip(mesh.vert_face_ids.iter())
-                .map(|((&pos, &normal), &face_id)| MeshVertex {
+                .enumerate()
+                .map(|(idx, ((&pos, &normal), &face_id))| MeshVertex {
                     pos,
                     normal,
                     face_id,
-                    _pad: 0,
+                    stress_norm: stress_slice
+                        .map(|s| (s[idx] * inv_max).clamp(0.0, 1.0))
+                        .unwrap_or(-1.0),
                 })
                 .collect();
             self.mesh_vbuf = Some(create_buf(
@@ -734,7 +869,7 @@ impl CadGpuResources {
                 pos,
                 normal,
                 face_id,
-                _pad: 0,
+                stress_norm: -1.0,
             })
             .collect();
         self.ghost_vbuf = Some(create_buf(
@@ -796,6 +931,34 @@ impl CadGpuResources {
             self.planes_quad_vert_count = quads.len() as u32;
         }
     }
+
+    pub fn upload_cam_lines_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        lines: &[([f32; 3], [f32; 3], [f32; 4])],
+        revision: u64,
+    ) {
+        if self.uploaded_cam_revision == revision && (lines.is_empty() == self.cam_line_vbuf.is_none()) {
+            return;
+        }
+        self.uploaded_cam_revision = revision;
+        if lines.is_empty() {
+            self.cam_line_vbuf = None;
+            self.cam_line_vert_count = 0;
+            return;
+        }
+        let mut verts = Vec::with_capacity(lines.len() * 2);
+        for &(a, b, col) in lines {
+            push_line(&mut verts, a, b, col);
+        }
+        self.cam_line_vbuf = Some(create_buf(
+            device,
+            "cad_cam_overlay_lines",
+            &verts,
+            wgpu::BufferUsages::VERTEX,
+        ));
+        self.cam_line_vert_count = verts.len() as u32;
+    }
 }
 
 pub struct CadViewportCallback {
@@ -819,6 +982,11 @@ pub struct CadViewportCallback {
     pub selected_edges: Vec<u32>,
     pub cap_faces: Vec<u32>,
     pub body_selected: bool,
+    pub fem_vertex_stress: Option<Arc<Vec<f32>>>,
+    pub fem_max_stress_mpa: f32,
+    pub fem_overlay_revision: u64,
+    pub cam_overlay_lines: Vec<([f32; 3], [f32; 3], [f32; 4])>,
+    pub cam_overlay_revision: u64,
 }
 
 impl egui_wgpu::CallbackTrait for CadViewportCallback {
@@ -833,11 +1001,33 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         let Some(res) = callback_resources.get_mut::<CadGpuResources>() else {
             return Vec::new();
         };
-        res.upload_mesh_if_needed(device, &self.mesh, self.revision);
+        let fem_active = self
+            .fem_vertex_stress
+            .as_deref()
+            .map(|s| s.len() == self.mesh.positions.len())
+            .unwrap_or(false);
+        let fem_rev = if fem_active {
+            self.fem_overlay_revision
+        } else {
+            0
+        };
+        res.upload_mesh_if_needed(
+            device,
+            &self.mesh,
+            self.revision,
+            if fem_active {
+                self.fem_vertex_stress.as_deref().map(|v| v.as_slice())
+            } else {
+                None
+            },
+            self.fem_max_stress_mpa,
+            fem_rev,
+        );
         res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
         if self.show_planes {
             res.upload_planes_if_needed(device, &self.plane_items, self.plane_half_size);
         }
+        res.upload_cam_lines_if_needed(device, &self.cam_overlay_lines, self.cam_overlay_revision);
 
         let (sel_f, n_sf) = pack_u32_64(&self.selected_faces);
         let (sel_e, n_se) = pack_u32_64(&self.selected_edges);
@@ -864,7 +1054,7 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 0.0,
             ],
             hover_counts: [self.hover_face, self.hover_edge, n_sf, n_se],
-            cap_body_flags: [n_cf, u32::from(self.body_selected), 0, 0],
+            cap_body_flags: [n_cf, u32::from(self.body_selected), u32::from(fem_active), 0],
             sel_faces: sel_f,
             sel_edges: sel_e,
             cap_faces: cap_f,
@@ -952,6 +1142,18 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                     render_pass.set_bind_group(0, &res.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, pqvb.slice(..));
                     render_pass.draw(0..res.planes_quad_vert_count, 0..1);
+                }
+            }
+        }
+
+        // 3D CAM Toolpath + Stock + Fixture Overlay Lines
+        if !self.cam_overlay_lines.is_empty() {
+            if let Some(cvb) = &res.cam_line_vbuf {
+                if res.cam_line_vert_count > 0 {
+                    render_pass.set_pipeline(&res.line_pipeline);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, cvb.slice(..));
+                    render_pass.draw(0..res.cam_line_vert_count, 0..1);
                 }
             }
         }
@@ -1089,7 +1291,7 @@ fn build_dynamic_ref_planes(
         } else if item.selected {
             ([0.85, 0.12, 0.16, 1.0], [0.85, 0.12, 0.16, 0.18])
         } else if item.hovered {
-            ([0.98, 0.52, 0.08, 0.96], [0.98, 0.56, 0.12, 0.16])
+            ([1.0, 0.48, 0.04, 1.0], [1.0, 0.58, 0.10, 0.22])
         } else {
             (
                 [item.color[0], item.color[1], item.color[2], 0.80],
@@ -1111,8 +1313,8 @@ fn build_dynamic_ref_planes(
         push_line(&mut lines, c11, c01, line_col);
         push_line(&mut lines, c01, c00, line_col);
 
-        // Double inset border for selected or live-preview plane
-        if item.selected || item.is_preview {
+        // Double inset border for selected, hovered, or live-preview plane
+        if item.selected || item.hovered || item.is_preview {
             let si = s * 0.955;
             let i00 = pt(-si, -si);
             let i10 = pt(si, -si);

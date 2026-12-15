@@ -21,6 +21,138 @@ pub struct PlanePick {
     pub on_border: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchPlaneHover {
+    Plane(PlaneTarget),
+    PlanarFace(u32),
+    NonPlanarFace(u32),
+}
+
+/// Resolves the `PlaneTarget` identity of a `ResolvedRefPlane`.
+pub fn plane_target_of(plane: &ResolvedRefPlane) -> Option<PlaneTarget> {
+    if let Some(fid) = plane.feature_id {
+        Some(PlaneTarget::Feature(fid))
+    } else {
+        plane.base_plane.map(PlaneTarget::Standard)
+    }
+}
+
+/// Computes the effective visible 3D reference planes for the current frame without mutating
+/// persistent document visibility flags:
+/// - During `awaiting_sketch_plane`: temporarily shows the 3 primary standard planes
+///   (`Vorne`, `Oben`, `Rechts`) plus all user `RefPlane` features (and any already-visible plane).
+/// - While hovering a plane in the FeatureManager tree or quick HUD (`preview_hover_plane`):
+///   temporarily shows that plane even when globally or individually hidden.
+/// - Otherwise: includes planes where `show_planes && plane.visible`.
+pub fn effective_viewport_planes(
+    planes: &[ResolvedRefPlane],
+    show_planes: bool,
+    awaiting_sketch_plane: bool,
+    preview_hover_plane: Option<PlaneTarget>,
+) -> Vec<ResolvedRefPlane> {
+    let mut out = Vec::with_capacity(planes.len());
+    for plane in planes {
+        let tgt = plane_target_of(plane);
+        let forced_by_sketch_mode = awaiting_sketch_plane
+            && (plane.feature_id.is_some()
+                || matches!(
+                    plane.base_plane,
+                    Some(BasePlane::Front | BasePlane::Top | BasePlane::Right)
+                )
+                || plane.visible);
+        let forced_by_hover = preview_hover_plane.is_some() && tgt == preview_hover_plane;
+        if (show_planes && plane.visible) || forced_by_sketch_mode || forced_by_hover {
+            let mut copy = plane.clone();
+            copy.visible = true;
+            out.push(copy);
+        }
+    }
+    out
+}
+
+/// Resolves live 3D hover/pick during interactive `awaiting_sketch_plane` mode.
+/// Returns `(hover_target, overlapping_plane_hit_count)`.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_sketch_plane_target(
+    mesh: &RenderMesh,
+    bvh: &MeshBvh,
+    visible_planes: &[ResolvedRefPlane],
+    plane_half_size: f32,
+    camera: &OrbitCamera,
+    u: f32,
+    v: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    plane_cycle_idx: usize,
+    planes_only: bool,
+) -> (Option<SketchPlaneHover>, usize) {
+    let mesh_hit = if planes_only {
+        None
+    } else {
+        pick_mesh_bvh(
+            mesh,
+            bvh,
+            camera,
+            u,
+            v,
+            viewport_w,
+            viewport_h,
+            false,
+            SelectionFilter::FacesOnly,
+        )
+    };
+    let plane_hits = pick_ref_planes_all(
+        visible_planes,
+        plane_half_size,
+        camera,
+        u,
+        v,
+        viewport_w,
+        viewport_h,
+        planes_only,
+    );
+    let hit_count = plane_hits.len();
+    let plane_hit = plane_hits
+        .get(plane_cycle_idx % hit_count.max(1))
+        .copied();
+
+    let plane_wins = if planes_only {
+        plane_hit.is_some()
+    } else {
+        match (mesh_hit, plane_hit) {
+            (None, Some(_)) => true,
+            (Some(mh), Some(ph)) => {
+                let mesh_t = (mh.hit_point - camera.eye()).length();
+                ph.on_border && ph.t <= mesh_t + 0.25
+            }
+            _ => false,
+        }
+    };
+
+    if plane_wins {
+        return (plane_hit.map(|ph| SketchPlaneHover::Plane(ph.target)), hit_count);
+    }
+
+    if let Some(mh) = mesh_hit {
+        if let Some(fid) = mh.face_id {
+            let is_planar = mesh
+                .faces
+                .iter()
+                .find(|f| f.id == fid)
+                .map(|f| f.is_planar)
+                .unwrap_or(false);
+            let hover = if is_planar {
+                SketchPlaneHover::PlanarFace(fid)
+            } else {
+                SketchPlaneHover::NonPlanarFace(fid)
+            };
+            return (Some(hover), hit_count);
+        }
+    }
+
+    (None, hit_count)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RayPick {
     pub face_id: Option<u32>,
@@ -233,11 +365,7 @@ pub fn pick_ref_planes_all(
         if !plane.visible {
             continue;
         }
-        let target = if let Some(fid) = plane.feature_id {
-            PlaneTarget::Feature(fid)
-        } else if let Some(bp) = plane.base_plane {
-            PlaneTarget::Standard(bp)
-        } else {
+        let Some(target) = plane_target_of(plane) else {
             continue;
         };
 
@@ -252,7 +380,7 @@ pub fn pick_ref_planes_all(
             plane.frame.normal[2] as f32,
         );
         let denom = ray_d.dot(normal);
-        if denom.abs() < 1e-5 {
+        if denom.abs() < 0.045 {
             continue;
         }
         let t = (origin - ray_o).dot(normal) / denom;
@@ -400,5 +528,179 @@ mod tests {
             let miss = pick_ref_plane(&out.resolved_planes, 20.0, &cam, 0.02, 0.02, 800.0, 600.0);
             assert!(miss.is_none(), "corner ray far outside small plane should miss");
         }
+    }
+
+    #[test]
+    fn effective_planes_and_sketch_plane_picking_support_hover_preview_and_planar_faces() {
+        use hainbuch_core::{FeatureKind, PlaneRef, RefPlaneDef};
+
+        // 1. Part with a solid cylinder + a hidden user RefPlane + all standard planes hidden
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        for bp in BasePlane::ALL_SIX {
+            doc.set_standard_plane_visible(bp, false);
+        }
+        let rp_id = doc.push_feature(
+            "Deckel_Ebene",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 95.0),
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: None,
+                    base: BasePlane::Top,
+                    offset_mm: 95.0,
+                    angle_deg: 0.0,
+                    angle_v_deg: 0.0,
+                }),
+                visible: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+
+        // Normal mode with show_planes=false: nothing visible
+        let normal_vis = effective_viewport_planes(&out.resolved_planes, false, false, None);
+        assert!(normal_vis.is_empty());
+
+        // FeatureManager hover over hidden Back plane temporarily shows ONLY Back
+        let hover_back = effective_viewport_planes(
+            &out.resolved_planes,
+            false,
+            false,
+            Some(PlaneTarget::Standard(BasePlane::Back)),
+        );
+        assert_eq!(hover_back.len(), 1);
+        assert_eq!(
+            plane_target_of(&hover_back[0]),
+            Some(PlaneTarget::Standard(BasePlane::Back))
+        );
+        assert!(hover_back[0].visible);
+
+        // FeatureManager hover over hidden user RefPlane temporarily shows ONLY that RefPlane
+        let hover_rp = effective_viewport_planes(
+            &out.resolved_planes,
+            false,
+            false,
+            Some(PlaneTarget::Feature(rp_id)),
+        );
+        assert_eq!(hover_rp.len(), 1);
+        assert_eq!(
+            plane_target_of(&hover_rp[0]),
+            Some(PlaneTarget::Feature(rp_id))
+        );
+
+        // awaiting_sketch_plane=true temporarily displays Front, Top, Right + user RefPlane even when hidden
+        let sketch_vis = effective_viewport_planes(&out.resolved_planes, false, true, None);
+        let targets: Vec<PlaneTarget> = sketch_vis
+            .iter()
+            .filter_map(plane_target_of)
+            .collect();
+        assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Front)));
+        assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Top)));
+        assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Right)));
+        assert!(targets.contains(&PlaneTarget::Feature(rp_id)));
+        assert!(!targets.contains(&PlaneTarget::Standard(BasePlane::Back)));
+
+        // 2. Picking during awaiting_sketch_plane:
+        let bvh = MeshBvh::build(&out.mesh, 1);
+
+        // 2a. Aiming at the protruding skirt of the floating RefPlane (outside the solid radius) -> RefPlane wins!
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::new(95.0, 95.0, 40.0);
+        cam.distance = 220.0;
+        cam.set_standard_view(StandardView::Top);
+        let (hit_rp, _) = pick_sketch_plane_target(
+            &out.mesh,
+            &bvh,
+            &sketch_vis,
+            120.0,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            0,
+            false,
+        );
+        assert_eq!(
+            hit_rp,
+            Some(SketchPlaneHover::Plane(PlaneTarget::Feature(rp_id))),
+            "protruding area of offset RefPlane must win in awaiting_sketch_plane mode"
+        );
+
+        // 2b. Aiming straight onto an actual triangle of a planar top face -> PlanarFace wins (even with triad visible)!
+        let top_planar = out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9 && f.centroid[1] > 5.0)
+            .expect("flange must have an upper planar face");
+        // Find an actual triangle center on `top_planar` (flange faces are annular rings, so centroid can lie in the bore)
+        let tri_center = out
+            .mesh
+            .indices
+            .chunks_exact(3)
+            .find_map(|tri| {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if out.mesh.vert_face_ids[i0] == top_planar.id {
+                    let p0 = Vec3::from_array(out.mesh.positions[i0]);
+                    let p1 = Vec3::from_array(out.mesh.positions[i1]);
+                    let p2 = Vec3::from_array(out.mesh.positions[i2]);
+                    Some((p0 + p1 + p2) / 3.0)
+                } else {
+                    None
+                }
+            })
+            .expect("top planar face must have triangles");
+        cam.target = tri_center;
+        cam.distance = 220.0;
+        cam.set_standard_view(StandardView::Top);
+        let (hit_face, _) = pick_sketch_plane_target(
+            &out.mesh,
+            &bvh,
+            &sketch_vis,
+            120.0,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            0,
+            false,
+        );
+        assert_eq!(
+            hit_face,
+            Some(SketchPlaneHover::PlanarFace(top_planar.id)),
+            "ray hitting planar top face must return PlanarFace even when standard planes are visible"
+        );
+
+        // 2c. Looking at a cylindrical outer face from the side -> NonPlanarFace (never silently treated as planar)
+        let cyl_face = out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_planar && f.radius_mm > 30.0)
+            .expect("flange must have outer cylindrical face");
+        let cyl_y = cyl_face.centroid[1];
+        cam.target = Vec3::new(0.0, cyl_y, 0.0);
+        cam.yaw = 0.4;
+        cam.pitch = 0.0;
+        cam.distance = 240.0;
+        let (hit_cyl, _) = pick_sketch_plane_target(
+            &out.mesh,
+            &bvh,
+            &sketch_vis,
+            120.0,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            0,
+            false,
+        );
+        assert!(
+            matches!(hit_cyl, Some(SketchPlaneHover::NonPlanarFace(_))),
+            "ray hitting outer cylindrical wall must return NonPlanarFace, got {hit_cyl:?}"
+        );
     }
 }

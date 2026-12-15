@@ -658,6 +658,51 @@ fn draw_feature_kind_editor(
                 )
                 .changed();
         }
+        FeatureKind::RevolveCut {
+            sketch_id,
+            angle_deg,
+        } => {
+            changed |= draw_sketch_selector(ui, "rev_cut_sk_cb", sketch_id, sketches);
+            changed |= ui
+                .add(
+                    egui::DragValue::new(angle_deg)
+                        .prefix("Winkel: ")
+                        .speed(5.0)
+                        .range(10.0..=360.0)
+                        .suffix("°"),
+                )
+                .changed();
+        }
+        FeatureKind::SweepProfile {
+            sketch_id,
+            spine_points,
+            cut,
+        } => {
+            changed |= draw_sketch_selector(ui, "sweep_prof_sk_cb", sketch_id, sketches);
+            changed |= ui.checkbox(cut, "Als Schnitt (Material abtragen)").changed();
+            ui.label(RichText::new("Leitkurve (3D-Stuetzpunkte mm):").strong().small());
+            let mut remove_pt: Option<usize> = None;
+            for (idx, pt) in spine_points.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("P{}:", idx + 1));
+                    changed |= ui.add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0)).changed();
+                    if idx >= 2 && ui.small_button("X").clicked() {
+                        remove_pt = Some(idx);
+                    }
+                });
+            }
+            if let Some(rm) = remove_pt {
+                spine_points.remove(rm);
+                changed = true;
+            }
+            if ui.small_button("+ Leitpunkt").clicked() {
+                let last = spine_points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+                spine_points.push([last[0], last[1] + 25.0, last[2]]);
+                changed = true;
+            }
+        }
         FeatureKind::HoleWizard {
             plane,
             x_mm,

@@ -840,13 +840,13 @@ pub fn generate_drawing(
     let right = solid.project_hlr([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.25);
     let iso = solid.project_hlr([1.0, 0.78, 1.0], [0.0, 1.0, 0.0], 0.30);
 
-    // Optional section view (half-cut at Z midpoint + real OCCT section_slice_2d contour!)
+    // Optional section view (half-cut at Z midpoint via scale-free section_half_space + OCCT section_slice_2d contour)
     let (section_hlr, section_contours) = if config.include_section_view {
         let zmid = 0.5 * (mass_props.bbox_min[2] + mass_props.bbox_max[2]);
         let slice = solid.section_slice_2d(PlaneFrame::front().offset(zmid), 0.25);
-        let hlr = BrepSolid::make_box([1000.0, 1000.0, 1000.0], [-500.0, -500.0, zmid])
+        let hlr = solid
+            .section_half_space([0.0, 0.0, 1.0], zmid)
             .ok()
-            .and_then(|cutter| solid.cut(&cutter).ok())
             .map(|sliced| sliced.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25));
         (hlr, slice.visible)
     } else {
@@ -1016,7 +1016,8 @@ pub fn generate_drawing(
     out
 }
 
-/// Generates a full ISO assembly drawing with live BOM table and numbered balloons.
+/// Generates a full ISO assembly drawing with live BOM table, numbered balloons,
+/// real assembly material summary, and true assembly B-Rep + BOM cryptographic fingerprint.
 pub fn generate_assembly_drawing(
     asm_name: &str,
     asm_out: &AssemblyBuildOutput,
@@ -1029,14 +1030,64 @@ pub fn generate_assembly_drawing(
     cfg.title = asm_name.to_string();
     cfg.bom_items = asm_out.bom.clone();
     let dummy_part = PartDocument::empty(asm_name);
-    Some(generate_drawing(
+    let mut out = generate_drawing(
         &dummy_part,
         solid,
         &mesh,
         &mp,
         asm_out.total_mass_grams,
         &cfg,
-    ))
+    );
+
+    // Derive real assembly material description from BOM items
+    let mut unique_mats: Vec<String> = Vec::new();
+    for item in &asm_out.bom {
+        let m = item.material.trim();
+        if !m.is_empty() && !unique_mats.iter().any(|x| x == m) {
+            unique_mats.push(m.to_string());
+        }
+    }
+    out.material_name = match unique_mats.len() {
+        0 => "Siehe Stueckliste".to_string(),
+        1 => unique_mats[0].clone(),
+        _ => format!("Siehe Stueckliste ({})", unique_mats.join(", ")),
+    };
+
+    // Compute true assembly fingerprint covering component poses, BOM materials/quantities & compound B-Rep
+    let mut fp_payload = String::with_capacity(2048);
+    let _ = write!(fp_payload, "ASM:{asm_name}|mass:{:.4}|vol:{:.4}", asm_out.total_mass_grams, mp.volume_mm3);
+    if let Ok(brep_txt) = solid.brep_ascii() {
+        fp_payload.push_str("|BREP:");
+        fp_payload.push_str(&sha256_hex(brep_txt.as_bytes()));
+    }
+    for c in &asm_out.components {
+        let _ = write!(
+            fp_payload,
+            "|COMP:{}:{}:{:.3},{:.3},{:.3}:{:.3},{:.3},{:.3}:{:.3}",
+            c.id,
+            c.part_number,
+            c.translation_mm[0],
+            c.translation_mm[1],
+            c.translation_mm[2],
+            c.rotation_deg[0],
+            c.rotation_deg[1],
+            c.rotation_deg[2],
+            c.mass_grams
+        );
+    }
+    for b in &asm_out.bom {
+        let _ = write!(
+            fp_payload,
+            "|BOM:{}:{}:{}:{}:{}:{:.3}",
+            b.item_no, b.part_number, b.name, b.material, b.quantity, b.unit_mass_grams
+        );
+    }
+    out.model_fingerprint = sha256_hex(fp_payload.as_bytes());
+    out.content_fingerprint = compute_drawing_fingerprint(&out.config, &out.model_fingerprint);
+    out.approval_invalidation_reason = out.config.approval_invalidation_reason(&out.model_fingerprint);
+    out.approval_valid = out.approval_invalidation_reason.is_none();
+    out.svg = render_drawing_svg(&out);
+    Some(out)
 }
 
 fn map_view_pt(v: &DrawingViewSheet, x: f32, y: f32) -> (f64, f64) {
@@ -1045,6 +1096,79 @@ fn map_view_pt(v: &DrawingViewSheet, x: f32, y: f32) -> (f64, f64) {
     let sx = v.center_mm[0] + (x as f64 - cx) * v.scale;
     let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
     (sx, sy)
+}
+
+/// Computes ISO 45-degree section hatch segments in sheet coordinates (`[x0, y0, x1, y1]`)
+/// directly from exact OCCT `section_contours` using even-odd rotated scanline clipping
+/// (automatically preserves hollow bores and disjoint islands).
+fn compute_section_hatch_lines(
+    section_view: &DrawingViewSheet,
+    contours: &[[f32; 4]],
+    spacing_mm: f64,
+) -> Vec<[f64; 4]> {
+    if contours.is_empty() || spacing_mm <= 0.1 {
+        return Vec::new();
+    }
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut segs_uv: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(contours.len());
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+
+    for s in contours {
+        let (x0, y0) = map_view_pt(section_view, s[0], s[1]);
+        let (x1, y1) = map_view_pt(section_view, s[2], s[3]);
+        // Rotate by -45 deg so 45-deg hatch lines become horizontal lines v = const
+        let u0 = (x0 + y0) * inv_sqrt2;
+        let v0 = (y0 - x0) * inv_sqrt2;
+        let u1 = (x1 + y1) * inv_sqrt2;
+        let v1 = (y1 - x1) * inv_sqrt2;
+        v_min = v_min.min(v0).min(v1);
+        v_max = v_max.max(v0).max(v1);
+        segs_uv.push((u0, v0, u1, v1));
+    }
+    if !v_min.is_finite() || !v_max.is_finite() || v_max - v_min < 0.2 {
+        return Vec::new();
+    }
+
+    let mut hatch = Vec::new();
+    let mut v = v_min + spacing_mm * 0.5;
+    let mut xs: Vec<f64> = Vec::with_capacity(16);
+    while v < v_max {
+        xs.clear();
+        for &(u0, v0, u1, v1) in &segs_uv {
+            if (v0 <= v && v1 > v) || (v1 <= v && v0 > v) {
+                let t = (v - v0) / (v1 - v0);
+                xs.push(u0 + t * (u1 - u0));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks_exact(2) {
+            let ua = pair[0];
+            let ub = pair[1];
+            if ub - ua > 0.25 {
+                // Inverse rotation back to sheet (x, y)
+                let xa = (ua - v) * inv_sqrt2;
+                let ya = (ua + v) * inv_sqrt2;
+                let xb = (ub - v) * inv_sqrt2;
+                let yb = (ub + v) * inv_sqrt2;
+                hatch.push([xa, ya, xb, yb]);
+            }
+        }
+        v += spacing_mm;
+    }
+    hatch
+}
+
+/// Computes balloon center and leader anchor on the primary view for BOM item `idx`.
+fn bom_balloon_geometry(drw: &DrawingOutput, idx: usize) -> Option<(f64, f64, f64, f64)> {
+    let v0 = drw.views.first()?;
+    let w_mm = (v0.hlr.max_x - v0.hlr.min_x) * v0.scale;
+    let h_mm = (v0.hlr.max_y - v0.hlr.min_y) * v0.scale;
+    let bx_c = v0.center_mm[0] + (w_mm * 0.5 + 10.0).max(26.0) + (idx as f64) * 7.5;
+    let by_c = v0.center_mm[1] - (h_mm * 0.5 + 4.0).max(20.0);
+    let anchor_x = v0.center_mm[0] + w_mm * (0.28 - (idx as f64 * 0.06).min(0.4));
+    let anchor_y = v0.center_mm[1] - h_mm * (0.18 - (idx as f64 * 0.05).min(0.3));
+    Some((bx_c, by_c, anchor_x, anchor_y))
 }
 
 fn escape_xml(s: &str) -> String {
@@ -1126,6 +1250,21 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
                 let _ = write!(svg, "M{x0:.2} {y0:.2}L{x1:.2} {y1:.2}");
             }
             let _ = writeln!(svg, r##""/>"##);
+        }
+
+        // Section 45-degree ISO hatching (strictly clipped to OCCT section_contours)
+        if v.name == "section" && !drw.section_contours.is_empty() {
+            let hatch_lines = compute_section_hatch_lines(v, &drw.section_contours, 2.2);
+            if !hatch_lines.is_empty() {
+                let _ = write!(
+                    svg,
+                    r##"<path fill="none" stroke="#475569" stroke-width="0.18" d=""##
+                );
+                for h in &hatch_lines {
+                    let _ = write!(svg, "M{:.2} {:.2}L{:.2} {:.2}", h[0], h[1], h[2], h[3]);
+                }
+                let _ = writeln!(svg, r##""/>"##);
+            }
         }
 
         // Visible lines (solid bold)
@@ -1448,12 +1587,10 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
                 item.quantity,
                 item.total_mass_grams
             );
-            if let Some(v0) = drw.views.first() {
-                let bx_c = v0.center_mm[0] + 28.0 + (idx as f64) * 7.5;
-                let by_c = v0.center_mm[1] - 24.0;
+            if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
                 let _ = writeln!(
                     svg,
-                    r##"<circle cx="{bx_c:.1}" cy="{by_c:.1}" r="3.0" fill="#ffffff" stroke="#c8102e" stroke-width="0.35"/><text x="{bx_c:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#c8102e" text-anchor="middle">{}</text>"##,
+                    r##"<line x1="{ax:.1}" y1="{ay:.1}" x2="{bx_c:.1}" y2="{by_c:.1}" stroke="#c8102e" stroke-width="0.24"/><circle cx="{ax:.1}" cy="{ay:.1}" r="0.65" fill="#c8102e"/><circle cx="{bx_c:.1}" cy="{by_c:.1}" r="3.0" fill="#ffffff" stroke="#c8102e" stroke-width="0.35"/><text x="{bx_c:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#c8102e" text-anchor="middle">{}</text>"##,
                     by_c + 0.9,
                     item.item_no
                 );
@@ -1516,8 +1653,51 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         bh * MM_TO_PT
     );
 
-    // Draw views
+    // Draw views (centerlines, 45-deg section hatch, hidden lines, visible lines, view titles)
     for v in &drw.views {
+        let w_mm = (v.hlr.max_x - v.hlr.min_x) * v.scale;
+        let h_mm = (v.hlr.max_y - v.hlr.min_y) * v.scale;
+        let cx = v.center_mm[0];
+        let cy = v.center_mm[1];
+
+        // ISO red dash-dot centerlines
+        let _ = writeln!(content, "0.78 0.06 0.18 RG 0.45 w [6 2 1.5 2] 0 d");
+        let _ = writeln!(
+            content,
+            "{:.2} {:.2} m {:.2} {:.2} l S",
+            x_pdf(cx - w_mm * 0.56),
+            y_pdf(cy),
+            x_pdf(cx + w_mm * 0.56),
+            y_pdf(cy)
+        );
+        let _ = writeln!(
+            content,
+            "{:.2} {:.2} m {:.2} {:.2} l S",
+            x_pdf(cx),
+            y_pdf(cy - h_mm * 0.56),
+            x_pdf(cx),
+            y_pdf(cy + h_mm * 0.56)
+        );
+        let _ = writeln!(content, "[] 0 d");
+
+        // Real 45-degree ISO section hatch lines
+        if v.name == "section" && !drw.section_contours.is_empty() {
+            let hatch_lines = compute_section_hatch_lines(v, &drw.section_contours, 2.2);
+            if !hatch_lines.is_empty() {
+                let _ = writeln!(content, "0.28 0.33 0.41 RG 0.45 w");
+                for h in &hatch_lines {
+                    let _ = writeln!(
+                        content,
+                        "{:.2} {:.2} m {:.2} {:.2} l S",
+                        x_pdf(h[0]),
+                        y_pdf(h[1]),
+                        x_pdf(h[2]),
+                        y_pdf(h[3])
+                    );
+                }
+            }
+        }
+
         // Hidden lines
         if drw.config.show_hidden_lines && !v.hlr.hidden.is_empty() {
             let _ = writeln!(content, "0.40 0.45 0.55 RG 0.5 w [3 2] 0 d");
@@ -1551,7 +1731,6 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
                 );
             }
         }
-        let h_mm = (v.hlr.max_y - v.hlr.min_y) * v.scale;
         let lbl_y = v.center_mm[1] - h_mm * 0.5 - 3.5;
         let _ = writeln!(
             content,
@@ -1560,6 +1739,63 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
             y_pdf(lbl_y),
             pdf_escape(&v.label),
             pdf_escape(&drw.scale_label)
+        );
+    }
+
+    // Manual verified manufacturing dimensions (lines + arrowheads + value/tolerance text)
+    if !drw.config.manual_dimensions.is_empty() {
+        let _ = writeln!(content, "0.06 0.09 0.16 RG 0.7 w");
+        for m in &drw.config.manual_dimensions {
+            let _ = writeln!(
+                content,
+                "{:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(m.x1_mm),
+                y_pdf(m.y1_mm),
+                x_pdf(m.x2_mm),
+                y_pdf(m.y2_mm)
+            );
+            let full_lbl = if m.tolerance_fit.trim().is_empty() {
+                format!("{}{}", m.kind.prefix(), m.value_text)
+            } else {
+                format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+            };
+            let _ = writeln!(
+                content,
+                "BT /F1 8 Tf 0.06 0.09 0.16 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(m.text_x_mm - 5.0),
+                y_pdf(m.text_y_mm - 1.0),
+                pdf_escape(&full_lbl)
+            );
+        }
+    }
+
+    // ISO Datum tags (square frame + datum triangle + letter)
+    for d in &drw.config.datum_tags {
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(d.x_mm - 3.0),
+            y_pdf(d.y_mm + 3.0),
+            6.0 * MM_TO_PT,
+            6.0 * MM_TO_PT
+        );
+        // Filled datum base triangle underneath box
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l f",
+            x_pdf(d.x_mm),
+            y_pdf(d.y_mm + 3.0),
+            x_pdf(d.x_mm - 2.0),
+            y_pdf(d.y_mm + 5.5),
+            x_pdf(d.x_mm + 2.0),
+            y_pdf(d.y_mm + 5.5)
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(d.x_mm - 1.5),
+            y_pdf(d.y_mm + 1.2),
+            pdf_escape(d.letter.trim())
         );
     }
 
@@ -1636,19 +1872,111 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         drw.mass_grams
     );
 
-    // GD&T summary lines
-    for (i, g) in drw.config.gdt_callouts.iter().enumerate() {
-        let gy = by + bh - 6.0 - ((drw.config.gdt_callouts.len() - i) as f64) * 5.2;
+    // GD&T Feature Control Frames in PDF
+    if !drw.config.gdt_callouts.is_empty() {
+        let gx = bx + 4.0;
+        let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.2;
         let _ = writeln!(
             content,
-            "BT /F1 7.5 Tf 0.1 0.1 0.1 rg {:.2} {:.2} Td ([{} | {:.3} | {}] {}) Tj ET",
-            x_pdf(bx + 4.0),
-            y_pdf(gy),
-            g.symbol.ascii_code(),
-            g.tolerance_mm,
-            pdf_escape(&g.datum),
-            pdf_escape(&g.note)
+            "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (FORM- & LAGETOLERANZEN ISO 1101) Tj ET",
+            x_pdf(gx),
+            y_pdf(gy - 1.5)
         );
+        for g in &drw.config.gdt_callouts {
+            let _ = writeln!(
+                content,
+                "0.07 0.09 0.13 RG 0.65 w {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S {:.2} {:.2} {:.2} {:.2} re S",
+                x_pdf(gx), y_pdf(gy + 5.5), 11.0 * MM_TO_PT, 5.5 * MM_TO_PT,
+                x_pdf(gx + 11.0), y_pdf(gy + 5.5), 15.0 * MM_TO_PT, 5.5 * MM_TO_PT,
+                x_pdf(gx + 26.0), y_pdf(gy + 5.5), 9.0 * MM_TO_PT, 5.5 * MM_TO_PT,
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 7.5 Tf 0.1 0.1 0.1 rg {:.2} {:.2} Td ([{} | {:.3} | {}] {}) Tj ET",
+                x_pdf(gx + 1.0),
+                y_pdf(gy + 3.9),
+                g.symbol.ascii_code(),
+                g.tolerance_mm,
+                pdf_escape(&g.datum),
+                pdf_escape(&g.note)
+            );
+            gy += 6.2;
+        }
+    }
+
+    // BOM Table & Numbered Balloons with leader lines in PDF
+    if !drw.config.bom_items.is_empty() {
+        let row_h = 4.6;
+        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
+        let bom_y = tb_y - bom_h - 1.5;
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(tb_x),
+            y_pdf(bom_y + bom_h),
+            tb_w * MM_TO_PT,
+            bom_h * MM_TO_PT
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 6.8 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (Pos | Art.-Nr. | Benennung | Menge | Masse) Tj ET",
+            x_pdf(tb_x + 2.0),
+            y_pdf(bom_y + 3.3)
+        );
+        for (idx, item) in drw.config.bom_items.iter().enumerate() {
+            let ry = bom_y + row_h * ((idx + 1) as f64);
+            let _ = writeln!(
+                content,
+                "0.6 0.64 0.69 RG 0.4 w {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(tb_x),
+                y_pdf(ry),
+                x_pdf(tb_x + tb_w),
+                y_pdf(ry)
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({} | {} | {} | {}x | {:.0} g) Tj ET",
+                x_pdf(tb_x + 2.0),
+                y_pdf(ry + 3.3),
+                item.item_no,
+                pdf_escape(&item.part_number),
+                pdf_escape(&item.name),
+                item.quantity,
+                item.total_mass_grams
+            );
+            // Balloon circle + leader line on primary view
+            if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
+                let _ = writeln!(
+                    content,
+                    "0.78 0.06 0.18 RG 0.6 w {:.2} {:.2} m {:.2} {:.2} l S",
+                    x_pdf(ax),
+                    y_pdf(ay),
+                    x_pdf(bx_c),
+                    y_pdf(by_c)
+                );
+                // 16-segment vector circle for balloon perimeter
+                let r_mm = 3.0;
+                for seg in 0..16 {
+                    let a0 = (seg as f64) * std::f64::consts::TAU / 16.0;
+                    let a1 = ((seg + 1) as f64) * std::f64::consts::TAU / 16.0;
+                    let _ = writeln!(
+                        content,
+                        "{:.2} {:.2} m {:.2} {:.2} l S",
+                        x_pdf(bx_c + r_mm * a0.cos()),
+                        y_pdf(by_c + r_mm * a0.sin()),
+                        x_pdf(bx_c + r_mm * a1.cos()),
+                        y_pdf(by_c + r_mm * a1.sin())
+                    );
+                }
+                let _ = writeln!(
+                    content,
+                    "BT /F1 7 Tf 0.78 0.06 0.18 rg {:.2} {:.2} Td ({}) Tj ET",
+                    x_pdf(bx_c - 1.1),
+                    y_pdf(by_c + 1.0),
+                    item.item_no
+                );
+            }
+        }
     }
 
     // Assemble valid PDF 1.4 objects
@@ -1690,43 +2018,207 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     pdf
 }
 
-/// Generates a clean AutoCAD DXF (R12 ASCII) with VISIBLE, HIDDEN, and BORDER layers.
+fn dxf_sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'ä' => out.push_str("ae"),
+            'ö' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'Ä' => out.push_str("Ae"),
+            'Ö' => out.push_str("Oe"),
+            'Ü' => out.push_str("Ue"),
+            'ß' => out.push_str("ss"),
+            '–' => out.push('-'),
+            'Ø' => out.push_str("%%c"),
+            '\n' | '\r' => out.push(' '),
+            c if c.is_ascii() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+/// Generates a clean AutoCAD DXF (R12 ASCII) with VISIBLE, HIDDEN, CENTER, HATCH,
+/// DIMENSIONS, DATUMS, GDT, BOM, BALLOONS, and BORDER layers (using LINE, CIRCLE & TEXT entities).
 pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
-    let mut dxf = String::with_capacity(32 * 1024);
+    let mut dxf = String::with_capacity(48 * 1024);
     dxf.push_str("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
     dxf.push_str("0\nSECTION\n2\nENTITIES\n");
 
     let sh = drw.sheet_height_mm;
-    let mut emit_line = |layer: &str, color: u8, x0: f64, y0: f64, x1: f64, y1: f64| {
+    let emit_line = |buf: &mut String, layer: &str, color: u8, x0: f64, y0: f64, x1: f64, y1: f64| {
         let _ = write!(
-            dxf,
+            buf,
             "0\nLINE\n8\n{layer}\n62\n{color}\n10\n{x0:.3}\n20\n{:.3}\n30\n0.0\n11\n{x1:.3}\n21\n{:.3}\n31\n0.0\n",
             sh - y0,
             sh - y1
         );
     };
+    let emit_circle = |buf: &mut String, layer: &str, color: u8, cx: f64, cy: f64, radius: f64| {
+        let _ = write!(
+            buf,
+            "0\nCIRCLE\n8\n{layer}\n62\n{color}\n10\n{cx:.3}\n20\n{:.3}\n30\n0.0\n40\n{radius:.3}\n",
+            sh - cy
+        );
+    };
+    let emit_text = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, height: f64, text: &str| {
+        let clean = dxf_sanitize(text);
+        let _ = write!(
+            buf,
+            "0\nTEXT\n8\n{layer}\n62\n{color}\n10\n{x:.3}\n20\n{:.3}\n30\n0.0\n40\n{height:.2}\n1\n{clean}\n",
+            sh - y
+        );
+    };
+    let emit_rect = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, w: f64, h: f64| {
+        emit_line(buf, layer, color, x, y, x + w, y);
+        emit_line(buf, layer, color, x + w, y, x + w, y + h);
+        emit_line(buf, layer, color, x + w, y + h, x, y + h);
+        emit_line(buf, layer, color, x, y + h, x, y);
+    };
 
-    // Border rectangle
+    // Border rectangle & ISO title block
     let bx = 18.0;
     let by = 8.0;
     let bw = drw.sheet_width_mm - 26.0;
     let bh = drw.sheet_height_mm - 16.0;
-    emit_line("BORDER", 7, bx, by, bx + bw, by);
-    emit_line("BORDER", 7, bx + bw, by, bx + bw, by + bh);
-    emit_line("BORDER", 7, bx + bw, by + bh, bx, by + bh);
-    emit_line("BORDER", 7, bx, by + bh, bx, by);
+    emit_rect(&mut dxf, "BORDER", 7, bx, by, bw, bh);
+
+    let tb_w = 122.0;
+    let tb_h = 30.0;
+    let tb_x = bx + bw - tb_w;
+    let tb_y = by + bh - tb_h;
+    emit_rect(&mut dxf, "BORDER", 7, tb_x, tb_y, tb_w, tb_h);
+    emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 10.0, tb_x + tb_w, tb_y + 10.0);
+    emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 20.0, tb_x + tb_w, tb_y + 20.0);
+    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 6.5, 3.2, &format!("HAINBUCH | {}", drw.config.title));
+    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 16.0, 2.5, &format!("Werkstoff: {}", drw.material_name));
+    emit_text(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x + 3.0,
+        tb_y + 26.0,
+        2.4,
+        &format!(
+            "Nr: {} | {} | {:.1} g | {} | {}",
+            drw.config.part_number,
+            drw.scale_label,
+            drw.mass_grams,
+            drw.config.general_tolerance,
+            drw.config.surface_finish
+        ),
+    );
 
     for v in &drw.views {
+        let w_mm = (v.hlr.max_x - v.hlr.min_x) * v.scale;
+        let h_mm = (v.hlr.max_y - v.hlr.min_y) * v.scale;
+        let cx = v.center_mm[0];
+        let cy = v.center_mm[1];
+
+        // Centerlines
+        emit_line(&mut dxf, "CENTER", 1, cx - w_mm * 0.56, cy, cx + w_mm * 0.56, cy);
+        emit_line(&mut dxf, "CENTER", 1, cx, cy - h_mm * 0.56, cx, cy + h_mm * 0.56);
+
+        // 45-degree section hatch lines
+        if v.name == "section" && !drw.section_contours.is_empty() {
+            for h in compute_section_hatch_lines(v, &drw.section_contours, 2.2) {
+                emit_line(&mut dxf, "HATCH", 8, h[0], h[1], h[2], h[3]);
+            }
+        }
+
         for s in &v.hlr.visible {
             let (x0, y0) = map_view_pt(v, s[0], s[1]);
             let (x1, y1) = map_view_pt(v, s[2], s[3]);
-            emit_line("VISIBLE", 7, x0, y0, x1, y1);
+            emit_line(&mut dxf, "VISIBLE", 7, x0, y0, x1, y1);
         }
         if drw.config.show_hidden_lines {
             for s in &v.hlr.hidden {
                 let (x0, y0) = map_view_pt(v, s[0], s[1]);
                 let (x1, y1) = map_view_pt(v, s[2], s[3]);
-                emit_line("HIDDEN", 8, x0, y0, x1, y1);
+                emit_line(&mut dxf, "HIDDEN", 8, x0, y0, x1, y1);
+            }
+        }
+        let lbl_y = cy - h_mm * 0.5 - 3.5;
+        emit_text(
+            &mut dxf,
+            "BORDER",
+            7,
+            cx - 18.0,
+            lbl_y,
+            2.8,
+            &format!("{} ({})", v.label, drw.scale_label),
+        );
+    }
+
+    // Manual verified dimensions
+    for m in &drw.config.manual_dimensions {
+        emit_line(&mut dxf, "DIMENSIONS", 5, m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm);
+        let full_lbl = if m.tolerance_fit.trim().is_empty() {
+            format!("{}{}", m.kind.prefix(), m.value_text)
+        } else {
+            format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+        };
+        emit_text(&mut dxf, "DIMENSIONS", 5, m.text_x_mm - 4.0, m.text_y_mm - 1.0, 2.8, &full_lbl);
+    }
+
+    // ISO Datum feature tags
+    for d in &drw.config.datum_tags {
+        emit_rect(&mut dxf, "DATUMS", 1, d.x_mm - 3.0, d.y_mm - 3.0, 6.0, 6.0);
+        emit_line(&mut dxf, "DATUMS", 1, d.x_mm, d.y_mm + 3.0, d.x_mm - 2.0, d.y_mm + 5.5);
+        emit_line(&mut dxf, "DATUMS", 1, d.x_mm - 2.0, d.y_mm + 5.5, d.x_mm + 2.0, d.y_mm + 5.5);
+        emit_line(&mut dxf, "DATUMS", 1, d.x_mm + 2.0, d.y_mm + 5.5, d.x_mm, d.y_mm + 3.0);
+        emit_text(&mut dxf, "DATUMS", 1, d.x_mm - 1.4, d.y_mm + 1.2, 3.0, d.letter.trim());
+    }
+
+    // GD&T Feature Control Frames
+    if !drw.config.gdt_callouts.is_empty() {
+        let gx = bx + 4.0;
+        let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.2;
+        emit_text(&mut dxf, "GDT", 1, gx, gy - 1.5, 2.5, "FORM- & LAGETOLERANZEN ISO 1101");
+        for g in &drw.config.gdt_callouts {
+            emit_rect(&mut dxf, "GDT", 1, gx, gy, 11.0, 5.5);
+            emit_rect(&mut dxf, "GDT", 1, gx + 11.0, gy, 15.0, 5.5);
+            emit_rect(&mut dxf, "GDT", 1, gx + 26.0, gy, 9.0, 5.5);
+            emit_text(
+                &mut dxf,
+                "GDT",
+                1,
+                gx + 1.0,
+                gy + 3.9,
+                2.4,
+                &format!("[{} | {:.3} | {}] {}", g.symbol.ascii_code(), g.tolerance_mm, g.datum, g.note),
+            );
+            gy += 6.2;
+        }
+    }
+
+    // BOM Table & Real DXF CIRCLE Balloons with leader lines
+    if !drw.config.bom_items.is_empty() {
+        let row_h = 4.6;
+        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
+        let bom_y = tb_y - bom_h - 1.5;
+        emit_rect(&mut dxf, "BOM", 7, tb_x, bom_y, tb_w, bom_h);
+        emit_text(&mut dxf, "BOM", 7, tb_x + 2.0, bom_y + 3.3, 2.2, "Pos | Art.-Nr. | Benennung | Menge | Masse");
+        for (idx, item) in drw.config.bom_items.iter().enumerate() {
+            let ry = bom_y + row_h * ((idx + 1) as f64);
+            emit_line(&mut dxf, "BOM", 8, tb_x, ry, tb_x + tb_w, ry);
+            emit_text(
+                &mut dxf,
+                "BOM",
+                7,
+                tb_x + 2.0,
+                ry + 3.3,
+                2.1,
+                &format!(
+                    "{} | {} | {} | {}x | {:.0} g",
+                    item.item_no, item.part_number, item.name, item.quantity, item.total_mass_grams
+                ),
+            );
+            if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
+                emit_line(&mut dxf, "BALLOONS", 1, ax, ay, bx_c, by_c);
+                emit_circle(&mut dxf, "BALLOONS", 1, bx_c, by_c, 3.0);
+                emit_text(&mut dxf, "BALLOONS", 1, bx_c - 1.0, by_c + 1.0, 2.4, &item.item_no.to_string());
             }
         }
     }
@@ -1938,5 +2430,82 @@ mod tests {
         assert!(!tampered.verify_revision_history_chain());
 
         let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[test]
+    fn pdf_and_dxf_exports_achieve_full_parity_with_dims_datums_gdt_bom_and_section_hatch() {
+        let asm = crate::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let asm_out = asm.solve_and_build(0.35);
+
+        let mut cfg = DrawingDocument::default();
+        cfg.include_section_view = true;
+        cfg.manual_dimensions.push(ManualDimension {
+            id: 1,
+            kind: ManualDimensionKind::Diameter,
+            x1_mm: 55.0,
+            y1_mm: 60.0,
+            x2_mm: 95.0,
+            y2_mm: 60.0,
+            text_x_mm: 75.0,
+            text_y_mm: 57.0,
+            value_text: "120.0".into(),
+            tolerance_fit: "H7".into(),
+        });
+        cfg.datum_tags.push(DatumTag {
+            letter: "A".into(),
+            x_mm: 48.0,
+            y_mm: 85.0,
+        });
+        cfg.gdt_callouts.push(GdtCallout {
+            symbol: GdtSymbol::Concentricity,
+            tolerance_mm: 0.015,
+            datum: "A".into(),
+            note: "Spannbohrung".into(),
+        });
+
+        let drw = generate_assembly_drawing(&asm.name, &asm_out, Some(&cfg)).expect("asm drw");
+        assert!(!drw.section_contours.is_empty(), "expected section contours");
+        assert!(!drw.material_name.is_empty());
+        assert!(!drw.model_fingerprint.is_empty());
+
+        // SVG must include 45-degree hatch path + leader lines + manual dim + datum + GD&T + BOM
+        assert!(drw.svg.contains("#475569"), "SVG must render 45-deg section hatch path");
+        assert!(drw.svg.contains("120.0 H7"));
+        assert!(drw.svg.contains("HB-1001-DN110"));
+
+        // PDF parser check: must contain manual dim, datum, GD&T, BOM, centerlines, and section hatch strokes
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.starts_with("%PDF-1.4"));
+        assert!(pdf_str.contains("D120.0 H7"), "PDF missing manual dimension: {pdf_str:.300}");
+        assert!(pdf_str.contains("(A) Tj"), "PDF missing datum tag A");
+        assert!(pdf_str.contains("[CONC | 0.015 | A] Spannbohrung"), "PDF missing GD&T frame");
+        assert!(pdf_str.contains("HB-1001-DN110"), "PDF missing BOM item");
+        assert!(pdf_str.contains("0.28 0.33 0.41 RG 0.45 w"), "PDF missing 45-deg section hatch strokes");
+        assert!(pdf_str.contains("[6 2 1.5 2] 0 d"), "PDF missing centerlines");
+
+        // DXF parser check: verify layers HATCH, CENTER, DIMENSIONS, DATUMS, GDT, BOM, BALLOONS and CIRCLE/TEXT entities
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("\n8\nHATCH\n"), "DXF missing HATCH layer");
+        assert!(dxf.contains("\n8\nCENTER\n"), "DXF missing CENTER layer");
+        assert!(dxf.contains("\n8\nDIMENSIONS\n"), "DXF missing DIMENSIONS layer");
+        assert!(dxf.contains("%%c120.0 H7"), "DXF missing manual dimension text");
+        assert!(dxf.contains("\n8\nDATUMS\n"), "DXF missing DATUMS layer");
+        assert!(dxf.contains("\n8\nGDT\n"), "DXF missing GDT layer");
+        assert!(dxf.contains("[CONC | 0.015 | A] Spannbohrung"), "DXF missing GD&T text");
+        assert!(dxf.contains("\n8\nBOM\n") && dxf.contains("HB-1001-DN110"), "DXF missing BOM table");
+        assert!(dxf.contains("\n0\nCIRCLE\n8\nBALLOONS\n"), "DXF missing real CIRCLE entities for BOM balloons");
+        assert!(dxf.contains("\n0\nTEXT\n"), "DXF missing real TEXT entities");
+
+        // Large 2500mm part must slice cleanly via scale-free section_half_space (no 1000^3 truncation!)
+        let huge = BrepSolid::make_box([2500.0, 200.0, 200.0], [-1250.0, 0.0, -100.0]).unwrap();
+        let h_mp = huge.mass_properties();
+        let h_mesh = huge.tessellate(1.0, 0.35);
+        let h_doc = PartDocument::empty("HugeBeam");
+        let h_drw = generate_drawing(&h_doc, &huge, &h_mesh, &h_mp, 1000.0, &DrawingDocument::default());
+        assert!(
+            h_drw.views.iter().any(|v| v.name == "section" && !v.hlr.visible.is_empty()),
+            "2500mm beam must produce a full non-empty section view via section_half_space"
+        );
     }
 }

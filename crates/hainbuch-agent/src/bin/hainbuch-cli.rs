@@ -4,9 +4,11 @@
 //!   hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material MAT]
 //!   hainbuch-cli inspect <file.hcad|.hcproj>
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
-//!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720]
+//!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>
-//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
+//!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
+//!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
+//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
 //!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
 //!   hainbuch-cli batch <script.json>
 //!       Executes a JSON array of `{ "tool": "cad_...", "args": { ... } }` steps in one session!
@@ -54,9 +56,11 @@ fn print_usage() {
            new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
            inspect <file.hcad|.hcproj>\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]\n  \
-           render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720]\n  \
+           render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>\n  \
-           fem <file.hcad|.hcproj> [--mesher auto|tet4|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
+           dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
+           cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
+           fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
            drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
            batch <steps.json>  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})\n",
         env!("CARGO_PKG_VERSION")
@@ -142,6 +146,8 @@ fn main() -> ExitCode {
             let height: u64 = flag_val(&args, "--height")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(720);
+            let ssaa = !has_flag(&args, "--no-ssaa");
+            let annotate_ids = has_flag(&args, "--annotate-ids");
             match open_session(path) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_render_views",
@@ -149,9 +155,62 @@ fn main() -> ExitCode {
                         "preset": preset,
                         "width": width,
                         "height": height,
+                        "ssaa": ssaa,
+                        "annotate_ids": annotate_ids,
                         "output_path": out_png,
                     }),
                 )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "dfm" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]");
+                return ExitCode::FAILURE;
+            };
+            let stock_allow: f64 = flag_val(&args, "--stock-allow")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2.0);
+            let min_wall: f64 = flag_val(&args, "--min-wall")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.5);
+            let min_fillet: f64 = flag_val(&args, "--min-fillet")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.5);
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_dfm_check",
+                    &json!({
+                        "stock_allowance_mm": stock_allow,
+                        "min_wall_mm": min_wall,
+                        "min_fillet_mm": min_fillet,
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "cam" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file>]");
+                return ExitCode::FAILURE;
+            };
+            let controller = flag_val(&args, "--controller").unwrap_or("fanuc");
+            let stock_allow: f64 = flag_val(&args, "--stock-allow")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2.0);
+            let stepdown: f64 = flag_val(&args, "--stepdown")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6.0);
+            let mut cam_args = json!({
+                "controller": controller,
+                "stock_allowance_mm": stock_allow,
+                "stepdown_mm": stepdown,
+            });
+            if let Some(out_nc) = flag_val(&args, "--out") {
+                cam_args["output_path"] = json!(out_nc);
+            }
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool("cad_cam_generate", &cam_args)),
                 Err(e) => print_result(&e),
             }
         }

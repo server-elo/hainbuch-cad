@@ -365,16 +365,16 @@ pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut Orbit
         },
     );
 
-    // 5. Handle primary clicks cleanly
+    // 5. Handle primary clicks cleanly (smooth ease-in-out camera transitions)
     if clicked {
         if proj_hov {
             camera.projection = camera.projection.toggle();
         } else if iso_hov {
-            camera.set_standard_view(StandardView::Isometric);
+            camera.transition_to_standard_view(StandardView::Isometric);
         } else if let Some(hz) = active_hotzone {
             match hz {
-                Hotzone::Face(v) => camera.set_standard_view(v),
-                Hotzone::Direction(dir, _) => camera.look_from_direction(dir),
+                Hotzone::Face(v) => camera.transition_to_standard_view(v),
+                Hotzone::Direction(dir, _) => camera.transition_to_direction(dir),
             }
         }
     }

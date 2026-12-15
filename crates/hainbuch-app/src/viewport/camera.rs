@@ -1,5 +1,6 @@
 use glam::{Mat4, Vec3, Vec4};
 use hainbuch_core::SavedCameraView;
+use hainbuch_kernel::PlaneFrame;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionMode {
@@ -35,6 +36,20 @@ pub enum StandardView {
 }
 
 #[derive(Debug, Clone)]
+struct CameraTransition {
+    start_target: Vec3,
+    end_target: Vec3,
+    start_yaw: f32,
+    end_yaw: f32,
+    start_pitch: f32,
+    end_pitch: f32,
+    start_distance: f32,
+    end_distance: f32,
+    elapsed_s: f32,
+    duration_s: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct OrbitCamera {
     pub target: Vec3,
     pub yaw: f32,
@@ -42,6 +57,7 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub fov_y_rad: f32,
     pub projection: ProjectionMode,
+    transition: Option<CameraTransition>,
 }
 
 impl Default for OrbitCamera {
@@ -53,6 +69,7 @@ impl Default for OrbitCamera {
             distance: 230.0,
             fov_y_rad: 38.0_f32.to_radians(),
             projection: ProjectionMode::Perspective,
+            transition: None,
         }
     }
 }
@@ -99,11 +116,13 @@ impl OrbitCamera {
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.transition = None;
         self.yaw -= dx * 0.0075;
         self.pitch = (self.pitch + dy * 0.0075).clamp(-1.54, 1.54);
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
+        self.transition = None;
         let view = self.view_matrix();
         let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize();
         let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize();
@@ -113,14 +132,134 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {
+        self.transition = None;
         let factor = (-scroll_delta * 0.0052).exp();
         self.distance = (self.distance * factor).clamp(5.0, 5000.0);
     }
 
     pub fn zoom_by_factor(&mut self, factor: f32) {
+        self.transition = None;
         if factor.is_finite() && factor > 0.05 {
             self.distance = (self.distance / factor).clamp(5.0, 5000.0);
         }
+    }
+
+    /// Starts a smooth cubic ease-in-out camera transition to the specified target pose,
+    /// using shortest-arc angular wrap on `yaw` so rotations never spin the long way around.
+    pub fn start_transition_to(
+        &mut self,
+        target: Vec3,
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        duration_s: f32,
+    ) {
+        if !target.is_finite() || !yaw.is_finite() || !pitch.is_finite() || !distance.is_finite() {
+            return;
+        }
+        let end_pitch = pitch.clamp(-1.535, 1.535);
+        let end_distance = distance.clamp(5.0, 5000.0);
+        if duration_s <= 1e-4 {
+            self.target = target;
+            self.yaw = yaw;
+            self.pitch = end_pitch;
+            self.distance = end_distance;
+            self.transition = None;
+            return;
+        }
+        // Shortest-arc delta for yaw in [-PI, PI]
+        let tau = std::f32::consts::TAU;
+        let mut dyaw = (yaw - self.yaw) % tau;
+        if dyaw > std::f32::consts::PI {
+            dyaw -= tau;
+        } else if dyaw < -std::f32::consts::PI {
+            dyaw += tau;
+        }
+        self.transition = Some(CameraTransition {
+            start_target: self.target,
+            end_target: target,
+            start_yaw: self.yaw,
+            end_yaw: self.yaw + dyaw,
+            start_pitch: self.pitch,
+            end_pitch,
+            start_distance: self.distance,
+            end_distance,
+            elapsed_s: 0.0,
+            duration_s,
+        });
+    }
+
+    /// Advances an active smooth camera transition by `dt_s` seconds.
+    /// Returns `true` while the transition is still active (caller should keep repainting).
+    pub fn tick(&mut self, dt_s: f32) -> bool {
+        let Some(ref mut tr) = self.transition else {
+            return false;
+        };
+        let dt = if dt_s.is_finite() && dt_s >= 0.0 {
+            dt_s.min(0.1)
+        } else {
+            0.0
+        };
+        tr.elapsed_s += dt;
+        let u = (tr.elapsed_s / tr.duration_s.max(1e-4)).clamp(0.0, 1.0);
+        // Smooth cubic ease-in-out
+        let s = if u < 0.5 {
+            4.0 * u * u * u
+        } else {
+            1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+        };
+        self.target = tr.start_target.lerp(tr.end_target, s);
+        self.yaw = tr.start_yaw + (tr.end_yaw - tr.start_yaw) * s;
+        self.pitch = (tr.start_pitch + (tr.end_pitch - tr.start_pitch) * s).clamp(-1.535, 1.535);
+        self.distance = tr.start_distance + (tr.end_distance - tr.start_distance) * s;
+        if u >= 1.0 {
+            self.target = tr.end_target;
+            self.yaw = tr.end_yaw;
+            self.pitch = tr.end_pitch;
+            self.distance = tr.end_distance;
+            self.transition = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_transitioning(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    pub fn transition_to_standard_view(&mut self, view: StandardView) {
+        let mut goal = self.clone();
+        goal.set_standard_view(view);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    }
+
+    pub fn transition_to_direction(&mut self, dir: Vec3) {
+        let mut goal = self.clone();
+        goal.look_from_direction(dir);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    }
+
+    pub fn transition_to_frame(&mut self, frame: &PlaneFrame) {
+        let mut goal = self.clone();
+        goal.align_normal_to_frame(frame);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.26);
+    }
+
+    pub fn transition_to_saved_view(&mut self, sv: &SavedCameraView) {
+        self.projection = if sv.orthographic {
+            ProjectionMode::Orthographic
+        } else {
+            ProjectionMode::Perspective
+        };
+        self.start_transition_to(
+            Vec3::from_array(sv.target),
+            sv.yaw,
+            sv.pitch,
+            sv.distance,
+            0.28,
+        );
     }
 
     /// Sets the camera orbit pivot directly to a 3D point (e.g. selected face/edge/plane centroid).
@@ -132,6 +271,9 @@ impl OrbitCamera {
 
     /// Sets camera orientation to look from direction `dir` (pointing from target toward eye).
     pub fn look_from_direction(&mut self, dir: Vec3) {
+        if !dir.is_finite() {
+            return;
+        }
         let d = dir.normalize_or_zero();
         if d.length_squared() < 0.5 {
             return;
@@ -140,6 +282,51 @@ impl OrbitCamera {
         self.pitch = d.y.atan2(horiz).clamp(-1.535, 1.535);
         if horiz > 1e-4 {
             self.yaw = d.x.atan2(d.z);
+        }
+    }
+
+    /// Cleanly aligns the camera Normal-To any `PlaneFrame` (all 6 standard planes, rotated/tilted
+    /// user `RefPlane`s, and planar 3D faces) without gimbal flip or NaN pitch/yaw.
+    ///
+    /// For near-horizontal planes whose normal points along `+Y` or `-Y`, derives `yaw` from the
+    /// frame's local `+U` axis so screen-right aligns with `+U` and screen-up aligns with `+V`.
+    pub fn align_normal_to_frame(&mut self, frame: &PlaneFrame) {
+        let origin = Vec3::new(
+            frame.origin[0] as f32,
+            frame.origin[1] as f32,
+            frame.origin[2] as f32,
+        );
+        if origin.is_finite() {
+            self.target = origin;
+        }
+
+        let normal = Vec3::new(
+            frame.normal[0] as f32,
+            frame.normal[1] as f32,
+            frame.normal[2] as f32,
+        );
+        if !normal.is_finite() {
+            return;
+        }
+        let d = normal.normalize_or_zero();
+        if d.length_squared() < 0.5 {
+            return;
+        }
+
+        let horiz = (d.x * d.x + d.z * d.z).sqrt();
+        // Keep pitch strictly inside (-PI/2, +PI/2) so look_at_rh(..., Vec3::Y) never flips or NaNs
+        self.pitch = d.y.atan2(horiz).clamp(-1.535, 1.535);
+        if horiz > 1e-4 {
+            self.yaw = d.x.atan2(d.z);
+        } else {
+            // Near-pole normal (+/-Y): derive yaw from local +U so camera right == (cos(yaw), 0, -sin(yaw)) ~= +U
+            let ux = frame.u_axis[0] as f32;
+            let uz = frame.u_axis[2] as f32;
+            if ux.is_finite() && uz.is_finite() && (ux * ux + uz * uz) > 1e-8 {
+                self.yaw = (-uz).atan2(ux);
+            } else {
+                self.yaw = 0.0;
+            }
         }
     }
 
@@ -154,6 +341,7 @@ impl OrbitCamera {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_saved_view(&mut self, sv: &SavedCameraView) {
         self.target = Vec3::from_array(sv.target);
         self.yaw = sv.yaw;
@@ -265,5 +453,161 @@ mod tests {
         assert!((cam.target - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-5);
         cam.look_from_direction(Vec3::new(1.0, 1.0, 1.0));
         assert!((cam.yaw - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn align_normal_to_frame_handles_all_standard_tilted_and_face_frames() {
+        let frames = [
+            ("Front", PlaneFrame::front()),
+            ("Back", PlaneFrame::back()),
+            ("Top", PlaneFrame::top()),
+            ("Bottom", PlaneFrame::bottom()),
+            ("Right", PlaneFrame::right()),
+            ("Left", PlaneFrame::left()),
+            (
+                "TiltedUV",
+                PlaneFrame::front().offset(25.0).rotated_uv(35.0, -25.0),
+            ),
+            (
+                "NearPole89_9",
+                PlaneFrame::front().offset(-10.0).rotated_around_u(89.9),
+            ),
+            (
+                "RotatedTopFace",
+                PlaneFrame {
+                    origin: [12.0, 40.0, -8.0],
+                    u_axis: [0.0, 0.0, -1.0],
+                    v_axis: [-1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+            ),
+        ];
+
+        for (label, frame) in frames {
+            let mut cam = OrbitCamera::default();
+            // Start from an arbitrary skewed orientation to ensure stale yaw/pitch never leak
+            cam.yaw = 2.37;
+            cam.pitch = -0.88;
+            cam.distance = 220.0;
+
+            cam.align_normal_to_frame(&frame);
+
+            assert!(cam.yaw.is_finite(), "{label}: yaw must be finite");
+            assert!(cam.pitch.is_finite(), "{label}: pitch must be finite");
+            assert!(
+                cam.pitch.abs() <= 1.535 + 1e-6,
+                "{label}: pitch must stay strictly away from +/-PI/2 pole"
+            );
+
+            let view = cam.view_matrix();
+            assert!(view.is_finite(), "{label}: view_matrix must be finite");
+            assert!(
+                (view.determinant() - 1.0).abs() < 1e-3,
+                "{label}: view_matrix must remain right-handed orthonormal"
+            );
+
+            let expected_origin = Vec3::new(
+                frame.origin[0] as f32,
+                frame.origin[1] as f32,
+                frame.origin[2] as f32,
+            );
+            assert!(
+                (cam.target - expected_origin).length() < 1e-4,
+                "{label}: target must focus on frame origin"
+            );
+
+            // Viewing direction (target -> eye) must align tightly with plane normal
+            let expected_n = Vec3::new(
+                frame.normal[0] as f32,
+                frame.normal[1] as f32,
+                frame.normal[2] as f32,
+            )
+            .normalize();
+            let actual_dir = (cam.eye() - cam.target).normalize();
+            assert!(
+                actual_dir.dot(expected_n) > 0.998,
+                "{label}: eye direction {actual_dir:?} did not align with normal {expected_n:?} (dot={})",
+                actual_dir.dot(expected_n)
+            );
+
+            // Frame origin must project right onto viewport center
+            let vp = cam.view_proj(1.6);
+            let clip = vp * Vec4::new(
+                expected_origin.x,
+                expected_origin.y,
+                expected_origin.z,
+                1.0,
+            );
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
+                "{label}: origin did not project to center: {ndc:?}"
+            );
+        }
+
+        // Verify Top / Bottom yaw aligns camera screen-right with +U rather than keeping stale yaw
+        let mut cam_top = OrbitCamera::default();
+        cam_top.yaw = 2.5;
+        cam_top.align_normal_to_frame(&PlaneFrame::top());
+        assert!(cam_top.yaw.abs() < 1e-4, "Top yaw should reset to 0");
+
+        let mut cam_rot_top = OrbitCamera::default();
+        cam_rot_top.align_normal_to_frame(&PlaneFrame {
+            origin: [0.0, 10.0, 0.0],
+            u_axis: [0.0, 0.0, -1.0],
+            v_axis: [-1.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        });
+        assert!(
+            (cam_rot_top.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "Rotated top face should align camera right with +U"
+        );
+
+        // Degenerate / NaN frame must not poison camera state
+        let mut cam_bad = OrbitCamera::default();
+        let orig_yaw = cam_bad.yaw;
+        let orig_pitch = cam_bad.pitch;
+        cam_bad.align_normal_to_frame(&PlaneFrame {
+            origin: [f64::NAN, 0.0, 0.0],
+            u_axis: [0.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 0.0],
+        });
+        assert_eq!(cam_bad.yaw, orig_yaw);
+        assert_eq!(cam_bad.pitch, orig_pitch);
+        assert!(cam_bad.target.is_finite());
+    }
+
+    #[test]
+    fn smooth_camera_transition_interpolates_shortest_yaw_and_completes_cleanly() {
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 3.0; // ~172 deg
+        cam.pitch = 0.0;
+        cam.distance = 200.0;
+
+        // Transition across the +/-PI seam to -3.0 (~-172 deg): shortest arc is +0.283 rad, NOT -6.0 rad!
+        cam.start_transition_to(Vec3::new(20.0, 10.0, 0.0), -3.0, 0.8, 120.0, 0.25);
+        assert!(cam.is_transitioning());
+
+        // Midpoint step
+        assert!(cam.tick(0.05));
+        assert!(cam.tick(0.075)); // elapsed = 0.125 = 50%
+        assert!((cam.target - Vec3::new(10.0, 5.0, 0.0)).length() < 1e-3);
+        assert!((cam.distance - 160.0).abs() < 1e-2);
+        // Yaw must be near +PI (crossing the short arc), never near 0!
+        assert!(
+            cam.yaw.abs() > 2.8,
+            "yaw should cross shortest arc around PI, got {}",
+            cam.yaw
+        );
+
+        // Complete transition
+        assert!(cam.tick(0.075));
+        assert!(!cam.tick(0.06));
+        assert!(!cam.is_transitioning());
+        assert!((cam.target - Vec3::new(20.0, 10.0, 0.0)).length() < 1e-4);
+        assert!((cam.pitch - 0.8).abs() < 1e-4);
+        assert!((cam.distance - 120.0).abs() < 1e-4);
     }
 }

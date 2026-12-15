@@ -320,7 +320,7 @@ pub fn ui_drawing(
 
     // Live Interactive Vector Drawing Sheet
     let mut sheet_changed = false;
-    if let Some(ref drw) = state.drawing_out {
+    if let Some(ref mut drw) = state.drawing_out {
         let avail = ui.available_size();
         let aspect = (drw.sheet_width_mm / drw.sheet_height_mm) as f32;
         let base_w = (avail.x - 16.0).min((avail.y - 16.0) * aspect).max(340.0);
@@ -347,13 +347,13 @@ pub fn ui_drawing(
                 ]
             };
 
-            // Interactive Sheet Handling
+            // Interactive Sheet Handling (MoveView updates 2D offsets in-place at 60+ FPS - zero OCCT HLR per drag frame!)
             match state.sheet_tool {
                 DrawingSheetTool::MoveView => {
                     if resp.drag_started_by(egui::PointerButton::Primary) {
                         if let Some(hp) = resp.interact_pointer_pos() {
                             let m = px_to_mm(hp);
-                            // Pick nearest view within 40 mm
+                            // Pick nearest view within 45 mm
                             state.dragging_view = drw
                                 .views
                                 .iter()
@@ -371,14 +371,25 @@ pub fn ui_drawing(
                             let d = resp.drag_delta();
                             let dx_mm = (d.x / rect.width().max(1.0)) as f64 * sw;
                             let dy_mm = (d.y / rect.height().max(1.0)) as f64 * sh;
-                            let entry = state.drawing_cfg.view_offsets_mm.entry(vname.clone()).or_insert([0.0, 0.0]);
+                            let entry = state
+                                .drawing_cfg
+                                .view_offsets_mm
+                                .entry(vname.clone())
+                                .or_insert([0.0, 0.0]);
                             entry[0] += dx_mm;
                             entry[1] += dy_mm;
-                            sheet_changed = true;
+                            // Shift rendered view center immediately in-place (zero HLR recompute while dragging!)
+                            if let Some(v) = drw.views.iter_mut().find(|v| v.name == *vname) {
+                                v.center_mm[0] += dx_mm;
+                                v.center_mm[1] += dy_mm;
+                            }
                         }
                     }
                     if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                        state.dragging_view = None;
+                        if state.dragging_view.take().is_some() {
+                            // Regenerate SVG/PDF/DXF output ONCE on release
+                            sheet_changed = true;
+                        }
                     }
                 }
                 DrawingSheetTool::PlaceDimension => {
@@ -398,7 +409,7 @@ pub fn ui_drawing(
                                     x2_mm: m[0],
                                     y2_mm: m[1],
                                     text_x_mm: 0.5 * (p1[0] + m[0]),
-                                    text_y_mm: 0.5 * (p1[1] + m[1]) - 3.0,
+                                    text_y_mm: 0.5 * (p1[1] + m[1]) - 3.5,
                                     value_text: format!("{model_mm:.1}"),
                                     tolerance_fit: state.dim_fit.clone(),
                                 });
@@ -414,12 +425,15 @@ pub fn ui_drawing(
                     if resp.clicked_by(egui::PointerButton::Primary) {
                         if let Some(hp) = resp.interact_pointer_pos() {
                             let m = px_to_mm(hp);
-                            state.drawing_cfg.datum_tags.push(DatumTag {
-                                letter: state.datum_letter.trim().to_uppercase(),
-                                x_mm: m[0],
-                                y_mm: m[1],
-                            });
-                            sheet_changed = true;
+                            let letter = state.datum_letter.trim().to_uppercase();
+                            if !letter.is_empty() {
+                                state.drawing_cfg.datum_tags.push(DatumTag {
+                                    letter,
+                                    x_mm: m[0],
+                                    y_mm: m[1],
+                                });
+                                sheet_changed = true;
+                            }
                         }
                     }
                 }
@@ -431,7 +445,7 @@ pub fn ui_drawing(
             let inner = Rect::from_min_max(mm_to_px(18.0, 8.0), mm_to_px(sw - 8.0, sh - 8.0));
             painter.rect_stroke(inner, 0.0_f32, Stroke::new(1.1_f32, Color32::from_rgb(20, 24, 32)), egui::StrokeKind::Inside);
 
-            // Views
+            // Views + Section Hatch Contours + Cutting-Plane Line A-A
             for v in &drw.views {
                 let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
                 let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
@@ -440,6 +454,64 @@ pub fn ui_drawing(
                     let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
                     mm_to_px(sx, sy)
                 };
+
+                // Highlight currently dragged view frame
+                if state.dragging_view.as_deref() == Some(v.name.as_str()) {
+                    let p_lo = map_pt(v.hlr.min_x as f32, v.hlr.max_y as f32);
+                    let p_hi = map_pt(v.hlr.max_x as f32, v.hlr.min_y as f32);
+                    let vrect = Rect::from_two_pos(p_lo, p_hi).expand(6.0);
+                    painter.rect_stroke(
+                        vrect,
+                        2.0_f32,
+                        Stroke::new(1.2_f32, CAD_BLUE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                // Render ISO 45-degree section hatching & contour overlay inside Section A-A view
+                if v.name == "section" && !drw.section_contours.is_empty() {
+                    let mut min_sx = f32::MAX;
+                    let mut max_sx = f32::MIN;
+                    let mut min_sy = f32::MAX;
+                    let mut max_sy = f32::MIN;
+                    let sec_stroke = Stroke::new(1.5_f32, Color32::from_rgb(165, 22, 30));
+                    for seg in &drw.section_contours {
+                        let a = map_pt(seg[0], seg[1]);
+                        let b = map_pt(seg[2], seg[3]);
+                        min_sx = min_sx.min(a.x).min(b.x);
+                        max_sx = max_sx.max(a.x).max(b.x);
+                        min_sy = min_sy.min(a.y).min(b.y);
+                        max_sy = max_sy.max(a.y).max(b.y);
+                        painter.line_segment([a, b], sec_stroke);
+                    }
+                    // Subtle 45-degree ISO cross-hatch lines clipped to section contour bbox
+                    if max_sx > min_sx + 4.0 && max_sy > min_sy + 4.0 {
+                        let hatch_stroke = Stroke::new(0.65_f32, Color32::from_rgba_unmultiplied(150, 42, 48, 130));
+                        let h_step = 7.0_f32;
+                        let span_x = max_sx - min_sx;
+                        let span_y = max_sy - min_sy;
+                        let mut d = -span_y;
+                        while d < span_x {
+                            let mut x0 = min_sx + d;
+                            let mut y0 = min_sy;
+                            let mut x1 = min_sx + d + span_y;
+                            let mut y1 = max_sy;
+                            if x0 < min_sx {
+                                y0 += min_sx - x0;
+                                x0 = min_sx;
+                            }
+                            if x1 > max_sx {
+                                y1 -= x1 - max_sx;
+                                x1 = max_sx;
+                            }
+                            if x1 > x0 && y1 > y0 {
+                                painter.line_segment([Pos2::new(x0, y0), Pos2::new(x1, y1)], hatch_stroke);
+                            }
+                            d += h_step;
+                        }
+                    }
+                }
+
                 if drw.config.show_hidden_lines {
                     let hidden_stroke = Stroke::new(0.8_f32, Color32::from_rgb(130, 145, 165));
                     for seg in &v.hlr.hidden {
@@ -450,6 +522,19 @@ pub fn ui_drawing(
                 for seg in &v.hlr.visible {
                     painter.line_segment([map_pt(seg[0], seg[1]), map_pt(seg[2], seg[3])], vis_stroke);
                 }
+
+                // Draw ISO cutting-plane line A-A on Front view when section view is active
+                if v.name == "front" && drw.config.include_section_view {
+                    let top_p = map_pt(cx as f32, (v.hlr.max_y + 8.0) as f32);
+                    let bot_p = map_pt(cx as f32, (v.hlr.min_y - 8.0) as f32);
+                    let cut_col = Color32::from_rgb(185, 22, 28);
+                    painter.line_segment([top_p, bot_p], Stroke::new(1.1_f32, cut_col));
+                    draw_arrow_head(&painter, top_p + Vec2::new(10.0, 0.0), top_p, cut_col);
+                    draw_arrow_head(&painter, bot_p + Vec2::new(10.0, 0.0), bot_p, cut_col);
+                    painter.text(top_p + Vec2::new(14.0, -2.0), egui::Align2::LEFT_CENTER, "A", FontId::proportional(9.5), cut_col);
+                    painter.text(bot_p + Vec2::new(14.0, 2.0), egui::Align2::LEFT_CENTER, "A", FontId::proportional(9.5), cut_col);
+                }
+
                 let lbl_pos = mm_to_px(v.center_mm[0], v.center_mm[1] + 28.0);
                 painter.text(
                     lbl_pos,
@@ -460,25 +545,63 @@ pub fn ui_drawing(
                 );
             }
 
-            // Render user-placed verified manual dimensions
+            // Render reference auto-dimensions neatly below their target views
+            for (di, ad) in drw.dimensions.iter().enumerate() {
+                if let Some(v) = drw.views.iter().find(|v| v.name == ad.view_name) {
+                    let y_off = 34.0 + (di % 3) as f64 * 4.8;
+                    let ref_txt = if ad.is_reference {
+                        format!("{} = {:.1} mm (REF)", ad.label, ad.value_mm)
+                    } else {
+                        format!("{} = {:.1} mm", ad.label, ad.value_mm)
+                    };
+                    painter.text(
+                        mm_to_px(v.center_mm[0], v.center_mm[1] + y_off),
+                        egui::Align2::CENTER_CENTER,
+                        ref_txt,
+                        FontId::proportional(8.8),
+                        CAD_MUTED,
+                    );
+                }
+            }
+
+            // Render user-placed verified manual dimensions with ISO extension lines & arrowheads
             for m in &state.drawing_cfg.manual_dimensions {
-                let a = mm_to_px(m.x1_mm, m.y1_mm);
-                let b = mm_to_px(m.x2_mm, m.y2_mm);
-                painter.line_segment([a, b], Stroke::new(1.3_f32, CAD_NAVY));
-                painter.circle_filled(a, 2.5, CAD_NAVY);
-                painter.circle_filled(b, 2.5, CAD_NAVY);
-                let lbl = if m.tolerance_fit.trim().is_empty() {
-                    format!("{}{}", m.kind.prefix(), m.value_text)
+                let p1 = mm_to_px(m.x1_mm, m.y1_mm);
+                let p2 = mm_to_px(m.x2_mm, m.y2_mm);
+                let seg = p2 - p1;
+                let seg_len = seg.length();
+                if seg_len > 2.0 {
+                    let dir = seg / seg_len;
+                    let normal = Vec2::new(-dir.y, dir.x);
+                    let ext_off = normal * 10.0;
+                    let ext_tip = normal * 14.0;
+                    let d1 = p1 + ext_off;
+                    let d2 = p2 + ext_off;
+                    // Extension witness lines
+                    let ext_stroke = Stroke::new(0.85_f32, Color32::from_rgb(75, 88, 108));
+                    painter.line_segment([p1 + normal * 2.0, p1 + ext_tip], ext_stroke);
+                    painter.line_segment([p2 + normal * 2.0, p2 + ext_tip], ext_stroke);
+                    // Dimension line + arrowheads
+                    painter.line_segment([d1, d2], Stroke::new(1.25_f32, CAD_NAVY));
+                    draw_arrow_head(&painter, d2, d1, CAD_NAVY);
+                    draw_arrow_head(&painter, d1, d2, CAD_NAVY);
                 } else {
-                    format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+                    painter.circle_filled(p1, 2.5, CAD_NAVY);
+                }
+                let prefix = match m.kind {
+                    ManualDimensionKind::Angle => "W=",
+                    _ => m.kind.prefix(),
                 };
-                painter.text(
-                    mm_to_px(m.text_x_mm, m.text_y_mm),
-                    egui::Align2::CENTER_CENTER,
-                    lbl,
-                    FontId::proportional(11.0),
-                    CAD_NAVY,
-                );
+                let lbl = if m.tolerance_fit.trim().is_empty() {
+                    format!("{prefix}{}", m.value_text)
+                } else {
+                    format!("{prefix}{} {}", m.value_text, m.tolerance_fit.trim())
+                };
+                let tpos = mm_to_px(m.text_x_mm, m.text_y_mm);
+                let g = painter.layout_no_wrap(lbl, FontId::proportional(10.5), CAD_NAVY);
+                let trect = Rect::from_center_size(tpos, g.size() + Vec2::new(6.0, 2.0));
+                painter.rect_filled(trect, 2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 232));
+                painter.galley(trect.min + Vec2::new(3.0, 1.0), g, CAD_NAVY);
             }
 
             // Render pending dimension rubberband
@@ -486,13 +609,136 @@ pub fn ui_drawing(
                 painter.line_segment([mm_to_px(p1[0], p1[1]), hp], Stroke::new(1.2_f32, CAD_BLUE));
             }
 
-            // Render ISO Datum Tags
+            // Render ISO Datum Tags (filled base triangle + stem + square frame [A])
             for d in &state.drawing_cfg.datum_tags {
-                let p = mm_to_px(d.x_mm, d.y_mm);
-                let r = Rect::from_center_size(p, Vec2::splat(16.0));
+                let base = mm_to_px(d.x_mm, d.y_mm);
+                let box_c = Pos2::new(base.x, base.y - 18.0);
+                // Filled ISO datum triangle at attachment point
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        base,
+                        Pos2::new(base.x - 5.0, base.y - 6.0),
+                        Pos2::new(base.x + 5.0, base.y - 6.0),
+                    ],
+                    CAD_NAVY,
+                    Stroke::NONE,
+                ));
+                painter.line_segment(
+                    [Pos2::new(base.x, base.y - 6.0), Pos2::new(box_c.x, box_c.y + 8.0)],
+                    Stroke::new(1.2_f32, CAD_NAVY),
+                );
+                let r = Rect::from_center_size(box_c, Vec2::splat(16.0));
                 painter.rect_filled(r, 0.0_f32, Color32::WHITE);
                 painter.rect_stroke(r, 0.0_f32, Stroke::new(1.2_f32, CAD_NAVY), egui::StrokeKind::Inside);
-                painter.text(p, egui::Align2::CENTER_CENTER, &d.letter, FontId::proportional(10.5), CAD_NAVY);
+                painter.text(box_c, egui::Align2::CENTER_CENTER, &d.letter, FontId::proportional(10.5), CAD_NAVY);
+            }
+
+            // Render GD&T ISO Feature-Control Frames ([SYM | tol | datum] + note) cleanly on sheet
+            if !state.drawing_cfg.gdt_callouts.is_empty() {
+                let start_x = 22.0_f64;
+                let base_y = sh - 14.0;
+                for (gi, gdt) in state.drawing_cfg.gdt_callouts.iter().enumerate() {
+                    let row_y = base_y - (gi as f64) * 9.0;
+                    let box_h = 7.0_f64;
+                    let c1 = Rect::from_min_max(
+                        mm_to_px(start_x, row_y - box_h),
+                        mm_to_px(start_x + 16.0, row_y),
+                    );
+                    let c2 = Rect::from_min_max(
+                        mm_to_px(start_x + 16.0, row_y - box_h),
+                        mm_to_px(start_x + 36.0, row_y),
+                    );
+                    let c3 = Rect::from_min_max(
+                        mm_to_px(start_x + 36.0, row_y - box_h),
+                        mm_to_px(start_x + 48.0, row_y),
+                    );
+                    let stroke = Stroke::new(1.0_f32, CAD_NAVY);
+                    for r in [c1, c2, c3] {
+                        painter.rect_filled(r, 0.0_f32, Color32::WHITE);
+                        painter.rect_stroke(r, 0.0_f32, stroke, egui::StrokeKind::Inside);
+                    }
+                    painter.text(c1.center(), egui::Align2::CENTER_CENTER, gdt.symbol.ascii_code(), FontId::proportional(8.5), CAD_NAVY);
+                    painter.text(c2.center(), egui::Align2::CENTER_CENTER, format!("{:.3}", gdt.tolerance_mm), FontId::proportional(8.5), CAD_NAVY);
+                    let d_txt = if gdt.datum.trim().is_empty() { "-" } else { gdt.datum.trim() };
+                    painter.text(c3.center(), egui::Align2::CENTER_CENTER, d_txt, FontId::proportional(8.5), CAD_NAVY);
+                    if !gdt.note.trim().is_empty() {
+                        painter.text(
+                            mm_to_px(start_x + 51.0, row_y - box_h * 0.5),
+                            egui::Align2::LEFT_CENTER,
+                            gdt.note.trim(),
+                            FontId::proportional(8.5),
+                            CAD_MUTED,
+                        );
+                    }
+                }
+            }
+
+            // Render ISO BOM Balloons with Leader Lines & Compact BOM Table
+            let bom_count = drw.config.bom_items.len();
+            if bom_count > 0 {
+                // Anchor balloons around ISO view (or Front view)
+                if let Some(anchor_v) = drw
+                    .views
+                    .iter()
+                    .find(|v| v.name == "iso")
+                    .or_else(|| drw.views.first())
+                {
+                    for (bi, item) in drw.config.bom_items.iter().enumerate() {
+                        let angle = -0.6 + (bi as f64) * 0.55;
+                        let target_mm = [
+                            anchor_v.center_mm[0] + angle.cos() * 14.0,
+                            anchor_v.center_mm[1] + angle.sin() * 10.0,
+                        ];
+                        let balloon_mm = [
+                            anchor_v.center_mm[0] + angle.cos() * 34.0,
+                            anchor_v.center_mm[1] + angle.sin() * 26.0,
+                        ];
+                        let tp = mm_to_px(target_mm[0], target_mm[1]);
+                        let bp = mm_to_px(balloon_mm[0], balloon_mm[1]);
+                        painter.line_segment([tp, bp], Stroke::new(1.0_f32, CAD_NAVY));
+                        painter.circle_filled(tp, 2.2, CAD_NAVY);
+                        painter.circle_filled(bp, 8.5, Color32::WHITE);
+                        painter.circle_stroke(bp, 8.5, Stroke::new(1.2_f32, CAD_NAVY));
+                        painter.text(
+                            bp,
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", item.item_no),
+                            FontId::proportional(9.5),
+                            CAD_NAVY,
+                        );
+                    }
+                }
+
+                // Compact BOM table above the title block
+                let bom_row_h = 6.0_f64;
+                let table_h = (bom_count as f64 + 1.0) * bom_row_h;
+                let table_top = (sh - 38.0 - table_h).max(12.0);
+                let table_rect = Rect::from_min_max(
+                    mm_to_px(sw - 130.0, table_top),
+                    mm_to_px(sw - 8.0, sh - 38.0),
+                );
+                painter.rect_filled(table_rect, 0.0_f32, Color32::WHITE);
+                painter.rect_stroke(table_rect, 0.0_f32, Stroke::new(1.0_f32, CAD_NAVY), egui::StrokeKind::Inside);
+                painter.text(
+                    mm_to_px(sw - 128.0, table_top + 3.0),
+                    egui::Align2::LEFT_CENTER,
+                    "POS | STUECKLISTE (BOM) | MENGE | WERKSTOFF",
+                    FontId::proportional(8.2),
+                    HAINBUCH_RED,
+                );
+                for (bi, item) in drw.config.bom_items.iter().enumerate() {
+                    let ry = table_top + (bi as f64 + 1.5) * bom_row_h;
+                    painter.text(
+                        mm_to_px(sw - 128.0, ry),
+                        egui::Align2::LEFT_CENTER,
+                        format!(
+                            "{:>2}  | {} | {}x | {}",
+                            item.item_no, item.name, item.quantity, item.material
+                        ),
+                        FontId::proportional(8.0),
+                        CAD_NAVY,
+                    );
+                }
             }
 
             // Draft Watermark Badge
@@ -543,4 +789,20 @@ pub fn ui_drawing(
             ));
         }
     }
+}
+
+fn draw_arrow_head(painter: &egui::Painter, from: Pos2, tip: Pos2, color: Color32) {
+    let v = tip - from;
+    let len = v.length();
+    if len < 1e-3 {
+        return;
+    }
+    let u = v / len;
+    let perp = Vec2::new(-u.y, u.x);
+    let base = tip - u * 7.5;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + perp * 2.8, base - perp * 2.8],
+        color,
+        Stroke::NONE,
+    ));
 }

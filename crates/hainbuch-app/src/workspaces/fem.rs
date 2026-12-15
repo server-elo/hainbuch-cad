@@ -5,17 +5,43 @@ use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
 use crate::viewport::SelectionEngine;
 use egui::RichText;
 use hainbuch_core::fem::{
-    find_gmsh_binary, run_fem_analysis, run_mesh_convergence, BoundarySide, FemConfig,
-    FemMesherKind, FemResult, FemStatus, MeshConvergenceReport,
+    find_gmsh_binary, BoundarySide, FemConfig, FemMesherKind, FemResult, FemStatus,
+    MeshConvergenceReport,
 };
 use hainbuch_core::PartDocument;
-use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+use hainbuch_kernel::RenderMesh;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FemAction {
+    None,
+    RunAnalysis,
+    RunConvergence,
+    OpenHeatmapIn3D,
+}
 
 #[derive(Default)]
 pub struct FemWorkspaceState {
     pub fem_cfg: FemConfig,
     pub fem_out: Option<FemResult>,
     pub fem_conv: Option<MeshConvergenceReport>,
+    pub show_3d_heatmap: bool,
+    pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
+    pub overlay_revision: u64,
+}
+
+impl FemWorkspaceState {
+    pub fn apply_result(&mut self, res: FemResult) {
+        if res.status == FemStatus::Valid && !res.vertex_von_mises_mpa.is_empty() {
+            self.cached_vertex_stress = Some(Arc::new(res.vertex_von_mises_mpa.clone()));
+            self.show_3d_heatmap = true;
+            self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
+        } else {
+            self.cached_vertex_stress = None;
+            self.show_3d_heatmap = false;
+        }
+        self.fem_out = Some(res);
+    }
 }
 
 fn normal_to_boundary_side(n: [f32; 3]) -> BoundarySide {
@@ -46,14 +72,16 @@ pub fn ui_fem(
     state: &mut FemWorkspaceState,
     ui: &mut egui::Ui,
     doc: &PartDocument,
-    solid: Option<&BrepSolid>,
+    has_solid: bool,
     mesh: &RenderMesh,
-    mass_props: &MassProperties,
     selection: &SelectionEngine,
+    worker_busy: bool,
+    worker_label: Option<&str>,
     status_toast: &mut String,
-) {
+) -> FemAction {
+    let mut action = FemAction::None;
     ui.heading(
-        RichText::new("Struktur-Simulation (3D FEM: Conformal Tet4 Gmsh / Voxel Hex8)")
+        RichText::new("Struktur-Simulation (3D FEM: Conformal Tet10/Tet4 Gmsh / Voxel Hex8)")
             .color(HAINBUCH_RED),
     );
     ui.colored_label(
@@ -66,7 +94,8 @@ pub fn ui_fem(
     state.fem_cfg.material = doc.material;
     let gmsh_found = find_gmsh_binary().is_some();
 
-    // Direct 3D-Viewport Face Selection binding
+    // Direct 3D-Viewport B-Rep Face Selection binding (supports exact fixed_face_ids / load_face_ids!)
+    let sel_faces: Vec<u32> = selection.selected_faces.clone();
     let sel_face_info = selection
         .primary_face()
         .ne(&0)
@@ -77,15 +106,53 @@ pub fn ui_fem(
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 CAD_BLUE,
-                format!("3D-Flaeche #{} markiert (Richtung {:?}):", fmeta.id, mapped),
+                format!(
+                    "3D-Auswahl: {} Flaeche(n) (Primaer #{}, {:?}):",
+                    sel_faces.len().max(1),
+                    fmeta.id,
+                    mapped
+                ),
             );
-            if ui.small_button("Als Lager (Fixiert) setzen").clicked() {
+            if ui.small_button("Als Lager-Flaeche(n) binden").clicked() {
                 state.fem_cfg.fixed_side = mapped;
-                *status_toast = format!("FEM Lager auf {:?} (aus 3D-Flaeche #{}) gesetzt", mapped, fmeta.id);
+                state.fem_cfg.fixed_face_ids = if sel_faces.is_empty() {
+                    vec![fmeta.id]
+                } else {
+                    sel_faces.clone()
+                };
+                *status_toast = format!(
+                    "FEM B-Rep Lager-Flaechen {:?} gesetzt",
+                    state.fem_cfg.fixed_face_ids
+                );
             }
-            if ui.small_button("Als Lastflaeche setzen").clicked() {
+            if ui.small_button("Als Last-Flaeche(n) binden").clicked() {
                 state.fem_cfg.load_side = mapped;
-                *status_toast = format!("FEM Lastseite auf {:?} (aus 3D-Flaeche #{}) gesetzt", mapped, fmeta.id);
+                state.fem_cfg.load_face_ids = if sel_faces.is_empty() {
+                    vec![fmeta.id]
+                } else {
+                    sel_faces.clone()
+                };
+                *status_toast = format!(
+                    "FEM B-Rep Last-Flaechen {:?} gesetzt",
+                    state.fem_cfg.load_face_ids
+                );
+            }
+        });
+    }
+    if !state.fem_cfg.fixed_face_ids.is_empty() || !state.fem_cfg.load_face_ids.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "B-Rep Randbedingungen aktiv: Lager={:?} | Last={:?}",
+                    state.fem_cfg.fixed_face_ids, state.fem_cfg.load_face_ids
+                ))
+                .small()
+                .color(CAD_GREEN),
+            );
+            if ui.small_button("B-Rep-Flaechen leeren").clicked() {
+                state.fem_cfg.fixed_face_ids.clear();
+                state.fem_cfg.load_face_ids.clear();
+                *status_toast = "FEM B-Rep-Flaechenbindungen geleert (Fallback auf Seitenwahl)".into();
             }
         });
     }
@@ -96,11 +163,13 @@ pub fn ui_fem(
             .selected_text(match state.fem_cfg.mesher {
                 FemMesherKind::AutoConformalTet4 => "Auto: Tet4 (Gmsh) -> Hex8",
                 FemMesherKind::ConformalTet4Gmsh => "Conformal Tet4 (Gmsh)",
+                FemMesherKind::ConformalTet10Gmsh => "Konformes Tet10 (Quadratisch via Gmsh)",
                 FemMesherKind::VoxelHex8 => "Voxel Hex8 (Naeherung)",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.fem_cfg.mesher, FemMesherKind::AutoConformalTet4, "Auto: Tet4 (Gmsh) -> Hex8");
                 ui.selectable_value(&mut state.fem_cfg.mesher, FemMesherKind::ConformalTet4Gmsh, "Conformal Tet4 (Gmsh)");
+                ui.selectable_value(&mut state.fem_cfg.mesher, FemMesherKind::ConformalTet10Gmsh, "Konformes Tet10 (Quadratisch via Gmsh)");
                 ui.selectable_value(&mut state.fem_cfg.mesher, FemMesherKind::VoxelHex8, "Voxel Hex8 (Naeherung)");
             });
         if gmsh_found {
@@ -146,24 +215,44 @@ pub fn ui_fem(
         ui.add(egui::DragValue::new(&mut state.fem_cfg.force_n[2]).prefix("Fz ").suffix(" N").speed(50.0));
     });
 
-    ui.horizontal(|ui| {
-        if ui.button("FEM-Analyse starten").clicked() {
-            if let Some(s) = solid {
-                state.fem_out = Some(run_fem_analysis(s, mesh, mass_props, &state.fem_cfg));
-                *status_toast = "3D-FEM-Analyse abgeschlossen".into();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(has_solid && !worker_busy, egui::Button::new("FEM-Analyse starten"))
+            .clicked()
+        {
+            action = FemAction::RunAnalysis;
+        }
+        if ui
+            .add_enabled(
+                has_solid && !worker_busy,
+                egui::Button::new("3-Stufen Netzkonvergenz (6 / 9 / 12)"),
+            )
+            .clicked()
+        {
+            action = FemAction::RunConvergence;
+        }
+        if let Some(ref r) = state.fem_out {
+            if r.status == FemStatus::Valid && state.cached_vertex_stress.is_some() {
+                ui.separator();
+                ui.checkbox(&mut state.show_3d_heatmap, "3D-Heatmap aktiv");
+                if ui
+                    .button(RichText::new("Heatmap im 3D-Viewport anzeigen").strong().color(CAD_BLUE))
+                    .clicked()
+                {
+                    state.show_3d_heatmap = true;
+                    action = FemAction::OpenHeatmapIn3D;
+                }
             }
         }
-        if ui.button("3-Stufen Netzkonvergenz (6 / 9 / 12)").clicked() {
-            if let Some(s) = solid {
-                state.fem_conv = Some(run_mesh_convergence(
-                    s,
-                    mesh,
-                    mass_props,
-                    &state.fem_cfg,
-                    &[6, 9, 12],
-                ));
-                *status_toast = "Netzkonvergenzstudie abgeschlossen".into();
-            }
+        if worker_busy {
+            ui.colored_label(
+                CAD_BLUE,
+                RichText::new(format!(
+                    "Hintergrund-Berechnung laeuft: {}...",
+                    worker_label.unwrap_or("FEM")
+                ))
+                .strong(),
+            );
         }
     });
     ui.separator();
@@ -243,4 +332,5 @@ pub fn ui_fem(
             }
         });
     }
+    action
 }

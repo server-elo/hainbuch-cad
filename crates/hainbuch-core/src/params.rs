@@ -52,9 +52,13 @@ impl GlobalParameter {
 /// Binds a numeric parameter field on a feature node to an equation expression.
 ///
 /// Examples of supported `field` names:
-/// `depth_mm`, `radius_mm`, `distance_mm`, `distance_2_mm`, `diameter_mm`, `thickness_mm`,
-/// `bolt_circle_dia_mm`, `hole_dia_mm`, `angle_deg`, `offset_mm`, `height_mm`, `spacing_x_mm`,
-/// `spacing_z_mm`, `x_mm`, `y_mm`, `counterbore_dia_mm`, `counterbore_depth_mm`, `draft_angle_deg`.
+/// - Solid features: `depth_mm`, `radius_mm`, `distance_mm`, `dist1_mm` / `distance_1_mm`,
+///   `dist2_mm` / `distance_2_mm`, `diameter_mm`, `thickness_mm`, `bolt_circle_dia_mm`,
+///   `hole_dia_mm`, `angle_deg` / `draft_angle_deg`, `offset_mm`, `height_mm`,
+///   `spacing_x_mm`, `spacing_z_mm`, `x_mm`, `y_mm`, `counterbore_dia_mm`,
+///   `counterbore_depth_mm`, `angle_v_deg`.
+/// - Sketch dimensions (`Sketch` / `SketchOnFace`):
+///   `circle_radius:<eid>`, `rect_w:<eid>`, `rect_h:<eid>`, `constraint:<cid>`, `offset_mm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParameterBinding {
     pub feature_id: FeatureId,

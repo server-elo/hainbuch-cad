@@ -15,6 +15,7 @@ pub enum RibbonAction {
     None,
     StartFeatureCmd(PendingFeatureType),
     NewSketchSmart,
+    CancelSketchPlaneSelection,
     NewSketchOnPlane(BasePlane),
     NewSketchOnSelectedRefPlane,
     NewSketchOnFace,
@@ -46,6 +47,7 @@ pub fn draw_command_ribbon(
     ribbon_tab: &mut RibbonTab,
     center_mode: &mut CenterMode,
     active_sketch_id: Option<FeatureId>,
+    awaiting_sketch_plane: bool,
     selected_plane: Option<PlaneTarget>,
     tool: ViewportTool,
     selection: &mut SelectionEngine,
@@ -59,7 +61,7 @@ pub fn draw_command_ribbon(
             // Row 1: Clean Brand + File Menu + 3 Core Workflow Tabs + Engineering Dropdown + Undo/Redo/Rebuild
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 3.2")
+                    RichText::new("HAINBUCH CAD 4.0")
                         .strong()
                         .size(14.0)
                         .color(HAINBUCH_RED),
@@ -251,17 +253,43 @@ pub fn draw_command_ribbon(
                             );
                         }
                     } else {
-                        // In 3D Viewport: pick a plane or planar face first, then start a BRAND NEW sketch!
-                        let has_smart_target =
-                            selected_plane.is_some() || selection.primary_face() != 0;
-                        if has_smart_target {
+                        // In 3D Viewport: SOLIDWORKS-style smart sketch creation!
+                        let selected_planar_face = {
+                            let pf = selection.primary_face();
+                            if pf != 0
+                                && ctrl.mesh.faces.iter().any(|f| f.id == pf && f.is_planar)
+                            {
+                                Some(pf)
+                            } else {
+                                None
+                            }
+                        };
+                        if awaiting_sketch_plane {
+                            if ui
+                                .button(
+                                    RichText::new("+ Neue Skizze (Ebene waehlen...)")
+                                        .strong()
+                                        .color(CAD_BLUE),
+                                )
+                                .on_hover_text("Klicke eine Ebene oder Planflaeche im 3D-Viewport")
+                                .clicked()
+                            {
+                                action = RibbonAction::CancelSketchPlaneSelection;
+                            }
+                            if ui
+                                .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
+                                .clicked()
+                            {
+                                action = RibbonAction::CancelSketchPlaneSelection;
+                            }
+                        } else if selected_plane.is_some() || selected_planar_face.is_some() {
                             let target_txt = if let Some(pt) = selected_plane {
                                 match pt {
                                     PlaneTarget::Standard(bp) => bp.short_label().to_string(),
                                     PlaneTarget::Feature(fid) => format!("Ref #{fid}"),
                                 }
                             } else {
-                                format!("Flaeche #{}", selection.primary_face())
+                                format!("Planflaeche #{}", selected_planar_face.unwrap_or(0))
                             };
                             if ui
                                 .button(
@@ -273,28 +301,18 @@ pub fn draw_command_ribbon(
                             {
                                 action = RibbonAction::NewSketchSmart;
                             }
-                        } else {
-                            ui.menu_button(
-                                RichText::new("+ Neue Skizze").strong().color(HAINBUCH_RED),
-                                |ui| {
-                                    ui.label(RichText::new("Standard-Ebenen:").small().strong());
-                                    for plane in BasePlane::ALL_SIX {
-                                        if ui.button(plane.label()).clicked() {
-                                            action = RibbonAction::NewSketchOnPlane(plane);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("Auf gewaehlter Ref-Ebene").clicked() {
-                                        action = RibbonAction::NewSketchOnSelectedRefPlane;
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Auf markierter 3D-Planflaeche").clicked() {
-                                        action = RibbonAction::NewSketchOnFace;
-                                        ui.close_menu();
-                                    }
-                                },
-                            );
+                        } else if ui
+                            .button(
+                                RichText::new("+ Neue Skizze")
+                                    .strong()
+                                    .color(HAINBUCH_RED),
+                            )
+                            .on_hover_text(
+                                "Startet die interaktive 3D-Ebenenauswahl (Vorne / Oben / Rechts, Ref-Ebene oder Planflaeche)",
+                            )
+                            .clicked()
+                        {
+                            action = RibbonAction::NewSketchSmart;
                         }
 
                         ui.separator();
@@ -319,13 +337,12 @@ pub fn draw_command_ribbon(
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
                         }
                         ui.separator();
-                        ui.label(
-                            RichText::new(
-                                "Ebene oder Planflaeche im 3D anklicken -> '+ Neue Skizze' (bestehende Skizzen sind geschuetzt)",
-                            )
-                            .small()
-                            .color(CAD_MUTED),
-                        );
+                        let hint = if awaiting_sketch_plane {
+                            "Ebene oder Planflaeche im 3D oder FeatureManager anklicken - [Esc] Abbrechen"
+                        } else {
+                            "'+ Neue Skizze' oeffnet die 3D-Ebenenauswahl (oder zuerst Ebene/Planflaeche anklicken)"
+                        };
+                        ui.label(RichText::new(hint).small().color(CAD_MUTED));
                     }
                 }
                 RibbonTab::Features => {
@@ -346,6 +363,8 @@ pub fn draw_command_ribbon(
                     ui.separator();
                     ui.menu_button("Weitere Features", |ui| {
                         for (lbl, cmd) in [
+                            ("Rotationsschnitt", PendingFeatureType::RevolveCut),
+                            ("Profil-Sweep", PendingFeatureType::SweepProfile),
                             ("Lochkreis-Muster", PendingFeatureType::BoltCircle),
                             ("Asymmetrische Fase", PendingFeatureType::AsymmetricChamfer),
                             ("Wandung (Shell)", PendingFeatureType::Shell),
@@ -392,10 +411,10 @@ pub fn draw_command_ribbon(
                         .width(175.0)
                         .show_ui(ui, |ui| {
                             for mat in MaterialKind::ALL {
-                                if ui
-                                    .selectable_value(&mut ctrl.doc.material, mat, mat.name())
-                                    .clicked()
-                                {
+                                let is_cur = ctrl.doc.material == mat;
+                                if ui.selectable_label(is_cur, mat.name()).clicked() && !is_cur {
+                                    ctrl.push_undo_atomic();
+                                    ctrl.doc.material = mat;
                                     ctrl.mass_grams = (ctrl.mass_props.volume_mm3 / 1000.0)
                                         * ctrl.doc.material.density_g_cm3();
                                     ctrl.dirty = true;

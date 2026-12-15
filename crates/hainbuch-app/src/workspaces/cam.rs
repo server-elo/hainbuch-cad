@@ -18,6 +18,8 @@ pub struct CamWorkspaceState {
     pub cam_out: Option<CamResult>,
     pub cam_draft_ack: bool,
     pub preview_camera: OrbitCamera,
+    pub show_3d_toolpath: bool,
+    pub overlay_revision: u64,
 }
 
 impl Default for CamWorkspaceState {
@@ -29,10 +31,78 @@ impl Default for CamWorkspaceState {
             cam_out: None,
             cam_draft_ack: false,
             preview_camera: cam,
+            show_3d_toolpath: false,
+            overlay_revision: 0,
         }
     }
 }
 
+impl CamWorkspaceState {
+    /// Builds GPU line segments `(a, b, rgba)` for rendering CAM toolpaths, stock box,
+    /// and fixture clamps directly in the main `wgpu` 3D viewport.
+    pub fn build_3d_overlay_lines(&self) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {
+        if !self.show_3d_toolpath {
+            return Vec::new();
+        }
+        let Some(ref cam) = self.cam_out else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cam.segments.len() + 24);
+        // Stock wireframe (slate gray)
+        push_box_lines(
+            &mut out,
+            [cam.stock_min[0] as f32, cam.stock_min[1] as f32, cam.stock_min[2] as f32],
+            [cam.stock_max[0] as f32, cam.stock_max[1] as f32, cam.stock_max[2] as f32],
+            [0.45, 0.50, 0.58, 0.72],
+        );
+        // Fixture boxes (alert red)
+        for f in &self.cam_cfg.fixtures {
+            push_box_lines(
+                &mut out,
+                [f.min_cad[0] as f32, f.min_cad[1] as f32, f.min_cad[2] as f32],
+                [f.max_cad[0] as f32, f.max_cad[1] as f32, f.max_cad[2] as f32],
+                [0.86, 0.14, 0.18, 0.92],
+            );
+        }
+        // Toolpath segments: G0 rapid = amber, G1 cut = vivid CAD blue
+        for seg in &cam.segments {
+            let col = if seg.rapid {
+                [0.95, 0.62, 0.08, 0.78]
+            } else {
+                [0.08, 0.46, 0.96, 0.98]
+            };
+            out.push((seg.from_cad, seg.to_cad, col));
+        }
+        out
+    }
+}
+
+fn push_box_lines(
+    out: &mut Vec<([f32; 3], [f32; 3], [f32; 4])>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    color: [f32; 4],
+) {
+    let c = [
+        [lo[0], lo[1], lo[2]],
+        [hi[0], lo[1], lo[2]],
+        [hi[0], hi[1], lo[2]],
+        [lo[0], hi[1], lo[2]],
+        [lo[0], lo[1], hi[2]],
+        [hi[0], lo[1], hi[2]],
+        [hi[0], hi[1], hi[2]],
+        [lo[0], hi[1], hi[2]],
+    ];
+    for (i, j) in [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ] {
+        out.push((c[i], c[j], color));
+    }
+}
+
+/// Renders the CAM workspace. Returns `true` when the user asks to view the 3D toolpath overlay in the main viewport.
 pub fn ui_cam(
     state: &mut CamWorkspaceState,
     ui: &mut egui::Ui,
@@ -40,7 +110,8 @@ pub fn ui_cam(
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     status_toast: &mut String,
-) {
+) -> bool {
+    let mut open_3d_overlay = false;
     ui.heading(RichText::new("CAM / CNC-Fertigung, Spannmittel & Werkzeugweg-Vorschau").color(HAINBUCH_RED));
 
     // Row 1: Postprocessor, Stock, Operations & Export
@@ -69,10 +140,22 @@ pub fn ui_cam(
         if ui.button("NC-Programm & Vorschau erzeugen").clicked() {
             state.cam_out = Some(generate_cam_program(doc, mesh, mass_props, &state.cam_cfg));
             state.cam_draft_ack = false;
+            state.show_3d_toolpath = true;
+            state.overlay_revision = state.overlay_revision.wrapping_add(1).max(1);
             *status_toast = format!(
-                "NC-Entwurf ({}) erzeugt — NICHT maschinengeprueft!",
+                "NC-Entwurf ({}) erzeugt - NICHT maschinengeprueft!",
                 state.cam_cfg.post_processor.label()
             );
+        }
+        if state.cam_out.is_some() {
+            ui.checkbox(&mut state.show_3d_toolpath, "3D-Wege aktiv");
+            if ui
+                .button(RichText::new("Im 3D-Viewport anzeigen").strong().color(CAD_BLUE))
+                .clicked()
+            {
+                state.show_3d_toolpath = true;
+                open_3d_overlay = true;
+            }
         }
         if let Some(ref cam) = state.cam_out {
             let ext = cam.post_processor.file_ext();
@@ -201,6 +284,7 @@ pub fn ui_cam(
             });
         });
     }
+    open_3d_overlay
 }
 
 fn draw_cam_toolpath_preview(

@@ -1,9 +1,16 @@
 //! Zero-GPU Pure-Rust Headless 3D CAD Software Renderer & PNG/Base64 Encoder.
 //! Allows multimodal AI agents (MCP / CLI / Docker / CI) to visually inspect B-Rep solids
 //! across single, quad-engineering, and true OpenCASCADE half-section views with zero GPU dependency.
+//!
+//! Features:
+//! - Pure-Rust RFC 1950/1951 LZ77 + Fixed-Huffman DEFLATE PNG encoder with PNG Sub scanline filter.
+//! - Complete printable ASCII 5x7 bitmap font (digits, uppercase A-Z, punctuation).
+//! - 2x Super-Sampled Anti-Aliasing (SSAA) with 2x2 box-filter downsampling.
+//! - Optional visible Face ID visual annotation badges (`F1`, `F2`, ...) for multimodal vision agents.
 
 use glam::{Mat4, Vec3, Vec4};
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderViewPreset {
@@ -37,11 +44,30 @@ impl RenderViewPreset {
     }
 }
 
+/// Rendering options for headless CAD PNG generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// Enable 2x Super-Sampled Anti-Aliasing (renders 3D geometry at 2x resolution and box-filters 2x2).
+    pub ssaa: bool,
+    /// Project visible face centroids and draw compact `F<id>` badges directly onto the image.
+    pub annotate_ids: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            ssaa: true,
+            annotate_ids: false,
+        }
+    }
+}
+
 struct FrameBuffer {
     width: usize,
     height: usize,
     rgb: Vec<u8>,
     depth: Vec<f32>,
+    face_ids: Vec<u32>,
 }
 
 impl FrameBuffer {
@@ -65,22 +91,31 @@ impl FrameBuffer {
             height,
             rgb,
             depth: vec![f32::INFINITY; width * height],
+            face_ids: vec![0u32; width * height],
         }
     }
 
     #[inline]
-    fn set_pixel(&mut self, x: usize, y: usize, z: f32, col: [u8; 3]) {
+    fn set_pixel_with_face(&mut self, x: usize, y: usize, z: f32, col: [u8; 3], fid: u32) {
         if x >= self.width || y >= self.height {
             return;
         }
         let i = y * self.width + x;
         if z <= self.depth[i] {
             self.depth[i] = z;
+            if fid != 0 {
+                self.face_ids[i] = fid;
+            }
             let p = i * 3;
             self.rgb[p] = col[0];
             self.rgb[p + 1] = col[1];
             self.rgb[p + 2] = col[2];
         }
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: usize, y: usize, z: f32, col: [u8; 3]) {
+        self.set_pixel_with_face(x, y, z, col, 0);
     }
 
     #[inline]
@@ -92,6 +127,16 @@ impl FrameBuffer {
         self.rgb[p] = col[0];
         self.rgb[p + 1] = col[1];
         self.rgb[p + 2] = col[2];
+    }
+
+    fn fill_rect(&mut self, x0: usize, y0: usize, w: usize, h: usize, col: [u8; 3]) {
+        let x1 = (x0 + w).min(self.width);
+        let y1 = (y0 + h).min(self.height);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.put_overlay(x, y, col);
+            }
+        }
     }
 
     fn draw_line_2d_overlay(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 3]) {
@@ -158,9 +203,85 @@ impl FrameBuffer {
             cx += 6 * scale;
         }
     }
+
+    /// 2x2 box-filter downsample from a `(2*dst_w) x (2*dst_h)` super-sampled framebuffer.
+    fn downsample_2x(&self) -> Self {
+        let dst_w = self.width / 2;
+        let dst_h = self.height / 2;
+        let mut rgb = vec![0u8; dst_w * dst_h * 3];
+        let mut depth = vec![f32::INFINITY; dst_w * dst_h];
+        let mut face_ids = vec![0u32; dst_w * dst_h];
+
+        for dy in 0..dst_h {
+            let sy0 = dy * 2;
+            let sy1 = sy0 + 1;
+            for dx in 0..dst_w {
+                let sx0 = dx * 2;
+                let sx1 = sx0 + 1;
+
+                let i00 = sy0 * self.width + sx0;
+                let i10 = sy0 * self.width + sx1;
+                let i01 = sy1 * self.width + sx0;
+                let i11 = sy1 * self.width + sx1;
+
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut best_z = f32::INFINITY;
+                let mut best_fid = 0u32;
+                for i in [i00, i10, i01, i11] {
+                    let p = i * 3;
+                    r += self.rgb[p] as u32;
+                    g += self.rgb[p + 1] as u32;
+                    b += self.rgb[p + 2] as u32;
+                    let zi = self.depth[i];
+                    if zi < best_z {
+                        best_z = zi;
+                        best_fid = self.face_ids[i];
+                    }
+                }
+
+                let di = dy * dst_w + dx;
+                let dp = di * 3;
+                rgb[dp] = ((r + 2) >> 2) as u8;
+                rgb[dp + 1] = ((g + 2) >> 2) as u8;
+                rgb[dp + 2] = ((b + 2) >> 2) as u8;
+                depth[di] = best_z;
+                face_ids[di] = best_fid;
+            }
+        }
+
+        Self {
+            width: dst_w,
+            height: dst_h,
+            rgb,
+            depth,
+            face_ids,
+        }
+    }
 }
 
-/// Renders the part into a PNG byte buffer according to `preset` at `width x height`.
+/// Overlay item collected during 3D rendering and drawn crisply at 1x output resolution.
+struct PaneOverlay {
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    label: String,
+    empty: bool,
+    view: Mat4,
+    badges: Vec<FaceBadge>,
+}
+
+struct FaceBadge {
+    face_id: u32,
+    sx: usize,
+    sy: usize,
+    is_cylindrical: bool,
+}
+
+/// Renders the part into a PNG byte buffer according to `preset` at `width x height`
+/// using default [`RenderOptions`] (`ssaa: true`, `annotate_ids: false`).
 pub fn render_part_png(
     solid: Option<&BrepSolid>,
     mesh: &RenderMesh,
@@ -170,76 +291,66 @@ pub fn render_part_png(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    render_part_png_with_options(
+        solid,
+        mesh,
+        mass_props,
+        base_color,
+        preset,
+        width,
+        height,
+        RenderOptions::default(),
+    )
+}
+
+/// Renders the part into a compressed PNG byte buffer with configurable SSAA and Face ID annotations.
+#[allow(clippy::too_many_arguments)]
+pub fn render_part_png_with_options(
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_color: [f32; 3],
+    preset: RenderViewPreset,
+    width: u32,
+    height: u32,
+    options: RenderOptions,
+) -> Vec<u8> {
     let w = (width as usize).clamp(160, 2048);
     let h = (height as usize).clamp(120, 2048);
-    let mut fb = FrameBuffer::new(w, h);
+    let ss: usize = if options.ssaa { 2 } else { 1 };
+    let mut fb_hi = FrameBuffer::new(w * ss, h * ss);
+    let mut overlays: Vec<PaneOverlay> = Vec::new();
+    let mut quad_dividers: Option<(usize, usize)> = None;
 
     match preset {
         RenderViewPreset::Quad => {
             let hw = w / 2;
             let hh = h / 2;
-            render_pane(
-                &mut fb,
-                0,
-                0,
-                hw,
-                hh,
-                mesh,
-                mass_props,
-                base_color,
-                Vec3::new(1.0, 0.78, 1.0).normalize(),
-                Vec3::Y,
-                "ISOMETRISCH",
-                &[],
-            );
-            render_pane(
-                &mut fb,
-                hw,
-                0,
-                w - hw,
-                hh,
-                mesh,
-                mass_props,
-                base_color,
-                Vec3::Z,
-                Vec3::Y,
-                "VORNE (+Z)",
-                &[],
-            );
-            render_pane(
-                &mut fb,
-                0,
-                hh,
-                hw,
-                h - hh,
-                mesh,
-                mass_props,
-                base_color,
-                Vec3::Y,
-                -Vec3::Z,
-                "OBEN (+Y)",
-                &[],
-            );
-            render_pane(
-                &mut fb,
-                hw,
-                hh,
-                w - hw,
-                h - hh,
-                mesh,
-                mass_props,
-                base_color,
-                Vec3::X,
-                Vec3::Y,
-                "RECHTS (+X)",
-                &[],
-            );
-            // Crisp divider lines between the 4 quadrants
-            for y in 0..h {
-                fb.put_overlay(hw, y, [170, 178, 192]);
-            }
-            for x in 0..w {
-                fb.put_overlay(x, hh, [170, 178, 192]);
+            quad_dividers = Some((hw, hh));
+            let panes = [
+                (0, 0, hw, hh, Vec3::new(1.0, 0.78, 1.0).normalize(), Vec3::Y, "ISOMETRISCH"),
+                (hw, 0, w - hw, hh, Vec3::Z, Vec3::Y, "VORNE (+Z)"),
+                (0, hh, hw, h - hh, Vec3::Y, -Vec3::Z, "OBEN (+Y)"),
+                (hw, hh, w - hw, h - hh, Vec3::X, Vec3::Y, "RECHTS (+X)"),
+            ];
+            for (vx, vy, vw, vh, dir, up, title) in panes {
+                let ov = render_pane_geometry(
+                    &mut fb_hi,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    ss,
+                    mesh,
+                    mass_props,
+                    base_color,
+                    dir,
+                    up,
+                    title,
+                    &[],
+                    options.annotate_ids,
+                );
+                overlays.push(ov);
             }
         }
         RenderViewPreset::SectionZ | RenderViewPreset::SectionX => {
@@ -258,6 +369,7 @@ pub fn render_part_png(
                     "SCHNITT X-MITTE (OCCT)",
                 )
             };
+            let mut rendered_section = false;
             if let Some(s) = solid {
                 if let Ok(cut) = s.section_half_space(axis, mid) {
                     let cut_mesh = cut.tessellate(0.18, 0.25);
@@ -279,12 +391,13 @@ pub fn render_part_png(
                         })
                         .map(|f| f.id)
                         .collect();
-                    render_pane(
-                        &mut fb,
+                    let ov = render_pane_geometry(
+                        &mut fb_hi,
                         0,
                         0,
                         w,
                         h,
+                        ss,
                         &cut_mesh,
                         mass_props,
                         base_color,
@@ -292,24 +405,31 @@ pub fn render_part_png(
                         Vec3::Y,
                         title,
                         &cap_ids,
+                        options.annotate_ids,
                     );
-                    return encode_png_rgb(w as u32, h as u32, &fb.rgb);
+                    overlays.push(ov);
+                    rendered_section = true;
                 }
             }
-            render_pane(
-                &mut fb,
-                0,
-                0,
-                w,
-                h,
-                mesh,
-                mass_props,
-                base_color,
-                dir,
-                Vec3::Y,
-                title,
-                &[],
-            );
+            if !rendered_section {
+                let ov = render_pane_geometry(
+                    &mut fb_hi,
+                    0,
+                    0,
+                    w,
+                    h,
+                    ss,
+                    mesh,
+                    mass_props,
+                    base_color,
+                    dir,
+                    Vec3::Y,
+                    title,
+                    &[],
+                    options.annotate_ids,
+                );
+                overlays.push(ov);
+            }
         }
         other => {
             let (dir, up, title) = match other {
@@ -322,22 +442,140 @@ pub fn render_part_png(
                 RenderViewPreset::Left => (-Vec3::X, Vec3::Y, "LINKS (-X)"),
                 _ => (Vec3::new(1.0, 0.78, 1.0).normalize(), Vec3::Y, "ISOMETRISCH"),
             };
-            render_pane(
-                &mut fb, 0, 0, w, h, mesh, mass_props, base_color, dir, up, title, &[],
+            let ov = render_pane_geometry(
+                &mut fb_hi,
+                0,
+                0,
+                w,
+                h,
+                ss,
+                mesh,
+                mass_props,
+                base_color,
+                dir,
+                up,
+                title,
+                &[],
+                options.annotate_ids,
             );
+            overlays.push(ov);
+        }
+    }
+
+    // Downsample 2x2 if SSAA enabled, then draw crisp 1x HUD overlays, borders, triad & Face ID badges
+    let mut fb = if ss == 2 { fb_hi.downsample_2x() } else { fb_hi };
+
+    for ov in &overlays {
+        fb.draw_rect_border(ov.vx, ov.vy, ov.vw, ov.vh, [190, 198, 210]);
+        fb.draw_text(ov.vx + 10, ov.vy + 8, &ov.label, [34, 44, 62], 2);
+        if ov.empty {
+            fb.draw_text(
+                ov.vx + 10,
+                ov.vy + 30,
+                "LEER (KEIN KOERPER)",
+                [180, 32, 36],
+                2,
+            );
+            continue;
+        }
+
+        // Draw compact Face ID badges (`F1`, `F2`, ...) for multimodal vision agents
+        if options.annotate_ids {
+            draw_face_badges(&mut fb, ov);
+        }
+
+        // Mini RGB XYZ orientation triad bottom-left of each pane
+        let tx = (ov.vx + 22) as i32;
+        let ty = (ov.vy + ov.vh.saturating_sub(22)) as i32;
+        for (ax, col) in [
+            (Vec3::X, [209, 24, 32]),
+            (Vec3::Y, [24, 152, 64]),
+            (Vec3::Z, [26, 98, 214]),
+        ] {
+            let v_ax = (ov.view * Vec4::new(ax.x, ax.y, ax.z, 0.0)).truncate();
+            let ex = tx + (v_ax.x * 15.0).round() as i32;
+            let ey = ty - (v_ax.y * 15.0).round() as i32;
+            fb.draw_line_2d_overlay(tx, ty, ex, ey, col);
+        }
+    }
+
+    if let Some((hw, hh)) = quad_dividers {
+        for y in 0..h {
+            fb.put_overlay(hw, y, [170, 178, 192]);
+        }
+        for x in 0..w {
+            fb.put_overlay(x, hh, [170, 178, 192]);
         }
     }
 
     encode_png_rgb(w as u32, h as u32, &fb.rgb)
 }
 
+fn draw_face_badges(fb: &mut FrameBuffer, ov: &PaneOverlay) {
+    let mut placed: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let max_badges = 24usize;
+    let margin_top = ov.vy + 26; // keep clear of pane title
+    let margin_bottom = ov.vy + ov.vh.saturating_sub(14);
+    let margin_left = ov.vx + 4;
+    let margin_right = ov.vx + ov.vw.saturating_sub(4);
+
+    for badge in &ov.badges {
+        if placed.len() >= max_badges {
+            break;
+        }
+        let text = format!("F{}", badge.face_id);
+        let text_w = text.len() * 6 - 1;
+        let box_w = text_w + 4;
+        let box_h = 11usize;
+
+        if margin_right <= margin_left + box_w || margin_bottom <= margin_top + box_h {
+            continue;
+        }
+
+        let x0 = badge
+            .sx
+            .saturating_sub(box_w / 2)
+            .clamp(margin_left, margin_right - box_w);
+        let y0 = badge
+            .sy
+            .saturating_sub(box_h / 2)
+            .clamp(margin_top, margin_bottom - box_h);
+        let x1 = x0 + box_w;
+        let y1 = y0 + box_h;
+
+        // Avoid overlapping previously placed higher-priority badges
+        let overlaps = placed.iter().any(|&(px0, py0, px1, py1)| {
+            x0 < px1 + 2 && x1 + 2 > px0 && y0 < py1 + 2 && y1 + 2 > py0
+        });
+        if overlaps {
+            continue;
+        }
+
+        let bg = if badge.is_cylindrical {
+            [156, 42, 32]
+        } else {
+            [22, 34, 56]
+        };
+        let border = if badge.is_cylindrical {
+            [255, 196, 120]
+        } else {
+            [250, 210, 80]
+        };
+        fb.fill_rect(x0, y0, box_w, box_h, bg);
+        fb.draw_rect_border(x0, y0, box_w, box_h, border);
+        fb.draw_text(x0 + 2, y0 + 2, &text, [255, 255, 255], 1);
+        placed.push((x0, y0, x1, y1));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_pane(
+fn render_pane_geometry(
     fb: &mut FrameBuffer,
-    vx: usize,
-    vy: usize,
-    vw: usize,
-    vh: usize,
+    vx_1x: usize,
+    vy_1x: usize,
+    vw_1x: usize,
+    vh_1x: usize,
+    ss: usize,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
     base_color: [f32; 3],
@@ -345,13 +583,24 @@ fn render_pane(
     up_hint: Vec3,
     label: &str,
     cap_face_ids: &[u32],
-) {
-    fb.draw_rect_border(vx, vy, vw, vh, [190, 198, 210]);
-    fb.draw_text(vx + 10, vy + 8, label, [34, 44, 62], 2);
+    collect_badges: bool,
+) -> PaneOverlay {
+    let vx = vx_1x * ss;
+    let vy = vy_1x * ss;
+    let vw = vw_1x * ss;
+    let vh = vh_1x * ss;
 
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        fb.draw_text(vx + 10, vy + 30, "LEER (KEIN KOERPER)", [180, 32, 36], 2);
-        return;
+        return PaneOverlay {
+            vx: vx_1x,
+            vy: vy_1x,
+            vw: vw_1x,
+            vh: vh_1x,
+            label: label.to_string(),
+            empty: true,
+            view: Mat4::IDENTITY,
+            badges: Vec::new(),
+        };
     }
 
     let bmin = Vec3::new(
@@ -431,7 +680,7 @@ fn render_pane(
     let min_py = vy as i32;
     let max_py = (vy + vh).saturating_sub(1) as i32;
 
-    // 1. Rasterize shaded B-Rep triangles with exact Z-buffer
+    // 1. Rasterize shaded B-Rep triangles with exact Z-buffer and per-pixel face IDs
     for tri in mesh.indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
@@ -504,7 +753,7 @@ fn render_pane(
                 let lit = (albedo * (hemi + Vec3::splat(d_key * 0.66 + d_fill * 0.28 + d_rim * 0.14))
                     + Vec3::splat(spec))
                 .clamp(Vec3::ZERO, Vec3::ONE);
-                fb.set_pixel(
+                fb.set_pixel_with_face(
                     px as usize,
                     py as usize,
                     z,
@@ -513,12 +762,13 @@ fn render_pane(
                         (lit.y * 255.0) as u8,
                         (lit.z * 255.0) as u8,
                     ],
+                    fid,
                 );
             }
         }
     }
 
-    // 2. Crisp depth-tested B-Rep silhouette & crease edges
+    // 2. Crisp depth-tested B-Rep silhouette & crease edges (scaled cleanly with SSAA)
     let edge_col = [22, 28, 38];
     for seg in mesh.edge_positions.chunks_exact(2) {
         let a = project(Vec3::from_array(seg[0]));
@@ -531,22 +781,85 @@ fn render_pane(
             let z = a.z + (b.z - a.z) * t - 0.0025;
             if x >= min_px && x <= max_px && y >= min_py && y <= max_py {
                 fb.set_pixel(x as usize, y as usize, z, edge_col);
+                if ss > 1 {
+                    // 2px wide edge at 2x SSAA yields a crisp 1px antialiased line after 2x2 downsample
+                    if x + 1 <= max_px {
+                        fb.set_pixel((x + 1) as usize, y as usize, z, edge_col);
+                    }
+                    if y + 1 <= max_py {
+                        fb.set_pixel(x as usize, (y + 1) as usize, z, edge_col);
+                    }
+                }
             }
         }
     }
 
-    // 3. Mini RGB XYZ orientation triad bottom-left of each pane
-    let tx = (vx + 22) as i32;
-    let ty = (vy + vh.saturating_sub(22)) as i32;
-    for (ax, col) in [
-        (Vec3::X, [209, 24, 32]),
-        (Vec3::Y, [24, 152, 64]),
-        (Vec3::Z, [26, 98, 214]),
-    ] {
-        let v_ax = (view * Vec4::new(ax.x, ax.y, ax.z, 0.0)).truncate();
-        let ex = tx + (v_ax.x * 15.0).round() as i32;
-        let ey = ty - (v_ax.y * 15.0).round() as i32;
-        fb.draw_line_2d_overlay(tx, ty, ex, ey, col);
+    // 3. Collect visible face badge coordinates from actual visible pixels + projected face centroids
+    let mut badges = Vec::new();
+    if collect_badges {
+        let mut vis_accum: HashMap<u32, (u64, u64, u64)> = HashMap::new();
+        for py in vy..(vy + vh) {
+            let row_off = py * fb.width;
+            for px in vx..(vx + vw) {
+                let fid = fb.face_ids[row_off + px];
+                if fid != 0 {
+                    let e = vis_accum.entry(fid).or_insert((0, 0, 0));
+                    e.0 += px as u64;
+                    e.1 += py as u64;
+                    e.2 += 1;
+                }
+            }
+        }
+
+        let min_visible_pixels = (16 * ss * ss) as u64;
+        let mut candidates: Vec<(u64, FaceBadge)> = Vec::new();
+        for f in &mesh.faces {
+            let Some(&(sum_x, sum_y, count)) = vis_accum.get(&f.id) else {
+                continue;
+            };
+            if count < min_visible_pixels {
+                continue;
+            }
+            // Prefer exact projected 3D face centroid if it lands directly on that visible face;
+            // otherwise fall back to the visible-pixel screen centroid (handles rings, bores & concave faces).
+            let proj_c = project(Vec3::from_array(f.centroid));
+            let px_c = proj_c.x.round() as i32;
+            let py_c = proj_c.y.round() as i32;
+            let centroid_on_face = px_c >= min_px
+                && px_c <= max_px
+                && py_c >= min_py
+                && py_c <= max_py
+                && fb.face_ids[(py_c as usize) * fb.width + (px_c as usize)] == f.id;
+
+            let (sx_hi, sy_hi) = if centroid_on_face {
+                (px_c as usize, py_c as usize)
+            } else {
+                ((sum_x / count) as usize, (sum_y / count) as usize)
+            };
+            candidates.push((
+                count,
+                FaceBadge {
+                    face_id: f.id,
+                    sx: sx_hi / ss,
+                    sy: sy_hi / ss,
+                    is_cylindrical: f.is_cylindrical,
+                },
+            ));
+        }
+        // Largest visible faces take priority when placing non-overlapping badges
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.face_id.cmp(&b.1.face_id)));
+        badges = candidates.into_iter().map(|(_, b)| b).collect();
+    }
+
+    PaneOverlay {
+        vx: vx_1x,
+        vy: vy_1x,
+        vw: vw_1x,
+        vh: vh_1x,
+        label: label.to_string(),
+        empty: false,
+        view,
+        badges,
     }
 }
 
@@ -555,33 +868,288 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
 }
 
-/// Pure-Rust zero-dependency RFC-compliant PNG encoder (RGB8, stored zlib DEFLATE blocks).
-pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
-    let stride = width as usize * 3;
-    for y in 0..height as usize {
-        raw.push(0); // filter type 0 (None)
-        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+// =============================================================================
+// Pure-Rust RFC 1950 / RFC 1951 Zlib + Fixed-Huffman LZ77 DEFLATE PNG Encoder
+// =============================================================================
+
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    nbits: u32,
+}
+
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            buf: 0,
+            nbits: 0,
+        }
     }
 
-    // Wrap raw scanlines in valid zlib container using uncompressed DEFLATE blocks (RFC 1950/1951)
-    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let end = (pos + 65535).min(raw.len());
-        let is_final = end == raw.len();
-        let len = (end - pos) as u16;
-        let nlen = !len;
-        zlib.push(u8::from(is_final));
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&nlen.to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..end]);
-        pos = end;
+    #[inline]
+    fn write_bits_lsb(&mut self, val: u32, count: u32) {
+        self.buf |= (val as u64) << self.nbits;
+        self.nbits += count;
+        while self.nbits >= 8 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.nbits -= 8;
+        }
     }
-    let adler = adler32(&raw);
+
+    #[inline]
+    fn write_bits_msb(&mut self, val: u32, count: u32) {
+        let rev = val.reverse_bits() >> (32 - count);
+        self.write_bits_lsb(rev, count);
+    }
+
+    #[inline]
+    fn write_fixed_litlen(&mut self, sym: u16) {
+        match sym {
+            0..=143 => self.write_bits_msb(0x30 + sym as u32, 8),
+            144..=255 => self.write_bits_msb(0x190 + (sym - 144) as u32, 9),
+            256..=279 => self.write_bits_msb((sym - 256) as u32, 7),
+            280..=287 => self.write_bits_msb(0xC0 + (sym - 280) as u32, 8),
+            _ => unreachable!("invalid DEFLATE lit/len symbol {sym}"),
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.buf & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+/// RFC 1951 length code table: `(base_len, extra_bits)` for symbols 257..=285.
+const LEN_TABLE: [(u16, u32); 29] = [
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (8, 0),
+    (9, 0),
+    (10, 0),
+    (11, 1),
+    (13, 1),
+    (15, 1),
+    (17, 1),
+    (19, 2),
+    (23, 2),
+    (27, 2),
+    (31, 2),
+    (35, 3),
+    (43, 3),
+    (51, 3),
+    (59, 3),
+    (67, 4),
+    (83, 4),
+    (99, 4),
+    (115, 4),
+    (131, 5),
+    (163, 5),
+    (195, 5),
+    (227, 5),
+    (258, 0),
+];
+
+/// RFC 1951 distance code table: `(base_dist, extra_bits)` for codes 0..=29.
+const DIST_TABLE: [(u16, u32); 30] = [
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 1),
+    (7, 1),
+    (9, 2),
+    (13, 2),
+    (17, 3),
+    (25, 3),
+    (33, 4),
+    (49, 4),
+    (65, 5),
+    (97, 5),
+    (129, 6),
+    (193, 6),
+    (257, 7),
+    (385, 7),
+    (513, 8),
+    (769, 8),
+    (1025, 9),
+    (1537, 9),
+    (2049, 10),
+    (3073, 10),
+    (4097, 11),
+    (6145, 11),
+    (8193, 12),
+    (12289, 12),
+    (16385, 13),
+    (24577, 13),
+];
+
+#[inline]
+fn encode_length(bw: &mut BitWriter, len: usize) {
+    debug_assert!((3..=258).contains(&len));
+    let l = len as u16;
+    if l == 258 {
+        bw.write_fixed_litlen(285);
+        return;
+    }
+    // Find largest entry with base <= l
+    let mut code = 0usize;
+    while code + 1 < 28 && LEN_TABLE[code + 1].0 <= l {
+        code += 1;
+    }
+    let (base, extra) = LEN_TABLE[code];
+    bw.write_fixed_litlen(257 + code as u16);
+    if extra > 0 {
+        bw.write_bits_lsb((l - base) as u32, extra);
+    }
+}
+
+#[inline]
+fn encode_distance(bw: &mut BitWriter, dist: usize) {
+    debug_assert!((1..=32768).contains(&dist));
+    let d = dist as u16;
+    // Binary search in 30-entry sorted DIST_TABLE
+    let mut lo = 0usize;
+    let mut hi = DIST_TABLE.len();
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if DIST_TABLE[mid].0 <= d {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (base, extra) = DIST_TABLE[lo];
+    bw.write_bits_msb(lo as u32, 5);
+    if extra > 0 {
+        bw.write_bits_lsb((d - base) as u32, extra);
+    }
+}
+
+#[inline]
+fn hash3(data: &[u8], pos: usize) -> usize {
+    let v = (data[pos] as usize)
+        | ((data[pos + 1] as usize) << 8)
+        | ((data[pos + 2] as usize) << 16);
+    ((v.wrapping_mul(0x1E35_A7BD)) >> 17) & 0x7FFF
+}
+
+/// Compresses `data` into a standard RFC 1950 zlib stream using RFC 1951 LZ77 + Fixed-Huffman DEFLATE.
+fn zlib_compress_fixed_huffman(data: &[u8]) -> Vec<u8> {
+    const WINDOW_SIZE: usize = 32768;
+    const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+    const HASH_SIZE: usize = 32768;
+    const MAX_CHAIN: usize = 32;
+    const MIN_MATCH: usize = 3;
+    const MAX_MATCH: usize = 258;
+
+    let mut bw = BitWriter::new(data.len() / 4 + 32);
+    // Single final block with BTYPE = 01 (Fixed Huffman)
+    bw.write_bits_lsb(1, 1); // BFINAL = 1
+    bw.write_bits_lsb(1, 2); // BTYPE = 01
+
+    let len = data.len();
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut prev = vec![u32::MAX; WINDOW_SIZE];
+
+    let mut pos = 0usize;
+    while pos < len {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+
+        if pos + MIN_MATCH <= len {
+            let h = hash3(data, pos);
+            let mut cur = head[h];
+            prev[pos & WINDOW_MASK] = cur;
+            head[h] = pos as u32;
+
+            let max_len = (len - pos).min(MAX_MATCH);
+            let mut chain = 0usize;
+            while cur != u32::MAX && chain < MAX_CHAIN {
+                let cpos = cur as usize;
+                let dist = pos - cpos;
+                if dist == 0 || dist > WINDOW_SIZE {
+                    break;
+                }
+                // Quick reject using current best_len tail byte before scanning from start
+                if best_len == 0
+                    || (best_len < max_len && data[cpos + best_len] == data[pos + best_len])
+                {
+                    let mut mlen = 0usize;
+                    while mlen < max_len && data[cpos + mlen] == data[pos + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= MIN_MATCH && mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                let next = prev[cpos & WINDOW_MASK];
+                if next >= cur {
+                    break;
+                }
+                cur = next;
+                chain += 1;
+            }
+        }
+
+        if best_len >= MIN_MATCH {
+            encode_length(&mut bw, best_len);
+            encode_distance(&mut bw, best_dist);
+            // Insert skipped positions into hash table (capped to keep long zero runs O(1))
+            let insert_limit = best_len.min(32);
+            for step in 1..insert_limit {
+                let p = pos + step;
+                if p + MIN_MATCH <= len {
+                    let h = hash3(data, p);
+                    prev[p & WINDOW_MASK] = head[h];
+                    head[h] = p as u32;
+                }
+            }
+            pos += best_len;
+        } else {
+            bw.write_fixed_litlen(data[pos] as u16);
+            pos += 1;
+        }
+    }
+
+    // End-of-block symbol (256)
+    bw.write_fixed_litlen(256);
+    let deflate = bw.finish();
+
+    let mut zlib = Vec::with_capacity(deflate.len() + 6);
+    zlib.push(0x78); // CM=8 (DEFLATE), CINFO=7 (32K window)
+    zlib.push(0x9C); // FLEVEL=2 (default), FCHECK: (0x78*256 + 0x9C) % 31 == 0
+    zlib.extend_from_slice(&deflate);
+    let adler = adler32(data);
     zlib.extend_from_slice(&adler.to_be_bytes());
+    zlib
+}
+
+/// Pure-Rust zero-dependency RFC-compliant PNG encoder (RGB8, PNG Sub filter type 1 +
+/// RFC 1951 LZ77 Fixed-Huffman DEFLATE compression).
+pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = width as usize * 3;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(1); // PNG Filter Type 1: Sub (byte[x] - byte[x - bpp])
+        let row = &rgb[y * stride..(y + 1) * stride];
+        for i in 0..stride {
+            let left = if i >= 3 { row[i - 3] } else { 0 };
+            raw.push(row[i].wrapping_sub(left));
+        }
+    }
+
+    let zlib = zlib_compress_fixed_huffman(&raw);
 
     let mut out = Vec::with_capacity(zlib.len() + 64);
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -591,9 +1159,9 @@ pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.push(8); // bit depth
     ihdr.push(2); // color type 2 = Truecolor RGB
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
+    ihdr.push(0); // compression method 0 (DEFLATE)
+    ihdr.push(0); // filter method 0 (adaptive)
+    ihdr.push(0); // interlace method 0 (none)
     write_png_chunk(&mut out, b"IHDR", &ihdr);
     write_png_chunk(&mut out, b"IDAT", &zlib);
     write_png_chunk(&mut out, b"IEND", &[]);
@@ -660,8 +1228,21 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+/// Complete printable ASCII 5x7 bitmap font (digits `0-9`, uppercase `A-Z`, and engineering punctuation).
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
+        // Digits 0-9
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        // Uppercase A-Z
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
         'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
@@ -671,24 +1252,47 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
         'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         'M' => [0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001],
         'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
         'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
         'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
         'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        // Punctuation & symbols
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
+        ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
+        '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
+        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
         _ => [0; 7],
     }
 }
@@ -698,10 +1302,195 @@ mod tests {
     use super::*;
     use hainbuch_core::PartDocument;
 
+    /// Pure-Rust RFC 1950/1951 Fixed-Huffman PNG decoder used in tests to prove
+    /// bit-exact lossless roundtrip, CRC-32, Adler-32, and PNG Sub unfiltering.
+    fn decode_and_verify_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        assert!(png.len() > 33, "PNG buffer too small");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "bad PNG signature");
+
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut idat = Vec::new();
+        let mut saw_ihdr = false;
+        let mut saw_iend = false;
+
+        while pos + 12 <= png.len() {
+            let chunk_len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let chunk_type: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+            let data_start = pos + 8;
+            let data_end = data_start + chunk_len;
+            assert!(data_end + 4 <= png.len(), "truncated PNG chunk");
+            let data = &png[data_start..data_end];
+            let stored_crc = u32::from_be_bytes(png[data_end..data_end + 4].try_into().unwrap());
+            let mut crc = 0xFFFF_FFFF_u32;
+            crc = crc32_update(crc, &chunk_type);
+            crc = crc32_update(crc, data);
+            assert_eq!(!crc, stored_crc, "CRC-32 mismatch on chunk {:?}", chunk_type);
+
+            match &chunk_type {
+                b"IHDR" => {
+                    assert_eq!(chunk_len, 13);
+                    width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                    height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                    assert_eq!(data[8], 8);
+                    assert_eq!(data[9], 2);
+                    saw_ihdr = true;
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => {
+                    assert_eq!(chunk_len, 0);
+                    saw_iend = true;
+                }
+                _ => {}
+            }
+            pos = data_end + 4;
+        }
+        assert!(saw_ihdr && saw_iend, "missing IHDR or IEND");
+        assert!(idat.len() >= 6, "IDAT zlib stream too short");
+
+        // Verify zlib header FCHECK
+        let cmf = idat[0] as u16;
+        let flg = idat[1] as u16;
+        assert_eq!(cmf & 0x0F, 8, "zlib CM must be 8 (DEFLATE)");
+        assert_eq!((cmf * 256 + flg) % 31, 0, "zlib header FCHECK failed");
+
+        let stored_adler = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
+        let raw = inflate_fixed_huffman(&idat[2..idat.len() - 4]);
+        assert_eq!(adler32(&raw), stored_adler, "Adler-32 mismatch");
+
+        let stride = width as usize * 3;
+        assert_eq!(raw.len(), (stride + 1) * height as usize);
+        let mut rgb = vec![0u8; stride * height as usize];
+        for y in 0..height as usize {
+            let filter = raw[y * (stride + 1)];
+            let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+            let dst = &mut rgb[y * stride..(y + 1) * stride];
+            match filter {
+                0 => dst.copy_from_slice(src),
+                1 => {
+                    for i in 0..stride {
+                        let left = if i >= 3 { dst[i - 3] } else { 0 };
+                        dst[i] = src[i].wrapping_add(left);
+                    }
+                }
+                other => panic!("unexpected PNG filter {other}"),
+            }
+        }
+        (width, height, rgb)
+    }
+
+    fn inflate_fixed_huffman(stream: &[u8]) -> Vec<u8> {
+        let mut bit_pos = 0usize;
+        let read_bit = |bp: &mut usize| -> u32 {
+            let b = (stream[*bp >> 3] >> (*bp & 7)) & 1;
+            *bp += 1;
+            b as u32
+        };
+        let read_lsb = |bp: &mut usize, n: u32| -> u32 {
+            let mut v = 0u32;
+            for i in 0..n {
+                v |= read_bit(bp) << i;
+            }
+            v
+        };
+        let read_msb = |bp: &mut usize, n: u32| -> u32 {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | read_bit(bp);
+            }
+            v
+        };
+
+        let mut out = Vec::new();
+        loop {
+            let bfinal = read_lsb(&mut bit_pos, 1);
+            let btype = read_lsb(&mut bit_pos, 2);
+            assert_eq!(btype, 1, "expected Fixed-Huffman block (BTYPE=01)");
+
+            loop {
+                // Decode Fixed-Huffman lit/len code (7, 8, or 9 bits MSB-first)
+                let code7 = read_msb(&mut bit_pos, 7);
+                let sym = if code7 <= 0b001_0111 {
+                    256 + code7
+                } else {
+                    let code8 = (code7 << 1) | read_bit(&mut bit_pos);
+                    if (0b0011_0000..=0b1011_1111).contains(&code8) {
+                        code8 - 0b0011_0000
+                    } else if (0b1100_0000..=0b1100_0111).contains(&code8) {
+                        280 + (code8 - 0b1100_0000)
+                    } else {
+                        let code9 = (code8 << 1) | read_bit(&mut bit_pos);
+                        assert!((0b1_1001_0000..=0b1_1111_1111).contains(&code9));
+                        144 + (code9 - 0b1_1001_0000)
+                    }
+                };
+
+                if sym < 256 {
+                    out.push(sym as u8);
+                } else if sym == 256 {
+                    break;
+                } else {
+                    let (base_len, lextra) = LEN_TABLE[(sym - 257) as usize];
+                    let length = base_len as usize + read_lsb(&mut bit_pos, lextra) as usize;
+                    let dcode = read_msb(&mut bit_pos, 5) as usize;
+                    let (base_dist, dextra) = DIST_TABLE[dcode];
+                    let dist = base_dist as usize + read_lsb(&mut bit_pos, dextra) as usize;
+                    assert!(dist >= 1 && dist <= out.len(), "invalid LZ77 distance {dist}");
+                    for _ in 0..length {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
+                }
+            }
+            if bfinal == 1 {
+                break;
+            }
+        }
+        out
+    }
+
     #[test]
-    fn headless_quad_and_section_png_render_produce_valid_images() {
+    fn png_deflate_compression_roundtrips_bit_exact_and_achieves_high_ratio() {
+        let w = 240u32;
+        let h = 160u32;
+        let mut fb = FrameBuffer::new(w as usize, h as usize);
+        fb.fill_rect(30, 20, 100, 80, [140, 160, 185]);
+        fb.draw_rect_border(30, 20, 100, 80, [20, 30, 45]);
+        fb.draw_text(36, 28, "F12: 45.0MM [100%] #9 JQW", [255, 255, 255], 1);
+
+        let png = encode_png_rgb(w, h, &fb.rgb);
+        let raw_rgb_bytes = (w * h * 3) as usize;
+        assert!(
+            png.len() * 4 < raw_rgb_bytes,
+            "Expected at least 4x PNG compression, got {} vs raw {}",
+            png.len(),
+            raw_rgb_bytes
+        );
+
+        let (dw, dh, decoded) = decode_and_verify_png_rgb(&png);
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, fb.rgb, "PNG roundtrip pixels must match bit-for-bit");
+    }
+
+    #[test]
+    fn complete_ascii_font_has_non_blank_glyphs_for_digits_letters_and_punctuation() {
+        let required = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-().:,/#%_[]";
+        for ch in required.chars() {
+            let g = glyph_5x7(ch);
+            assert!(
+                g.iter().any(|&row| row != 0),
+                "Glyph for '{ch}' must not be blank"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_quad_section_ssaa_and_annotated_png_render_produce_valid_compressed_images() {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
+        let raw_size = 480usize * 360 * 3;
+
         for preset in [RenderViewPreset::Quad, RenderViewPreset::SectionZ] {
             let png = render_part_png(
                 out.solid.as_ref(),
@@ -712,11 +1501,51 @@ mod tests {
                 480,
                 360,
             );
-            assert!(png.len() > 4000, "PNG too small for {preset:?}");
-            assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-            assert_eq!(&png[12..16], b"IHDR");
+            assert!(png.len() > 2000, "PNG too small for {preset:?}");
+            assert!(
+                png.len() * 4 < raw_size,
+                "Expected >= 4x compression for {preset:?}: {} vs raw {}",
+                png.len(),
+                raw_size
+            );
+            let (dw, dh, _rgb) = decode_and_verify_png_rgb(&png);
+            assert_eq!((dw, dh), (480, 360));
             let b64 = encode_base64(&png[..16]);
             assert!(b64.starts_with("iVBORw0KGgo"));
         }
+
+        // Verify annotate_ids=true renders valid PNG with distinct badge pixels
+        let plain = render_part_png_with_options(
+            out.solid.as_ref(),
+            &out.mesh,
+            &out.mass_props,
+            doc.material.base_color(),
+            RenderViewPreset::Iso,
+            480,
+            360,
+            RenderOptions {
+                ssaa: true,
+                annotate_ids: false,
+            },
+        );
+        let annotated = render_part_png_with_options(
+            out.solid.as_ref(),
+            &out.mesh,
+            &out.mass_props,
+            doc.material.base_color(),
+            RenderViewPreset::Iso,
+            480,
+            360,
+            RenderOptions {
+                ssaa: true,
+                annotate_ids: true,
+            },
+        );
+        let (_, _, plain_rgb) = decode_and_verify_png_rgb(&plain);
+        let (_, _, ann_rgb) = decode_and_verify_png_rgb(&annotated);
+        assert_ne!(
+            plain_rgb, ann_rgb,
+            "annotate_ids=true must visibly draw face ID badges onto rendered PNG"
+        );
     }
 }

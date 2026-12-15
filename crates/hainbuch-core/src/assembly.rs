@@ -903,7 +903,8 @@ impl AssemblyDocument {
                 active_row_indices.push(row);
             }
         }
-        let jac_rank = matrix_rank_subset(&jac_final, n_vars, &active_row_indices, 1e-6);
+        let (jac_rank, null_basis) =
+            dense_nullspace_subset(&jac_final, n_vars, &active_row_indices, 1e-6);
         let total_remaining_dof = n_vars.saturating_sub(jac_rank);
 
         // Per-mate status (Conflicting / Redundant / Satisfied) with separate mm & deg residuals
@@ -985,24 +986,31 @@ impl AssemblyDocument {
             AssemblySolveStatus::UnderConstrained
         };
 
-        // Per-component remaining DOF via rank of component's 6-column Jacobian block
+        // Per-component remaining DOF via projection of the global Jacobian right-nullspace
+        // ker(J) onto each component's 6 tangent coordinates: dim(pi_k(ker(J))) = rank(N_k).
+        // Unlike local 6-column block rank, this correctly detects floating/ungrounded rigid
+        // chains (e.g. two unfixed rigidly-mated parts each have 6 remaining DOF, not 0).
         let mut dof_status = HashMap::new();
+        let d_null = null_basis.len();
         for c in &self.components {
             let st = if c.fixed {
                 ComponentDofStatus::Fixed
             } else if let Some(&k) = free_index.get(&c.id) {
-                let comp_rank = matrix_col_block_rank(
-                    &jac_final,
-                    n_vars,
-                    &active_row_indices,
-                    6 * k,
-                    6,
-                    1e-6,
-                );
-                if comp_rank >= 6 {
+                if d_null == 0 {
                     ComponentDofStatus::FullyConstrained
                 } else {
-                    ComponentDofStatus::UnderConstrained((6 - comp_rank) as u8)
+                    let mut sub = vec![0.0_f64; 6 * d_null];
+                    for (j, vec_j) in null_basis.iter().enumerate() {
+                        for r in 0..6 {
+                            sub[r * d_null + j] = vec_j[6 * k + r];
+                        }
+                    }
+                    let comp_dof = dense_rank(sub, 6, d_null, 1e-6);
+                    if comp_dof == 0 {
+                        ComponentDofStatus::FullyConstrained
+                    } else {
+                        ComponentDofStatus::UnderConstrained(comp_dof.min(6) as u8)
+                    }
                 }
             } else {
                 ComponentDofStatus::UnderConstrained(6)
@@ -1021,6 +1029,10 @@ impl AssemblyDocument {
             rotation: [f64; 3],
             mass_grams: f64,
             volume_mm3: f64,
+            center_of_mass: [f64; 3],
+            bbox_min: [f64; 3],
+            bbox_max: [f64; 3],
+            sub_bom: Option<Vec<BomItem>>,
             solid: BrepSolid,
             display_solid: BrepSolid,
         }
@@ -1033,19 +1045,19 @@ impl AssemblyDocument {
             if comp.suppressed {
                 continue;
             }
-            let (local_solid_opt, mat_kind) = match &comp.source {
+            let (local_solid_opt, mat_kind, sub_override) = match &comp.source {
                 ComponentSource::EmbeddedPart(part) => {
                     let out = part.rebuild(linear_deflection);
                     for d in &out.diagnostics {
                         diagnostics.push(format!("{}: {}", comp.name, d.message));
                     }
-                    (out.solid, part.material)
+                    (out.solid, part.material, None)
                 }
                 ComponentSource::StepFile { path } => match BrepSolid::import_step(path) {
-                    Ok(s) => (Some(s), MaterialKind::AlloySteel42CrMo4),
+                    Ok(s) => (Some(s), MaterialKind::AlloySteel42CrMo4, None),
                     Err(e) => {
                         diagnostics.push(format!("{}: STEP-Import fehlgeschlagen ({})", comp.name, e));
-                        (None, MaterialKind::AlloySteel42CrMo4)
+                        (None, MaterialKind::AlloySteel42CrMo4, None)
                     }
                 },
                 ComponentSource::SubAssembly(sub) => {
@@ -1053,7 +1065,21 @@ impl AssemblyDocument {
                     for d in sub_out.diagnostics {
                         diagnostics.push(format!("{} > {}", comp.name, d));
                     }
-                    (sub_out.compound_solid, MaterialKind::AlloySteel42CrMo4)
+                    let sub_vol_mm3: f64 = sub_out
+                        .bom
+                        .iter()
+                        .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
+                        .sum();
+                    (
+                        sub_out.compound_solid,
+                        MaterialKind::AlloySteel42CrMo4,
+                        Some((
+                            sub_out.total_mass_grams,
+                            sub_out.center_of_gravity_mm,
+                            sub_vol_mm3,
+                            sub_out.bom,
+                        )),
+                    )
                 }
             };
             let Some(local_solid) = local_solid_opt else {
@@ -1069,7 +1095,19 @@ impl AssemblyDocument {
                 }
             };
             let mp = assembled.mass_properties();
-            let mass_grams = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
+            let (mass_grams, volume_mm3, center_of_mass, sub_bom) =
+                if let Some((sub_mass, sub_cog_local, sub_vol, sbom)) = sub_override {
+                    let world_cog = if sub_mass > 1e-6 {
+                        v3_add(p, Quat::from_euler_xyz_deg(r).rot_vec(sub_cog_local))
+                    } else {
+                        mp.center_of_mass
+                    };
+                    let vol = if sub_vol > 0.0 { sub_vol } else { mp.volume_mm3 };
+                    (sub_mass, vol, world_cog, Some(sbom))
+                } else {
+                    let mg = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
+                    (mg, mp.volume_mm3, mp.center_of_mass, None)
+                };
 
             // Exploded displacement along spindle Y axis relative to fixed anchor
             let display_p = if exp_f > 1e-4 && !comp.fixed {
@@ -1100,18 +1138,40 @@ impl AssemblyDocument {
                 translation: display_p,
                 rotation: r,
                 mass_grams,
-                volume_mm3: mp.volume_mm3,
+                volume_mm3,
+                center_of_mass,
+                bbox_min: mp.bbox_min,
+                bbox_max: mp.bbox_max,
+                sub_bom,
                 solid: assembled,
                 display_solid,
             });
         }
 
-        // 4. Real-time Pairwise OpenCASCADE Collision Check on assembled transforms
+        // 4. Pairwise Collision Check with fast AABB broadphase pre-filter before OCCT narrowphase
+        const BROADPHASE_MARGIN_MM: f64 = 1e-3;
         let mut collisions = Vec::new();
         let mut interfering_ids: HashMap<ComponentId, bool> = HashMap::new();
         for i in 0..built.len() {
             for j in (i + 1)..built.len() {
-                let rep = built[i].solid.check_collision(&built[j].solid);
+                let (aabb_dist, pa, pb) = aabb_closest_points(
+                    built[i].bbox_min,
+                    built[i].bbox_max,
+                    built[j].bbox_min,
+                    built[j].bbox_max,
+                );
+                let rep = if aabb_dist > BROADPHASE_MARGIN_MM {
+                    // Disjoint AABBs cannot collide: skip expensive OCCT narrowphase check.
+                    CollisionReport {
+                        min_distance_mm: aabb_dist,
+                        interferes: false,
+                        interference_volume_mm3: 0.0,
+                        point_a: pa,
+                        point_b: pb,
+                    }
+                } else {
+                    built[i].solid.check_collision(&built[j].solid)
+                };
                 if rep.interferes {
                     interfering_ids.insert(built[i].id, true);
                     interfering_ids.insert(built[j].id, true);
@@ -1126,20 +1186,19 @@ impl AssemblyDocument {
             }
         }
 
-        // 5. Build combined STEP compound, assembly CoG, min clearance & render meshes
+        // 5. Build combined assembled STEP compound (non-exploded), assembly CoG, clearance & render meshes
         let mut compound_solid: Option<BrepSolid> = None;
         let mut render_components = Vec::with_capacity(built.len());
         let mut total_mass_grams = 0.0;
         let mut cog_accum = [0.0_f64; 3];
         for b in &built {
             total_mass_grams += b.mass_grams;
-            let mp_a = b.solid.mass_properties();
-            cog_accum[0] += mp_a.center_of_mass[0] * b.mass_grams;
-            cog_accum[1] += mp_a.center_of_mass[1] * b.mass_grams;
-            cog_accum[2] += mp_a.center_of_mass[2] * b.mass_grams;
+            cog_accum[0] += b.center_of_mass[0] * b.mass_grams;
+            cog_accum[1] += b.center_of_mass[1] * b.mass_grams;
+            cog_accum[2] += b.center_of_mass[2] * b.mass_grams;
             compound_solid = match compound_solid {
-                None => b.display_solid.deep_copy().ok(),
-                Some(acc) => acc.combine_compound(&b.display_solid).ok().or(Some(acc)),
+                None => b.solid.deep_copy().ok(),
+                Some(acc) => acc.combine_compound(&b.solid).ok().or(Some(acc)),
             };
             let mesh = b.display_solid.tessellate(linear_deflection, 0.25);
             render_components.push(ComponentRenderData {
@@ -1170,16 +1229,35 @@ impl AssemblyDocument {
             .map(|c| c.report.min_distance_mm)
             .reduce(f64::min);
 
-        // 6. Bill of Materials (BOM)
+        // 6. Recursive Bill of Materials (BOM): expands SubAssembly children with true materials & masses
         let mut bom_order: Vec<(String, String, String)> = Vec::new();
         let mut bom_map: HashMap<(String, String, String), (usize, f64, f64)> = HashMap::new();
         for b in &built {
-            let key = (b.part_number.clone(), b.name.clone(), b.material_name.clone());
-            if !bom_map.contains_key(&key) {
-                bom_order.push(key.clone());
+            if let Some(ref sub_items) = b.sub_bom {
+                for item in sub_items {
+                    let key = (
+                        item.part_number.clone(),
+                        item.name.clone(),
+                        item.material.clone(),
+                    );
+                    if !bom_map.contains_key(&key) {
+                        bom_order.push(key.clone());
+                    }
+                    let entry = bom_map
+                        .entry(key)
+                        .or_insert((0, item.unit_mass_grams, item.volume_cm3));
+                    entry.0 += item.quantity;
+                }
+            } else {
+                let key = (b.part_number.clone(), b.name.clone(), b.material_name.clone());
+                if !bom_map.contains_key(&key) {
+                    bom_order.push(key.clone());
+                }
+                let entry = bom_map
+                    .entry(key)
+                    .or_insert((0, b.mass_grams, b.volume_mm3 / 1000.0));
+                entry.0 += 1;
             }
-            let entry = bom_map.entry(key).or_insert((0, b.mass_grams, b.volume_mm3 / 1000.0));
-            entry.0 += 1;
         }
         let bom: Vec<BomItem> = bom_order
             .into_iter()
@@ -1556,22 +1634,124 @@ fn matrix_rank_subset(jac: &[f64], n_cols: usize, rows: &[usize], tol: f64) -> u
     dense_rank(sub, rows.len(), n_cols, tol)
 }
 
-fn matrix_col_block_rank(
+/// Computes exact minimum Euclidean distance and closest boundary points between two AABBs.
+fn aabb_closest_points(
+    a_min: [f64; 3],
+    a_max: [f64; 3],
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+) -> (f64, [f64; 3], [f64; 3]) {
+    let mut pa = [0.0_f64; 3];
+    let mut pb = [0.0_f64; 3];
+    let mut d2 = 0.0_f64;
+    for k in 0..3 {
+        if a_max[k] < b_min[k] {
+            pa[k] = a_max[k];
+            pb[k] = b_min[k];
+            let g = b_min[k] - a_max[k];
+            d2 += g * g;
+        } else if b_max[k] < a_min[k] {
+            pa[k] = a_min[k];
+            pb[k] = b_max[k];
+            let g = a_min[k] - b_max[k];
+            d2 += g * g;
+        } else {
+            let mid = 0.5 * (a_min[k].max(b_min[k]) + a_max[k].min(b_max[k]));
+            pa[k] = mid;
+            pb[k] = mid;
+        }
+    }
+    (d2.sqrt(), pa, pb)
+}
+
+/// Computes `(rank, null_basis)` of a row-subset of `jac` via Gauss-Jordan RREF with complete pivoting.
+/// Each vector in `null_basis` has length `n_cols` and satisfies `J_sub * v = 0`.
+fn dense_nullspace_subset(
     jac: &[f64],
     n_cols: usize,
     rows: &[usize],
-    col_start: usize,
-    col_len: usize,
     tol: f64,
-) -> usize {
-    if rows.is_empty() || col_len == 0 || col_start + col_len > n_cols {
-        return 0;
+) -> (usize, Vec<Vec<f64>>) {
+    if n_cols == 0 {
+        return (0, Vec::new());
     }
-    let mut sub = Vec::with_capacity(rows.len() * col_len);
+    let m = rows.len();
+    if m == 0 {
+        let mut basis = Vec::with_capacity(n_cols);
+        for c in 0..n_cols {
+            let mut v = vec![0.0_f64; n_cols];
+            v[c] = 1.0;
+            basis.push(v);
+        }
+        return (0, basis);
+    }
+
+    let mut mat = Vec::with_capacity(m * n_cols);
     for &r in rows {
-        sub.extend_from_slice(&jac[r * n_cols + col_start..r * n_cols + col_start + col_len]);
+        mat.extend_from_slice(&jac[r * n_cols..(r + 1) * n_cols]);
     }
-    dense_rank(sub, rows.len(), col_len, tol)
+    let mut col_perm: Vec<usize> = (0..n_cols).collect();
+    let mut rank = 0usize;
+    let limit = m.min(n_cols);
+
+    for step in 0..limit {
+        let mut best_r = step;
+        let mut best_c = step;
+        let mut best_v = 0.0_f64;
+        for r in step..m {
+            for c in step..n_cols {
+                let v = mat[r * n_cols + c].abs();
+                if v > best_v {
+                    best_v = v;
+                    best_r = r;
+                    best_c = c;
+                }
+            }
+        }
+        if best_v <= tol {
+            break;
+        }
+        if best_r != step {
+            for c in 0..n_cols {
+                mat.swap(step * n_cols + c, best_r * n_cols + c);
+            }
+        }
+        if best_c != step {
+            for r in 0..m {
+                mat.swap(r * n_cols + step, r * n_cols + best_c);
+            }
+            col_perm.swap(step, best_c);
+        }
+
+        let piv = mat[step * n_cols + step];
+        for c in step..n_cols {
+            mat[step * n_cols + c] /= piv;
+        }
+        for r in 0..m {
+            if r == step {
+                continue;
+            }
+            let f = mat[r * n_cols + step];
+            if f.abs() < 1e-18 {
+                continue;
+            }
+            for c in step..n_cols {
+                mat[r * n_cols + c] -= f * mat[step * n_cols + c];
+            }
+        }
+        rank += 1;
+    }
+
+    let mut basis = Vec::with_capacity(n_cols.saturating_sub(rank));
+    for free_c in rank..n_cols {
+        let mut v = vec![0.0_f64; n_cols];
+        v[col_perm[free_c]] = 1.0;
+        for p in 0..rank {
+            v[col_perm[p]] = -mat[p * n_cols + free_c];
+        }
+        basis.push(v);
+    }
+    (rank, basis)
 }
 
 pub fn bom_to_csv(bom: &[BomItem]) -> String {
@@ -1793,5 +1973,90 @@ mod tests {
         let out_two = two_fix.solve_and_build(0.5);
         assert_eq!(out_two.solve_status, AssemblySolveStatus::Inconsistent);
         assert!((out_two.mate_residual_mm - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn unfixed_rigidly_mated_chain_reports_6_remaining_dof_not_fully_constrained() {
+        let mut part = PartDocument::empty("Block");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = part.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        part.push_feature(
+            "Ext",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Two unfixed parts rigidly mated together -> 6 global floating DOF, NOT FullyConstrained!
+        let mut asm = AssemblyDocument::empty("FloatingChain");
+        let a = asm.add_part_component("PartA", "A-1", part.clone(), [0.0, 0.0, 0.0], [0.0; 3], false, [0.7; 3]);
+        let b = asm.add_part_component("PartB", "B-1", part, [0.0, 15.0, 0.0], [0.0; 3], false, [0.8; 3]);
+        asm.add_mate("RigidAB", a, b, MateKind::Rigid { offset_mm: [0.0, 15.0, 0.0] });
+
+        let out = asm.solve_and_build(0.5);
+        assert_eq!(out.total_remaining_dof, 6);
+        assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
+        assert_eq!(out.dof_status.get(&a), Some(&ComponentDofStatus::UnderConstrained(6)));
+        assert_eq!(out.dof_status.get(&b), Some(&ComponentDofStatus::UnderConstrained(6)));
+    }
+
+    #[test]
+    fn exploded_compound_solid_remains_assembled_and_subassembly_bom_is_recursive() {
+        let mut alu_part = PartDocument::empty("AluPlate");
+        alu_part.material = MaterialKind::Aluminum6061;
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = alu_part.push_feature(
+            "S",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        alu_part.push_feature(
+            "E",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let expected_alu_mass = (4000.0 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
+
+        let mut sub = AssemblyDocument::empty("AluSub");
+        sub.add_part_component("AluLeaf", "ALU-01", alu_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+
+        let mut top = AssemblyDocument::empty("TopAsm");
+        top.exploded_factor = 1.5;
+        let c1 = top.add_subassembly_component("Sub1", "SUB-TOP", sub, [0.0; 3], [0.0; 3], true, [0.7; 3]);
+        let c2 = top.add_part_component("AluLeaf", "ALU-01", alu_part, [0.0, 12.0, 0.0], [0.0; 3], false, [0.8; 3]);
+        top.add_mate("Rigid", c1, c2, MateKind::Rigid { offset_mm: [0.0, 12.0, 0.0] });
+
+        let out = top.solve_and_build(0.4);
+        // Display component is exploded (Y > 40), but compound_solid MUST remain assembled (max Y <= 23)!
+        assert!(out.components[1].translation_mm[1] > 40.0);
+        let comp_mp = out.compound_solid.as_ref().unwrap().mass_properties();
+        assert!(
+            comp_mp.bbox_max[1] < 25.0,
+            "compound_solid must export assembled (non-exploded) geometry, got max Y = {}",
+            comp_mp.bbox_max[1]
+        );
+        // Recursive BOM merges the identical Aluminum leaf part from subassembly + top level -> qty 2
+        assert_eq!(out.bom.len(), 1);
+        assert_eq!(out.bom[0].quantity, 2);
+        assert!((out.total_mass_grams - 2.0 * expected_alu_mass).abs() < 0.2);
     }
 }

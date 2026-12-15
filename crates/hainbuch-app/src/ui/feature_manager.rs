@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 pub struct FeatureManagerState {
     pub selected_feature: Option<FeatureId>,
     pub selected_std_plane: Option<BasePlane>,
+    pub hovered_plane: Option<PlaneTarget>,
     pub multi_selected: Vec<FeatureId>,
     pub renaming_feature: Option<FeatureId>,
     pub rename_buffer: String,
@@ -40,6 +41,7 @@ pub fn draw_feature_manager(
     state: &mut FeatureManagerState,
 ) -> FeatureTreeAction {
     let mut action = FeatureTreeAction::None;
+    state.hovered_plane = None;
 
     egui::SidePanel::left("feature_manager")
         .resizable(true)
@@ -56,8 +58,18 @@ pub fn draw_feature_manager(
             });
             ui.horizontal(|ui| {
                 ui.label("Teil:");
-                if ui.text_edit_singleline(&mut ctrl.doc.name).changed() {
-                    ctrl.dirty = true;
+                let name_edit = ui.text_edit_singleline(&mut ctrl.doc.name);
+                if name_edit.gained_focus() {
+                    ctrl.begin_transaction("Teil umbenennen", None);
+                }
+                if name_edit.changed() {
+                    if !ctrl.in_transaction() {
+                        ctrl.begin_transaction("Teil umbenennen", None);
+                    }
+                    ctrl.mark_tx_modified_metadata();
+                }
+                if name_edit.lost_focus() {
+                    ctrl.commit_transaction();
                 }
             });
             ui.label(
@@ -164,7 +176,9 @@ pub fn draw_feature_manager(
                 let sk_opt = match f.kind {
                     FeatureKind::ExtrudeBoss { sketch_id, .. }
                     | FeatureKind::ExtrudeCut { sketch_id, .. }
-                    | FeatureKind::RevolveBoss { sketch_id, .. } => Some(sketch_id),
+                    | FeatureKind::RevolveBoss { sketch_id, .. }
+                    | FeatureKind::RevolveCut { sketch_id, .. }
+                    | FeatureKind::SweepProfile { sketch_id, .. } => Some(sketch_id),
                     _ => None,
                 };
                 if let Some(sid) = sk_opt {
@@ -217,13 +231,13 @@ pub fn draw_feature_manager(
                         .default_open(true)
                         .show(ui, |ui| {
                             for plane in BasePlane::ALL_SIX {
-                                ui.horizontal(|ui| {
+                                let row = ui.horizontal(|ui| {
                                     let mut vis = ctrl.doc.is_standard_plane_visible(plane);
-                                    if ui
+                                    let chk_resp = ui
                                         .checkbox(&mut vis, "")
-                                        .on_hover_text("Ebene im 3D-Viewport ein-/ausblenden")
-                                        .changed()
-                                    {
+                                        .on_hover_text("Ebene im 3D-Viewport ein-/ausblenden");
+                                    if chk_resp.changed() {
+                                        ctrl.push_undo_atomic();
                                         ctrl.doc.set_standard_plane_visible(plane, vis);
                                         if let Some(rp) = ctrl
                                             .resolved_planes
@@ -274,6 +288,7 @@ pub fn draw_feature_manager(
                                         let toggle_lbl =
                                             if vis { "Ausblenden" } else { "Einblenden" };
                                         if ui.button(toggle_lbl).clicked() {
+                                            ctrl.push_undo_atomic();
                                             ctrl.doc.set_standard_plane_visible(plane, !vis);
                                             if let Some(rp) = ctrl
                                                 .resolved_planes
@@ -286,14 +301,19 @@ pub fn draw_feature_manager(
                                             ui.close_menu();
                                         }
                                     });
-                                    if ui
+                                    let sk_resp = ui
                                         .small_button("+Sk")
-                                        .on_hover_text(format!("Neue Skizze auf {}", plane.label()))
-                                        .clicked()
-                                    {
+                                        .on_hover_text(format!("Neue Skizze auf {}", plane.label()));
+                                    if sk_resp.clicked() {
                                         action = FeatureTreeAction::NewSketchOnPlane(plane);
                                     }
+                                    if chk_resp.hovered() || resp.hovered() || sk_resp.hovered() {
+                                        state.hovered_plane = Some(PlaneTarget::Standard(plane));
+                                    }
                                 });
+                                if row.response.hovered() {
+                                    state.hovered_plane = Some(PlaneTarget::Standard(plane));
+                                }
                             }
                         });
 
@@ -550,6 +570,10 @@ fn draw_feature_row(
                     "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen | Ziehen: Sortieren | Rechtsklick: Menue"
                 ));
 
+            if is_ref_plane && !suppressed && !rolled_back && resp.hovered() {
+                state.hovered_plane = Some(PlaneTarget::Feature(feat_id));
+            }
+
             // Dependency badges when another feature is selected
             if is_parent {
                 ui.label(RichText::new("[Eltern]").small().color(CAD_AMBER));
@@ -579,7 +603,7 @@ fn draw_feature_row(
                     state.selected_feature = Some(feat_id);
                     state.multi_selected = vec![feat_id];
                 }
-                if is_ref_plane {
+                if is_ref_plane && !suppressed && !rolled_back {
                     action = FeatureTreeAction::SelectPlane(PlaneTarget::Feature(feat_id));
                 }
             }
@@ -608,7 +632,7 @@ fn draw_feature_row(
                     action = FeatureTreeAction::OpenSketchEditor(feat_id);
                     ui.close_menu();
                 }
-                if is_ref_plane {
+                if is_ref_plane && !suppressed && !rolled_back {
                     if ui.button("Neue Skizze auf dieser Ebene").clicked() {
                         action = FeatureTreeAction::NewSketchOnRefPlane(feat_id);
                         ui.close_menu();
@@ -629,6 +653,7 @@ fn draw_feature_row(
                         "Ebene im 3D einblenden"
                     };
                     if ui.button(vis_lbl).clicked() {
+                        ctrl.push_undo_atomic();
                         if let Some(f) = ctrl.doc.feature_mut(feat_id) {
                             if let FeatureKind::RefPlane { visible, .. } = &mut f.kind {
                                 *visible = !*visible;
@@ -699,6 +724,10 @@ fn draw_feature_row(
             });
         })
         .response;
+
+    if is_ref_plane && !suppressed && !rolled_back && row_resp.hovered() {
+        state.hovered_plane = Some(PlaneTarget::Feature(feat_id));
+    }
 
     if state.dragging_feature == Some(feat_id) {
         ui.painter().rect_stroke(
