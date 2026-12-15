@@ -1,5 +1,6 @@
+use crate::assembly::{AssemblyBuildOutput, BomItem};
 use crate::{CoreError, PartDocument};
-use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, RenderMesh};
+use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -97,8 +98,21 @@ pub struct DrawingDocument {
     pub show_hidden_lines: bool,
     #[serde(default = "default_show_section")]
     pub include_section_view: bool,
+    #[serde(default = "default_surface_finish")]
+    pub surface_finish: String,
+    #[serde(default = "default_general_tol")]
+    pub general_tolerance: String,
+    #[serde(default)]
+    pub bom_items: Vec<BomItem>,
     #[serde(default)]
     pub gdt_callouts: Vec<GdtCallout>,
+}
+
+fn default_surface_finish() -> String {
+    "Ra 1.6".into()
+}
+fn default_general_tol() -> String {
+    "ISO 2768-mK".into()
 }
 
 fn default_author() -> String {
@@ -128,6 +142,9 @@ impl Default for DrawingDocument {
             sheet_size: SheetSize::A4Landscape,
             show_hidden_lines: true,
             include_section_view: true,
+            surface_finish: default_surface_finish(),
+            general_tolerance: default_general_tol(),
+            bom_items: Vec::new(),
             gdt_callouts: vec![
                 GdtCallout {
                     symbol: GdtSymbol::Flatness,
@@ -213,6 +230,8 @@ pub struct DrawingOutput {
     pub mass_grams: f64,
     pub volume_cm3: f64,
     pub views: Vec<DrawingViewSheet>,
+    #[serde(default)]
+    pub section_contours: Vec<[f32; 4]>,
     pub dimensions: Vec<AutoDimension>,
     pub svg: String,
 }
@@ -250,15 +269,17 @@ pub fn generate_drawing(
     let right = solid.project_hlr([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.25);
     let iso = solid.project_hlr([1.0, 0.78, 1.0], [0.0, 1.0, 0.0], 0.30);
 
-    // Optional section view (half-cut at Z midpoint)
-    let section_hlr = if config.include_section_view {
+    // Optional section view (half-cut at Z midpoint + real OCCT section_slice_2d contour!)
+    let (section_hlr, section_contours) = if config.include_section_view {
         let zmid = 0.5 * (mass_props.bbox_min[2] + mass_props.bbox_max[2]);
-        BrepSolid::make_box([1000.0, 1000.0, 1000.0], [-500.0, -500.0, zmid])
+        let slice = solid.section_slice_2d(PlaneFrame::front().offset(zmid), 0.25);
+        let hlr = BrepSolid::make_box([1000.0, 1000.0, 1000.0], [-500.0, -500.0, zmid])
             .ok()
             .and_then(|cutter| solid.cut(&cutter).ok())
-            .map(|sliced| sliced.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25))
+            .map(|sliced| sliced.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25));
+        (hlr, slice.visible)
     } else {
-        None
+        (None, Vec::new())
     };
 
     // Determine common ISO drawing scale that comfortably fits all 4 quadrants
@@ -395,11 +416,35 @@ pub fn generate_drawing(
         mass_grams,
         volume_cm3: mass_props.volume_mm3 / 1000.0,
         views,
+        section_contours,
         dimensions,
         svg: String::new(),
     };
     out.svg = render_drawing_svg(&out);
     out
+}
+
+/// Generates a full ISO assembly drawing with live BOM table and numbered balloons.
+pub fn generate_assembly_drawing(
+    asm_name: &str,
+    asm_out: &AssemblyBuildOutput,
+    base_cfg: Option<&DrawingDocument>,
+) -> Option<DrawingOutput> {
+    let solid = asm_out.compound_solid.as_ref()?;
+    let mp = solid.mass_properties();
+    let mesh = solid.tessellate(0.3, 0.3);
+    let mut cfg = base_cfg.cloned().unwrap_or_default();
+    cfg.title = asm_name.to_string();
+    cfg.bom_items = asm_out.bom.clone();
+    let dummy_part = PartDocument::empty(asm_name);
+    Some(generate_drawing(
+        &dummy_part,
+        solid,
+        &mesh,
+        &mp,
+        asm_out.total_mass_grams,
+        &cfg,
+    ))
 }
 
 fn map_view_pt(v: &DrawingViewSheet, x: f32, y: f32) -> (f64, f64) {
@@ -679,14 +724,65 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
     );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">Zeichn.-Nr.: {}  |  Maßstab: {}  |  Masse: {:.1} g  |  {}</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">Zeichn.-Nr.: {}  |  Maßstab: {}  |  Masse: {:.1} g  |  {}  |  {}  |  {}</text>"##,
         tb_x + 3.0,
         tb_y + 26.2,
         escape_xml(&drw.config.part_number),
         escape_xml(&drw.scale_label),
         drw.mass_grams,
+        escape_xml(&drw.config.general_tolerance),
+        escape_xml(&drw.config.surface_finish),
         drw.config.sheet_size.label()
     );
+
+    if !drw.config.bom_items.is_empty() {
+        let row_h = 4.6;
+        let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
+        let bom_y = tb_y - bom_h - 1.5;
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{tb_x:.1}" y="{bom_y:.1}" width="{tb_w:.1}" height="{bom_h:.1}" fill="#ffffff" stroke="#111827" stroke-width="0.4"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{tb_x:.1}" y="{bom_y:.1}" width="{tb_w:.1}" height="{row_h:.1}" fill="#f3f4f6" stroke="#111827" stroke-width="0.3"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.4" font-weight="bold" fill="#111827">Pos | Art.-Nr. | Benennung | Menge | Masse</text>"##,
+            tb_x + 2.0,
+            bom_y + 3.2
+        );
+        for (idx, item) in drw.config.bom_items.iter().enumerate() {
+            let ry = bom_y + row_h * ((idx + 1) as f64);
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{tb_x:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#9ca3af" stroke-width="0.2"/>"##,
+                tb_x + tb_w
+            );
+            let _ = writeln!(
+                svg,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.3" fill="#1f2937">{} | {} | {} | {}x | {:.0} g</text>"##,
+                tb_x + 2.0,
+                ry + 3.2,
+                item.item_no,
+                escape_xml(&item.part_number),
+                escape_xml(&item.name),
+                item.quantity,
+                item.total_mass_grams
+            );
+            if let Some(v0) = drw.views.first() {
+                let bx_c = v0.center_mm[0] + 28.0 + (idx as f64) * 7.5;
+                let by_c = v0.center_mm[1] - 24.0;
+                let _ = writeln!(
+                    svg,
+                    r##"<circle cx="{bx_c:.1}" cy="{by_c:.1}" r="3.0" fill="#ffffff" stroke="#c8102e" stroke-width="0.35"/><text x="{bx_c:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#c8102e" text-anchor="middle">{}</text>"##,
+                    by_c + 0.9,
+                    item.item_no
+                );
+            }
+        }
+    }
 
     let _ = writeln!(svg, "</svg>");
     svg
@@ -963,5 +1059,17 @@ mod tests {
 
         let dxf = export_drawing_dxf(&drw);
         assert!(dxf.contains("ENTITIES") && dxf.contains("VISIBLE") && dxf.contains("EOF"));
+        assert!(!drw.section_contours.is_empty(), "expected real OCCT section contours");
+        assert!(drw.svg.contains("ISO 2768-mK") && drw.svg.contains("Ra 1.6"));
+    }
+
+    #[test]
+    fn assembly_drawing_includes_bom_table_and_balloons() {
+        let asm = crate::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let out = asm.solve_and_build(0.35);
+        let drw = generate_assembly_drawing(&asm.name, &out, None).expect("asm drawing");
+        assert_eq!(drw.config.bom_items.len(), 4);
+        assert!(drw.svg.contains("HB-1001-DN110"));
+        assert!(drw.svg.contains("<circle"));
     }
 }

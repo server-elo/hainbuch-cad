@@ -105,6 +105,23 @@ mod ffi {
         max_y: f64,
     }
 
+    #[derive(Debug, Clone)]
+    struct FaceFrameResult {
+        valid: bool,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        ux: f64,
+        uy: f64,
+        uz: f64,
+        vx: f64,
+        vy: f64,
+        vz: f64,
+        nx: f64,
+        ny: f64,
+        nz: f64,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -227,6 +244,13 @@ mod ffi {
             distance: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn apply_chamfer_two_dist(
+            shape: &ShapeHandle,
+            edge_ids: &[u32],
+            dist1: f64,
+            dist2: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn apply_shell(
             shape: &ShapeHandle,
             remove_face_ids: &[u32],
@@ -336,6 +360,26 @@ mod ffi {
         ) -> HlrProjectionResult;
 
         fn classify_points_in_solid(shape: &ShapeHandle, pts_xyz: &[f64]) -> Vec<u8>;
+
+        fn get_planar_face_frame(shape: &ShapeHandle, face_id: u32) -> FaceFrameResult;
+
+        #[allow(clippy::too_many_arguments)]
+        fn section_slice_2d(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            deflection: f64,
+        ) -> HlrProjectionResult;
 
         fn tessellate_shape(
             shape: &ShapeHandle,
@@ -1083,6 +1127,62 @@ impl BrepSolid {
             .map(|v| v != 0)
             .collect()
     }
+
+    pub fn chamfer_two_dist(
+        &self,
+        edge_ids: &[u32],
+        dist1: f64,
+        dist2: f64,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_chamfer_two_dist(&self.inner, edge_ids, dist1, dist2)?,
+        })
+    }
+
+    pub fn planar_face_frame(&self, face_id: u32) -> Option<PlaneFrame> {
+        let r = ffi::get_planar_face_frame(&self.inner, face_id);
+        if !r.valid {
+            return None;
+        }
+        Some(PlaneFrame {
+            origin: [r.ox, r.oy, r.oz],
+            u_axis: [r.ux, r.uy, r.uz],
+            v_axis: [r.vx, r.vy, r.vz],
+            normal: [r.nx, r.ny, r.nz],
+        })
+    }
+
+    pub fn section_slice_2d(&self, plane: PlaneFrame, deflection: f64) -> HlrView2D {
+        let r = ffi::section_slice_2d(
+            &self.inner,
+            plane.origin[0],
+            plane.origin[1],
+            plane.origin[2],
+            plane.u_axis[0],
+            plane.u_axis[1],
+            plane.u_axis[2],
+            plane.v_axis[0],
+            plane.v_axis[1],
+            plane.v_axis[2],
+            plane.normal[0],
+            plane.normal[1],
+            plane.normal[2],
+            deflection,
+        );
+        let visible = r
+            .visible_xy
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        HlrView2D {
+            visible,
+            hidden: Vec::new(),
+            min_x: r.min_x,
+            min_y: r.min_y,
+            max_x: r.max_x,
+            max_y: r.max_y,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -1228,5 +1328,29 @@ mod tests {
             [-5.0, 5.0, 5.0],
         ]);
         assert_eq!(flags, vec![true, false, false]);
+    }
+
+    #[test]
+    fn planar_face_frame_and_section_slice_work_on_box() {
+        let bx = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bx.tessellate(0.2, 0.25);
+        // Find top planar face (normal +Y)
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+        let frame = bx.planar_face_frame(top_face.id).expect("planar frame");
+        assert!((frame.origin[1] - 20.0).abs() < 1e-3);
+        assert!(frame.normal[1] > 0.99);
+
+        // Asymmetric chamfer
+        let ch = bx.chamfer_two_dist(&[1], 1.5, 3.0).expect("two-dist chamfer");
+        assert!(ch.mass_properties().volume_mm3 < bx.mass_properties().volume_mm3);
+
+        // Section slice through middle Z=15
+        let slice = bx.section_slice_2d(PlaneFrame::front().offset(15.0), 0.2);
+        assert!(!slice.visible.is_empty(), "section slice should produce edges");
+        assert!((slice.max_x - slice.min_x - 40.0).abs() < 0.5);
     }
 }

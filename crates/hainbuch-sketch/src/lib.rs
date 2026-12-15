@@ -673,6 +673,328 @@ impl Sketch2D {
         removed
     }
 
+    /// Toggles construction/centerline flag on an entity (construction geometry is excluded from solid profiles).
+    pub fn toggle_construction(&mut self, entity_id: EntityId) -> Option<bool> {
+        for e in &mut self.entities {
+            if e.id() == entity_id {
+                let flag = match e {
+                    SketchEntity::Point { construction, .. }
+                    | SketchEntity::Line { construction, .. }
+                    | SketchEntity::Circle { construction, .. }
+                    | SketchEntity::Arc { construction, .. }
+                    | SketchEntity::Rectangle { construction, .. }
+                    | SketchEntity::Slot { construction, .. } => {
+                        *construction = !*construction;
+                        *construction
+                    }
+                };
+                return Some(flag);
+            }
+        }
+        None
+    }
+
+    /// Adds a regular N-sided polygon (e.g. hexagon for clamping collets) centered at `(cx, cy)`.
+    pub fn add_polygon(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        circumradius: f64,
+        sides: usize,
+        construction: bool,
+    ) -> Vec<EntityId> {
+        let n = sides.max(3);
+        let r = circumradius.max(0.5);
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = (i as f64) * std::f64::consts::TAU / (n as f64);
+            pts.push(self.add_point(cx + r * a.cos(), cy + r * a.sin(), false));
+        }
+        let mut lines = Vec::with_capacity(n);
+        for i in 0..n {
+            lines.push(self.add_line(pts[i], pts[(i + 1) % n], construction));
+        }
+        lines
+    }
+
+    /// Creates a tangent 2D sketch fillet arc between two lines sharing a corner vertex.
+    pub fn fillet_corner(
+        &mut self,
+        line_a: EntityId,
+        line_b: EntityId,
+        radius: f64,
+    ) -> Option<EntityId> {
+        if radius <= 1e-4 {
+            return None;
+        }
+        let (a_s, a_e) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+            _ => None,
+        })?;
+        let (b_s, b_e) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+            _ => None,
+        })?;
+
+        let (shared, other_a, other_b) = if a_s == b_s {
+            (a_s, a_e, b_e)
+        } else if a_s == b_e {
+            (a_s, a_e, b_s)
+        } else if a_e == b_s {
+            (a_e, a_s, b_e)
+        } else if a_e == b_e {
+            (a_e, a_s, b_s)
+        } else {
+            return None;
+        };
+
+        let v = self.point_coords(shared)?;
+        let pa = self.point_coords(other_a)?;
+        let pb = self.point_coords(other_b)?;
+
+        let da = [pa[0] - v[0], pa[1] - v[1]];
+        let db = [pb[0] - v[0], pb[1] - v[1]];
+        let la = (da[0] * da[0] + da[1] * da[1]).sqrt();
+        let lb = (db[0] * db[0] + db[1] * db[1]).sqrt();
+        if la < 1e-6 || lb < 1e-6 {
+            return None;
+        }
+        let ua = [da[0] / la, da[1] / la];
+        let ub = [db[0] / lb, db[1] / lb];
+        let dot = (ua[0] * ub[0] + ua[1] * ub[1]).clamp(-0.9999, 0.9999);
+        let half_angle = dot.acos() * 0.5;
+        let trim_dist = radius / half_angle.tan();
+        if trim_dist >= la * 0.95 || trim_dist >= lb * 0.95 {
+            return None;
+        }
+
+        let ta = [v[0] + ua[0] * trim_dist, v[1] + ua[1] * trim_dist];
+        let tb = [v[0] + ub[0] * trim_dist, v[1] + ub[1] * trim_dist];
+
+        // Bisector direction toward arc center
+        let bis = [ua[0] + ub[0], ua[1] + ub[1]];
+        let blen = (bis[0] * bis[0] + bis[1] * bis[1]).sqrt();
+        if blen < 1e-9 {
+            return None;
+        }
+        let center_dist = radius / half_angle.sin();
+        let center_xy = [
+            v[0] + (bis[0] / blen) * center_dist,
+            v[1] + (bis[1] / blen) * center_dist,
+        ];
+
+        let p_ta = self.add_point(ta[0], ta[1], false);
+        let p_tb = self.add_point(tb[0], tb[1], false);
+        let p_c = self.add_point(center_xy[0], center_xy[1], false);
+
+        for e in &mut self.entities {
+            if let SketchEntity::Line { id, start, end, .. } = e {
+                if *id == line_a {
+                    if *start == shared {
+                        *start = p_ta;
+                    } else if *end == shared {
+                        *end = p_ta;
+                    }
+                } else if *id == line_b {
+                    if *start == shared {
+                        *start = p_tb;
+                    } else if *end == shared {
+                        *end = p_tb;
+                    }
+                }
+            }
+        }
+
+        // Cross product determines CCW sweep from ta to tb around center
+        let v1 = [ta[0] - center_xy[0], ta[1] - center_xy[1]];
+        let v2 = [tb[0] - center_xy[0], tb[1] - center_xy[1]];
+        let ccw = (v1[0] * v2[1] - v1[1] * v2[0]) > 0.0;
+        Some(self.add_arc(p_c, p_ta, p_tb, ccw, false))
+    }
+
+    /// Creates a 2D sketch chamfer between two lines sharing a corner vertex.
+    pub fn chamfer_corner(
+        &mut self,
+        line_a: EntityId,
+        line_b: EntityId,
+        dist: f64,
+    ) -> Option<EntityId> {
+        if dist <= 1e-4 {
+            return None;
+        }
+        let (a_s, a_e) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+            _ => None,
+        })?;
+        let (b_s, b_e) = self.entities.iter().find_map(|e| match *e {
+            SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+            _ => None,
+        })?;
+
+        let (shared, other_a, other_b) = if a_s == b_s {
+            (a_s, a_e, b_e)
+        } else if a_s == b_e {
+            (a_s, a_e, b_s)
+        } else if a_e == b_s {
+            (a_e, a_s, b_e)
+        } else if a_e == b_e {
+            (a_e, a_s, b_s)
+        } else {
+            return None;
+        };
+
+        let v = self.point_coords(shared)?;
+        let pa = self.point_coords(other_a)?;
+        let pb = self.point_coords(other_b)?;
+        let da = [pa[0] - v[0], pa[1] - v[1]];
+        let db = [pb[0] - v[0], pb[1] - v[1]];
+        let la = (da[0] * da[0] + da[1] * da[1]).sqrt();
+        let lb = (db[0] * db[0] + db[1] * db[1]).sqrt();
+        if dist >= la * 0.95 || dist >= lb * 0.95 {
+            return None;
+        }
+
+        let p_ta = self.add_point(v[0] + da[0] / la * dist, v[1] + da[1] / la * dist, false);
+        let p_tb = self.add_point(v[0] + db[0] / lb * dist, v[1] + db[1] / lb * dist, false);
+        for e in &mut self.entities {
+            if let SketchEntity::Line { id, start, end, .. } = e {
+                if *id == line_a {
+                    if *start == shared {
+                        *start = p_ta;
+                    } else if *end == shared {
+                        *end = p_ta;
+                    }
+                } else if *id == line_b {
+                    if *start == shared {
+                        *start = p_tb;
+                    } else if *end == shared {
+                        *end = p_tb;
+                    }
+                }
+            }
+        }
+        Some(self.add_line(p_ta, p_tb, false))
+    }
+
+    /// Duplicates all non-construction sketch entities in a 2D linear pattern.
+    pub fn linear_pattern_all(
+        &mut self,
+        count_x: usize,
+        spacing_x: f64,
+        count_y: usize,
+        spacing_y: f64,
+    ) -> usize {
+        let snapshot = self.entities.clone();
+        let nx = count_x.max(1);
+        let ny = count_y.max(1);
+        let mut added = 0;
+
+        for ix in 0..nx {
+            for iy in 0..ny {
+                if ix == 0 && iy == 0 {
+                    continue;
+                }
+                let dx = ix as f64 * spacing_x;
+                let dy = iy as f64 * spacing_y;
+                let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
+                for ent in &snapshot {
+                    if let SketchEntity::Point { id, x, y, .. } = *ent {
+                        pt_map.insert(id, self.add_point(x + dx, y + dy, false));
+                    }
+                }
+                for ent in &snapshot {
+                    if ent.is_construction() {
+                        continue;
+                    }
+                    match *ent {
+                        SketchEntity::Circle { center, radius, .. } => {
+                            if let Some([cx, cy]) = self.point_coords(center) {
+                                self.add_circle(cx + dx, cy + dy, radius, false);
+                                added += 1;
+                            }
+                        }
+                        SketchEntity::Rectangle {
+                            cx,
+                            cy,
+                            width,
+                            height,
+                            ..
+                        } => {
+                            self.add_rectangle(cx + dx, cy + dy, width, height, false);
+                            added += 1;
+                        }
+                        SketchEntity::Line { start, end, .. } => {
+                            if let (Some(&ns), Some(&ne)) = (pt_map.get(&start), pt_map.get(&end)) {
+                                self.add_line(ns, ne, false);
+                                added += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Duplicates all non-construction sketch entities around `(cx, cy)` in a circular pattern.
+    pub fn circular_pattern_all(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        count: usize,
+        total_angle_deg: f64,
+    ) -> usize {
+        if count <= 1 {
+            return 0;
+        }
+        let snapshot = self.entities.clone();
+        let mut added = 0;
+        let step_deg = if (total_angle_deg - 360.0).abs() < 1e-3 {
+            360.0 / count as f64
+        } else {
+            total_angle_deg / (count - 1) as f64
+        };
+        for k in 1..count {
+            let rad = (k as f64 * step_deg).to_radians();
+            let (s, c) = rad.sin_cos();
+            let rot = |x: f64, y: f64| -> (f64, f64) {
+                let rx = x - cx;
+                let ry = y - cy;
+                (cx + rx * c - ry * s, cy + rx * s + ry * c)
+            };
+            let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
+            for ent in &snapshot {
+                if let SketchEntity::Point { id, x, y, .. } = *ent {
+                    let (nx, ny) = rot(x, y);
+                    pt_map.insert(id, self.add_point(nx, ny, false));
+                }
+            }
+            for ent in &snapshot {
+                if ent.is_construction() {
+                    continue;
+                }
+                match *ent {
+                    SketchEntity::Circle { center, radius, .. } => {
+                        if let Some([px, py]) = self.point_coords(center) {
+                            let (nx, ny) = rot(px, py);
+                            self.add_circle(nx, ny, radius, false);
+                            added += 1;
+                        }
+                    }
+                    SketchEntity::Line { start, end, .. } => {
+                        if let (Some(&ns), Some(&ne)) = (pt_map.get(&start), pt_map.get(&end)) {
+                            self.add_line(ns, ne, false);
+                            added += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        added
+    }
+
     /// Infers geometric relations (Horizontal, Vertical, Coincident, Concentric) within
     /// tolerances and accepts only non-conflicting, non-redundant relations.
     pub fn infer_relations(&mut self, tol_mm: f64, tol_deg: f64) -> usize {
@@ -2682,5 +3004,49 @@ mod tests {
         let mut sk = Sketch2D::new();
         sk.add_constrained_rect(0.0, 0.0, 80.0, 50.0);
         assert_eq!(sk.infer_relations(1.0, 3.0), 0);
+    }
+
+    #[test]
+    fn sketch_fillet_chamfer_polygon_and_patterns_work() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(40.0, 0.0, false);
+        let p2 = sk.add_point(40.0, 30.0, false);
+        let p3 = sk.add_point(0.0, 30.0, false);
+        let l0 = sk.add_line(p0, p1, false);
+        let l1 = sk.add_line(p1, p2, false);
+        let l2 = sk.add_line(p2, p3, false);
+        let l3 = sk.add_line(p3, p0, false);
+
+        // Fillet corner at (40,0) with R=5
+        let arc_id = sk.fillet_corner(l0, l1, 5.0).expect("fillet arc");
+        assert!(sk.entities.iter().any(|e| e.id() == arc_id));
+
+        // Chamfer corner at (0,30) with d=4
+        let ch_id = sk.chamfer_corner(l2, l3, 4.0).expect("chamfer line");
+        assert!(sk.entities.iter().any(|e| e.id() == ch_id));
+
+        // Toggle construction excludes entity from solid profile
+        let mut sk_c = Sketch2D::new();
+        let c1 = sk_c.add_circle(0.0, 0.0, 20.0, false);
+        assert_eq!(sk_c.extract_profiles().len(), 1);
+        assert_eq!(sk_c.toggle_construction(c1), Some(true));
+        assert_eq!(sk_c.extract_profiles().len(), 0);
+
+        // Regular hexagon + circular pattern of circles
+        let mut sk_p = Sketch2D::new();
+        let hex = sk_p.add_polygon(0.0, 0.0, 25.0, 6, false);
+        assert_eq!(hex.len(), 6);
+        assert_eq!(sk_p.extract_profiles().len(), 1);
+
+        let mut sk_pat = Sketch2D::new();
+        sk_pat.add_circle(30.0, 0.0, 4.0, false);
+        assert_eq!(sk_pat.circular_pattern_all(0.0, 0.0, 6, 360.0), 5);
+        assert_eq!(sk_pat.extract_profiles().len(), 6);
+
+        let mut sk_lin = Sketch2D::new();
+        sk_lin.add_circle(0.0, 0.0, 3.0, false);
+        assert_eq!(sk_lin.linear_pattern_all(3, 15.0, 2, 15.0), 5);
+        assert_eq!(sk_lin.extract_profiles().len(), 6);
     }
 }

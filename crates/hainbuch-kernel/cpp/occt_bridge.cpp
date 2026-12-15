@@ -7,6 +7,7 @@
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
@@ -1374,6 +1375,178 @@ rust::Vec<uint8_t> classify_points_in_solid(
         TopAbs_State st = classifier.State();
         out.push_back((st == TopAbs_IN || st == TopAbs_ON) ? 1 : 0);
     }
+    return out;
+}
+
+std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double dist1,
+    double dist2) {
+    if (dist1 <= 1e-4 || dist2 <= 1e-4) {
+        throw std::runtime_error("E_INVALID_PARAM|Chamfer-Abstände müssen > 0 sein");
+    }
+    TopTools_IndexedMapOfShape edge_map;
+    TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+    TopTools_IndexedDataMapOfShapeListOfShape edge_face_map;
+    TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_face_map);
+
+    BRepFilletAPI_MakeChamfer mk(shape.shape);
+    int added = 0;
+    if (edge_ids.empty()) {
+        for (int i = 1; i <= edge_map.Extent(); ++i) {
+            const TopoDS_Edge& e = TopoDS::Edge(edge_map(i));
+            const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
+            if (!faces.IsEmpty()) {
+                mk.Add(dist1, dist2, e, TopoDS::Face(faces.First()));
+                added++;
+            }
+        }
+    } else {
+        for (uint32_t id : edge_ids) {
+            int idx = static_cast<int>(id);
+            if (idx >= 1 && idx <= edge_map.Extent()) {
+                const TopoDS_Edge& e = TopoDS::Edge(edge_map(idx));
+                const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
+                if (!faces.IsEmpty()) {
+                    mk.Add(dist1, dist2, e, TopoDS::Face(faces.First()));
+                    added++;
+                }
+            }
+        }
+    }
+    if (added == 0) {
+        throw std::runtime_error("E_INVALID_PARAM|Keine gültigen Kanten für asymmetrische Fase");
+    }
+    try {
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("E_OP_FAILED|Asymmetrische Fase fehlgeschlagen");
+        }
+        return finalize_solid(mk.Shape(), "apply_chamfer_two_dist");
+    } catch (const Standard_Failure& e) {
+        throw std::runtime_error(std::string("E_OP_FAILED|") + e.GetMessageString());
+    }
+}
+
+FaceFrameResult get_planar_face_frame(
+    const ShapeHandle& shape,
+    uint32_t face_id) {
+    FaceFrameResult res{};
+    res.valid = false;
+    if (shape.shape.IsNull()) {
+        return res;
+    }
+    TopTools_IndexedMapOfShape face_map;
+    TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+    int idx = static_cast<int>(face_id);
+    if (idx < 1 || idx > face_map.Extent()) {
+        return res;
+    }
+    const TopoDS_Face& face = TopoDS::Face(face_map(idx));
+    BRepAdaptor_Surface surf(face);
+    if (surf.GetType() != GeomAbs_Plane) {
+        return res;
+    }
+    gp_Pln pln = surf.Plane();
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(face, props);
+    gp_Pnt origin = props.CentreOfMass();
+
+    gp_Dir n = pln.Axis().Direction();
+    if (face.Orientation() == TopAbs_REVERSED) {
+        n.Reverse();
+    }
+    // Build stable orthonormal right-handed (u, v, n) frame
+    gp_Vec ref_up = std::abs(n.Y()) < 0.9 ? gp_Vec(0, 1, 0) : gp_Vec(0, 0, -1);
+    gp_Vec uvec = ref_up.Crossed(gp_Vec(n));
+    if (uvec.Magnitude() < 1e-9) {
+        uvec = gp_Vec(1, 0, 0);
+    } else {
+        uvec.Normalize();
+    }
+    gp_Vec vvec = gp_Vec(n).Crossed(uvec);
+    vvec.Normalize();
+
+    res.valid = true;
+    res.ox = origin.X();
+    res.oy = origin.Y();
+    res.oz = origin.Z();
+    res.ux = uvec.X();
+    res.uy = uvec.Y();
+    res.uz = uvec.Z();
+    res.vx = vvec.X();
+    res.vy = vvec.Y();
+    res.vz = vvec.Z();
+    res.nx = n.X();
+    res.ny = n.Y();
+    res.nz = n.Z();
+    return res;
+}
+
+HlrProjectionResult section_slice_2d(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    double deflection) {
+    HlrProjectionResult out{};
+    if (shape.shape.IsNull()) {
+        return out;
+    }
+    gp_Pnt origin(ox, oy, oz);
+    gp_Dir n(nx, ny, nz);
+    gp_Dir u(ux, uy, uz);
+    gp_Vec uvec(u), vvec(vx, vy, vz);
+    gp_Pln pln(gp_Ax3(origin, n, u));
+    TopoDS_Face plane_face = BRepBuilderAPI_MakeFace(pln, -5000.0, 5000.0, -5000.0, 5000.0).Face();
+
+    BRepAlgoAPI_Section sec(shape.shape, plane_face, false);
+    sec.Approximation(true);
+    sec.Build();
+    if (!sec.IsDone()) {
+        return out;
+    }
+    double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0;
+    bool any_pt = false;
+    double defl = std::max(deflection, 0.05);
+    for (TopExp_Explorer exp(sec.Shape(), TopAbs_EDGE); exp.More(); exp.Next()) {
+        const TopoDS_Edge& edge = TopoDS::Edge(exp.Current());
+        BRepAdaptor_Curve curve(edge);
+        GCPnts_UniformDeflection disc(curve, defl);
+        if (!disc.IsDone() || disc.NbPoints() < 2) {
+            continue;
+        }
+        for (int k = 1; k < disc.NbPoints(); ++k) {
+            gp_Pnt p0 = disc.Value(k);
+            gp_Pnt p1 = disc.Value(k + 1);
+            gp_Vec d0(origin, p0);
+            gp_Vec d1(origin, p1);
+            double x0 = d0.Dot(uvec), y0 = d0.Dot(vvec);
+            double x1 = d1.Dot(uvec), y1 = d1.Dot(vvec);
+            if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+                continue;
+            }
+            out.visible_xy.push_back(static_cast<float>(x0));
+            out.visible_xy.push_back(static_cast<float>(y0));
+            out.visible_xy.push_back(static_cast<float>(x1));
+            out.visible_xy.push_back(static_cast<float>(y1));
+            if (!any_pt) {
+                min_x = max_x = x0;
+                min_y = max_y = y0;
+                any_pt = true;
+            }
+            min_x = std::min({min_x, x0, x1});
+            max_x = std::max({max_x, x0, x1});
+            min_y = std::min({min_y, y0, y1});
+            max_y = std::max({max_y, y0, y1});
+        }
+    }
+    out.min_x = min_x;
+    out.min_y = min_y;
+    out.max_x = max_x;
+    out.max_y = max_y;
     return out;
 }
 

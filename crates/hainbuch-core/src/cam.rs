@@ -71,6 +71,68 @@ pub fn default_tool_library(mat: MaterialKind) -> Vec<CamTool> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostProcessor {
+    IsoFanuc,
+    Siemens840D,
+    HeidenhainTnc,
+}
+
+impl Default for PostProcessor {
+    fn default() -> Self {
+        PostProcessor::IsoFanuc
+    }
+}
+
+impl PostProcessor {
+    pub fn label(self) -> &'static str {
+        match self {
+            PostProcessor::IsoFanuc => "ISO / Fanuc (DIN 66025)",
+            PostProcessor::Siemens840D => "Siemens Sinumerik 840D",
+            PostProcessor::HeidenhainTnc => "Heidenhain TNC 640 (Klartext / DMU 50)",
+        }
+    }
+
+    pub fn file_ext(self) -> &'static str {
+        match self {
+            PostProcessor::IsoFanuc => "nc",
+            PostProcessor::Siemens840D => "mpf",
+            PostProcessor::HeidenhainTnc => "h",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MachineEnvelope {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+}
+
+impl Default for MachineEnvelope {
+    /// Default DMG MORI DMU 50 working envelope around workpiece zero.
+    fn default() -> Self {
+        Self {
+            x_min: -250.0,
+            x_max: 250.0,
+            y_min: -225.0,
+            y_max: 225.0,
+            z_min: -150.0,
+            z_max: 250.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CamSafetyReport {
+    pub travel_violations: Vec<String>,
+    pub rapid_collisions: Vec<String>,
+    pub is_safe: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CamConfig {
     #[serde(default = "default_stock_allow")]
@@ -91,6 +153,10 @@ pub struct CamConfig {
     pub enable_3axis_surface: bool,
     #[serde(default = "default_true")]
     pub enable_5axis_indexed: bool,
+    #[serde(default)]
+    pub post_processor: PostProcessor,
+    #[serde(default)]
+    pub machine_envelope: MachineEnvelope,
 }
 
 fn default_stock_allow() -> f64 {
@@ -121,6 +187,8 @@ impl Default for CamConfig {
             enable_drilling: true,
             enable_3axis_surface: true,
             enable_5axis_indexed: true,
+            post_processor: PostProcessor::IsoFanuc,
+            machine_envelope: MachineEnvelope::default(),
         }
     }
 }
@@ -154,6 +222,8 @@ pub struct CamResult {
     pub detected_tilted_faces: usize,
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
+    pub post_processor: PostProcessor,
+    pub safety: CamSafetyReport,
 }
 
 /// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz).
@@ -518,10 +588,57 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "M30");
     let _ = writeln!(em.gcode, "%");
 
+    // Safety validation: check machine travel limits & rapid collisions against stock envelope
+    let env = config.machine_envelope;
+    let mut travel_violations = Vec::new();
+    let mut rapid_collisions = Vec::new();
+    for (idx, seg) in em.segments.iter().enumerate() {
+        for pt in [seg.from_cad, seg.to_cad] {
+            let cx = pt[0] as f64;
+            let cy = -(pt[2] as f64);
+            let cz = pt[1] as f64;
+            if cx < env.x_min || cx > env.x_max || cy < env.y_min || cy > env.y_max || cz < env.z_min || cz > env.z_max {
+                if travel_violations.len() < 12 {
+                    travel_violations.push(format!(
+                        "Seg #{idx}: Verfahrweg überschritten (X={cx:.1}, Y={cy:.1}, Z={cz:.1})"
+                    ));
+                }
+            }
+        }
+        if seg.rapid {
+            let hdist = ((seg.to_cad[0] - seg.from_cad[0]).powi(2)
+                + (seg.to_cad[2] - seg.from_cad[2]).powi(2))
+            .sqrt() as f64;
+            let min_y = (seg.from_cad[1].min(seg.to_cad[1])) as f64;
+            let inside_xz = (seg.from_cad[0] as f64 >= stock_min[0] && seg.from_cad[0] as f64 <= stock_max[0])
+                && (seg.from_cad[2] as f64 >= stock_min[2] && seg.from_cad[2] as f64 <= stock_max[2]);
+            if hdist > 2.0 && min_y < stock_max[1] - 0.5 && inside_xz && rapid_collisions.len() < 12 {
+                rapid_collisions.push(format!(
+                    "Seg #{idx}: Eilgang G0 unterhalb Rohteiloberkante (Z={min_y:.1} < {:.1})",
+                    stock_max[1]
+                ));
+            }
+        }
+    }
+    let safety = CamSafetyReport {
+        is_safe: travel_violations.is_empty() && rapid_collisions.is_empty(),
+        travel_violations,
+        rapid_collisions,
+    };
+
+    let final_gcode = postprocess_gcode(
+        &em.gcode,
+        &part_doc.name,
+        &tools,
+        stock_min,
+        stock_max,
+        config.post_processor,
+    );
+
     CamResult {
         tools,
         segments: em.segments,
-        gcode: em.gcode,
+        gcode: final_gcode,
         estimated_time_min: em.cut_time_min + 0.5,
         total_cut_length_mm: em.cut_len,
         total_rapid_length_mm: em.rapid_len,
@@ -529,6 +646,103 @@ pub fn generate_cam_program(
         detected_tilted_faces: tilted_faces.len(),
         stock_min,
         stock_max,
+        post_processor: config.post_processor,
+        safety,
+    }
+}
+
+fn postprocess_gcode(
+    iso: &str,
+    part_name: &str,
+    tools: &[CamTool],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    post: PostProcessor,
+) -> String {
+    match post {
+        PostProcessor::IsoFanuc => iso.to_string(),
+        PostProcessor::Siemens840D => {
+            let mut out = String::with_capacity(iso.len() + 256);
+            let _ = writeln!(out, "; HAINBUCH CAD - SIEMENS SINUMERIK 840D POST");
+            let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
+            let _ = writeln!(out, "G54 G90 G17 G71");
+            for line in iso.lines() {
+                let t = line.trim();
+                if t == "%" || t.starts_with("O") {
+                    continue;
+                }
+                if t.starts_with('(') && t.ends_with(')') {
+                    let _ = writeln!(out, "; {}", &t[1..t.len() - 1]);
+                } else if t.starts_with("G83 ") {
+                    let _ = writeln!(out, "; Sinumerik Tiefbohrzyklus\nCYCLE83(15,0,2,-18,,6,,0.2,1,0,1,0) ; {t}");
+                } else if t.starts_with("G68.2 ") {
+                    let _ = writeln!(out, "CYCLE800(1,\"DMU50\",100000,57,0,0,0,0,0,0,0,0,0,1) ; {t}");
+                } else if t.starts_with("G69") {
+                    let _ = writeln!(out, "CYCLE800()");
+                } else {
+                    let _ = writeln!(out, "{t}");
+                }
+            }
+            out
+        }
+        PostProcessor::HeidenhainTnc => {
+            let pgm: String = part_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(16)
+                .collect();
+            let pgm = if pgm.is_empty() { "HAINBUCH".to_string() } else { pgm.to_uppercase() };
+            let mut out = String::with_capacity(iso.len() + 512);
+            let mut n = 0usize;
+            let mut emit = |s: &str| {
+                let _ = writeln!(out, "{n} {s}");
+                n += 1;
+            };
+            emit(&format!("BEGIN PGM {pgm} MM"));
+            emit(&format!(
+                "BLK FORM 0.1 Z X{:.2} Y{:.2} Z{:.2}",
+                stock_min[0], -stock_max[2], stock_min[1]
+            ));
+            emit(&format!(
+                "BLK FORM 0.2 X{:.2} Y{:.2} Z{:.2}",
+                stock_max[0], -stock_min[2], stock_max[1]
+            ));
+            let mut cur_rpm = tools.first().map(|t| t.rpm).unwrap_or(4000);
+            for line in iso.lines() {
+                let t = line.trim();
+                if t.is_empty() || t == "%" || t.starts_with("O") || t.starts_with("G90") || t.starts_with("G80") {
+                    continue;
+                }
+                if t.starts_with('(') && t.ends_with(')') {
+                    emit(&format!("; {}", &t[1..t.len() - 1]));
+                } else if t.starts_with('T') && t.contains("M06") {
+                    let tnum: u32 = t[1..3].trim().parse().unwrap_or(1);
+                    cur_rpm = tools.iter().find(|tl| tl.number == tnum).map(|tl| tl.rpm).unwrap_or(cur_rpm);
+                    emit(&format!("TOOL CALL {tnum} Z S{cur_rpm}"));
+                } else if t.starts_with("S") && t.contains("M03") {
+                    emit("M3");
+                } else if t.starts_with("G00 ") {
+                    let coords = t.trim_start_matches("G00 ").trim();
+                    emit(&format!("L {coords} R0 FMAX"));
+                } else if t.starts_with("G01 ") {
+                    let coords = t.trim_start_matches("G01 ").trim();
+                    emit(&format!("L {coords} R0"));
+                } else if t.starts_with("G83 ") {
+                    emit("CYCL DEF 200 BOHREN ~");
+                    emit("  Q200=+2 ;SICHERHEITS-ABST.");
+                    emit("  Q201=-18 ;TIEFE");
+                    emit("  Q206=+250 ;VORSCHUB TIEFENZ.");
+                    emit("  Q202=+5 ;ZUSTELL-TIEFE");
+                    emit(&format!("L {} R0 FMAX M99", t.trim_start_matches("G83 ")));
+                } else if t == "M09" || t == "M05" {
+                    emit(t);
+                } else if t == "M30" {
+                    emit("M30");
+                }
+            }
+            emit(&format!("END PGM {pgm} MM"));
+            out
+        }
     }
 }
 
@@ -550,5 +764,37 @@ mod tests {
         assert!(cam.gcode.contains("G90 G17"));
         assert!(cam.gcode.contains("G83 "));
         assert!(cam.gcode.contains("M30"));
+        assert!(cam.safety.is_safe, "expected safe DMU50 envelope: {:?}", cam.safety);
+    }
+
+    #[test]
+    fn siemens_and_heidenhain_postprocessors_and_travel_limit_safety() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+
+        let mut cfg_hh = CamConfig::default();
+        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cam_hh = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_hh);
+        assert!(cam_hh.gcode.contains("BEGIN PGM "));
+        assert!(cam_hh.gcode.contains("BLK FORM 0.1"));
+        assert!(cam_hh.gcode.contains("TOOL CALL "));
+        assert!(cam_hh.gcode.contains("CYCL DEF 200 BOHREN"));
+        assert!(cam_hh.gcode.contains("END PGM "));
+
+        let mut cfg_s = CamConfig::default();
+        cfg_s.post_processor = PostProcessor::Siemens840D;
+        cfg_s.machine_envelope = MachineEnvelope {
+            x_min: -10.0,
+            x_max: 10.0,
+            y_min: -10.0,
+            y_max: 10.0,
+            z_min: -10.0,
+            z_max: 10.0,
+        };
+        let cam_s = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_s);
+        assert!(cam_s.gcode.contains("SINUMERIK 840D"));
+        assert!(cam_s.gcode.contains("CYCLE83("));
+        assert!(!cam_s.safety.is_safe, "tiny envelope must flag travel violations");
+        assert!(!cam_s.safety.travel_violations.is_empty());
     }
 }

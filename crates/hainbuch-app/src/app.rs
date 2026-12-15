@@ -1,14 +1,17 @@
+use crate::autosave;
 use crate::camera::{OrbitCamera, StandardView};
 use crate::picking::pick_mesh;
 use crate::renderer::{CadGpuResources, CadViewportCallback, DisplayMode};
+use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, RichText, Sense, Vec2};
 use glam::Vec3;
 use hainbuch_core::{
-    BasePlane, FeatureDiagnostic, FeatureId, FeatureKind, MaterialKind, PartDocument, PlaneRef,
-    RebuildCache, UndoHistory,
+    BasePlane, BooleanOp, DependencyGraph, FaceSignature, FeatureDiagnostic, FeatureId,
+    FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, UndoHistory,
 };
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SketchEntity};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,8 +19,24 @@ use std::sync::Arc;
 enum RibbonTab {
     Features,
     Sketch,
+    Parameters,
+    Assembly,
+    Drawing,
+    Fem,
+    Cam,
     Evaluate,
     File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterMode {
+    Viewport3D,
+    Sketch2D,
+    Parameters,
+    Assembly,
+    Drawing,
+    Fem,
+    Cam,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +64,8 @@ pub struct HainbuchCadApp {
     mass_props: MassProperties,
     mass_grams: f64,
     diagnostics: Vec<FeatureDiagnostic>,
+    resolved_parameters: HashMap<String, f64>,
+    dag: DependencyGraph,
     rebuild_ms: f64,
 
     camera: OrbitCamera,
@@ -55,6 +76,8 @@ pub struct HainbuchCadApp {
     section_offset: f32,
 
     ribbon_tab: RibbonTab,
+    center_mode: CenterMode,
+    workspaces: EngineeringWorkspaces,
     tool: ViewportTool,
     selected_feature: Option<FeatureId>,
     hover_face: u32,
@@ -103,6 +126,8 @@ impl HainbuchCadApp {
             mass_props: MassProperties::default(),
             mass_grams: 0.0,
             diagnostics: Vec::new(),
+            resolved_parameters: HashMap::new(),
+            dag: DependencyGraph::default(),
             rebuild_ms: 0.0,
             camera: OrbitCamera::default(),
             display_mode: DisplayMode::ShadedWithEdges,
@@ -111,6 +136,8 @@ impl HainbuchCadApp {
             section_enabled: false,
             section_offset: 0.0,
             ribbon_tab: RibbonTab::Features,
+            center_mode: CenterMode::Viewport3D,
+            workspaces: EngineeringWorkspaces::default(),
             tool: ViewportTool::Select,
             selected_feature: None,
             hover_face: 0,
@@ -141,7 +168,10 @@ impl HainbuchCadApp {
         self.mass_props = out.mass_props;
         self.mass_grams = out.mass_grams;
         self.diagnostics = out.diagnostics;
+        self.resolved_parameters = out.resolved_parameters;
+        self.dag = out.dag;
         self.rebuild_ms = out.elapsed_ms;
+        let _ = autosave::save_autosave(&self.doc);
     }
 
     fn is_editing_edge_feature(&self) -> bool {
@@ -150,7 +180,9 @@ impl HainbuchCadApp {
             .map(|f| {
                 matches!(
                     f.kind,
-                    FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }
+                    FeatureKind::Fillet { .. }
+                        | FeatureKind::Chamfer { .. }
+                        | FeatureKind::AsymmetricChamfer { .. }
                 )
             })
             .unwrap_or(false)
@@ -161,7 +193,12 @@ impl HainbuchCadApp {
             .features
             .iter()
             .rev()
-            .find(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
             .map(|f| f.id)
     }
 
@@ -202,14 +239,20 @@ impl HainbuchCadApp {
                     );
                     ui.separator();
 
-                    for (tab, label) in [
-                        (RibbonTab::Features, "Features"),
-                        (RibbonTab::Sketch, "Sketch"),
-                        (RibbonTab::Evaluate, "Evaluate"),
-                        (RibbonTab::File, "File / Export"),
+                    for (tab, label, mode) in [
+                        (RibbonTab::Features, "Features", CenterMode::Viewport3D),
+                        (RibbonTab::Sketch, "Skizze", CenterMode::Sketch2D),
+                        (RibbonTab::Parameters, "Parameter", CenterMode::Parameters),
+                        (RibbonTab::Assembly, "Baugruppe", CenterMode::Assembly),
+                        (RibbonTab::Drawing, "Zeichnung", CenterMode::Drawing),
+                        (RibbonTab::Fem, "FEM", CenterMode::Fem),
+                        (RibbonTab::Cam, "CAM", CenterMode::Cam),
+                        (RibbonTab::Evaluate, "Evaluieren", CenterMode::Viewport3D),
+                        (RibbonTab::File, "Datei", CenterMode::Viewport3D),
                     ] {
                         if ui.selectable_label(self.ribbon_tab == tab, label).clicked() {
                             self.ribbon_tab = tab;
+                            self.center_mode = mode;
                         }
                     }
 
@@ -343,7 +386,7 @@ impl HainbuchCadApp {
                                 Vec::new()
                             };
                             let id = self.doc.push_feature(
-                                "Chamfer",
+                                "Fase",
                                 FeatureKind::Chamfer {
                                     edge_ids,
                                     edge_signatures: Vec::new(),
@@ -352,6 +395,175 @@ impl HainbuchCadApp {
                             );
                             self.selected_feature = Some(id);
                             self.rebuild();
+                        }
+                        if ui.button("Asym. Fase").clicked() {
+                            self.push_undo();
+                            let edge_ids = if self.selected_edge != 0 {
+                                vec![self.selected_edge]
+                            } else {
+                                Vec::new()
+                            };
+                            let id = self.doc.push_feature(
+                                "Asym. Fase 1.5x3",
+                                FeatureKind::AsymmetricChamfer {
+                                    edge_ids,
+                                    edge_signatures: Vec::new(),
+                                    dist1_mm: 1.5,
+                                    dist2_mm: 3.0,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Wandung").clicked() {
+                            self.push_undo();
+                            let face_ids = if self.selected_face != 0 {
+                                vec![self.selected_face]
+                            } else {
+                                vec![1]
+                            };
+                            let id = self.doc.push_feature(
+                                "Wandung 3mm",
+                                FeatureKind::Shell {
+                                    remove_face_ids: face_ids,
+                                    face_signatures: Vec::new(),
+                                    thickness_mm: 3.0,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Rotation").clicked() {
+                            let sk_id = self.last_sketch_id().unwrap_or_else(|| {
+                                self.add_new_sketch(BasePlane::Front);
+                                self.last_sketch_id().unwrap()
+                            });
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Rotation 360",
+                                FeatureKind::RevolveBoss {
+                                    sketch_id: sk_id,
+                                    angle_deg: 360.0,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Ausformung").clicked() {
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Konus-Ausformung",
+                                FeatureKind::LoftConic {
+                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                                    bottom_dia_mm: 80.0,
+                                    mid_dia_mm: 65.0,
+                                    top_dia_mm: 45.0,
+                                    height_mm: 40.0,
+                                    ruled: false,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Spiegeln").clicked() {
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Koerper spiegeln",
+                                FeatureKind::MirrorBody {
+                                    plane: PlaneRef::new(BasePlane::Right, 0.0),
+                                    fuse: true,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Formschraege").clicked() {
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Formschraege 3 deg",
+                                FeatureKind::Draft {
+                                    neutral_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                                    angle_deg: 3.0,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Lin. Muster").clicked() {
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Lineares Muster",
+                                FeatureKind::LinearPattern {
+                                    count_x: 2,
+                                    spacing_x_mm: 130.0,
+                                    count_z: 1,
+                                    spacing_z_mm: 130.0,
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Ref-Ebene").clicked() {
+                            self.push_undo();
+                            let id = self.doc.push_feature(
+                                "Ref-Ebene +30mm",
+                                FeatureKind::RefPlane {
+                                    plane: PlaneRef::new(BasePlane::Top, 30.0),
+                                },
+                            );
+                            self.selected_feature = Some(id);
+                            self.rebuild();
+                        }
+                        if ui.button("Boolesch").clicked() {
+                            if let Some(sk_id) = self.last_sketch_id() {
+                                self.push_undo();
+                                let id = self.doc.push_feature(
+                                    "Boolesche Kombination",
+                                    FeatureKind::BooleanCombine {
+                                        op: BooleanOp::Fuse,
+                                        secondary_sketch_id: sk_id,
+                                        depth_mm: 20.0,
+                                        symmetric: false,
+                                    },
+                                );
+                                self.selected_feature = Some(id);
+                                self.rebuild();
+                            }
+                        }
+                    }
+                    RibbonTab::Parameters => {
+                        ui.label("Globale Parameter & Gleichungen aktiv - bearbeiten im Hauptbereich.");
+                        if ui.button("Zurueck zu 3D").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
+                            self.ribbon_tab = RibbonTab::Features;
+                        }
+                    }
+                    RibbonTab::Assembly => {
+                        ui.label("Baugruppen-Workspace aktiv (6-DOF Mates, Kollision, Abstand, Schwerpunkt, BOM).");
+                        if ui.button("Zurueck zu 3D").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
+                            self.ribbon_tab = RibbonTab::Features;
+                        }
+                    }
+                    RibbonTab::Drawing => {
+                        ui.label("2D-Zeichnungs-Workspace aktiv (OpenCASCADE HLR, Schnitt A-A, SVG/PDF/DXF).");
+                        if ui.button("Zurueck zu 3D").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
+                            self.ribbon_tab = RibbonTab::Features;
+                        }
+                    }
+                    RibbonTab::Fem => {
+                        ui.label("Struktur-FEM-Workspace aktiv (Hex8-PCG Solver + 3-Stufen Netzkonvergenz).");
+                        if ui.button("Zurueck zu 3D").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
+                            self.ribbon_tab = RibbonTab::Features;
+                        }
+                    }
+                    RibbonTab::Cam => {
+                        ui.label("CAM/CNC-Workspace aktiv (Fanuc/ISO, Siemens 840D, Heidenhain TNC + DMU 50 Safety).");
+                        if ui.button("Zurueck zu 3D").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
+                            self.ribbon_tab = RibbonTab::Features;
                         }
                     }
                     RibbonTab::Sketch => {
@@ -363,6 +575,40 @@ impl HainbuchCadApp {
                         }
                         if ui.button("Sketch on Right (YZ)").clicked() {
                             self.add_new_sketch(BasePlane::Right);
+                        }
+                        if ui.button("Skizze auf Flaeche").clicked() {
+                            let target_face = self
+                                .mesh
+                                .faces
+                                .iter()
+                                .find(|f| f.id == self.selected_face && f.is_planar)
+                                .or_else(|| self.mesh.faces.iter().find(|f| f.is_planar && f.normal[1] > 0.9))
+                                .or_else(|| self.mesh.faces.iter().find(|f| f.is_planar));
+                            if let Some(fmeta) = target_face {
+                                let sig = FaceSignature::from(fmeta);
+                                let fid_num = fmeta.id;
+                                self.push_undo();
+                                let mut sk = Sketch2D::new();
+                                sk.add_circle(0.0, 0.0, 15.0, false);
+                                let id = self.doc.push_feature(
+                                    format!("Skizze auf Flaeche #{fid_num}"),
+                                    FeatureKind::SketchOnFace {
+                                        face_id: fid_num,
+                                        face_signature: sig,
+                                        fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                                        sketch: sk,
+                                    },
+                                );
+                                self.selected_feature = Some(id);
+                                self.center_mode = CenterMode::Sketch2D;
+                                self.rebuild();
+                                self.status_toast = format!("Skizze auf planarer Flaeche #{fid_num} erstellt");
+                            } else {
+                                self.status_toast = "Keine planare Flaeche am Grundkoerper gefunden".into();
+                            }
+                        }
+                        if ui.button("3D Ansicht").clicked() {
+                            self.center_mode = CenterMode::Viewport3D;
                         }
                         ui.separator();
                         let active_sketch_id = self.selected_feature.filter(|id| {
@@ -543,6 +789,17 @@ impl HainbuchCadApp {
                                 }
                             }
                         }
+                        if ui.button("Autosave wiederherstellen").clicked() {
+                            if let Some(rec) = autosave::load_autosave() {
+                                self.push_undo();
+                                self.doc = rec;
+                                self.selected_feature = None;
+                                self.rebuild();
+                                self.status_toast = "Autosave wiederhergestellt".into();
+                            } else {
+                                self.status_toast = "Keine Autosave-Datei vorhanden".into();
+                            }
+                        }
                         if ui
                             .add_enabled(self.solid.is_some(), egui::Button::new("Export .STL"))
                             .clicked()
@@ -690,7 +947,7 @@ impl HainbuchCadApp {
                             if idx == current_limit {
                                 ui.colored_label(
                                     Color32::from_rgb(200, 140, 10),
-                                    "────────── Rollback Bar ──────────",
+                                    "---------- Rollback Bar ----------",
                                 );
                             }
                             let rolled_back = idx >= current_limit;
@@ -702,6 +959,8 @@ impl HainbuchCadApp {
                             let has_err =
                                 self.diagnostics.iter().any(|d| d.feature_id == feat_id);
                             let selected = self.selected_feature == Some(feat_id);
+                            let n_parents = self.dag.parents_of(feat_id).len();
+                            let n_children = self.dag.children_of(feat_id).len();
 
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut suppressed, "").changed() {
@@ -722,9 +981,56 @@ impl HainbuchCadApp {
                                 } else if has_err {
                                     text = text.color(Color32::from_rgb(200, 40, 40));
                                 }
-                                if ui.selectable_label(selected, text).clicked() {
+                                let resp = ui
+                                    .selectable_label(selected, text)
+                                    .on_hover_text(format!(
+                                        "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children} (Rechtsklick fuer Menue)"
+                                    ));
+                                if resp.clicked() {
                                     self.selected_feature = Some(feat_id);
                                 }
+                                resp.context_menu(|ui| {
+                                    ui.label(RichText::new(format!("#{feat_id} {name}")).strong());
+                                    ui.separator();
+                                    if ui.button("Bearbeiten").clicked() {
+                                        self.selected_feature = Some(feat_id);
+                                        if matches!(
+                                            self.doc.features[idx].kind,
+                                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                                        ) {
+                                            self.center_mode = CenterMode::Sketch2D;
+                                            self.ribbon_tab = RibbonTab::Sketch;
+                                        }
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .button(if suppressed { "Aktivieren" } else { "Unterdruecken" })
+                                        .clicked()
+                                    {
+                                        self.push_undo();
+                                        self.doc.features[idx].suppressed = !suppressed;
+                                        need_rebuild = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Rollback bis hier").clicked() {
+                                        self.doc.rollback_count = Some(idx + 1);
+                                        need_rebuild = true;
+                                        ui.close_menu();
+                                    }
+                                    if idx > 0 && ui.button("Nach oben").clicked() {
+                                        move_op = Some((feat_id, idx - 1));
+                                        ui.close_menu();
+                                    }
+                                    if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
+                                        move_op = Some((feat_id, idx + 1));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Loeschen").clicked() {
+                                        delete_id = Some(feat_id);
+                                        ui.close_menu();
+                                    }
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -732,13 +1038,13 @@ impl HainbuchCadApp {
                                             delete_id = Some(feat_id);
                                         }
                                         if ui
-                                            .add_enabled(idx + 1 < feat_count, egui::Button::new("↓").small())
+                                            .add_enabled(idx + 1 < feat_count, egui::Button::new("v").small())
                                             .clicked()
                                         {
                                             move_op = Some((feat_id, idx + 1));
                                         }
                                         if ui
-                                            .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                            .add_enabled(idx > 0, egui::Button::new("^").small())
                                             .clicked()
                                         {
                                             move_op = Some((feat_id, idx - 1));
@@ -750,15 +1056,16 @@ impl HainbuchCadApp {
                         if current_limit == total {
                             ui.colored_label(
                                 Color32::from_rgb(200, 140, 10),
-                                "────────── Rollback Bar ──────────",
+                                "---------- Rollback Bar ----------",
                             );
                         }
                     });
 
                 if let Some((mid, target)) = move_op {
                     self.push_undo();
-                    if self.doc.move_feature(mid, target) {
-                        need_rebuild = true;
+                    match self.doc.move_feature_checked(mid, target) {
+                        Ok(()) => need_rebuild = true,
+                        Err(msg) => self.status_toast = msg,
                     }
                 }
 
@@ -1230,9 +1537,9 @@ impl HainbuchCadApp {
                         spacing_z_mm,
                     } => {
                         changed |= ui.add(egui::DragValue::new(count_x).prefix("X Anz. ").range(1..=10)).changed();
-                        changed |= ui.add(egui::DragValue::new(spacing_x_mm).prefix("ΔX ").suffix(" mm")).changed();
+                        changed |= ui.add(egui::DragValue::new(spacing_x_mm).prefix("dX ").suffix(" mm")).changed();
                         changed |= ui.add(egui::DragValue::new(count_z).prefix("Z Anz. ").range(1..=10)).changed();
-                        changed |= ui.add(egui::DragValue::new(spacing_z_mm).prefix("ΔZ ").suffix(" mm")).changed();
+                        changed |= ui.add(egui::DragValue::new(spacing_z_mm).prefix("dZ ").suffix(" mm")).changed();
                     }
                     FeatureKind::CircularBodyPattern {
                         count,
@@ -1280,6 +1587,43 @@ impl HainbuchCadApp {
                             changed |= ui.add(egui::DragValue::new(&mut position[1]).prefix("Y ").speed(0.5)).changed();
                             changed |= ui.add(egui::DragValue::new(&mut position[2]).prefix("Z ").speed(0.5)).changed();
                         });
+                    }
+                    FeatureKind::SketchOnFace {
+                        face_id,
+                        fallback_plane,
+                        sketch,
+                        ..
+                    } => {
+                        ui.label(format!("Skizze auf B-Rep Flaeche #{face_id} ({} Elemente)", sketch.entities.len()));
+                        changed |= draw_plane_editor(ui, fallback_plane);
+                    }
+                    FeatureKind::AsymmetricChamfer {
+                        dist1_mm,
+                        dist2_mm,
+                        ..
+                    } => {
+                        changed |= ui
+                            .add(egui::DragValue::new(dist1_mm).prefix("Abstand 1: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(dist2_mm).prefix("Abstand 2: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
+                            .changed();
+                    }
+                    FeatureKind::BooleanCombine {
+                        op,
+                        depth_mm,
+                        symmetric,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            changed |= ui.selectable_value(op, BooleanOp::Fuse, "Vereinen").changed();
+                            changed |= ui.selectable_value(op, BooleanOp::Cut, "Abziehen").changed();
+                            changed |= ui.selectable_value(op, BooleanOp::Common, "Schnittmenge").changed();
+                        });
+                        changed |= ui
+                            .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").range(0.5..=500.0).speed(0.5))
+                            .changed();
+                        changed |= ui.checkbox(symmetric, "Symmetrisch").changed();
                     }
                 }
             });
@@ -1580,7 +1924,7 @@ impl HainbuchCadApp {
                     } else {
                         for (i, pick) in self.measure_picks.iter().enumerate() {
                             ui.label(
-                                RichText::new(format!("{}. {} — {}", i + 1, pick.label, pick.extra))
+                                RichText::new(format!("{}. {} - {}", i + 1, pick.label, pick.extra))
                                     .strong(),
                             );
                         }
@@ -1596,7 +1940,7 @@ impl HainbuchCadApp {
                                     .color(Color32::from_rgb(18, 95, 185)),
                             );
                             ui.label(format!(
-                                "ΔX: {:.2} mm   ΔY: {:.2} mm   ΔZ: {:.2} mm",
+                                "dX: {:.2} mm   dY: {:.2} mm   dZ: {:.2} mm",
                                 delta.x.abs(),
                                 delta.y.abs(),
                                 delta.z.abs()
@@ -1717,6 +2061,10 @@ impl eframe::App for HainbuchCadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keyboard shortcuts (SolidWorks muscle memory)
         if !ctx.wants_keyboard_input() {
+            let mut do_undo = false;
+            let mut do_redo = false;
+            let mut do_save = false;
+            let mut do_delete = false;
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Space) {
                     self.show_view_popup = !self.show_view_popup;
@@ -1725,6 +2073,18 @@ impl eframe::App for HainbuchCadApp {
                     self.camera
                         .fit_bbox(self.mass_props.bbox_min, self.mass_props.bbox_max);
                 }
+                if i.key_pressed(egui::Key::Num1) {
+                    self.camera.set_standard_view(StandardView::Front);
+                }
+                if i.key_pressed(egui::Key::Num2) {
+                    self.camera.set_standard_view(StandardView::Top);
+                }
+                if i.key_pressed(egui::Key::Num3) {
+                    self.camera.set_standard_view(StandardView::Right);
+                }
+                if i.key_pressed(egui::Key::Num7) {
+                    self.camera.set_standard_view(StandardView::Isometric);
+                }
                 if i.key_pressed(egui::Key::Escape) {
                     self.tool = ViewportTool::Select;
                     self.show_view_popup = false;
@@ -1732,13 +2092,131 @@ impl eframe::App for HainbuchCadApp {
                 if i.modifiers.command && i.key_pressed(egui::Key::B) {
                     self.rebuild();
                 }
+                if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                    if i.modifiers.shift {
+                        do_redo = true;
+                    } else {
+                        do_undo = true;
+                    }
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                    do_redo = true;
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::S) {
+                    do_save = true;
+                }
+                if i.key_pressed(egui::Key::Delete) {
+                    do_delete = true;
+                }
             });
+            if do_undo {
+                if let Some(prev) = self.undo.undo(self.doc.clone()) {
+                    self.doc = prev;
+                    self.rebuild();
+                    self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                }
+            }
+            if do_redo {
+                if let Some(next) = self.undo.redo(self.doc.clone()) {
+                    self.doc = next;
+                    self.rebuild();
+                    self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
+                }
+            }
+            if do_save {
+                match autosave::save_autosave(&self.doc) {
+                    Ok(p) => self.status_toast = format!("Gespeichert: {}", p.display()),
+                    Err(e) => self.status_toast = format!("Speicherfehler: {e}"),
+                }
+            }
+            if do_delete {
+                if let Some(did) = self.selected_feature.take() {
+                    self.push_undo();
+                    self.doc.features.retain(|f| f.id != did);
+                    self.rebuild();
+                    self.status_toast = format!("Feature #{did} geloescht");
+                }
+            }
         }
 
         self.draw_command_ribbon(ctx);
         self.draw_status_bar(ctx);
         self.draw_feature_manager(ctx);
-        self.draw_viewport(ctx);
+        match self.center_mode {
+            CenterMode::Viewport3D => self.draw_viewport(ctx),
+            CenterMode::Sketch2D => {
+                let mut changed = false;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed = self.workspaces.ui_sketch_canvas(ui, &mut self.doc, self.selected_feature);
+                });
+                if changed {
+                    self.rebuild();
+                }
+            }
+            CenterMode::Parameters => {
+                let mut changed = false;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        changed = self.workspaces.ui_parameters(
+                            ui,
+                            &mut self.doc,
+                            &self.resolved_parameters,
+                            self.selected_feature,
+                        );
+                    });
+                });
+                if changed {
+                    self.rebuild();
+                }
+            }
+            CenterMode::Assembly => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.workspaces.ui_assembly(ui, &mut self.status_toast);
+                    });
+                });
+            }
+            CenterMode::Drawing => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.workspaces.ui_drawing(
+                        ui,
+                        &self.doc,
+                        self.solid.as_ref(),
+                        &self.mesh,
+                        &self.mass_props,
+                        self.mass_grams,
+                        &mut self.status_toast,
+                    );
+                });
+            }
+            CenterMode::Fem => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.workspaces.ui_fem(
+                            ui,
+                            &self.doc,
+                            self.solid.as_ref(),
+                            &self.mesh,
+                            &self.mass_props,
+                            &mut self.status_toast,
+                        );
+                    });
+                });
+            }
+            CenterMode::Cam => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.workspaces.ui_cam(
+                            ui,
+                            &self.doc,
+                            &self.mesh,
+                            &self.mass_props,
+                            &mut self.status_toast,
+                        );
+                    });
+                });
+            }
+        }
         self.draw_modals(ctx);
     }
 }

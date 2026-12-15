@@ -1,0 +1,547 @@
+//! Parametric equation and global parameter engine for Hainbuch CAD.
+//!
+//! Supports named parameters (`Flansch_D = 110`), arithmetic expressions (`+`, `-`, `*`, `/`, `^`),
+//! parentheses, unary signs, mathematical constants (`pi`), and functions (`sin`, `cos`, `tan`,
+//! `asin`, `acos`, `atan`, `sqrt`, `abs`, `min`, `max`, `floor`, `ceil`, `round`) with full
+//! topological dependency resolution and cycle detection.
+
+use crate::FeatureId;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalParameter {
+    pub name: String,
+    pub expr: String,
+    #[serde(default = "default_mm_unit")]
+    pub unit: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn default_mm_unit() -> String {
+    "mm".to_string()
+}
+
+impl GlobalParameter {
+    pub fn new(name: impl Into<String>, expr: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            expr: expr.into(),
+            unit: "mm".to_string(),
+            comment: String::new(),
+        }
+    }
+
+    pub fn with_comment(
+        name: impl Into<String>,
+        expr: impl Into<String>,
+        unit: impl Into<String>,
+        comment: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            expr: expr.into(),
+            unit: unit.into(),
+            comment: comment.into(),
+        }
+    }
+}
+
+/// Binds a numeric parameter field on a feature node to an equation expression.
+///
+/// Examples of supported `field` names:
+/// `depth_mm`, `radius_mm`, `distance_mm`, `distance_2_mm`, `diameter_mm`, `thickness_mm`,
+/// `bolt_circle_dia_mm`, `hole_dia_mm`, `angle_deg`, `offset_mm`, `height_mm`, `spacing_x_mm`,
+/// `spacing_z_mm`, `x_mm`, `y_mm`, `counterbore_dia_mm`, `counterbore_depth_mm`, `draft_angle_deg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterBinding {
+    pub feature_id: FeatureId,
+    pub field: String,
+    pub expr: String,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ParamError {
+    #[error("Leerer Ausdruck für Parameter '{0}'")]
+    EmptyExpression(String),
+    #[error("Syntaxfehler im Ausdruck '{expr}': {msg}")]
+    Syntax { expr: String, msg: String },
+    #[error("Unbekannter Parameter '{0}'")]
+    UnknownIdentifier(String),
+    #[error("Zyklische Parameterabhängigkeit erkannt: {0}")]
+    Cycle(String),
+    #[error("Division durch Null im Ausdruck '{0}'")]
+    DivisionByZero(String),
+    #[error("Ungültiger mathematischer Wert (NaN/Inf) in '{0}'")]
+    NonFinite(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Number(f64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+}
+
+fn tokenize(expr: &str) -> Result<Vec<Token>, ParamError> {
+    let mut tokens = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() || c == '.' {
+            let start = i;
+            let mut has_dot = c == '.';
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_digit() {
+                    i += 1;
+                } else if ch == '.' && !has_dot {
+                    has_dot = true;
+                    i += 1;
+                } else if (ch == 'e' || ch == 'E') && i > start {
+                    i += 1;
+                    if i < bytes.len() && (bytes[i] as char == '+' || bytes[i] as char == '-') {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let num: f64 = expr[start..i].parse().map_err(|_| ParamError::Syntax {
+                expr: expr.to_string(),
+                msg: format!("Ungültige Zahl '{}'", &expr[start..i]),
+            })?;
+            tokens.push(Token::Number(num));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token::Ident(expr[start..i].to_string()));
+            continue;
+        }
+        let tok = match c {
+            '+' => Token::Plus,
+            '-' => Token::Minus,
+            '*' => Token::Star,
+            '/' => Token::Slash,
+            '^' => Token::Caret,
+            '(' => Token::LParen,
+            ')' => Token::RParen,
+            ',' => Token::Comma,
+            _ => {
+                return Err(ParamError::Syntax {
+                    expr: expr.to_string(),
+                    msg: format!("Unerwartetes Zeichen '{c}'"),
+                });
+            }
+        };
+        tokens.push(tok);
+        i += 1;
+    }
+    Ok(tokens)
+}
+
+/// Extract referenced parameter identifiers (excluding built-in constants and function names).
+pub fn extract_identifiers(expr: &str) -> Result<Vec<String>, ParamError> {
+    let tokens = tokenize(expr)?;
+    let mut ids = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Token::Ident(name) = tok {
+            let is_call = matches!(tokens.get(idx + 1), Some(Token::LParen));
+            if !is_call && !name.eq_ignore_ascii_case("pi") {
+                ids.push(name.clone());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+struct Parser<'a> {
+    expr: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    env: &'a HashMap<String, f64>,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn parse_add_sub(&mut self) -> Result<f64, ParamError> {
+        let mut lhs = self.parse_mul_div()?;
+        loop {
+            match self.peek() {
+                Some(Token::Plus) => {
+                    self.pos += 1;
+                    lhs += self.parse_mul_div()?;
+                }
+                Some(Token::Minus) => {
+                    self.pos += 1;
+                    lhs -= self.parse_mul_div()?;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul_div(&mut self) -> Result<f64, ParamError> {
+        let mut lhs = self.parse_power()?;
+        loop {
+            match self.peek() {
+                Some(Token::Star) => {
+                    self.pos += 1;
+                    lhs *= self.parse_power()?;
+                }
+                Some(Token::Slash) => {
+                    self.pos += 1;
+                    let rhs = self.parse_power()?;
+                    if rhs.abs() < 1e-15 {
+                        return Err(ParamError::DivisionByZero(self.expr.to_string()));
+                    }
+                    lhs /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_power(&mut self) -> Result<f64, ParamError> {
+        let base = self.parse_unary()?;
+        if matches!(self.peek(), Some(Token::Caret)) {
+            self.pos += 1;
+            let exp = self.parse_power()?;
+            Ok(base.powf(exp))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<f64, ParamError> {
+        match self.peek() {
+            Some(Token::Plus) => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some(Token::Minus) => {
+                self.pos += 1;
+                Ok(-self.parse_unary()?)
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<f64, ParamError> {
+        match self.peek().cloned() {
+            Some(Token::Number(n)) => {
+                self.pos += 1;
+                Ok(n)
+            }
+            Some(Token::LParen) => {
+                self.pos += 1;
+                let v = self.parse_add_sub()?;
+                if !matches!(self.peek(), Some(Token::RParen)) {
+                    return Err(ParamError::Syntax {
+                        expr: self.expr.to_string(),
+                        msg: "Schließende Klammer ')' fehlt".to_string(),
+                    });
+                }
+                self.pos += 1;
+                Ok(v)
+            }
+            Some(Token::Ident(name)) => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(Token::LParen)) {
+                    self.pos += 1;
+                    let mut args = Vec::new();
+                    if !matches!(self.peek(), Some(Token::RParen)) {
+                        loop {
+                            args.push(self.parse_add_sub()?);
+                            if matches!(self.peek(), Some(Token::Comma)) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !matches!(self.peek(), Some(Token::RParen)) {
+                        return Err(ParamError::Syntax {
+                            expr: self.expr.to_string(),
+                            msg: format!("Schließende Klammer ')' nach Funktion '{name}' fehlt"),
+                        });
+                    }
+                    self.pos += 1;
+                    eval_builtin(&name, &args, self.expr)
+                } else if name.eq_ignore_ascii_case("pi") {
+                    Ok(std::f64::consts::PI)
+                } else if let Some(&v) = self.env.get(&name) {
+                    Ok(v)
+                } else {
+                    Err(ParamError::UnknownIdentifier(name))
+                }
+            }
+            _ => Err(ParamError::Syntax {
+                expr: self.expr.to_string(),
+                msg: "Unerwartetes Ausdrucksende".to_string(),
+            }),
+        }
+    }
+}
+
+fn eval_builtin(name: &str, args: &[f64], expr: &str) -> Result<f64, ParamError> {
+    let require = |n: usize| -> Result<(), ParamError> {
+        if args.len() != n {
+            Err(ParamError::Syntax {
+                expr: expr.to_string(),
+                msg: format!("Funktion '{name}' erwartet {n} Argument(e), erhalten: {}", args.len()),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let val = match name.to_ascii_lowercase().as_str() {
+        "sin" => {
+            require(1)?;
+            args[0].to_radians().sin()
+        }
+        "cos" => {
+            require(1)?;
+            args[0].to_radians().cos()
+        }
+        "tan" => {
+            require(1)?;
+            args[0].to_radians().tan()
+        }
+        "asin" => {
+            require(1)?;
+            args[0].asin().to_degrees()
+        }
+        "acos" => {
+            require(1)?;
+            args[0].acos().to_degrees()
+        }
+        "atan" => {
+            require(1)?;
+            args[0].atan().to_degrees()
+        }
+        "sqrt" => {
+            require(1)?;
+            args[0].sqrt()
+        }
+        "abs" => {
+            require(1)?;
+            args[0].abs()
+        }
+        "floor" => {
+            require(1)?;
+            args[0].floor()
+        }
+        "ceil" => {
+            require(1)?;
+            args[0].ceil()
+        }
+        "round" => {
+            require(1)?;
+            args[0].round()
+        }
+        "min" => {
+            require(2)?;
+            args[0].min(args[1])
+        }
+        "max" => {
+            require(2)?;
+            args[0].max(args[1])
+        }
+        _ => {
+            return Err(ParamError::Syntax {
+                expr: expr.to_string(),
+                msg: format!("Unbekannte Funktion '{name}'"),
+            });
+        }
+    };
+    if !val.is_finite() {
+        return Err(ParamError::NonFinite(expr.to_string()));
+    }
+    Ok(val)
+}
+
+/// Evaluate a single expression against an already-resolved parameter map.
+pub fn eval_expression(expr: &str, env: &HashMap<String, f64>) -> Result<f64, ParamError> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(ParamError::EmptyExpression(String::new()));
+    }
+    let tokens = tokenize(trimmed)?;
+    let mut parser = Parser {
+        expr: trimmed,
+        tokens,
+        pos: 0,
+        env,
+    };
+    let val = parser.parse_add_sub()?;
+    if parser.pos != parser.tokens.len() {
+        return Err(ParamError::Syntax {
+            expr: trimmed.to_string(),
+            msg: "Unerwartete Zeichen am Ausdrucksende".to_string(),
+        });
+    }
+    if !val.is_finite() {
+        return Err(ParamError::NonFinite(trimmed.to_string()));
+    }
+    Ok(val)
+}
+
+/// Resolve all global parameters in topological dependency order with cycle detection.
+pub fn resolve_parameters(
+    params: &[GlobalParameter],
+) -> (HashMap<String, f64>, Vec<(String, ParamError)>) {
+    let map: HashMap<&str, &GlobalParameter> = params
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+
+    let mut resolved = HashMap::new();
+    let mut errors = Vec::new();
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+
+    fn visit<'a>(
+        name: &'a str,
+        map: &HashMap<&'a str, &'a GlobalParameter>,
+        resolved: &mut HashMap<String, f64>,
+        errors: &mut Vec<(String, ParamError)>,
+        visiting: &mut HashSet<&'a str>,
+        visited: &mut HashSet<&'a str>,
+        stack: &mut Vec<&'a str>,
+    ) {
+        if visited.contains(name) {
+            return;
+        }
+        if visiting.contains(name) {
+            let mut cycle: Vec<&str> = stack.iter().copied().collect();
+            cycle.push(name);
+            errors.push((name.to_string(), ParamError::Cycle(cycle.join(" -> "))));
+            return;
+        }
+        let Some(param) = map.get(name) else {
+            return;
+        };
+        visiting.insert(name);
+        stack.push(name);
+
+        match extract_identifiers(&param.expr) {
+            Ok(deps) => {
+                for dep in &deps {
+                    if let Some((&dep_key, _)) = map.get_key_value(dep.as_str()) {
+                        visit(dep_key, map, resolved, errors, visiting, visited, stack);
+                    }
+                }
+                if !errors.iter().any(|(n, _)| n == name) {
+                    match eval_expression(&param.expr, resolved) {
+                        Ok(v) => {
+                            resolved.insert(name.to_string(), v);
+                        }
+                        Err(e) => {
+                            errors.push((name.to_string(), e));
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push((name.to_string(), e)),
+        }
+
+        stack.pop();
+        visiting.remove(name);
+        visited.insert(name);
+    }
+
+    for p in params {
+        visit(
+            p.name.as_str(),
+            &map,
+            &mut resolved,
+            &mut errors,
+            &mut visiting,
+            &mut visited,
+            &mut stack,
+        );
+    }
+
+    (resolved, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_chained_equations_and_builtins() {
+        let params = vec![
+            GlobalParameter::new("Flansch_D", "110"),
+            GlobalParameter::new("Teilkreis", "Flansch_D * 0.8"),
+            GlobalParameter::new("Wand", "max(4, (Flansch_D - Teilkreis) / 4)"),
+            GlobalParameter::new("Diag", "sqrt(3^2 + 4^2)"),
+            GlobalParameter::new("Trig", "sin(30) + cos(60)"),
+        ];
+        let (vals, errs) = resolve_parameters(&params);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert!((vals["Flansch_D"] - 110.0).abs() < 1e-9);
+        assert!((vals["Teilkreis"] - 88.0).abs() < 1e-9);
+        assert!((vals["Wand"] - 5.5).abs() < 1e-9);
+        assert!((vals["Diag"] - 5.0).abs() < 1e-9);
+        assert!((vals["Trig"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detects_cyclic_parameter_equations() {
+        let params = vec![
+            GlobalParameter::new("A", "B + 10"),
+            GlobalParameter::new("B", "A * 2"),
+        ];
+        let (_vals, errs) = resolve_parameters(&params);
+        assert!(
+            errs.iter().any(|(_, e)| matches!(e, ParamError::Cycle(_))),
+            "expected cycle error, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_division_by_zero_and_unknown_identifier() {
+        let env = HashMap::new();
+        assert!(matches!(
+            eval_expression("10 / (5 - 5)", &env),
+            Err(ParamError::DivisionByZero(_))
+        ));
+        assert!(matches!(
+            eval_expression("MissingVar + 1", &env),
+            Err(ParamError::UnknownIdentifier(_))
+        ));
+    }
+}

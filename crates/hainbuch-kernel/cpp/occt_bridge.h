@@ -16,6 +16,7 @@ struct TessellationResult;
 struct MassPropsResult;
 struct CollisionResult;
 struct HlrProjectionResult;
+struct FaceFrameResult;
 
 struct ShapeHandle {
     TopoDS_Shape shape;
@@ -84,6 +85,12 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance);
+
+std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double dist1,
+    double dist2);
 
 std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
@@ -158,6 +165,18 @@ HlrProjectionResult project_hlr_view(
 rust::Vec<uint8_t> classify_points_in_solid(
     const ShapeHandle& shape,
     rust::Slice<const double> pts_xyz);
+
+FaceFrameResult get_planar_face_frame(
+    const ShapeHandle& shape,
+    uint32_t face_id);
+
+HlrProjectionResult section_slice_2d(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz,
+    double deflection);
 
 TessellationResult tessellate_shape(
     const ShapeHandle& shape,

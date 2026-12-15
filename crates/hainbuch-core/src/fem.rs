@@ -674,6 +674,77 @@ pub fn run_fem_analysis(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshConvergencePoint {
+    pub grid_resolution: usize,
+    pub num_elements: usize,
+    pub num_dofs: usize,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+    pub converged: bool,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshConvergenceReport {
+    pub levels: Vec<MeshConvergencePoint>,
+    pub stress_delta_pct: f64,
+    pub displacement_delta_pct: f64,
+    pub mesh_converged: bool,
+}
+
+/// Runs a multi-level mesh refinement convergence study (SOLIDWORKS Simulation Mesh Convergence).
+pub fn run_mesh_convergence(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_cfg: &FemConfig,
+    resolutions: &[usize],
+) -> MeshConvergenceReport {
+    let mut levels = Vec::with_capacity(resolutions.len());
+    for &res in resolutions {
+        let mut cfg = base_cfg.clone();
+        cfg.grid_resolution = res;
+        let r = run_fem_analysis(solid, mesh, mass_props, &cfg);
+        levels.push(MeshConvergencePoint {
+            grid_resolution: res,
+            num_elements: r.num_elements,
+            num_dofs: r.num_dofs,
+            max_displacement_mm: r.max_displacement_mm,
+            max_von_mises_mpa: r.max_von_mises_mpa,
+            min_safety_factor: r.min_safety_factor,
+            converged: r.converged,
+            elapsed_ms: r.elapsed_ms,
+        });
+    }
+    let (stress_delta_pct, displacement_delta_pct) = if levels.len() >= 2 {
+        let prev = &levels[levels.len() - 2];
+        let last = &levels[levels.len() - 1];
+        let ds = if last.max_von_mises_mpa.abs() > 1e-6 {
+            ((last.max_von_mises_mpa - prev.max_von_mises_mpa).abs() / last.max_von_mises_mpa) * 100.0
+        } else {
+            0.0
+        };
+        let dd = if last.max_displacement_mm.abs() > 1e-9 {
+            ((last.max_displacement_mm - prev.max_displacement_mm).abs() / last.max_displacement_mm)
+                * 100.0
+        } else {
+            0.0
+        };
+        (ds, dd)
+    } else {
+        (0.0, 0.0)
+    };
+    let mesh_converged = levels.iter().all(|l| l.converged) && displacement_delta_pct < 25.0;
+    MeshConvergenceReport {
+        levels,
+        stress_delta_pct,
+        displacement_delta_pct,
+        mesh_converged,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +779,45 @@ mod tests {
         );
         assert!(res.min_safety_factor > 4.0 && res.min_safety_factor < 8.5);
         assert_eq!(res.vertex_von_mises_mpa.len(), mesh.positions.len());
+    }
+
+    #[test]
+    fn cantilever_beam_bending_benchmark_and_mesh_convergence() {
+        // Steel cantilever beam: L = 60 mm (X), h = 12 mm (Y), b = 12 mm (Z)
+        // Fixed at LeftX, transverse tip force Fy = -500 N at RightX.
+        // Analytical Euler-Bernoulli:
+        //   I = b*h^3/12 = 12*1728/12 = 1728 mm^4
+        //   delta_tip = F*L^3 / (3*E*I) = 500 * 216000 / (3 * 210000 * 1728) ≈ 0.0992 mm
+        //   sigma_root = 6*F*L / (b*h^2) = 6*500*60 / (12*144) = 104.2 MPa
+        let beam = BrepSolid::make_box([60.0, 12.0, 12.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = beam.tessellate(0.5, 0.3);
+        let mp = beam.mass_properties();
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            force_n: [0.0, -500.0, 0.0],
+            material: MaterialKind::AlloySteel42CrMo4,
+        };
+        let conv = run_mesh_convergence(&beam, &mesh, &mp, &cfg, &[6, 9, 12]);
+        assert_eq!(conv.levels.len(), 3);
+        assert!(conv.levels.iter().all(|l| l.converged));
+        // As H8 mesh refines, bending shear-locking diminishes -> displacement increases toward analytical ~0.099 mm
+        assert!(
+            conv.levels[2].max_displacement_mm >= conv.levels[0].max_displacement_mm * 0.95,
+            "expected refinement to relieve H8 bending stiffness: {:?}",
+            conv.levels
+        );
+        let fine = &conv.levels[2];
+        assert!(
+            fine.max_displacement_mm > 0.04 && fine.max_displacement_mm < 0.14,
+            "unexpected cantilever tip deflection: {} mm",
+            fine.max_displacement_mm
+        );
+        assert!(
+            fine.max_von_mises_mpa > 40.0 && fine.max_von_mises_mpa < 180.0,
+            "unexpected cantilever root stress: {} MPa",
+            fine.max_von_mises_mpa
+        );
     }
 }

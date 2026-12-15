@@ -110,12 +110,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Hainbuch CAD 1.0.0 (Windows Installer)
+          tag_name: ${{ github.ref_name }}
+          name: Hainbuch CAD ${{ github.ref_name }} (Windows Installer)
           body: |
-            ## Hainbuch CAD 1.0.0 — Windows 64-Bit (Native OpenCASCADE + Rust)
+            ## Hainbuch CAD ${{ github.ref_name }} — Windows 64-Bit (Native OpenCASCADE + Rust)
             - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
-            - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (einfach entpacken & `HainbuchCAD.exe` starten)
+            - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (`HainbuchCAD.exe` + alle OpenCASCADE-DLLs)
+            - **Neu in v2.0.0:** Globale Parameter & Gleichungen, Sketch-on-Face, Feature-DAG, 2D-Skizzierer-Canvas (Fillet/Chamfer/Polygon/Patterns), 6-DOF Baugruppen-Solver & Subassemblies, ISO 2D-Zeichnungen (OCCT Schnitt A-A + BOM/Balloons + SVG/PDF/DXF), 3D-FEM + Netzkonvergenz, CAM mit Fanuc / Siemens 840D / Heidenhain TNC 640 Postprozessoren & DMU-50 Sicherheitsprüfung, Autosave & Kontextmenüs.
           files: |
             dist/Hainbuch-CAD-Setup.exe
             dist/Hainbuch-CAD-Portable-Win64.zip

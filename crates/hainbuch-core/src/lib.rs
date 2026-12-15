@@ -2,8 +2,15 @@
 
 pub mod assembly;
 pub mod cam;
+pub mod dag;
 pub mod drawing;
 pub mod fem;
+pub mod params;
+
+pub use dag::DependencyGraph;
+pub use params::{
+    eval_expression, resolve_parameters, GlobalParameter, ParamError, ParameterBinding,
+};
 
 use hainbuch_kernel::{
     BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh,
@@ -400,6 +407,35 @@ pub enum FeatureKind {
     ImportedStep {
         path: PathBuf,
     },
+    /// Sketch dynamically attached to a planar B-Rep face via topological FaceSignature.
+    SketchOnFace {
+        face_id: u32,
+        face_signature: FaceSignature,
+        fallback_plane: PlaneRef,
+        sketch: Sketch2D,
+    },
+    /// Asymmetric two-distance chamfer on selected edges.
+    AsymmetricChamfer {
+        edge_ids: Vec<u32>,
+        #[serde(default)]
+        edge_signatures: Vec<EdgeSignature>,
+        dist1_mm: f64,
+        dist2_mm: f64,
+    },
+    /// Multi-body boolean combine (Fuse / Cut / Common) against an extruded secondary sketch body.
+    BooleanCombine {
+        op: BooleanOp,
+        secondary_sketch_id: FeatureId,
+        depth_mm: f64,
+        symmetric: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BooleanOp {
+    Fuse,
+    Cut,
+    Common,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,26 +459,29 @@ impl FeatureNode {
     pub fn icon(&self) -> &'static str {
         match &self.kind {
             FeatureKind::Sketch { .. } => "[S]",
+            FeatureKind::SketchOnFace { .. } => "[SF]",
             FeatureKind::ExtrudeBoss { .. } => "[+]",
             FeatureKind::ExtrudeCut { .. } => "[-]",
             FeatureKind::HoleWizard { .. } => "[O]",
             FeatureKind::CircularHolePattern { .. } => "[*]",
             FeatureKind::Fillet { .. } => "[R]",
-            FeatureKind::Chamfer { .. } => "[F]",
-            FeatureKind::Shell { .. } => "[W]",
-            FeatureKind::LoftConic { .. } => "[L]",
-            FeatureKind::RevolveBoss { .. } => "[↻]",
-            FeatureKind::MirrorBody { .. } => "[⇄]",
-            FeatureKind::SweepPipe { .. } => "[∿]",
-            FeatureKind::Draft { .. } => "[∠]",
-            FeatureKind::LinearPattern { .. } => "[▦]",
-            FeatureKind::CircularBodyPattern { .. } => "[◎]",
-            FeatureKind::RefPlane { .. } => "[P]",
-            FeatureKind::RefAxis { .. } => "[|]",
-            FeatureKind::RefPoint { .. } => "[·]",
-            FeatureKind::Rib { .. } => "[⊥]",
-            FeatureKind::MultiSketchLoft { .. } => "[⟐]",
-            FeatureKind::ImportedStep { .. } => "[I]",
+            FeatureKind::Chamfer { .. } => "[C]",
+            FeatureKind::AsymmetricChamfer { .. } => "[C2]",
+            FeatureKind::Shell { .. } => "[SH]",
+            FeatureKind::LoftConic { .. } => "[LF]",
+            FeatureKind::RevolveBoss { .. } => "[RV]",
+            FeatureKind::MirrorBody { .. } => "[MR]",
+            FeatureKind::SweepPipe { .. } => "[SW]",
+            FeatureKind::Draft { .. } => "[DR]",
+            FeatureKind::LinearPattern { .. } => "[LP]",
+            FeatureKind::CircularBodyPattern { .. } => "[CP]",
+            FeatureKind::RefPlane { .. } => "[PL]",
+            FeatureKind::RefAxis { .. } => "[AX]",
+            FeatureKind::RefPoint { .. } => "[PT]",
+            FeatureKind::Rib { .. } => "[RB]",
+            FeatureKind::MultiSketchLoft { .. } => "[ML]",
+            FeatureKind::ImportedStep { .. } => "[ST]",
+            FeatureKind::BooleanCombine { .. } => "[BL]",
         }
     }
 }
@@ -460,6 +499,10 @@ pub struct PartDocument {
     pub configurations: Vec<PartConfiguration>,
     #[serde(default)]
     pub active_configuration: Option<String>,
+    #[serde(default)]
+    pub parameters: Vec<GlobalParameter>,
+    #[serde(default)]
+    pub parameter_bindings: Vec<ParameterBinding>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -556,6 +599,8 @@ pub struct RebuildOutput {
     pub diagnostics: Vec<FeatureDiagnostic>,
     pub sketch_reports: HashMap<FeatureId, SolveReport>,
     pub reference_geometry: Vec<RefGeometry>,
+    pub resolved_parameters: HashMap<String, f64>,
+    pub dag: DependencyGraph,
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
@@ -655,7 +700,53 @@ impl PartDocument {
             rollback_count: None,
             configurations: Vec::new(),
             active_configuration: None,
+            parameters: Vec::new(),
+            parameter_bindings: Vec::new(),
             next_id: 1,
+        }
+    }
+
+    pub fn dependency_graph(&self) -> DependencyGraph {
+        DependencyGraph::build(&self.features)
+    }
+
+    pub fn move_feature_checked(&mut self, id: FeatureId, target_idx: usize) -> Result<(), String> {
+        DependencyGraph::can_move(&self.features, id, target_idx)?;
+        let from_idx = self
+            .features
+            .iter()
+            .position(|f| f.id == id)
+            .ok_or_else(|| format!("Feature #{id} nicht gefunden"))?;
+        let feat = self.features.remove(from_idx);
+        self.features.insert(target_idx, feat);
+        Ok(())
+    }
+
+    pub fn set_parameter(&mut self, name: impl Into<String>, expr: impl Into<String>, unit: impl Into<String>, comment: impl Into<String>) {
+        let name = name.into();
+        if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
+            p.expr = expr.into();
+            p.unit = unit.into();
+            p.comment = comment.into();
+        } else {
+            self.parameters.push(GlobalParameter::with_comment(name, expr, unit, comment));
+        }
+    }
+
+    pub fn bind_parameter(&mut self, feature_id: FeatureId, field: impl Into<String>, expr: impl Into<String>) {
+        let field = field.into();
+        if let Some(b) = self
+            .parameter_bindings
+            .iter_mut()
+            .find(|b| b.feature_id == feature_id && b.field == field)
+        {
+            b.expr = expr.into();
+        } else {
+            self.parameter_bindings.push(ParameterBinding {
+                feature_id,
+                field,
+                expr: expr.into(),
+            });
         }
     }
 
@@ -663,6 +754,11 @@ impl PartDocument {
     pub fn sample_hainbuch_flange() -> Self {
         let mut doc = Self::empty("Hainbuch_Spannflansch_DN110");
         doc.material = MaterialKind::AlloySteel42CrMo4;
+        doc.set_parameter("Flansch_D", "110", "mm", "Aussendurchmesser Grundflansch");
+        doc.set_parameter("Flansch_H", "18", "mm", "Flanschhoehe");
+        doc.set_parameter("Nabe_H", "26", "mm", "Spannnabenhoehe");
+        doc.set_parameter("Teilkreis", "Flansch_D * 0.8", "mm", "Lochkreisdurchmesser 6x M10");
+        doc.set_parameter("Verrundung_R", "1.0", "mm", "Kantenverrundung");
 
         // 1. Base Flange Sketch (Ø110 mm on Top Plane)
         let mut sk_base = Sketch2D::new();
@@ -964,16 +1060,60 @@ impl PartDocument {
         linear_deflection: f64,
     ) -> RebuildOutput {
         let t0 = Instant::now();
+        let dag = DependencyGraph::build(&self.features);
+        let (resolved_parameters, param_errors) = resolve_parameters(&self.parameters);
+        let mut pre_diagnostics = Vec::new();
+        for (pname, perr) in param_errors {
+            pre_diagnostics.push(FeatureDiagnostic::error(
+                0,
+                DiagCode::InvalidParameter,
+                format!("Parameter '{pname}': {perr}"),
+            ));
+        }
+
+        // Apply live parameter bindings onto evaluation features so cache hashes reflect resolved values.
+        let eval_features: Vec<FeatureNode> = if self.parameter_bindings.is_empty() {
+            self.features.clone()
+        } else {
+            let mut cloned = self.features.clone();
+            for b in &self.parameter_bindings {
+                match eval_expression(&b.expr, &resolved_parameters) {
+                    Ok(val) => {
+                        if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
+                            if !apply_feature_field(&mut node.kind, &b.field, val) {
+                                pre_diagnostics.push(FeatureDiagnostic::warning(
+                                    b.feature_id,
+                                    DiagCode::InvalidParameter,
+                                    format!(
+                                        "Parameterbindung ignoriert: Feld '{}' existiert nicht auf '{}'",
+                                        b.field, node.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        pre_diagnostics.push(FeatureDiagnostic::error(
+                            b.feature_id,
+                            DiagCode::InvalidParameter,
+                            format!("Gleichung für Feld '{}': {e}", b.field),
+                        ));
+                    }
+                }
+            }
+            cloned
+        };
+
         let limit = self
             .rollback_count
-            .unwrap_or(self.features.len())
-            .min(self.features.len());
+            .unwrap_or(eval_features.len())
+            .min(eval_features.len());
 
         let (mut state, reused_features, evaluated_features) =
             if let Some(c) = cache.as_deref_mut() {
-                let mut chain_hashes = Vec::with_capacity(self.features.len());
+                let mut chain_hashes = Vec::with_capacity(eval_features.len());
                 let mut prev_hash = CACHE_FORMAT;
-                for feat in &self.features {
+                for feat in &eval_features {
                     let h = compute_feature_chain_hash(prev_hash, feat);
                     chain_hashes.push(h);
                     prev_hash = h;
@@ -1004,7 +1144,7 @@ impl PartDocument {
 
                 let mut snapshot_ok = true;
                 for i in start..limit {
-                    st.apply_feature(&self.features[i]);
+                    st.apply_feature(&eval_features[i]);
                     if snapshot_ok && i == c.entries.len() && c.entries.len() < MAX_CACHE_ENTRIES {
                         match st.try_clone() {
                             Ok(cloned) => c.entries.push(CacheEntry {
@@ -1021,11 +1161,16 @@ impl PartDocument {
                 (st, start, limit.saturating_sub(start))
             } else {
                 let mut st = EvalState::new();
-                for feat in &self.features[..limit] {
+                for feat in &eval_features[..limit] {
                     st.apply_feature(feat);
                 }
                 (st, 0, limit)
             };
+
+        if !pre_diagnostics.is_empty() {
+            pre_diagnostics.extend(state.diagnostics);
+            state.diagnostics = pre_diagnostics;
+        }
 
         let (mesh, mass_props) = if let Some(ref solid) = state.current_solid {
             (
@@ -1060,11 +1205,56 @@ impl PartDocument {
             diagnostics: state.diagnostics,
             sketch_reports: state.sketch_reports,
             reference_geometry: state.ref_geometry,
+            resolved_parameters,
+            dag,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
         }
     }
+}
+
+fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
+    match (kind, field) {
+        (FeatureKind::ExtrudeBoss { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::ExtrudeCut { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::Fillet { radius_mm, .. }, "radius_mm") => *radius_mm = val,
+        (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => *distance_mm = val,
+        (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm") => *dist1_mm = val,
+        (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm") => *dist2_mm = val,
+        (FeatureKind::Shell { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::HoleWizard { diameter_mm, .. }, "diameter_mm") => *diameter_mm = val,
+        (FeatureKind::HoleWizard { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::HoleWizard { x_mm, .. }, "x_mm") => *x_mm = val,
+        (FeatureKind::HoleWizard { y_mm, .. }, "y_mm") => *y_mm = val,
+        (FeatureKind::HoleWizard { counterbore_dia_mm, .. }, "counterbore_dia_mm") => {
+            *counterbore_dia_mm = val
+        }
+        (FeatureKind::HoleWizard { counterbore_depth_mm, .. }, "counterbore_depth_mm") => {
+            *counterbore_depth_mm = val
+        }
+        (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
+            *bolt_circle_dia_mm = val
+        }
+        (FeatureKind::CircularHolePattern { hole_dia_mm, .. }, "hole_dia_mm") => *hole_dia_mm = val,
+        (FeatureKind::CircularHolePattern { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::RevolveBoss { angle_deg, .. }, "angle_deg") => *angle_deg = val,
+        (FeatureKind::Draft { angle_deg, .. }, "angle_deg") => *angle_deg = val,
+        (FeatureKind::LoftConic { bottom_dia_mm, .. }, "bottom_dia_mm") => *bottom_dia_mm = val,
+        (FeatureKind::LoftConic { mid_dia_mm, .. }, "mid_dia_mm") => *mid_dia_mm = val,
+        (FeatureKind::LoftConic { top_dia_mm, .. }, "top_dia_mm") => *top_dia_mm = val,
+        (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => *height_mm = val,
+        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => *spacing_x_mm = val,
+        (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => *spacing_z_mm = val,
+        (FeatureKind::RefPlane { plane }, "offset_mm") => plane.offset_mm = val,
+        (FeatureKind::RefPlane { plane }, "angle_deg") => plane.angle_deg = val,
+        (FeatureKind::Sketch { plane, .. }, "offset_mm") => plane.offset_mm = val,
+        (FeatureKind::Rib { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::Rib { height_mm, .. }, "height_mm") => *height_mm = val,
+        (FeatureKind::BooleanCombine { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        _ => return false,
+    }
+    true
 }
 
 fn compute_feature_chain_hash(prev_hash: u64, feat: &FeatureNode) -> u64 {
@@ -1996,6 +2186,138 @@ impl EvalState {
                 }
                 Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
+            FeatureKind::SketchOnFace {
+                face_id,
+                face_signature,
+                fallback_plane,
+                sketch,
+            } => {
+                let frame = if let Some(ref base) = self.current_solid {
+                    let mesh = base.tessellate(0.5, 0.5);
+                    let res = resolve_faces(&mesh, &[*face_id], std::slice::from_ref(face_signature));
+                    let resolved_id = res.ids.first().copied().unwrap_or(*face_id);
+                    if let Some(ff) = base.planar_face_frame(resolved_id) {
+                        ff
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::warning(
+                            feat.id,
+                            DiagCode::ReferenceUncertain,
+                            "Referenzfläche nicht planar oder nicht gefunden – Fallback-Ebene verwendet",
+                        ));
+                        fallback_plane.to_frame()
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::warning(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkörper für Skizze auf Fläche – Fallback-Ebene verwendet",
+                    ));
+                    fallback_plane.to_frame()
+                };
+
+                let mut sk = sketch.clone();
+                let report = sk.solve();
+                let status = report.status;
+                self.sketch_reports.insert(feat.id, report);
+                match status {
+                    SolveStatus::Inconsistent | SolveStatus::NotConverged => {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::SketchInconsistent,
+                            "Skizze auf Fläche konnte nicht gelöst werden",
+                        ));
+                        self.failed_sketches.insert(feat.id);
+                    }
+                    _ => {
+                        let profiles = sk.extract_profiles();
+                        self.sketches.insert(feat.id, (frame, profiles));
+                    }
+                }
+            }
+            FeatureKind::AsymmetricChamfer {
+                edge_ids,
+                edge_signatures,
+                dist1_mm,
+                dist2_mm,
+            } => {
+                if *dist1_mm <= 0.0 || *dist2_mm <= 0.0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Beide Fasenabstände müssen > 0 mm sein",
+                    ));
+                } else if let Some(base) = self.current_solid.take() {
+                    let target_ids = if edge_signatures.is_empty() {
+                        edge_ids.clone()
+                    } else {
+                        let mesh = base.tessellate(0.5, 0.5);
+                        resolve_edges(&mesh, edge_ids, edge_signatures).ids
+                    };
+                    match base.chamfer_two_dist(&target_ids, *dist1_mm, *dist2_mm) {
+                        Ok(res) => self.current_solid = Some(res),
+                        Err(e) => {
+                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.current_solid = Some(base);
+                        }
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkörper für asymmetrische Fase vorhanden",
+                    ));
+                }
+            }
+            FeatureKind::BooleanCombine {
+                op,
+                secondary_sketch_id,
+                depth_mm,
+                symmetric,
+            } => {
+                if *depth_mm <= 0.001 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Tiefe für Boolesche Operation muss > 0,001 mm sein",
+                    ));
+                } else if let Some((frame, profiles)) = self.sketches.get(secondary_sketch_id) {
+                    if let Some(prof) = profiles.first() {
+                        match extrude_profile(*frame, prof, *depth_mm, *symmetric) {
+                            Ok(sec_solid) => {
+                                if let Some(base) = self.current_solid.take() {
+                                    let res = match op {
+                                        BooleanOp::Fuse => base.fuse(&sec_solid),
+                                        BooleanOp::Cut => base.cut(&sec_solid),
+                                        BooleanOp::Common => base.intersect(&sec_solid),
+                                    };
+                                    match res {
+                                        Ok(out) => self.current_solid = Some(out),
+                                        Err(e) => {
+                                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                            self.current_solid = Some(base);
+                                        }
+                                    }
+                                } else {
+                                    self.current_solid = Some(sec_solid);
+                                }
+                            }
+                            Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        }
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoClosedProfiles,
+                            "Skizze für Boolesche Operation hat kein geschlossenes Profil",
+                        ));
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::MissingReference,
+                        format!("Skizze #{secondary_sketch_id} nicht gefunden"),
+                    ));
+                }
+            }
         }
     }
 }
@@ -3005,5 +3327,169 @@ mod tests {
         let o2 = doc.rebuild_incremental(&mut cache, 0.18);
         assert_eq!(o2.reused_features, n);
         assert_eq!(o2.evaluated_features, 0);
+    }
+
+    #[test]
+    fn global_parameters_drive_extrude_depth_and_volume() {
+        let mut doc = PartDocument::empty("ParamBlock");
+        doc.set_parameter("H", "20", "mm", "Blockhoehe");
+        doc.set_parameter("DoubleH", "H * 2", "mm", "Doppelte Hoehe");
+
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 30.0, 30.0, false);
+        let sk_id = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk,
+            },
+        );
+        let ext_id = doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 5.0, // overridden by binding
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.bind_parameter(ext_id, "depth_mm", "H");
+
+        let o1 = doc.rebuild(0.2);
+        assert!(!o1.has_errors(), "unexpected errors: {:?}", o1.diagnostics);
+        assert!((o1.mass_props.volume_mm3 - 18_000.0).abs() < 10.0);
+
+        doc.bind_parameter(ext_id, "depth_mm", "DoubleH");
+        let o2 = doc.rebuild(0.2);
+        assert!(!o2.has_errors());
+        assert!((o2.mass_props.volume_mm3 - 36_000.0).abs() < 10.0);
+    }
+
+    #[test]
+    fn sketch_on_face_follows_upstream_extrude_height() {
+        let mut doc = PartDocument::empty("FaceSketchPart");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(-25.0, -25.0, 25.0, 25.0, false);
+        let sk1_id = doc.push_feature(
+            "BasisSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk1,
+            },
+        );
+        let ext1_id = doc.push_feature(
+            "BasisBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let initial = doc.rebuild(0.2);
+        let top_face = initial
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+        let top_sig = FaceSignature::from(top_face);
+
+        let mut sk2 = Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 10.0, false);
+        let sk2_id = doc.push_feature(
+            "SkizzeAufOberseite",
+            FeatureKind::SketchOnFace {
+                face_id: top_face.id,
+                face_signature: top_sig,
+                fallback_plane: PlaneRef::new(BasePlane::Top, 20.0),
+                sketch: sk2,
+            },
+        );
+        doc.push_feature(
+            "Zapfen",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let out1 = doc.rebuild(0.2);
+        assert!(!out1.has_errors(), "errors: {:?}", out1.diagnostics);
+        assert!((out1.mass_props.bbox_max[1] - 35.0).abs() < 0.5);
+
+        // Increase base block height from 20 -> 45 mm; top boss must ride along to Y=60 mm!
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(ext1_id).unwrap().kind {
+            *depth_mm = 45.0;
+        }
+        let out2 = doc.rebuild(0.2);
+        assert!(!out2.has_errors(), "errors after height resize: {:?}", out2.diagnostics);
+        assert!(
+            (out2.mass_props.bbox_max[1] - 60.0).abs() < 0.5,
+            "expected boss to follow face to Y=60, got {}",
+            out2.mass_props.bbox_max[1]
+        );
+    }
+
+    #[test]
+    fn asymmetric_chamfer_boolean_common_and_dag_move_guard() {
+        let mut doc = PartDocument::empty("Stage2Comb");
+        let mut sk1 = Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let s1 = doc.push_feature(
+            "S1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk1,
+            },
+        );
+        let e1 = doc.push_feature(
+            "E1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Moving ExtrudeBoss before its referenced Sketch must be blocked by DAG guard
+        assert!(doc.move_feature_checked(e1, 0).is_err());
+
+        doc.push_feature(
+            "AsymFase",
+            FeatureKind::AsymmetricChamfer {
+                edge_ids: vec![1],
+                edge_signatures: Vec::new(),
+                dist1_mm: 1.5,
+                dist2_mm: 3.0,
+            },
+        );
+        let mut sk2 = Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 18.0, false);
+        let s2 = doc.push_feature(
+            "S2",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: sk2,
+            },
+        );
+        doc.push_feature(
+            "Schnittmenge",
+            FeatureKind::BooleanCombine {
+                op: BooleanOp::Common,
+                secondary_sketch_id: s2,
+                depth_mm: 30.0,
+                symmetric: true,
+            },
+        );
+
+        let out = doc.rebuild(0.2);
+        assert!(!out.has_errors(), "errors: {:?}", out.diagnostics);
+        assert!(out.mass_props.volume_mm3 > 10_000.0 && out.mass_props.volume_mm3 < 22_000.0);
+        assert!(out.dag.parents_of(e1).contains(&s1));
     }
 }

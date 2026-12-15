@@ -14,6 +14,7 @@ pub type MateId = u32;
 pub enum ComponentSource {
     EmbeddedPart(Box<PartDocument>),
     StepFile { path: PathBuf },
+    SubAssembly(Box<AssemblyDocument>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +65,18 @@ pub enum MateKind {
     Distance { axis: MateAxis, distance_mm: f64 },
     Revolute { axis: MateAxis, angle_deg: f64 },
     Slider { axis: MateAxis, travel_mm: f64 },
+    Parallel { axis: MateAxis },
+    Perpendicular { axis: MateAxis },
+    Angle { axis: MateAxis, angle_deg: f64 },
+    LimitDistance { axis: MateAxis, min_mm: f64, max_mm: f64 },
+    GearRatio { axis: MateAxis, ratio: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComponentDofStatus {
+    Fixed,
+    FullyConstrained,
+    UnderConstrained(u8),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +154,10 @@ pub struct AssemblyBuildOutput {
     pub collisions: Vec<AssemblyCollision>,
     pub bom: Vec<BomItem>,
     pub total_mass_grams: f64,
+    pub center_of_gravity_mm: [f64; 3],
+    pub min_clearance_mm: Option<f64>,
+    pub dof_status: HashMap<ComponentId, ComponentDofStatus>,
+    pub mate_residual_mm: f64,
     pub compound_solid: Option<BrepSolid>,
     pub diagnostics: Vec<String>,
     pub elapsed_ms: f64,
@@ -202,6 +219,32 @@ impl AssemblyDocument {
             name: name.into(),
             part_number: part_number.into(),
             source: ComponentSource::StepFile { path },
+            translation_mm,
+            rotation_deg,
+            fixed,
+            suppressed: false,
+            color,
+        });
+        id
+    }
+
+    pub fn add_subassembly_component(
+        &mut self,
+        name: impl Into<String>,
+        part_number: impl Into<String>,
+        sub: AssemblyDocument,
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+        fixed: bool,
+        color: [f32; 3],
+    ) -> ComponentId {
+        let id = self.next_comp_id;
+        self.next_comp_id += 1;
+        self.components.push(AssemblyComponent {
+            id,
+            name: name.into(),
+            part_number: part_number.into(),
+            source: ComponentSource::SubAssembly(Box::new(sub)),
             translation_mm,
             rotation_deg,
             fixed,
@@ -461,8 +504,11 @@ impl AssemblyDocument {
             fixed_map.insert(c.id, c.fixed);
         }
 
-        // 2. Iterative Mate Solver (6 Gauss-Seidel passes handle chains A -> B -> C)
-        for _ in 0..6 {
+        // 2. Coupled Iterative 6-DOF Mate Solver (up to 24 Gauss-Seidel passes with convergence check)
+        let mut mate_residual_mm = 0.0_f64;
+        let mut constrained_dofs: HashMap<ComponentId, u8> = HashMap::new();
+        for _ in 0..24 {
+            let mut max_delta = 0.0_f64;
             for mate in &self.mates {
                 if mate.suppressed {
                     continue;
@@ -477,8 +523,10 @@ impl AssemblyDocument {
                 {
                     continue;
                 }
-                let mut pb = *pos.get(&mate.comp_b).unwrap();
-                let mut rb = *rot.get(&mate.comp_b).unwrap();
+                let prev_p = *pos.get(&mate.comp_b).unwrap();
+                let prev_r = *rot.get(&mate.comp_b).unwrap();
+                let mut pb = prev_p;
+                let mut rb = prev_r;
                 match &mate.kind {
                     MateKind::Rigid { offset_mm } => {
                         pb = [
@@ -522,10 +570,75 @@ impl AssemblyDocument {
                         }
                         pb[i] = pa[i] + *travel_mm;
                     }
+                    MateKind::Parallel { axis } => {
+                        let i = axis.index();
+                        rb[i] = ra[i];
+                    }
+                    MateKind::Perpendicular { axis } => {
+                        let i = axis.index();
+                        rb[i] = ra[i] + 90.0;
+                    }
+                    MateKind::Angle { axis, angle_deg } => {
+                        let i = axis.index();
+                        rb[i] = ra[i] + *angle_deg;
+                    }
+                    MateKind::LimitDistance {
+                        axis,
+                        min_mm,
+                        max_mm,
+                    } => {
+                        let i = axis.index();
+                        let rel = pb[i] - pa[i];
+                        let clamped = rel.clamp(*min_mm, *max_mm);
+                        pb[i] = pa[i] + clamped;
+                    }
+                    MateKind::GearRatio { axis, ratio } => {
+                        let i = axis.index();
+                        rb[i] = -ra[i] * (*ratio);
+                    }
+                }
+                for k in 0..3 {
+                    max_delta = max_delta
+                        .max((pb[k] - prev_p[k]).abs())
+                        .max((rb[k] - prev_r[k]).abs());
                 }
                 pos.insert(mate.comp_b, pb);
                 rot.insert(mate.comp_b, rb);
             }
+            mate_residual_mm = max_delta;
+            if max_delta < 1e-5 {
+                break;
+            }
+        }
+
+        for mate in &self.mates {
+            if mate.suppressed {
+                continue;
+            }
+            let removed: u8 = match &mate.kind {
+                MateKind::Rigid { .. } => 6,
+                MateKind::Revolute { .. } | MateKind::Slider { .. } => 5,
+                MateKind::Concentric { .. } => 4,
+                MateKind::Coincident { .. } => 3,
+                MateKind::Parallel { .. } | MateKind::Perpendicular { .. } | MateKind::Angle { .. } => 2,
+                MateKind::Distance { .. } | MateKind::LimitDistance { .. } | MateKind::GearRatio { .. } => 1,
+            };
+            let entry = constrained_dofs.entry(mate.comp_b).or_insert(0);
+            *entry = (*entry).saturating_add(removed);
+        }
+        let mut dof_status = HashMap::new();
+        for c in &self.components {
+            let st = if c.fixed {
+                ComponentDofStatus::Fixed
+            } else {
+                let rem = *constrained_dofs.get(&c.id).unwrap_or(&0);
+                if rem >= 6 {
+                    ComponentDofStatus::FullyConstrained
+                } else {
+                    ComponentDofStatus::UnderConstrained(6 - rem)
+                }
+            };
+            dof_status.insert(c.id, st);
         }
 
         // 3. Build local B-Rep solids and apply solved + exploded transforms
@@ -566,6 +679,13 @@ impl AssemblyDocument {
                         (None, MaterialKind::AlloySteel42CrMo4)
                     }
                 },
+                ComponentSource::SubAssembly(sub) => {
+                    let sub_out = sub.solve_and_build(linear_deflection);
+                    for d in sub_out.diagnostics {
+                        diagnostics.push(format!("{} > {}", comp.name, d));
+                    }
+                    (sub_out.compound_solid, MaterialKind::AlloySteel42CrMo4)
+                }
             };
             let Some(local_solid) = local_solid_opt else {
                 continue;
@@ -637,12 +757,17 @@ impl AssemblyDocument {
             }
         }
 
-        // 5. Build combined STEP compound & render meshes
+        // 5. Build combined STEP compound, assembly CoG, min clearance & render meshes
         let mut compound_solid: Option<BrepSolid> = None;
         let mut render_components = Vec::with_capacity(built.len());
         let mut total_mass_grams = 0.0;
+        let mut cog_accum = [0.0_f64; 3];
         for b in &built {
             total_mass_grams += b.mass_grams;
+            let mp_a = b.solid.mass_properties();
+            cog_accum[0] += mp_a.center_of_mass[0] * b.mass_grams;
+            cog_accum[1] += mp_a.center_of_mass[1] * b.mass_grams;
+            cog_accum[2] += mp_a.center_of_mass[2] * b.mass_grams;
             compound_solid = match compound_solid {
                 None => b.display_solid.deep_copy().ok(),
                 Some(acc) => acc.combine_compound(&b.display_solid).ok().or(Some(acc)),
@@ -661,6 +786,20 @@ impl AssemblyDocument {
                 mesh,
             });
         }
+        let center_of_gravity_mm = if total_mass_grams > 1e-6 {
+            [
+                cog_accum[0] / total_mass_grams,
+                cog_accum[1] / total_mass_grams,
+                cog_accum[2] / total_mass_grams,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let min_clearance_mm = collisions
+            .iter()
+            .filter(|c| !c.report.interferes)
+            .map(|c| c.report.min_distance_mm)
+            .reduce(f64::min);
 
         // 6. Bill of Materials (BOM)
         let mut bom_order: Vec<(String, String, String)> = Vec::new();
@@ -696,6 +835,10 @@ impl AssemblyDocument {
             collisions,
             bom,
             total_mass_grams,
+            center_of_gravity_mm,
+            min_clearance_mm,
+            dof_status,
+            mate_residual_mm,
             compound_solid,
             diagnostics,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -767,5 +910,26 @@ mod tests {
         let out = loaded.solve_and_build(0.3);
         // Collet should be exploded higher than its assembled Y=36.5
         assert!(out.components[1].translation_mm[1] > 50.0);
+    }
+
+    #[test]
+    fn subassembly_limit_gear_mates_clearance_and_cog() {
+        let mut sub = AssemblyDocument::empty("SubSpindle");
+        let base_part = PartDocument::sample_hainbuch_flange();
+        sub.add_part_component("FlanschSub", "SUB-01", base_part.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7, 0.7, 0.75]);
+
+        let mut top = AssemblyDocument::empty("TopMachine");
+        let c1 = top.add_subassembly_component("SpindelBaugruppe", "ASM-100", sub, [0.0, 0.0, 0.0], [0.0; 3], true, [0.7, 0.7, 0.75]);
+        let c2 = top.add_part_component("Gegenstueck", "PRT-200", base_part, [0.0, 200.0, 0.0], [0.0; 3], false, [0.8, 0.2, 0.2]);
+        top.add_mate("LimitY", c1, c2, MateKind::LimitDistance { axis: MateAxis::Y, min_mm: 70.0, max_mm: 120.0 });
+        top.add_mate("GearY", c1, c2, MateKind::GearRatio { axis: MateAxis::Y, ratio: 2.0 });
+
+        let out = top.solve_and_build(0.35);
+        assert_eq!(out.components.len(), 2);
+        assert!(out.mate_residual_mm < 1e-4);
+        assert!((out.components[1].translation_mm[1] - 120.0).abs() < 1e-3);
+        assert!(out.min_clearance_mm.unwrap_or(0.0) > 10.0);
+        assert!(out.center_of_gravity_mm[1] > 40.0);
+        assert_eq!(out.dof_status.get(&c1), Some(&ComponentDofStatus::Fixed));
     }
 }
