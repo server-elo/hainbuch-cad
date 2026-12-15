@@ -150,7 +150,7 @@ pub fn draw_dialogs(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(RichText::new("✓ Wiederherstellen").strong().color(CAD_GREEN))
+                        .button(RichText::new("Wiederherstellen").strong().color(CAD_GREEN))
                         .clicked()
                     {
                         *show_recovery_prompt = false;

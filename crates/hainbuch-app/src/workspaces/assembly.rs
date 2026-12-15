@@ -234,7 +234,7 @@ pub fn ui_assembly(
             if hits == 0 {
                 ui.colored_label(CAD_GREEN, "0 Kollisionen (OK)");
             } else {
-                ui.colored_label(HAINBUCH_RED, format!("⚠ {hits} Kollision(en) erkannt!"));
+                ui.colored_label(HAINBUCH_RED, format!("[!] {hits} Kollision(en) erkannt!"));
             }
         });
 

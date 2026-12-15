@@ -268,7 +268,7 @@ pub fn ui_sketch_canvas(
             changed = true;
         }
         if ui
-            .add_enabled(!sel.is_empty(), egui::Button::new("✕ Entf.").small())
+            .add_enabled(!sel.is_empty(), egui::Button::new("Entfernen").small())
             .clicked()
         {
             for eid in sel {
@@ -295,7 +295,7 @@ pub fn ui_sketch_canvas(
                                 .suffix(" mm"),
                         );
                     }
-                    if ui.button(RichText::new("✓ Uebernehmen").color(CAD_GREEN)).clicked()
+                    if ui.button(RichText::new("[OK] Uebernehmen").color(CAD_GREEN)).clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         commit_dim = true;

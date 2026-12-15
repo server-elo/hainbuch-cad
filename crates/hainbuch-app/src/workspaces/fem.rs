@@ -104,7 +104,7 @@ pub fn ui_fem(
                 ui.selectable_value(&mut state.fem_cfg.mesher, FemMesherKind::VoxelHex8, "Voxel Hex8 (Naeherung)");
             });
         if gmsh_found {
-            ui.colored_label(CAD_GREEN, "✓ Gmsh erkannt");
+            ui.colored_label(CAD_GREEN, "OK: Gmsh erkannt");
         } else {
             ui.colored_label(CAD_AMBER, "Gmsh nicht gefunden (Voxel-Fallback)");
         }

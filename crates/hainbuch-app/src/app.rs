@@ -680,17 +680,20 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Interactive 3D View Cube + XYZ Triad (top-right corner)
+                // Interactive 3D View Cube + XYZ Triad (top-right corner, safely below Heads-Up toolbar)
                 draw_view_cube(ui, rect, &mut self.camera);
 
-                // Floating SolidWorks Heads-Up View Toolbar
+                // Floating SolidWorks Heads-Up View Toolbar (constrained strictly inside 3D viewport)
+                let hud_max_w = (rect.width() - 16.0).max(200.0);
                 egui::Area::new(egui::Id::new("heads_up_toolbar_v3"))
-                    .fixed_pos(rect.center_top() + Vec2::new(-250.0, 10.0))
+                    .fixed_pos(rect.left_top() + Vec2::new(8.0, 8.0))
+                    .constrain_to(rect)
                     .show(ctx, |ui| {
+                        ui.set_max_width(hud_max_w);
                         egui::Frame::popup(ui.style())
-                            .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 236))
+                            .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 238))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.small_button("Fit (F)").clicked() {
                                         self.camera.fit_bbox(
                                             self.ctrl.mass_props.bbox_min,

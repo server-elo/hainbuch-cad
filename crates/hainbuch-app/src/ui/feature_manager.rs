@@ -36,15 +36,15 @@ pub fn draw_feature_manager(
 
     egui::SidePanel::left("feature_manager")
         .resizable(true)
-        .default_width(290.0)
-        .min_width(235.0)
-        .max_width(420.0)
+        .default_width(255.0)
+        .min_width(215.0)
+        .max_width(400.0)
         .show(ctx, |ui| {
             // Header + Dirty marker
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("FeatureManager").size(15.0).strong());
                 if ctrl.dirty {
-                    ui.colored_label(HAINBUCH_RED, RichText::new("● Geaendert").small().strong());
+                    ui.colored_label(HAINBUCH_RED, RichText::new("* Geaendert").small().strong());
                 }
             });
             ui.horizontal(|ui| {
@@ -111,7 +111,7 @@ pub fn draw_feature_manager(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Rollback:").strong().small());
                 if ui
-                    .add_enabled(current_limit > 0, egui::Button::new("▲").small())
+                    .add_enabled(current_limit > 0, egui::Button::new("Zurueck").small())
                     .on_hover_text("Ein Feature zurueckrollen")
                     .clicked()
                 {
@@ -119,7 +119,7 @@ pub fn draw_feature_manager(
                     ctrl.rebuild_no_autosave();
                 }
                 if ui
-                    .add_enabled(current_limit < total, egui::Button::new("▼").small())
+                    .add_enabled(current_limit < total, egui::Button::new("Vor").small())
                     .on_hover_text("Ein Feature vorrollen")
                     .clicked()
                 {
@@ -181,7 +181,7 @@ pub fn draw_feature_manager(
                     // 1. Solid Bodies Folder
                     let body_cnt = ctrl.mass_props.num_solids;
                     egui::CollapsingHeader::new(
-                        RichText::new(format!("■ Volumenkoerper ({body_cnt})")).strong(),
+                        RichText::new(format!("[B] Volumenkoerper ({body_cnt})")).strong(),
                     )
                     .default_open(false)
                     .show(ui, |ui| {
@@ -206,7 +206,7 @@ pub fn draw_feature_manager(
                     });
 
                     // 2. Reference Geometry Folder
-                    egui::CollapsingHeader::new(RichText::new("◇ Referenzgeometrie").strong())
+                    egui::CollapsingHeader::new(RichText::new("[E] Referenzgeometrie").strong())
                         .default_open(false)
                         .show(ui, |ui| {
                             for plane in [BasePlane::Front, BasePlane::Top, BasePlane::Right] {
@@ -229,7 +229,7 @@ pub fn draw_feature_manager(
                         if idx == current_limit {
                             ui.colored_label(
                                 CAD_AMBER,
-                                "════════ Rollback-Leiste ════════",
+                                "-------- Rollback-Leiste --------",
                             );
                         }
 
@@ -244,7 +244,7 @@ pub fn draw_feature_manager(
                         if folder != last_folder {
                             if let Some(ref fld) = folder {
                                 ui.label(
-                                    RichText::new(format!("📁 Ordner: {fld}"))
+                                    RichText::new(format!("[Ordner] {fld}"))
                                         .small()
                                         .strong()
                                         .color(Color32::from_rgb(70, 82, 102)),
@@ -302,28 +302,28 @@ pub fn draw_feature_manager(
                     }
 
                     if current_limit == total {
-                        ui.colored_label(CAD_AMBER, "════════ Rollback-Leiste ════════");
+                        ui.colored_label(CAD_AMBER, "-------- Rollback-Leiste --------");
                     }
 
                     // Diagnostics summary inside tree footer
                     if !ctrl.diagnostics.is_empty() {
                         ui.separator();
                         ui.label(
-                            RichText::new(format!("⚠ Diagnose ({}):", ctrl.diagnostics.len()))
+                            RichText::new(format!("[!] Diagnose ({}):", ctrl.diagnostics.len()))
                                 .strong()
                                 .color(HAINBUCH_RED),
                         );
                         for diag in &ctrl.diagnostics {
                             ui.colored_label(
                                 HAINBUCH_RED,
-                                RichText::new(format!("• #{}: {}", diag.feature_id, diag.message))
+                                RichText::new(format!("- #{}: {}", diag.feature_id, diag.message))
                                     .small(),
                             );
                         }
                     } else {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("✓ Alle Features ohne Fehler aufgebaut")
+                            RichText::new("OK: Alle Features ohne Fehler aufgebaut")
                                 .small()
                                 .color(CAD_GREEN),
                         );
@@ -422,8 +422,8 @@ fn draw_feature_row(
     let row_resp = ui
         .horizontal(|ui| {
             if indented {
-                ui.add_space(16.0);
-                ui.label(RichText::new("└").small().color(CAD_MUTED));
+                ui.add_space(14.0);
+                ui.label(RichText::new("|-").small().color(CAD_MUTED));
             }
 
             // Inline rename editor on double-click
@@ -453,7 +453,7 @@ fn draw_feature_row(
                 *suppress_op = Some((feat_id, !sup_chk));
             }
 
-            let status_prefix = if has_err { "⚠ " } else { "" };
+            let status_prefix = if has_err { "[!] " } else { "" };
             let mut text = RichText::new(format!("{status_prefix}{icon} {name}"));
             if suppressed || rolled_back {
                 text = text.strikethrough().color(Color32::from_gray(145));
@@ -469,9 +469,9 @@ fn draw_feature_row(
 
             // Dependency badges when another feature is selected
             if is_parent {
-                ui.label(RichText::new("↑Eltern").small().color(CAD_AMBER));
+                ui.label(RichText::new("[Eltern]").small().color(CAD_AMBER));
             } else if is_child {
-                ui.label(RichText::new("↓Kind").small().color(CAD_BLUE));
+                ui.label(RichText::new("[Kind]").small().color(CAD_BLUE));
             }
 
             if resp.double_clicked() {
@@ -543,11 +543,11 @@ fn draw_feature_row(
                     ui.close_menu();
                 }
                 ui.separator();
-                if idx > 0 && ui.button("▲ Nach oben").clicked() {
+                if idx > 0 && ui.button("Nach oben").clicked() {
                     *move_op = Some((feat_id, idx - 1));
                     ui.close_menu();
                 }
-                if idx + 1 < feat_count && ui.button("▼ Nach unten").clicked() {
+                if idx + 1 < feat_count && ui.button("Nach unten").clicked() {
                     *move_op = Some((feat_id, idx + 1));
                     ui.close_menu();
                 }
@@ -565,7 +565,7 @@ fn draw_feature_row(
                 });
                 ui.separator();
                 if ui
-                    .button(RichText::new("✕ Loeschen").color(HAINBUCH_RED))
+                    .button(RichText::new("Loeschen").color(HAINBUCH_RED))
                     .clicked()
                 {
                     *delete_id = Some(feat_id);

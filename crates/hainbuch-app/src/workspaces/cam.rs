@@ -157,7 +157,7 @@ pub fn ui_cam(
                 ui.colored_label(
                     HAINBUCH_RED,
                     format!(
-                        "⚠ {} Verfahrweg- / {} Eilgang- / {} Halter- / {} Spannmittel-Konflikte!",
+                        "[!] {} Verfahrweg- / {} Eilgang- / {} Halter- / {} Spannmittel-Konflikte!",
                         cam.safety.travel_violations.len(),
                         cam.safety.rapid_collisions.len(),
                         cam.safety.holder_collisions.len(),

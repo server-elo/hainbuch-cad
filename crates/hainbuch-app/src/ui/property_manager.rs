@@ -32,9 +32,9 @@ pub fn draw_property_manager_panel(
 
     egui::SidePanel::right("property_manager_panel")
         .resizable(true)
-        .default_width(290.0)
-        .min_width(245.0)
-        .max_width(400.0)
+        .default_width(255.0)
+        .min_width(220.0)
+        .max_width(380.0)
         .show(ctx, |ui| {
             // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY — OK / Cancel!)
             if let Some(cmd) = pending_cmd.as_mut() {
@@ -58,13 +58,13 @@ pub fn draw_property_manager_panel(
 
                 ui.horizontal(|ui| {
                     if ui
-                        .button(RichText::new("✓ OK").strong().color(CAD_GREEN))
+                        .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
                         .clicked()
                     {
                         action = PropertyAction::CommitPendingFeature;
                     }
                     if ui
-                        .button(RichText::new("✕ Abbrechen").color(HAINBUCH_RED))
+                        .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
                         .clicked()
                     {
                         action = PropertyAction::CancelPendingFeature;
@@ -112,13 +112,13 @@ pub fn draw_property_manager_panel(
                             ui.separator();
                             ui.colored_label(
                                 HAINBUCH_RED,
-                                RichText::new(format!("⚠ Vorschau-Fehler: {err}")).small(),
+                                RichText::new(format!("[!] Vorschau-Fehler: {err}")).small(),
                             );
                         } else if cmd.preview_enabled && cmd.preview_mesh.is_some() {
                             ui.separator();
                             ui.colored_label(
                                 CAD_GREEN,
-                                RichText::new("✓ 3D-Vorschau gueltig — bereit fuer OK").small(),
+                                RichText::new("OK: 3D-Vorschau gueltig - bereit fuer OK").small(),
                             );
                         }
                     });
@@ -172,7 +172,7 @@ pub fn draw_property_manager_panel(
                             );
                             ui.horizontal(|ui| {
                                 if ui
-                                    .button(RichText::new("✓ Uebernehmen").strong().color(CAD_GREEN))
+                                    .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
                                     .clicked()
                                 {
                                     if let Some(lbl) = ctrl.commit_transaction() {
@@ -182,7 +182,7 @@ pub fn draw_property_manager_panel(
                                     }
                                 }
                                 if ui
-                                    .button(RichText::new("✕ Verwerfen").color(HAINBUCH_RED))
+                                    .button(RichText::new("Verwerfen").color(HAINBUCH_RED))
                                     .clicked()
                                 {
                                     ctrl.rollback_transaction();
@@ -212,7 +212,7 @@ pub fn draw_property_manager_panel(
                 if is_sketch {
                     if ui
                         .button(
-                            RichText::new("✎ Im 2D-Skizzierer bearbeiten")
+                            RichText::new("Im 2D-Skizzierer bearbeiten")
                                 .strong()
                                 .color(CAD_BLUE),
                         )

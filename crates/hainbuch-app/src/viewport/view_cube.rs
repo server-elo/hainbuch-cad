@@ -16,11 +16,12 @@ struct CubeFace {
 /// Renders an interactive 3D View Cube + XYZ triad in the top-right corner of `viewport_rect`.
 /// Supports clicking faces to snap views, clicking the Home/Iso button, or dragging the cube to orbit.
 pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut OrbitCamera) {
-    let cube_size = 112.0;
+    let cube_size = if viewport_rect.width() < 560.0 { 94.0 } else { 112.0 };
+    let top_offset = if viewport_rect.width() < 580.0 { 66.0 } else { 46.0 };
     let cube_rect = Rect::from_min_size(
         Pos2::new(
-            viewport_rect.right() - cube_size - 14.0,
-            viewport_rect.top() + 14.0,
+            viewport_rect.right() - cube_size - 12.0,
+            viewport_rect.top() + top_offset,
         ),
         Vec2::new(cube_size, cube_size + 22.0),
     );
@@ -127,7 +128,7 @@ pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut Orbit
         },
     ];
 
-    let scale = 30.0_f32;
+    let scale = if cube_size < 100.0 { 25.0_f32 } else { 30.0_f32 };
     let project = |p: Vec3| -> Pos2 {
         let q = rot * p;
         let persp = 4.5 / (4.5 - q.z);
@@ -224,7 +225,7 @@ pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut Orbit
     painter.text(
         iso_pos,
         egui::Align2::CENTER_CENTER,
-        "ISO ⌂",
+        "ISO",
         FontId::proportional(9.5),
         if iso_hov {
             Color32::from_rgb(209, 18, 26)
