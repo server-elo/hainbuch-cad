@@ -91,6 +91,11 @@ static std::string to_std_string(rust::Str s) {
 
 static constexpr double MAX_CAD_DIM = 1e6;
 
+// Guard OpenCASCADE modeling algorithms (BOPAlgo / ChFi3d / BRepOffsetAPI) against
+// internal static/global cache races in OCCT 7.6–7.9 when invoked concurrently from
+// parallel Rust test threads or concurrent HTTP workers.
+static std::recursive_mutex g_occt_kernel_mutex;
+
 static bool is_valid_pos(double v, double min_val = 1e-6) {
     return std::isfinite(v) && v > min_val && v <= MAX_CAD_DIM;
 }
@@ -393,6 +398,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
 }
 
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     try {
         BRepAlgoAPI_Fuse op(a.shape, b.shape);
         op.SetFuzzyValue(1e-5);
@@ -407,6 +413,7 @@ std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandl
 }
 
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     try {
         BRepAlgoAPI_Cut op(a.shape, b.shape);
         op.SetFuzzyValue(1e-5);
@@ -421,6 +428,7 @@ std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle
 }
 
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     try {
         BRepAlgoAPI_Common op(a.shape, b.shape);
         op.SetFuzzyValue(1e-5);
@@ -438,6 +446,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(radius, 1e-5)) {
         throw std::runtime_error("E_INVALID_INPUT|Fillet radius must be finite and > 0");
     }
@@ -500,6 +509,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(distance, 1e-5)) {
         throw std::runtime_error("E_INVALID_INPUT|Chamfer distance must be finite and > 0");
     }
@@ -551,6 +561,7 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(thickness, 1e-4)) {
         throw std::runtime_error("E_INVALID_INPUT|Shell wall thickness must be finite and > 0");
     }
@@ -745,6 +756,7 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double ox, double oy, double oz,
     double dx, double dy, double dz,
     double angle_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!std::isfinite(angle_deg) || std::abs(angle_deg) >= 85.0 ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
         !is_valid_dir(dx, dy, dz)) {
@@ -799,6 +811,7 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
     double spacing_x,
     uint32_t count_z,
     double spacing_z) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (count_x == 0 || count_z == 0) {
         throw std::runtime_error("E_INVALID_INPUT|Linear pattern counts must be >= 1");
     }
@@ -846,6 +859,7 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
     double ax_dx, double ax_dy, double ax_dz,
     uint32_t count,
     double total_angle_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (count == 0 || count > 256) {
         throw std::runtime_error("E_INVALID_INPUT|Circular pattern count must be between 1 and 256");
     }
@@ -1505,6 +1519,7 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
     rust::Slice<const uint32_t> edge_ids,
     double dist1,
     double dist2) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (!is_valid_pos(dist1, 1e-4) || !is_valid_pos(dist2, 1e-4)) {
         throw std::runtime_error("E_INVALID_PARAM|Chamfer-Abstände müssen endlich und > 0 sein");
     }
@@ -1752,6 +1767,7 @@ std::unique_ptr<ShapeHandle> section_half_space(
     const ShapeHandle& shape,
     double nx, double ny, double nz,
     double offset) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Leerer Koerper fuer Schnittansicht");
     }

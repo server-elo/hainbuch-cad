@@ -76,7 +76,11 @@ mod tests {
         assert_eq!(recovered.name, doc.name);
         assert_eq!(recovered.features.len(), doc.features.len());
         let out = recovered.rebuild(0.3);
-        assert!(!out.has_errors());
+        assert!(
+            !out.has_errors(),
+            "recovered flange rebuild failed: {:?}",
+            out.diagnostics
+        );
         assert!(out.solid.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
