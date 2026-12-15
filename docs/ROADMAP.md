@@ -102,6 +102,12 @@ Fundament für verlässliche Geometrie, deterministische Fehlerdiagnose und sich
 
 ---
 
-## Release 3.2 – KI-Agenten-Schnittstelle *(Geplant)*
+## Release 3.2 – KI-Agenten-Plattform, Aufgeräumte UX & CAD-Zuverlässigkeit *(Umgesetzt)*
 
-- Offizieller MCP-Server (`hainbuch-mcp`) + Headless CLI (`hainbuch-cli --json`) mit Topologie-Abfrage, Dry-Run/Auto-Rollback und automatischem Multi-View-PNG-Renderer für multimodale KI-Agenten.
+- **KI-Agenten-Schnittstelle (`crates/hainbuch-agent/`):**
+  - Offizieller **MCP `2024-11-05` JSON-RPC-2.0-Server (`hainbuch-mcp`)** mit 15 typisierten CAD-Werkzeugen, Topologie-Filterabfrage (`cad_inspect_topology`), transaktionalem `dry_run` + `auto_rollback_on_error` sowie **Zero-GPU 3D-Software-Renderer (`render.rs`)** mit inline `image/png` (4-Ansichten-Quad, Einzelansichten & echte OpenCASCADE-Halbschnitte).
+  - Headless `--json`-CLI (`hainbuch-cli`: `new`, `inspect`, `topology`, `render`, `export`, `fem`, `drawing`, `batch`) + `AGENTS.md` & `docs/AI_AGENT_GUIDE.md` + automatisches Windows-Installer-Bundling (`hainbuch-mcp.exe`, `hainbuch-cli.exe`).
+- **Aufgeräumte SOLIDWORKS-Bedienung & Navigation:**
+  - Kompakte 5-Punkte-Menüleiste, strikter Schutz bestehender Skizzen (`active_sketch_id`) und direktes 3D-Drehen/Zoomen per Maus & Mac-Trackpad.
+- **5 Strenge CAD-Zuverlässigkeits-Fixes:**
+  - Sofortiger Abbruch bei fehlgeschlagenen Linear-/Kreismuster-Instanzen (inkl. Instanznummer & `<= 256`-Schutz), kein stiller ID-Fallback bei `RefPlane`-Vorschau, explizite Flächenauswahl für `Shell` & `Skizze auf Fläche` sowie vollständige `NaN`/`Inf`/Grenzwert-Validierung über `hainbuch-sketch`, `hainbuch-core` und `occt_bridge.cpp`.

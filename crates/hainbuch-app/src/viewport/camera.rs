@@ -113,8 +113,14 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {
-        let factor = (-scroll_delta * 0.0018).exp();
+        let factor = (-scroll_delta * 0.0052).exp();
         self.distance = (self.distance * factor).clamp(5.0, 5000.0);
+    }
+
+    pub fn zoom_by_factor(&mut self, factor: f32) {
+        if factor.is_finite() && factor > 0.05 {
+            self.distance = (self.distance / factor).clamp(5.0, 5000.0);
+        }
     }
 
     /// Sets the camera orbit pivot directly to a 3D point (e.g. selected face/edge/plane centroid).

@@ -1639,6 +1639,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hainbuch-agent"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "hainbuch-core",
+ "hainbuch-kernel",
+ "hainbuch-sketch",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hainbuch-app"
 version = "0.1.0"
 dependencies = [

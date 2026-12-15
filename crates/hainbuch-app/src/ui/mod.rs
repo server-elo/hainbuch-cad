@@ -15,7 +15,6 @@ pub enum RibbonTab {
     Fem,
     Cam,
     Evaluate,
-    File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

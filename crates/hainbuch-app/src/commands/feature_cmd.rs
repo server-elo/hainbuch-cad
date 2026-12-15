@@ -175,11 +175,8 @@ impl PendingFeatureCmd {
             PendingFeatureType::Shell => (
                 "Wandung".into(),
                 FeatureKind::Shell {
-                    remove_face_ids: if selected_faces.is_empty() {
-                        vec![1]
-                    } else {
-                        selected_faces.to_vec()
-                    },
+                    // STRICT: never silently default to face #1 — user must pick opening face(s)
+                    remove_face_ids: selected_faces.to_vec(),
                     face_signatures: Vec::new(),
                     thickness_mm: 3.0,
                 },
@@ -323,10 +320,17 @@ impl PendingFeatureCmd {
                 }
             }
             FeatureKind::Shell {
-                remove_face_ids, ..
+                remove_face_ids,
+                face_signatures,
+                ..
             } => {
-                if !faces.is_empty() && *remove_face_ids != faces {
+                if *remove_face_ids != faces {
                     *remove_face_ids = faces.to_vec();
+                    *face_signatures = faces
+                        .iter()
+                        .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
+                        .map(FaceSignature::from)
+                        .collect();
                     self.preview_dirty = true;
                 }
             }
@@ -435,6 +439,21 @@ impl PendingFeatureCmd {
             return;
         }
 
+        if let FeatureKind::Shell {
+            remove_face_ids, ..
+        } = &self.kind
+        {
+            if remove_face_ids.is_empty() {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some(
+                    "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken (kein automatischer Fallback)"
+                        .into(),
+                );
+                return;
+            }
+        }
+
         self.preview_plane_frame = None;
         let mut scratch = doc.clone();
         scratch.rollback_count = None;
@@ -465,5 +484,26 @@ mod tests {
         assert_eq!(doc.features.len(), orig_len, "preview must never mutate real document");
         assert!(cmd.preview_error.is_none());
         assert!(cmd.preview_mesh.is_some());
+    }
+
+    #[test]
+    fn shell_command_requires_explicit_face_selection_no_default_face_1() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let mut cmd = PendingFeatureCmd::start(PendingFeatureType::Shell, None, &[], &[]);
+        match &cmd.kind {
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } => assert!(
+                remove_face_ids.is_empty(),
+                "Shell must NOT silently default to face 1 when no face is selected"
+            ),
+            other => panic!("expected Shell, got {other:?}"),
+        }
+        cmd.update_preview_if_needed(&doc, &[], None, None);
+        assert!(
+            cmd.preview_error.is_some(),
+            "Shell without selected faces must surface a clear preview error"
+        );
+        assert!(cmd.preview_mesh.is_none());
     }
 }

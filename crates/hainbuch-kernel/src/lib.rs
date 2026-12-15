@@ -1671,4 +1671,28 @@ mod tests {
             assert!((u.cross(v) - n).length() < 1e-9);
         }
     }
+
+    #[test]
+    fn pattern_shell_and_primitives_reject_nan_empty_and_oversize_inputs() {
+        // NaN / negative / oversize primitives must error instead of passing IEEE-754 `<=` checks
+        assert!(BrepSolid::make_box([f64::NAN, 10.0, 10.0], [0.0; 3]).is_err());
+        assert!(BrepSolid::make_box([10.0, f64::INFINITY, 10.0], [0.0; 3]).is_err());
+        assert!(BrepSolid::make_cylinder(f64::NAN, 10.0, [0.0; 3], [0.0, 1.0, 0.0]).is_err());
+        assert!(BrepSolid::make_cylinder(10.0, 10.0, [0.0; 3], [0.0, 0.0, 0.0]).is_err());
+
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0; 3]).expect("valid box");
+        // Fillet / Chamfer reject NaN or <= 0
+        assert!(bx.fillet(&[], f64::NAN).is_err());
+        assert!(bx.fillet(&[], 0.0).is_err());
+        assert!(bx.chamfer(&[], f64::INFINITY).is_err());
+        // Shell rejects empty face list (no silent fallback to top face!) and NaN thickness
+        assert!(bx.shell(&[], 2.0).is_err());
+        assert!(bx.shell(&[1], f64::NAN).is_err());
+        // Linear & Circular patterns reject 0, >256, NaN spacing, zero axis
+        assert!(bx.linear_pattern(0, 10.0, 1, 10.0).is_err());
+        assert!(bx.linear_pattern(20, 10.0, 20, 10.0).is_err()); // 400 > 256
+        assert!(bx.linear_pattern(2, f64::NAN, 1, 10.0).is_err());
+        assert!(bx.circular_pattern([0.0; 3], [0.0, 0.0, 0.0], 4, 360.0).is_err());
+        assert!(bx.circular_pattern([0.0; 3], [0.0, 1.0, 0.0], 300, 360.0).is_err());
+    }
 }

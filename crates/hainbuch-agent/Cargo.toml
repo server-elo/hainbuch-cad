@@ -1,0 +1,21 @@
+[package]
+name = "hainbuch-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hainbuch-mcp"
+path = "src/bin/hainbuch-mcp.rs"
+
+[[bin]]
+name = "hainbuch-cli"
+path = "src/bin/hainbuch-cli.rs"
+
+[dependencies]
+hainbuch-core = { path = "../hainbuch-core" }
+hainbuch-kernel = { path = "../hainbuch-kernel" }
+hainbuch-sketch = { path = "../hainbuch-sketch" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

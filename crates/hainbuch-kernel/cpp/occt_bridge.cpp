@@ -50,6 +50,9 @@
 #include <GeomAbs_SurfaceType.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <IGESControl_Writer.hxx>
+#include <Message.hxx>
+#include <Message_Messenger.hxx>
+#include <Message_Printer.hxx>
 #include <TColgp_Array1OfPnt.hxx>
 #include <Poly_Triangulation.hxx>
 #include <ShapeFix_Shape.hxx>
@@ -84,6 +87,24 @@ namespace hainbuch {
 
 static std::string to_std_string(rust::Str s) {
     return std::string(s.data(), s.size());
+}
+
+static constexpr double MAX_CAD_DIM = 1e6;
+
+static bool is_valid_pos(double v, double min_val = 1e-6) {
+    return std::isfinite(v) && v > min_val && v <= MAX_CAD_DIM;
+}
+
+static bool is_valid_coord(double v) {
+    return std::isfinite(v) && std::abs(v) <= MAX_CAD_DIM;
+}
+
+static bool is_valid_dir(double dx, double dy, double dz) {
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) {
+        return false;
+    }
+    double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return std::isfinite(len) && len >= 1e-9;
 }
 
 static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const char* op) {
@@ -126,8 +147,9 @@ static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
-    if (dx <= 1e-6 || dy <= 1e-6 || dz <= 1e-6) {
-        throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be positive");
+    if (!is_valid_pos(dx) || !is_valid_pos(dy) || !is_valid_pos(dz) ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Box dimensions must be finite and positive");
     }
     BRepPrimAPI_MakeBox mk(gp_Pnt(ox, oy, oz), dx, dy, dz);
     mk.Build();
@@ -141,8 +163,10 @@ std::unique_ptr<ShapeHandle> make_cylinder(
     double radius, double height,
     double ox, double oy, double oz,
     double ax, double ay, double az) {
-    if (radius <= 1e-6 || height <= 1e-6) {
-        throw std::runtime_error("E_INVALID_INPUT|Cylinder radius and height must be positive");
+    if (!is_valid_pos(radius) || !is_valid_pos(height) ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ax, ay, az)) {
+        throw std::runtime_error("E_INVALID_INPUT|Cylinder radius, height, origin, and axis must be valid");
     }
     gp_Ax2 axis(gp_Pnt(ox, oy, oz), gp_Dir(ax, ay, az));
     BRepPrimAPI_MakeCylinder mk(axis, radius, height);
@@ -164,8 +188,15 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Polygon requires at least 3 2D points");
     }
-    if (std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("E_INVALID_INPUT|Extrude depth must be non-zero");
+    if (!std::isfinite(depth) || std::abs(depth) <= 1e-6 || std::abs(depth) > MAX_CAD_DIM ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz) || !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Extrude depth or plane frame is invalid");
+    }
+    for (size_t i = 0; i < pts_xy.size(); ++i) {
+        if (!is_valid_coord(pts_xy[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Polygon contains non-finite or out-of-range coordinate");
+        }
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -206,8 +237,11 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double cx, double cy, double radius,
     double depth,
     bool symmetric) {
-    if (radius <= 1e-6 || std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("E_INVALID_INPUT|Circle radius and depth must be non-zero");
+    if (!is_valid_pos(radius) || !std::isfinite(depth) || std::abs(depth) <= 1e-6 ||
+        std::abs(depth) > MAX_CAD_DIM || !is_valid_coord(cx) || !is_valid_coord(cy) ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz) || !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Circle radius, center, depth, or plane frame is invalid");
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -246,8 +280,15 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
     if (n_seg == 0 || seg_coords.size() != n_seg * 6) {
         throw std::runtime_error("E_INVALID_INPUT|Invalid wire segment array for analytical extrusion");
     }
-    if (std::abs(depth) <= 1e-6) {
-        throw std::runtime_error("E_INVALID_INPUT|Extrude depth must be non-zero");
+    if (!std::isfinite(depth) || std::abs(depth) <= 1e-6 || std::abs(depth) > MAX_CAD_DIM ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz) || !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Extrude depth or plane frame is invalid");
+    }
+    for (size_t i = 0; i < seg_coords.size(); ++i) {
+        if (!is_valid_coord(seg_coords[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Wire segment contains non-finite coordinate");
+        }
     }
 
     double shift = symmetric ? -0.5 * depth : 0.0;
@@ -313,6 +354,17 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     double angle_deg) {
     if (pts_xy.size() < 6 || (pts_xy.size() % 2) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Revolve profile requires at least 3 2D points");
+    }
+    if (!std::isfinite(angle_deg) || std::abs(angle_deg) <= 1e-3 || std::abs(angle_deg) > 360.0 ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_coord(ax_ox) || !is_valid_coord(ax_oy) || !is_valid_coord(ax_oz) ||
+        !is_valid_dir(ax_dx, ax_dy, ax_dz) || !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Revolve angle, axis, or plane frame is invalid");
+    }
+    for (size_t i = 0; i < pts_xy.size(); ++i) {
+        if (!is_valid_coord(pts_xy[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Revolve polygon contains non-finite coordinate");
+        }
     }
     BRepBuilderAPI_MakePolygon poly;
     size_t n_pts = pts_xy.size() / 2;
@@ -386,8 +438,8 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double radius) {
-    if (radius <= 1e-5) {
-        return finalize_solid(shape.shape, "Fillet");
+    if (!is_valid_pos(radius, 1e-5)) {
+        throw std::runtime_error("E_INVALID_INPUT|Fillet radius must be finite and > 0");
     }
     TopTools_IndexedMapOfShape edge_map;
     TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
@@ -448,8 +500,8 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
     double distance) {
-    if (distance <= 1e-5) {
-        return finalize_solid(shape.shape, "Chamfer");
+    if (!is_valid_pos(distance, 1e-5)) {
+        throw std::runtime_error("E_INVALID_INPUT|Chamfer distance must be finite and > 0");
     }
     TopTools_IndexedMapOfShape edge_map;
     TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
@@ -499,8 +551,11 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness) {
-    if (std::abs(thickness) <= 1e-4) {
-        return finalize_solid(shape.shape, "Shell");
+    if (!is_valid_pos(thickness, 1e-4)) {
+        throw std::runtime_error("E_INVALID_INPUT|Shell wall thickness must be finite and > 0");
+    }
+    if (remove_face_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|Shell requires at least one explicitly selected face to remove");
     }
     TopTools_IndexedMapOfShape face_map;
     TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
@@ -509,30 +564,13 @@ std::unique_ptr<ShapeHandle> apply_shell(
     }
 
     TopTools_ListOfShape faces_to_remove;
-    if (remove_face_ids.empty()) {
-        // Default: open the highest planar face (+Y) so Shell hollows from the top like SOLIDWORKS
-        int best_idx = 1;
-        double best_y = -1e18;
-        for (int i = 1; i <= face_map.Extent(); ++i) {
-            const TopoDS_Face& f = TopoDS::Face(face_map(i));
-            BRepAdaptor_Surface surf(f, true);
-            if (surf.GetType() == GeomAbs_Plane) {
-                GProp_GProps sp;
-                BRepGProp::SurfaceProperties(f, sp);
-                gp_Pnt c = sp.CentreOfMass();
-                if (c.Y() > best_y) {
-                    best_y = c.Y();
-                    best_idx = i;
-                }
-            }
+    for (uint32_t fid : remove_face_ids) {
+        if (fid >= 1 && static_cast<int>(fid) <= face_map.Extent()) {
+            faces_to_remove.Append(face_map(static_cast<int>(fid)));
         }
-        faces_to_remove.Append(face_map(best_idx));
-    } else {
-        for (uint32_t fid : remove_face_ids) {
-            if (fid >= 1 && static_cast<int>(fid) <= face_map.Extent()) {
-                faces_to_remove.Append(face_map(static_cast<int>(fid)));
-            }
-        }
+    }
+    if (faces_to_remove.IsEmpty()) {
+        throw std::runtime_error("E_INVALID_INPUT|No valid face IDs provided for Shell");
     }
 
     try {
@@ -557,6 +595,10 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
     if (heights.size() < 2 || heights.size() != radii.size()) {
         throw std::runtime_error("E_INVALID_INPUT|Loft requires at least 2 matching height/radius sections");
     }
+    if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ux, uy, uz) || !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Loft plane frame is invalid");
+    }
     try {
         BRepOffsetAPI_ThruSections loft(true, ruled, 1e-5);
         gp_Dir n_dir(nx, ny, nz);
@@ -564,8 +606,8 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
         for (size_t i = 0; i < heights.size(); ++i) {
             double h = heights[i];
             double r = radii[i];
-            if (r <= 1e-4) {
-                throw std::runtime_error("E_INVALID_INPUT|Loft section radius must be positive");
+            if (!is_valid_coord(h) || !is_valid_pos(r, 1e-4)) {
+                throw std::runtime_error("E_INVALID_INPUT|Loft section height or radius is invalid");
             }
             gp_Pnt center(ox + nx * h, oy + ny * h, oz + nz * h);
             gp_Ax2 ax2(center, n_dir, u_dir);
@@ -621,8 +663,13 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
     if (n_pts < 2 || (spine_xyz.size() % 3) != 0) {
         throw std::runtime_error("E_INVALID_INPUT|Sweep spine requires at least 2 3D points");
     }
-    if (profile_radius <= 1e-4) {
-        throw std::runtime_error("E_INVALID_INPUT|Sweep profile radius must be positive");
+    if (!is_valid_pos(profile_radius, 1e-4) || !std::isfinite(inner_radius) || inner_radius < 0.0) {
+        throw std::runtime_error("E_INVALID_INPUT|Sweep profile radius must be finite and positive");
+    }
+    for (size_t i = 0; i < spine_xyz.size(); ++i) {
+        if (!is_valid_coord(spine_xyz[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|Sweep spine contains non-finite coordinate");
+        }
     }
     try {
         TopoDS_Wire spine_wire;
@@ -698,6 +745,11 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double ox, double oy, double oz,
     double dx, double dy, double dz,
     double angle_deg) {
+    if (!std::isfinite(angle_deg) || std::abs(angle_deg) >= 85.0 ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(dx, dy, dz)) {
+        throw std::runtime_error("E_INVALID_INPUT|Draft angle or neutral plane is invalid");
+    }
     if (std::abs(angle_deg) < 0.05) {
         return finalize_solid(shape.shape, "Draft");
     }
@@ -747,25 +799,42 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
     double spacing_x,
     uint32_t count_z,
     double spacing_z) {
-    uint32_t nx = std::max<uint32_t>(1, count_x);
-    uint32_t nz = std::max<uint32_t>(1, count_z);
-    if (nx == 1 && nz == 1) {
+    if (count_x == 0 || count_z == 0) {
+        throw std::runtime_error("E_INVALID_INPUT|Linear pattern counts must be >= 1");
+    }
+    if (!std::isfinite(spacing_x) || !std::isfinite(spacing_z)) {
+        throw std::runtime_error("E_INVALID_INPUT|Linear pattern spacing must be finite");
+    }
+    uint64_t total_instances = static_cast<uint64_t>(count_x) * static_cast<uint64_t>(count_z);
+    if (total_instances > 256) {
+        throw std::runtime_error("E_INVALID_INPUT|Linear pattern exceeds safe limit of 256 instances");
+    }
+    if (count_x == 1 && count_z == 1) {
         return finalize_solid(shape.shape, "LinearPattern");
     }
     TopoDS_Shape acc = shape.shape;
-    for (uint32_t ix = 0; ix < nx; ++ix) {
-        for (uint32_t iz = 0; iz < nz; ++iz) {
+    uint32_t instance_idx = 1;
+    for (uint32_t ix = 0; ix < count_x; ++ix) {
+        for (uint32_t iz = 0; iz < count_z; ++iz) {
             if (ix == 0 && iz == 0) continue;
+            ++instance_idx;
             gp_Trsf trsf;
             trsf.SetTranslation(gp_Vec(ix * spacing_x, 0.0, iz * spacing_z));
             BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
-            if (!xf.IsDone()) continue;
+            if (!xf.IsDone()) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|LinearPattern transform failed at instance #" +
+                    std::to_string(instance_idx));
+            }
             BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
             fuse.SetFuzzyValue(1e-4);
             fuse.Build();
-            if (fuse.IsDone() && !fuse.HasErrors()) {
-                acc = fuse.Shape();
+            if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
+                throw std::runtime_error(
+                    "E_BOOLEAN_FAILED|LinearPattern boolean fuse failed at instance #" +
+                    std::to_string(instance_idx));
             }
+            acc = fuse.Shape();
         }
     }
     return finalize_solid(acc, "LinearPattern");
@@ -777,7 +846,19 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
     double ax_dx, double ax_dy, double ax_dz,
     uint32_t count,
     double total_angle_deg) {
-    if (count <= 1) {
+    if (count == 0 || count > 256) {
+        throw std::runtime_error("E_INVALID_INPUT|Circular pattern count must be between 1 and 256");
+    }
+    if (!std::isfinite(ax_ox) || !std::isfinite(ax_oy) || !std::isfinite(ax_oz) ||
+        !std::isfinite(ax_dx) || !std::isfinite(ax_dy) || !std::isfinite(ax_dz) ||
+        !std::isfinite(total_angle_deg) || std::abs(total_angle_deg) > 360.0) {
+        throw std::runtime_error("E_INVALID_INPUT|Circular pattern axis or angle is invalid");
+    }
+    double dir_len = std::sqrt(ax_dx * ax_dx + ax_dy * ax_dy + ax_dz * ax_dz);
+    if (!std::isfinite(dir_len) || dir_len < 1e-9) {
+        throw std::runtime_error("E_INVALID_INPUT|Circular pattern axis direction cannot be zero");
+    }
+    if (count == 1) {
         return finalize_solid(shape.shape, "CircularPattern");
     }
     gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
@@ -787,13 +868,20 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
         gp_Trsf trsf;
         trsf.SetRotation(axis, step_rad * static_cast<double>(i));
         BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
-        if (!xf.IsDone()) continue;
+        if (!xf.IsDone()) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|CircularPattern transform failed at instance #" +
+                std::to_string(i + 1));
+        }
         BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
         fuse.SetFuzzyValue(1e-4);
         fuse.Build();
-        if (fuse.IsDone() && !fuse.HasErrors()) {
-            acc = fuse.Shape();
+        if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
+            throw std::runtime_error(
+                "E_BOOLEAN_FAILED|CircularPattern boolean fuse failed at instance #" +
+                std::to_string(i + 1));
         }
+        acc = fuse.Shape();
     }
     return finalize_solid(acc, "CircularPattern");
 }
@@ -1117,12 +1205,20 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
 // OCCT STEPControl / IGESControl share non-thread-safe global XSControl / Interface_Static state.
 // Guard all STEP/IGES data-exchange calls to prevent SIGBUS/SIGSEGV under concurrent threads.
 static std::mutex g_occt_exchange_mutex;
+static std::once_flag g_occt_msg_once;
+
+static void silence_occt_stdout() {
+    std::call_once(g_occt_msg_once, []() {
+        Message::DefaultMessenger()->RemovePrinters(STANDARD_TYPE(Message_Printer));
+    });
+}
 
 void export_step_file(const ShapeHandle& shape, rust::Str path) {
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
     }
     std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+    silence_occt_stdout();
     STEPControl_Writer writer;
     IFSelect_ReturnStatus st = writer.Transfer(shape.shape, STEPControl_AsIs);
     if (st != IFSelect_RetDone) {
@@ -1136,6 +1232,7 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
     std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+    silence_occt_stdout();
     STEPControl_Reader reader;
     std::string p = to_std_string(path);
     IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
@@ -1169,6 +1266,7 @@ void export_iges_file(const ShapeHandle& shape, rust::Str path) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to IGES");
     }
     std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+    silence_occt_stdout();
     IGESControl_Writer writer;
     writer.AddShape(shape.shape);
     writer.ComputeModel();
@@ -1407,8 +1505,8 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
     rust::Slice<const uint32_t> edge_ids,
     double dist1,
     double dist2) {
-    if (dist1 <= 1e-4 || dist2 <= 1e-4) {
-        throw std::runtime_error("E_INVALID_PARAM|Chamfer-Abstände müssen > 0 sein");
+    if (!is_valid_pos(dist1, 1e-4) || !is_valid_pos(dist2, 1e-4)) {
+        throw std::runtime_error("E_INVALID_PARAM|Chamfer-Abstände müssen endlich und > 0 sein");
     }
     TopTools_IndexedMapOfShape edge_map;
     TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);

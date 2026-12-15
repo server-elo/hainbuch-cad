@@ -1,0 +1,277 @@
+//! `hainbuch-cli`: Headless, deterministic `--json` CLI for AI agents, shell automation, and CI.
+//!
+//! Commands:
+//!   hainbuch-cli new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material MAT]
+//!   hainbuch-cli inspect <file.hcad|.hcproj>
+//!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
+//!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720]
+//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>
+//!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
+//!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
+//!   hainbuch-cli batch <script.json>
+//!       Executes a JSON array of `{ "tool": "cad_...", "args": { ... } }` steps in one session!
+
+use hainbuch_agent::{AgentSession, ToolResult};
+use serde_json::{json, Value};
+use std::process::ExitCode;
+
+fn print_result(res: &ToolResult) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&res.payload).unwrap_or_else(|_| "{}".into())
+    );
+    if res.is_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn flag_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == key)
+        .map(|w| w[1].as_str())
+}
+
+fn has_flag(args: &[String], key: &str) -> bool {
+    args.iter().any(|a| a == key)
+}
+
+fn open_session(path: &str) -> Result<AgentSession, ToolResult> {
+    let mut sess = AgentSession::default();
+    let res = sess.call_tool("cad_open", &json!({ "path": path }));
+    if res.is_error {
+        Err(res)
+    } else {
+        Ok(sess)
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "hainbuch-cli {} — Headless JSON CAD Automation CLI\n\n\
+         COMMANDS:\n  \
+           new <out.hcad|.hcproj> [--template empty|sample_flange] [--name NAME] [--material 42CrMo4|6061|...]\n  \
+           inspect <file.hcad|.hcproj>\n  \
+           topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]\n  \
+           render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720]\n  \
+           export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>\n  \
+           fem <file.hcad|.hcproj> [--mesher auto|tet4|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
+           drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
+           batch <steps.json>  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("hainbuch-cli {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "new" => {
+            let Some(out_path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli new <out.hcad|.hcproj>");
+                return ExitCode::FAILURE;
+            };
+            let mut sess = AgentSession::default();
+            let mut new_args = json!({
+                "template": flag_val(&args, "--template").unwrap_or("empty"),
+                "name": flag_val(&args, "--name").unwrap_or("Part1"),
+            });
+            if let Some(m) = flag_val(&args, "--material") {
+                new_args["material"] = json!(m);
+            }
+            let r1 = sess.call_tool("cad_new_part", &new_args);
+            if r1.is_error {
+                return print_result(&r1);
+            }
+            let r2 = sess.call_tool("cad_save", &json!({ "path": out_path }));
+            print_result(&r2)
+        }
+        "inspect" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli inspect <file.hcad|.hcproj>");
+                return ExitCode::FAILURE;
+            };
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool("cad_get_state", &json!({}))),
+                Err(e) => print_result(&e),
+            }
+        }
+        "topology" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli topology <file.hcad|.hcproj>");
+                return ExitCode::FAILURE;
+            };
+            let kind = if has_flag(&args, "--faces") {
+                "faces"
+            } else if has_flag(&args, "--edges") {
+                "edges"
+            } else {
+                "both"
+            };
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_inspect_topology",
+                    &json!({
+                        "kind": kind,
+                        "planar_only": has_flag(&args, "--planar"),
+                        "cylindrical_only": has_flag(&args, "--cylindrical"),
+                        "circular_only": has_flag(&args, "--circular"),
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "render" => {
+            let (Some(path), Some(out_png)) = (args.get(1), args.get(2)) else {
+                eprintln!("Usage: hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad]");
+                return ExitCode::FAILURE;
+            };
+            let preset = flag_val(&args, "--preset").unwrap_or("quad");
+            let width: u64 = flag_val(&args, "--width")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(960);
+            let height: u64 = flag_val(&args, "--height")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(720);
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_render_views",
+                    &json!({
+                        "preset": preset,
+                        "width": width,
+                        "height": height,
+                        "output_path": out_png,
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "export" => {
+            let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
+                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>");
+                return ExitCode::FAILURE;
+            };
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_export",
+                    &json!({ "output_path": out_file }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "fem" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli fem <file.hcad|.hcproj>");
+                return ExitCode::FAILURE;
+            };
+            let res: u64 = flag_val(&args, "--res")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10);
+            let fx: f64 = flag_val(&args, "--fx").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let fy: f64 = flag_val(&args, "--fy").and_then(|s| s.parse().ok()).unwrap_or(-5000.0);
+            let fz: f64 = flag_val(&args, "--fz").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_run_fem",
+                    &json!({
+                        "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                        "grid_resolution": res,
+                        "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
+                        "load_side": flag_val(&args, "--load").unwrap_or("top"),
+                        "force_n": [fx, fy, fz],
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "drawing" => {
+            let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
+                eprintln!("Usage: hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf>");
+                return ExitCode::FAILURE;
+            };
+            let ext = std::path::Path::new(out_file)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("svg")
+                .to_ascii_lowercase();
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_generate_drawing",
+                    &json!({
+                        "format": ext,
+                        "output_path": out_file,
+                        "sheet_size": flag_val(&args, "--sheet").unwrap_or("A4"),
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "batch" => {
+            let Some(script_path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli batch <steps.json>");
+                return ExitCode::FAILURE;
+            };
+            let raw = match std::fs::read_to_string(script_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    return print_result(&ToolResult::err(
+                        format!("Failed to read batch file '{script_path}': {e}"),
+                        json!({}),
+                    ));
+                }
+            };
+            let steps: Vec<Value> = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return print_result(&ToolResult::err(
+                        format!("Invalid batch JSON array: {e}"),
+                        json!({}),
+                    ));
+                }
+            };
+            let mut sess = AgentSession::default();
+            let mut results = Vec::with_capacity(steps.len());
+            let mut any_err = false;
+            for (idx, step) in steps.iter().enumerate() {
+                let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                let tool_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                let res = sess.call_tool(tool, &tool_args);
+                if res.is_error {
+                    any_err = true;
+                }
+                results.push(json!({
+                    "step": idx,
+                    "tool": tool,
+                    "is_error": res.is_error,
+                    "result": res.payload,
+                }));
+                if res.is_error && !has_flag(&args, "--continue-on-error") {
+                    break;
+                }
+            }
+            let summary = ToolResult {
+                payload: json!({
+                    "ok": !any_err,
+                    "steps_executed": results.len(),
+                    "results": results,
+                }),
+                image_png_base64: None,
+                is_error: any_err,
+            };
+            print_result(&summary)
+        }
+        other => {
+            eprintln!("Unknown subcommand '{other}'. Run `hainbuch-cli --help`.");
+            ExitCode::FAILURE
+        }
+    }
+}

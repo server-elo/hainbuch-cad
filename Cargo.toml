@@ -6,6 +6,7 @@ members = [
     "crates/hainbuch-core",
     "crates/hainbuch-app",
     "crates/hainbuch-web",
+    "crates/hainbuch-agent",
 ]
 
 [workspace.package]

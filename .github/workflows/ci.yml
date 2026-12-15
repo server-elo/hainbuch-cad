@@ -49,5 +49,5 @@ jobs:
           HAINBUCH_REQUIRE_GMSH: "1"
         run: cargo test --workspace
 
-      - name: Build Release Binary
-        run: cargo build --release -p hainbuch-app
+      - name: Build Release Binaries (Desktop + AI-Agent MCP/CLI)
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent

@@ -271,7 +271,10 @@ impl RefPlaneDef {
                     }
                 };
                 let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(face_signature));
-                let target_id = res.ids.first().copied().unwrap_or(*face_id);
+                if !res.ambiguous.is_empty() || !res.missing.is_empty() {
+                    return None;
+                }
+                let target_id = *res.ids.first()?;
                 s.planar_face_frame(target_id).map(|f| f.offset(*offset_mm))
             }
             RefPlaneDef::MidplaneBetweenFaces {
@@ -291,8 +294,15 @@ impl RefPlaneDef {
                 };
                 let r1 = resolve_faces(mesh, &[*face1_id], std::slice::from_ref(face1_signature));
                 let r2 = resolve_faces(mesh, &[*face2_id], std::slice::from_ref(face2_signature));
-                let id1 = r1.ids.first().copied().unwrap_or(*face1_id);
-                let id2 = r2.ids.first().copied().unwrap_or(*face2_id);
+                if !r1.ambiguous.is_empty()
+                    || !r1.missing.is_empty()
+                    || !r2.ambiguous.is_empty()
+                    || !r2.missing.is_empty()
+                {
+                    return None;
+                }
+                let id1 = *r1.ids.first()?;
+                let id2 = *r2.ids.first()?;
                 if id1 == id2 {
                     return None;
                 }
@@ -318,7 +328,10 @@ impl RefPlaneDef {
                     }
                 };
                 let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(face_signature));
-                let target_id = res.ids.first().copied().unwrap_or(*face_id);
+                if !res.ambiguous.is_empty() || !res.missing.is_empty() {
+                    return None;
+                }
+                let target_id = *res.ids.first()?;
                 s.cylindrical_face_tangent(target_id, *angle_deg)
             }
             RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {
@@ -1680,6 +1693,18 @@ fn compute_feature_chain_hash(prev_hash: u64, feat: &FeatureNode) -> u64 {
     hasher.finish()
 }
 
+const MAX_CAD_DIM_MM: f64 = 1_000_000.0;
+
+#[inline]
+fn valid_pos(v: f64, min: f64) -> bool {
+    v.is_finite() && v > min && v <= MAX_CAD_DIM_MM
+}
+
+#[inline]
+fn valid_coord(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_CAD_DIM_MM
+}
+
 impl EvalState {
     fn apply_feature(&mut self, feat: &FeatureNode) {
         if feat.suppressed {
@@ -1715,6 +1740,17 @@ impl EvalState {
                 } else {
                     plane.to_frame()
                 };
+
+                let input_errs = sketch.validate_inputs();
+                if !input_errs.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!("Ungültige Skizzeneingaben: {}", input_errs.join("; ")),
+                    ));
+                    self.failed_sketches.insert(feat.id);
+                    return;
+                }
 
                 let mut sk = sketch.clone();
                 let report = sk.solve();
@@ -1784,11 +1820,11 @@ impl EvalState {
                 symmetric,
                 reverse,
             } => {
-                if *depth_mm <= 0.001 {
+                if !valid_pos(*depth_mm, 0.001) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Austragungstiefe muss größer als 0,001 mm sein",
+                        "Austragungstiefe muss endlich und größer als 0,001 mm sein",
                     ));
                 } else if self.failed_sketches.contains(sketch_id) {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -1843,11 +1879,11 @@ impl EvalState {
                 symmetric,
                 reverse,
             } => {
-                if *depth_mm <= 0.001 && !*through_all {
+                if !*through_all && !valid_pos(*depth_mm, 0.001) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Schnitttiefe muss größer als 0,001 mm sein",
+                        "Schnitttiefe muss endlich und größer als 0,001 mm sein",
                     ));
                 } else if self.failed_sketches.contains(sketch_id) {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -1912,11 +1948,21 @@ impl EvalState {
                 counterbore_dia_mm,
                 counterbore_depth_mm,
             } => {
-                if *diameter_mm <= 0.0 || (!*through_all && *depth_mm <= 0.001) {
+                if !valid_coord(*x_mm)
+                    || !valid_coord(*y_mm)
+                    || !valid_pos(*diameter_mm, 0.0)
+                    || (!*through_all && !valid_pos(*depth_mm, 0.001))
+                    || !counterbore_dia_mm.is_finite()
+                    || *counterbore_dia_mm < 0.0
+                    || *counterbore_dia_mm > MAX_CAD_DIM_MM
+                    || !counterbore_depth_mm.is_finite()
+                    || *counterbore_depth_mm < 0.0
+                    || *counterbore_depth_mm > MAX_CAD_DIM_MM
+                {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Bohrungsdurchmesser und -tiefe müssen positiv sein",
+                        "Bohrungsposition, Durchmesser und Tiefe müssen endlich und gültig sein",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let frame = plane.to_frame();
@@ -1966,13 +2012,18 @@ impl EvalState {
                 through_all,
             } => {
                 if *count == 0
-                    || *hole_dia_mm <= 0.0
-                    || (!*through_all && *depth_mm <= 0.001)
+                    || *count > 256
+                    || !valid_pos(*hole_dia_mm, 0.0)
+                    || !bolt_circle_dia_mm.is_finite()
+                    || *bolt_circle_dia_mm < 0.0
+                    || *bolt_circle_dia_mm > MAX_CAD_DIM_MM
+                    || !start_angle_deg.is_finite()
+                    || (!*through_all && !valid_pos(*depth_mm, 0.001))
                 {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Lochkreis-Anzahl, Durchmesser und Tiefe müssen positiv sein",
+                        "Lochkreis-Anzahl (1..256), Durchmesser, Winkel und Tiefe müssen gültig sein",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let frame = plane.to_frame();
@@ -2010,11 +2061,11 @@ impl EvalState {
                 edge_signatures,
                 radius_mm,
             } => {
-                if *radius_mm <= 0.0 {
+                if !valid_pos(*radius_mm, 0.0) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Verrundungsradius muss größer als 0 sein",
+                        "Verrundungsradius muss endlich und größer als 0 sein",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let target_ids = if edge_signatures.is_empty() {
@@ -2069,11 +2120,11 @@ impl EvalState {
                 edge_signatures,
                 distance_mm,
             } => {
-                if *distance_mm <= 0.0 {
+                if !valid_pos(*distance_mm, 0.0) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Fasenabstand muss größer als 0 sein",
+                        "Fasenabstand muss endlich und größer als 0 sein",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let target_ids = if edge_signatures.is_empty() {
@@ -2128,11 +2179,17 @@ impl EvalState {
                 face_signatures,
                 thickness_mm,
             } => {
-                if *thickness_mm <= 0.0 {
+                if !valid_pos(*thickness_mm, 0.0) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Wandstärke muss größer als 0 sein",
+                        "Wandstärke muss endlich und größer als 0 sein",
+                    ));
+                } else if remove_face_ids.is_empty() && face_signatures.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Wandstärke (Shell) erfordert mindestens eine explizit ausgewählte Öffnungsfläche",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let target_ids = if face_signatures.is_empty() {
@@ -2190,6 +2247,18 @@ impl EvalState {
                 height_mm,
                 ruled,
             } => {
+                if !valid_pos(*bottom_dia_mm, 0.0)
+                    || !valid_pos(*mid_dia_mm, 0.0)
+                    || !valid_pos(*top_dia_mm, 0.0)
+                    || !valid_pos(*height_mm, 0.001)
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Ausformung (Loft) erfordert endliche positive Durchmesser und Höhe",
+                    ));
+                    return;
+                }
                 let frame = plane.to_frame();
                 let heights = [0.0, *height_mm * 0.5, *height_mm];
                 let radii = [
@@ -2217,7 +2286,13 @@ impl EvalState {
                 sketch_id,
                 angle_deg,
             } => {
-                if self.failed_sketches.contains(sketch_id) {
+                if !angle_deg.is_finite() || angle_deg.abs() <= 0.01 || angle_deg.abs() > 360.0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Rotationswinkel muss endlich zwischen 0,01° und 360° liegen",
+                    ));
+                } else if self.failed_sketches.contains(sketch_id) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::MissingReference,
@@ -2300,11 +2375,19 @@ impl EvalState {
                 wall_mm,
                 cut,
             } => {
-                if *outer_dia_mm <= 0.0 || spine_points.len() < 2 {
+                if !valid_pos(*outer_dia_mm, 0.0)
+                    || !wall_mm.is_finite()
+                    || *wall_mm < 0.0
+                    || *wall_mm > MAX_CAD_DIM_MM
+                    || spine_points.len() < 2
+                    || spine_points
+                        .iter()
+                        .any(|p| !p.iter().all(|c| valid_coord(*c)))
+                {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Sweep benötigt Außendurchmesser > 0 und mindestens 2 Leitkurven-Punkte",
+                        "Sweep benötigt endlichen Außendurchmesser > 0, gültige Wandstärke und mindestens 2 gültige Leitkurven-Punkte",
                     ));
                 } else if *cut && self.current_solid.is_none() {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -2348,7 +2431,13 @@ impl EvalState {
                 neutral_plane,
                 angle_deg,
             } => {
-                if let Some(base) = self.current_solid.take() {
+                if !angle_deg.is_finite() || angle_deg.abs() >= 85.0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Entformungsschräge muss endlich im Bereich (-85°..85°) liegen",
+                    ));
+                } else if let Some(base) = self.current_solid.take() {
                     match base.draft(neutral_plane.to_frame(), *angle_deg) {
                         Ok(res) => self.current_solid = Some(res),
                         Err(e) => {
@@ -2370,11 +2459,17 @@ impl EvalState {
                 count_z,
                 spacing_z_mm,
             } => {
-                if *count_x == 0 || *count_z == 0 {
+                let total_instances = (*count_x as u64).saturating_mul(*count_z as u64);
+                if *count_x == 0
+                    || *count_z == 0
+                    || total_instances > 256
+                    || !valid_coord(*spacing_x_mm)
+                    || !valid_coord(*spacing_z_mm)
+                {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Musteranzahl in X und Z muss mindestens 1 sein",
+                        "Linearmuster benötigt gültige Anzahlen (gesamt <= 256) und endliche Abstände",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     match base.linear_pattern(*count_x, *spacing_x_mm, *count_z, *spacing_z_mm) {
@@ -2398,11 +2493,15 @@ impl EvalState {
                 count,
                 total_angle_deg,
             } => {
-                if *count == 0 {
+                if *count == 0
+                    || *count > 256
+                    || !total_angle_deg.is_finite()
+                    || total_angle_deg.abs() > 360.0
+                {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Kreismuster-Anzahl muss mindestens 1 sein",
+                        "Kreismuster-Anzahl (1..256) oder Winkel (-360°..360°) ungültig",
                     ));
                 } else if self.current_solid.is_some() {
                     let axis_resolved = if let Some(aid) = axis_ref {
@@ -2747,11 +2846,19 @@ impl EvalState {
                 }
             }
             FeatureKind::RefPoint { position } => {
-                self.ref_geometry.push(RefGeometry::Point {
-                    id: feat.id,
-                    name: feat.name.clone(),
-                    position: *position,
-                });
+                if !position.iter().all(|c| valid_coord(*c)) {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Referenzpunkt enthält ungültige Koordinaten",
+                    ));
+                } else {
+                    self.ref_geometry.push(RefGeometry::Point {
+                        id: feat.id,
+                        name: feat.name.clone(),
+                        position: *position,
+                    });
+                }
             }
             FeatureKind::Rib {
                 plane,
@@ -2765,7 +2872,14 @@ impl EvalState {
                 let dx = x2_mm - x1_mm;
                 let dy = y2_mm - y1_mm;
                 let len = (dx * dx + dy * dy).sqrt();
-                if len <= 0.5 || *thickness_mm <= 0.2 || *height_mm <= 0.2 {
+                if !valid_coord(*x1_mm)
+                    || !valid_coord(*y1_mm)
+                    || !valid_coord(*x2_mm)
+                    || !valid_coord(*y2_mm)
+                    || !valid_pos(len, 0.5)
+                    || !valid_pos(*thickness_mm, 0.2)
+                    || !valid_pos(*height_mm, 0.2)
+                {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
@@ -2944,6 +3058,20 @@ impl EvalState {
                     return;
                 };
 
+                let input_errs = sketch.validate_inputs();
+                if !input_errs.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        format!(
+                            "Ungültige Eingaben in Skizze auf Fläche: {}",
+                            input_errs.join("; ")
+                        ),
+                    ));
+                    self.failed_sketches.insert(feat.id);
+                    return;
+                }
+
                 let mut sk = sketch.clone();
                 let report = sk.solve();
                 let status = report.status;
@@ -2969,11 +3097,11 @@ impl EvalState {
                 dist1_mm,
                 dist2_mm,
             } => {
-                if *dist1_mm <= 0.0 || *dist2_mm <= 0.0 {
+                if !valid_pos(*dist1_mm, 0.0) || !valid_pos(*dist2_mm, 0.0) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Beide Fasenabstände müssen > 0 mm sein",
+                        "Beide Fasenabstände müssen endlich und > 0 mm sein",
                     ));
                 } else if let Some(base) = self.current_solid.take() {
                     let target_ids = if edge_signatures.is_empty() {
@@ -3022,11 +3150,11 @@ impl EvalState {
                 depth_mm,
                 symmetric,
             } => {
-                if *depth_mm <= 0.001 {
+                if !valid_pos(*depth_mm, 0.001) {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Tiefe für Boolesche Operation muss > 0,001 mm sein",
+                        "Tiefe für Boolesche Operation muss endlich und > 0,001 mm sein",
                     ));
                 } else if self.failed_sketches.contains(secondary_sketch_id) {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -4802,5 +4930,140 @@ mod tests {
             "expected midplane at Y=25, got {}",
             m2.frame.origin[1]
         );
+    }
+
+    #[test]
+    fn ref_plane_preview_returns_none_instead_of_stale_face_id_fallback() {
+        let mut doc = PartDocument::empty("RefPlaneStrict");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 20.0, false);
+        let s1 = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Zylinder",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s1,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.2);
+        let solid = out.solid.as_ref().expect("solid");
+
+        // Bogus signature that cannot match any planar face on the cylinder (surface_type = Sphere)
+        let bogus_sig = FaceSignature {
+            centroid: [9999.0, 9999.0, 9999.0],
+            normal: [0.0, 1.0, 0.0],
+            is_planar: true,
+            is_cylindrical: false,
+            radius_mm: 0.0,
+            surface_type: Some(SurfaceKind::Sphere),
+            area_mm2: Some(1.0),
+            bbox_min: None,
+            bbox_max: None,
+        };
+        let def_parallel = RefPlaneDef::ParallelToFace {
+            face_id: 1, // valid numeric ID on solid, MUST NOT be used as fallback!
+            face_signature: bogus_sig.clone(),
+            offset_mm: 5.0,
+        };
+        assert!(
+            def_parallel
+                .resolve_preview_with_mesh(&out.resolved_planes, Some(solid), Some(&out.mesh))
+                .is_none(),
+            "ParallelToFace preview must never silently fall back to stale numeric face_id"
+        );
+
+        let def_tangent = RefPlaneDef::TangentToCylinder {
+            face_id: 1,
+            face_signature: bogus_sig,
+            angle_deg: 0.0,
+        };
+        assert!(
+            def_tangent
+                .resolve_preview_with_mesh(&out.resolved_planes, Some(solid), Some(&out.mesh))
+                .is_none(),
+            "TangentToCylinder preview must never silently fall back to stale numeric face_id"
+        );
+    }
+
+    #[test]
+    fn nan_inf_negative_and_empty_shell_rejected_with_invalid_parameter_diag() {
+        let mut doc = PartDocument::empty("StrictValidation");
+        let mut sk_ok = Sketch2D::new();
+        sk_ok.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let s_ok = doc.push_feature(
+            "SkizzeOK",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_ok,
+            },
+        );
+        doc.push_feature(
+            "Basis",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s_ok,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let f_nan_extrude = doc.push_feature(
+            "BadExtrudeNaN",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: s_ok,
+                depth_mm: f64::NAN,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let f_empty_shell = doc.push_feature(
+            "EmptyShell",
+            FeatureKind::Shell {
+                remove_face_ids: vec![],
+                face_signatures: vec![],
+                thickness_mm: 2.0,
+            },
+        );
+        let f_big_pattern = doc.push_feature(
+            "HugePattern",
+            FeatureKind::LinearPattern {
+                count_x: 50,
+                spacing_x_mm: 10.0,
+                count_z: 10,
+                spacing_z_mm: 10.0,
+            },
+        );
+        let mut sk_nan = Sketch2D::new();
+        sk_nan.add_circle(0.0, 0.0, f64::NAN, false);
+        let f_nan_sketch = doc.push_feature(
+            "BadSketchNaN",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_nan,
+            },
+        );
+
+        let out = doc.rebuild(0.3);
+        // Valid base solid must survive all downstream bad features!
+        assert!(out.solid.is_some());
+        for bad_id in [f_nan_extrude, f_empty_shell, f_big_pattern, f_nan_sketch] {
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.feature_id == bad_id && d.code == DiagCode::InvalidParameter),
+                "Feature #{bad_id} must emit DiagCode::InvalidParameter, got: {:?}",
+                out.diagnostics
+            );
+        }
     }
 }

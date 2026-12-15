@@ -18,35 +18,24 @@ pub fn ui_sketch_canvas(
     selected_feature: Option<FeatureId>,
 ) -> bool {
     let mut changed = false;
-    let target_id = selected_feature
-        .filter(|fid| {
-            doc.feature(*fid)
-                .map(|f| {
-                    matches!(
-                        f.kind,
-                        FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                    )
-                })
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            doc.features
-                .iter()
-                .rev()
-                .find(|f| {
-                    matches!(
-                        f.kind,
-                        FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                    )
-                })
-                .map(|f| f.id)
-        });
+    // STRICT SKETCH PROTECTION: ONLY edit the explicitly activated sketch ID!
+    // Never silently fall back to an existing 3D part's earlier sketch.
+    let target_id = selected_feature.filter(|fid| {
+        doc.feature(*fid)
+            .map(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
+            .unwrap_or(false)
+    });
 
     let Some(fid) = target_id else {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            ui.heading("Keine aktive Skizze");
-            ui.label("Waehle oben im Reiter 'Skizze' eine der 6 Ebenen (Vorne/Hinten/Oben/Unten/Rechts/Links), 'Auf Ref-Ebene' oder 'Auf Flaeche'.");
+            ui.heading("Keine aktive Skizze geoeffnet");
+            ui.label("Klicke oben auf '+ Neue Skizze' fuer eine neue Skizze oder doppelklicke eine bestehende Skizze im FeatureManager.");
         });
         return false;
     };

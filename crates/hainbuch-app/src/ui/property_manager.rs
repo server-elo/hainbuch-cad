@@ -63,12 +63,23 @@ pub fn draw_property_manager_panel(
                 );
                 ui.add_space(4.0);
 
+                let shell_missing_faces = matches!(
+                    &cmd.kind,
+                    FeatureKind::Shell { remove_face_ids, .. } if remove_face_ids.is_empty()
+                );
+
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
-                        .clicked()
-                    {
+                    let ok_btn = ui.add_enabled(
+                        !shell_missing_faces,
+                        egui::Button::new(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN)),
+                    );
+                    if ok_btn.clicked() {
                         action = PropertyAction::CommitPendingFeature;
+                    }
+                    if shell_missing_faces {
+                        ok_btn.on_disabled_hover_text(
+                            "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.",
+                        );
                     }
                     if ui
                         .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
@@ -342,7 +353,7 @@ pub fn draw_property_manager_panel(
             } else {
                 ui.label(
                     RichText::new(
-                        "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n• Linksklick im 3D-Viewport: Flaeche/Kante waehlen\n• Strg + Klick: Mehrfachauswahl\n• Links ziehen: Fenster- / Kreuzungsauswahl\n• Mittel-/Rechtsklick ziehen: Orbit\n• Shift + Ziehen: Pan",
+                        "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n• Linksklick: Flaeche/Kante/Ebene waehlen\n• Links-/Rechtsklick ziehen: Drehen (Orbit)\n• Shift + Ziehen: Verschieben (Pan)\n• Scrollen / Trackpad-Pinch: Zoomen\n• Alt + Ziehen (oder 'Rahmen'): Auswahlrahmen",
                     )
                     .small()
                     .color(CAD_MUTED),
@@ -765,9 +776,19 @@ fn draw_feature_kind_editor(
             changed |= ui
                 .add(egui::DragValue::new(thickness_mm).prefix("Wandstaerke ").suffix(" mm").speed(0.2).range(0.5..=25.0))
                 .changed();
-            ui.label(
-                RichText::new(format!("Oeffnungsflaechen: {:?}", remove_face_ids)).small(),
-            );
+            if remove_face_ids.is_empty() {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "[!] Keine Oeffnungsflaeche gewaehlt — bitte Flaeche(n) im 3D-Viewport anklicken",
+                    )
+                    .small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Oeffnungsflaechen: {:?}", remove_face_ids)).small(),
+                );
+            }
             if !selected_faces.is_empty() && ui.small_button("Markierte Flaechen uebernehmen").clicked() {
                 *remove_face_ids = selected_faces.to_vec();
                 changed = true;

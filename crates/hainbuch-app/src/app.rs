@@ -40,14 +40,18 @@ pub struct HainbuchCadApp {
 
     ribbon_tab: RibbonTab,
     center_mode: CenterMode,
+    active_sketch_id: Option<FeatureId>,
+    active_sketch_is_new: bool,
     tool: ViewportTool,
     tree_state: FeatureManagerState,
     pending_cmd: Option<PendingFeatureCmd>,
     workspaces: EngineeringWorkspaces,
 
     // Interactive marquee drag state in 3D viewport
+    marquee_mode_active: bool,
     marquee_start: Option<Pos2>,
     marquee_current: Option<Pos2>,
+    right_drag_accum: f32,
 
     measure_picks: Vec<MeasurePick>,
     show_mass_modal: bool,
@@ -93,19 +97,23 @@ impl HainbuchCadApp {
             selected_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
-            ribbon_tab: RibbonTab::Features,
+            ribbon_tab: RibbonTab::Sketch,
             center_mode: CenterMode::Viewport3D,
+            active_sketch_id: None,
+            active_sketch_is_new: false,
             tool: ViewportTool::Select,
             tree_state: FeatureManagerState::default(),
             pending_cmd: None,
             workspaces: EngineeringWorkspaces::default(),
+            marquee_mode_active: false,
             marquee_start: None,
             marquee_current: None,
+            right_drag_accum: 0.0,
             measure_picks: Vec::new(),
             show_mass_modal: false,
             show_view_popup: false,
             show_recovery_prompt: autosave::has_recovery_autosave(),
-            status_toast: "Hainbuch CAD 3.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen)"
+            status_toast: "Hainbuch CAD 3.2 bereit (6 Referenzebenen + Spannflansch DN110 geladen)"
                 .into(),
             gpu_backend_name,
         }
@@ -126,7 +134,57 @@ impl HainbuchCadApp {
             + 1
     }
 
+    fn open_existing_sketch_for_edit(&mut self, fid: FeatureId) {
+        let Some(name) = self.ctrl.doc.feature(fid).map(|f| f.name.clone()) else {
+            return;
+        };
+        self.pending_cmd = None;
+        self.ctrl.begin_transaction(format!("Skizze bearbeiten: {name}"), Some(fid));
+        self.tree_state.selected_feature = Some(fid);
+        self.active_sketch_id = Some(fid);
+        self.active_sketch_is_new = false;
+        self.center_mode = CenterMode::Sketch2D;
+        self.ribbon_tab = RibbonTab::Sketch;
+        self.status_toast = format!(
+            "Bestehende Skizze '{name}' zur Bearbeitung geoeffnet — [OK] Beenden oder Abbrechen"
+        );
+    }
+
+    fn finish_active_sketch(&mut self) -> Option<FeatureId> {
+        let sid = self.active_sketch_id.take()?;
+        self.active_sketch_is_new = false;
+        if self.ctrl.in_transaction() {
+            self.ctrl.commit_transaction();
+        } else {
+            self.ctrl.rebuild();
+        }
+        self.center_mode = CenterMode::Viewport3D;
+        self.ribbon_tab = RibbonTab::Features;
+        self.tree_state.selected_feature = Some(sid);
+        self.status_toast = format!(
+            "Skizze #{sid} beendet — waehle jetzt 'Austragen' oder 'Schnitt' im Reiter Features"
+        );
+        Some(sid)
+    }
+
+    fn cancel_active_sketch(&mut self) {
+        let Some(sid) = self.active_sketch_id.take() else {
+            return;
+        };
+        let was_new = self.active_sketch_is_new;
+        self.active_sketch_is_new = false;
+        if self.ctrl.in_transaction() {
+            self.ctrl.rollback_transaction();
+        } else if was_new {
+            let _ = self.ctrl.doc.delete_feature_checked(sid);
+            self.ctrl.rebuild();
+        }
+        self.center_mode = CenterMode::Viewport3D;
+        self.status_toast = "Skizzenbearbeitung abgebrochen (Bauteil unveraendert)".into();
+    }
+
     fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
+        self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
         let n = self.next_sketch_index();
         let id = self.ctrl.doc.push_feature(
@@ -141,12 +199,14 @@ impl HainbuchCadApp {
         self.tree_state.selected_std_plane = None;
         self.selected_plane = None;
         self.pending_cmd = None;
+        self.active_sketch_id = Some(id);
+        self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
         self.ctrl.rebuild();
         self.status_toast = format!(
-            "Neue leere Skizze{n} auf {} geoeffnet — direkt mit der Maus zeichnen",
+            "Neue Skizze{n} auf {} geoeffnet (bestehende Skizzen bleiben unveraendert)",
             plane.label()
         );
     }
@@ -163,6 +223,7 @@ impl HainbuchCadApp {
                 "Keine gueltige Benutzer-Referenzebene ausgewaehlt (bitte zuerst Ref-Ebene erstellen oder waehlen)".into();
             return;
         };
+        self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
         let n = self.next_sketch_index();
         let id = self.ctrl.doc.push_feature(
@@ -177,12 +238,14 @@ impl HainbuchCadApp {
         self.tree_state.selected_std_plane = None;
         self.selected_plane = None;
         self.pending_cmd = None;
+        self.active_sketch_id = Some(id);
+        self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
         self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
         self.ctrl.rebuild();
         self.status_toast = format!(
-            "Parametrische Skizze{n} dauerhaft an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden"
+            "Neue parametrische Skizze{n} an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden"
         );
     }
 
@@ -243,44 +306,49 @@ impl HainbuchCadApp {
     }
 
     fn create_sketch_on_selected_face(&mut self) {
+        // STRICT: never silently substitute an arbitrary planar face when user didn't pick one!
         let primary_f = self.selection.primary_face();
-        let target_face = self
+        if primary_f == 0 {
+            self.status_toast =
+                "Bitte zuerst eine planare 3D-Flaeche am Bauteil anklicken (kein stiller Fallback)"
+                    .into();
+            return;
+        }
+        let Some(fmeta) = self
             .ctrl
             .mesh
             .faces
             .iter()
             .find(|f| f.id == primary_f && f.is_planar)
-            .or_else(|| {
-                self.ctrl
-                    .mesh
-                    .faces
-                    .iter()
-                    .find(|f| f.is_planar && f.normal[1] > 0.9)
-            })
-            .or_else(|| self.ctrl.mesh.faces.iter().find(|f| f.is_planar));
-
-        if let Some(fmeta) = target_face {
-            let sig = FaceSignature::from(fmeta);
-            let fid_num = fmeta.id;
-            self.ctrl.push_undo_atomic();
-            let id = self.ctrl.doc.push_feature(
-                format!("Skizze auf Flaeche #{fid_num}"),
-                FeatureKind::SketchOnFace {
-                    face_id: fid_num,
-                    face_signature: sig,
-                    fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    sketch: Sketch2D::new(),
-                },
+        else {
+            self.status_toast = format!(
+                "Ausgewaehlte Flaeche #{primary_f} ist nicht planar — bitte eine ebene Flaeche waehlen"
             );
-            self.tree_state.selected_feature = Some(id);
-            self.pending_cmd = None;
-            self.center_mode = CenterMode::Sketch2D;
-            self.ribbon_tab = RibbonTab::Sketch;
-            self.ctrl.rebuild();
-            self.status_toast = format!("Leere Skizze auf planarer Flaeche #{fid_num} erstellt");
-        } else {
-            self.status_toast = "Keine planare Flaeche am Grundkoerper gefunden".into();
-        }
+            return;
+        };
+
+        let sig = FaceSignature::from(fmeta);
+        let fid_num = fmeta.id;
+        self.ctrl.commit_transaction();
+        self.ctrl.push_undo_atomic();
+        let id = self.ctrl.doc.push_feature(
+            format!("Skizze auf Flaeche #{fid_num}"),
+            FeatureKind::SketchOnFace {
+                face_id: fid_num,
+                face_signature: sig,
+                fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: Sketch2D::new(),
+            },
+        );
+        self.tree_state.selected_feature = Some(id);
+        self.pending_cmd = None;
+        self.active_sketch_id = Some(id);
+        self.active_sketch_is_new = true;
+        self.center_mode = CenterMode::Sketch2D;
+        self.ribbon_tab = RibbonTab::Sketch;
+        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.ctrl.rebuild();
+        self.status_toast = format!("Neue Skizze auf planarer Flaeche #{fid_num} erstellt");
     }
 
     fn start_feature_command(&mut self, cmd_type: PendingFeatureType) {
@@ -336,6 +404,19 @@ impl HainbuchCadApp {
     }
 
     fn commit_pending_feature(&mut self) {
+        if let Some(ref cmd) = self.pending_cmd {
+            if let FeatureKind::Shell {
+                remove_face_ids, ..
+            } = &cmd.kind
+            {
+                if remove_face_ids.is_empty() {
+                    self.status_toast =
+                        "Wandstaerke (Shell) erfordert mindestens 1 ausgewaehlte Oeffnungsflaeche im 3D-Viewport."
+                            .into();
+                    return;
+                }
+            }
+        }
         let Some(cmd) = self.pending_cmd.take() else {
             return;
         };
@@ -353,7 +434,30 @@ impl HainbuchCadApp {
         match act {
             RibbonAction::None => {}
             RibbonAction::StartFeatureCmd(t) => self.start_feature_command(t),
+            RibbonAction::NewSketchSmart => {
+                if let Some(pt) = self.selected_plane {
+                    match pt {
+                        PlaneTarget::Standard(bp) => self.create_new_sketch_on_plane(bp),
+                        PlaneTarget::Feature(fid) => self.create_new_sketch_on_ref_plane(fid),
+                    }
+                } else if self.selection.primary_face() != 0 {
+                    self.create_sketch_on_selected_face();
+                } else {
+                    self.create_new_sketch_on_plane(BasePlane::Top);
+                }
+            }
             RibbonAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            RibbonAction::FinishActiveSketch => {
+                self.finish_active_sketch();
+            }
+            RibbonAction::FinishSketchAndFeature(ft) => {
+                if self.finish_active_sketch().is_some() {
+                    self.start_feature_command(ft);
+                }
+            }
+            RibbonAction::CancelActiveSketch => {
+                self.cancel_active_sketch();
+            }
             RibbonAction::NewSketchOnSelectedRefPlane => {
                 let target_rp = match self.selected_plane {
                     Some(PlaneTarget::Feature(fid)) => Some(fid),
@@ -388,14 +492,23 @@ impl HainbuchCadApp {
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
                 self.pending_cmd = None;
+                self.active_sketch_id = None;
+                self.active_sketch_is_new = false;
                 self.tree_state.selected_feature = None;
                 self.selection.clear();
+                self.show_planes = true;
+                self.ribbon_tab = RibbonTab::Sketch;
+                self.center_mode = CenterMode::Viewport3D;
                 self.ctrl
                     .replace_document(PartDocument::empty("Neues_Teil"), None, None, true);
-                self.status_toast = "Neues leeres Teil erstellt — beginne mit einer 2D-Skizze".into();
+                self.status_toast =
+                    "Neues Teil bereit — Ebene anklicken und '+ Neue Skizze' starten".into();
             }
             RibbonAction::LoadSampleFlange => {
                 self.pending_cmd = None;
+                self.active_sketch_id = None;
+                self.active_sketch_is_new = false;
+                self.center_mode = CenterMode::Viewport3D;
                 self.tree_state.selected_feature = None;
                 self.selection.clear();
                 self.ctrl.replace_document(
@@ -416,6 +529,9 @@ impl HainbuchCadApp {
                     match PartDocument::load_from_file(&p) {
                         Ok(loaded) => {
                             self.pending_cmd = None;
+                            self.active_sketch_id = None;
+                            self.active_sketch_is_new = false;
+                            self.center_mode = CenterMode::Viewport3D;
                             self.tree_state.selected_feature = None;
                             self.selection.clear();
                             self.ctrl
@@ -483,6 +599,9 @@ impl HainbuchCadApp {
                     match ProjectPackage::open_hcproj(&p, &extract_dir) {
                         Ok(pkg) => {
                             self.pending_cmd = None;
+                            self.active_sketch_id = None;
+                            self.active_sketch_is_new = false;
+                            self.center_mode = CenterMode::Viewport3D;
                             self.tree_state.selected_feature = None;
                             self.selection.clear();
                             if let Some(drw) = pkg.drawing {
@@ -588,6 +707,9 @@ impl HainbuchCadApp {
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
                     self.pending_cmd = None;
+                    self.active_sketch_id = None;
+                    self.active_sketch_is_new = false;
+                    self.center_mode = CenterMode::Viewport3D;
                     self.tree_state.selected_feature = None;
                     self.ctrl.replace_document(rec, None, None, true);
                     self.status_toast = "Autosave wiederhergestellt".into();
@@ -663,10 +785,29 @@ impl HainbuchCadApp {
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
-                // Camera navigation: Middle or Right drag = Orbit, Shift+drag = Pan, Scroll = Zoom
+                // Camera navigation (effortless on Mac Trackpad, Mouse, VNC & RustDesk):
+                // - Left-Drag = Orbit (unless Alt held or Marquee mode active)
+                // - Middle / Right-Drag = Orbit
+                // - Shift + Any Drag = Pan
+                // - Scroll Wheel / 2-Finger Scroll / Trackpad Pinch = Zoom (anywhere over viewport!)
                 let shift = ui.input(|i| i.modifiers.shift);
+                let alt_mod = ui.input(|i| i.modifiers.alt);
                 let ctrl_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                if response.dragged_by(egui::PointerButton::Middle)
+                let wants_marquee =
+                    self.tool == ViewportTool::Select && (self.marquee_mode_active || alt_mod);
+
+                if response.drag_started_by(egui::PointerButton::Secondary) {
+                    self.right_drag_accum = 0.0;
+                }
+                if response.dragged_by(egui::PointerButton::Secondary) {
+                    self.right_drag_accum += response.drag_delta().length();
+                }
+
+                let primary_orbit = response.dragged_by(egui::PointerButton::Primary)
+                    && !wants_marquee
+                    && self.marquee_start.is_none();
+                if primary_orbit
+                    || response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
                     let delta = response.drag_delta();
@@ -676,16 +817,38 @@ impl HainbuchCadApp {
                         self.camera.orbit(delta.x, delta.y);
                     }
                 }
-                if response.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.01 {
-                        self.camera.zoom(scroll);
+
+                // Robust Scroll + Mac Trackpad Pinch-to-Zoom (works anywhere pointer is inside 3D rect)
+                let pointer_in_viewport = ui
+                    .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+                    .map(|p| rect.contains(p))
+                    .unwrap_or(false);
+                if pointer_in_viewport || response.hovered() {
+                    let (smooth_s, raw_s, pinch_zoom) = ui.input(|i| {
+                        (i.smooth_scroll_delta, i.raw_scroll_delta, i.zoom_delta())
+                    });
+                    if (pinch_zoom - 1.0).abs() > 0.001 {
+                        self.camera.zoom_by_factor(pinch_zoom);
+                    }
+                    let scroll_y = if smooth_s.y.abs() > 0.01 {
+                        smooth_s.y
+                    } else if raw_s.y.abs() > 0.01 {
+                        raw_s.y * 24.0
+                    } else {
+                        0.0
+                    };
+                    if scroll_y.abs() > 0.01 {
+                        if alt_mod {
+                            self.camera.orbit(smooth_s.x * 1.4, scroll_y * 1.4);
+                        } else {
+                            self.camera.zoom(scroll_y);
+                        }
                     }
                 }
 
-                // Left-drag Window (Blue, L->R) & Crossing (Green, R->L) Marquee Box Selection
-                if self.tool == ViewportTool::Select {
-                    if response.drag_started_by(egui::PointerButton::Primary) {
+                // Left-drag Window (Blue, L->R) & Crossing (Green, R->L) Marquee Box Selection (Alt+Drag or HUD 'Rahmen')
+                if wants_marquee || self.marquee_start.is_some() {
+                    if wants_marquee && response.drag_started_by(egui::PointerButton::Primary) {
                         self.marquee_start = response.interact_pointer_pos();
                         self.marquee_current = self.marquee_start;
                     }
@@ -886,7 +1049,8 @@ impl HainbuchCadApp {
                 let mut ctx_hide_plane: Option<PlaneTarget> = None;
                 let mut ctx_pivot_sel = false;
 
-                response.context_menu(|ui| {
+                if self.right_drag_accum < 5.0 {
+                    response.context_menu(|ui| {
                     if let Some(pt) = ctx_plane_target {
                         let pname = self
                             .ctrl
@@ -936,6 +1100,7 @@ impl HainbuchCadApp {
                         ui.close_menu();
                     }
                 });
+                }
 
                 if let Some(bp) = ctx_new_sketch_std {
                     self.create_new_sketch_on_plane(bp);
@@ -1253,6 +1418,12 @@ impl HainbuchCadApp {
                                             self.ctrl.mass_props.bbox_max,
                                         );
                                     }
+                                    if ui.small_button("+").on_hover_text("Heranzoomen").clicked() {
+                                        self.camera.zoom_by_factor(1.22);
+                                    }
+                                    if ui.small_button("-").on_hover_text("Herauszoomen").clicked() {
+                                        self.camera.zoom_by_factor(0.82);
+                                    }
                                     if ui.small_button("Iso").on_hover_text("Isometrisch (7)").clicked() {
                                         self.camera.set_standard_view(StandardView::Isometric);
                                     }
@@ -1333,6 +1504,8 @@ impl HainbuchCadApp {
                                         }
                                     });
                                     ui.toggle_value(&mut self.show_grid, "Raster");
+                                    ui.toggle_value(&mut self.marquee_mode_active, "Rahmen")
+                                        .on_hover_text("Auswahlrahmen mit Linksklick (sonst Linksklick ziehen = Drehen)");
                                 });
                             });
                     });
@@ -1582,6 +1755,8 @@ impl eframe::App for HainbuchCadApp {
             &mut self.ctrl,
             &mut self.ribbon_tab,
             &mut self.center_mode,
+            self.active_sketch_id,
+            self.selected_plane,
             self.tool,
             &mut self.selection,
             &mut self.section,
@@ -1647,9 +1822,7 @@ impl eframe::App for HainbuchCadApp {
                 self.selected_plane = Some(pt);
             }
             FeatureTreeAction::OpenSketchEditor(fid) => {
-                self.tree_state.selected_feature = Some(fid);
-                self.center_mode = CenterMode::Sketch2D;
-                self.ribbon_tab = RibbonTab::Sketch;
+                self.open_existing_sketch_for_edit(fid);
             }
             FeatureTreeAction::SelectBody => {
                 self.selection.clear();
@@ -1677,9 +1850,7 @@ impl eframe::App for HainbuchCadApp {
                     self.status_toast = "Feature-Erstellung abgebrochen".into();
                 }
                 PropertyAction::OpenSketchEditor(fid) => {
-                    self.tree_state.selected_feature = Some(fid);
-                    self.center_mode = CenterMode::Sketch2D;
-                    self.ribbon_tab = RibbonTab::Sketch;
+                    self.open_existing_sketch_for_edit(fid);
                 }
                 PropertyAction::Toast(msg) => self.status_toast = msg,
             }
@@ -1695,12 +1866,16 @@ impl eframe::App for HainbuchCadApp {
                         &mut self.workspaces.sketch,
                         ui,
                         &mut self.ctrl.doc,
-                        self.tree_state.selected_feature,
+                        self.active_sketch_id,
                     );
                 });
                 if changed {
-                    self.ctrl.dirty = true;
-                    self.ctrl.rebuild();
+                    if self.ctrl.in_transaction() {
+                        self.ctrl.mark_tx_modified_and_rebuild();
+                    } else {
+                        self.ctrl.dirty = true;
+                        self.ctrl.rebuild();
+                    }
                 }
             }
             CenterMode::Parameters => {

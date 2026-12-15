@@ -12,6 +12,9 @@ use thiserror::Error;
 pub type EntityId = u32;
 pub type ConstraintId = u32;
 
+/// Maximum valid coordinate/dimension magnitude in mm (1 km). Prevents floating-point blowups.
+pub const MAX_SKETCH_DIM_MM: f64 = 1_000_000.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SolveStatus {
     /// Sketch has remaining degrees of freedom (SolidWorks blue).
@@ -332,10 +335,11 @@ impl Sketch2D {
         let center = self.add_point(cx, cy, false);
         let id = self.next_entity_id;
         self.next_entity_id += 1;
+        let r = if radius.is_finite() { radius.max(0.05) } else { radius };
         self.entities.push(SketchEntity::Circle {
             id,
             center,
-            radius: radius.max(0.05),
+            radius: r,
             construction,
         });
         id
@@ -372,12 +376,14 @@ impl Sketch2D {
     ) -> EntityId {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
+        let w = if width.is_finite() { width.max(0.1) } else { width };
+        let h = if height.is_finite() { height.max(0.1) } else { height };
         self.entities.push(SketchEntity::Rectangle {
             id,
             cx,
             cy,
-            width: width.max(0.1),
-            height: height.max(0.1),
+            width: w,
+            height: h,
             construction,
         });
         id
@@ -394,16 +400,171 @@ impl Sketch2D {
     ) -> EntityId {
         let id = self.next_entity_id;
         self.next_entity_id += 1;
+        let w = if width.is_finite() { width.max(0.2) } else { width };
         self.entities.push(SketchEntity::Slot {
             id,
             x1,
             y1,
             x2,
             y2,
-            width: width.max(0.2),
+            width: w,
             construction,
         });
         id
+    }
+
+    /// Strict geometric & numerical input validation before solving or extruding.
+    /// Catches NaN/Infinity, zero/negative dimensions, excessive coordinates, and stale entity IDs.
+    pub fn validate_inputs(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        let ok_coord = |v: f64| v.is_finite() && v.abs() <= MAX_SKETCH_DIM_MM;
+        let ok_pos = |v: f64| v.is_finite() && v > 1e-4 && v <= MAX_SKETCH_DIM_MM;
+
+        let mut points: HashSet<EntityId> = HashSet::new();
+        let mut lines: HashSet<EntityId> = HashSet::new();
+        let mut circles: HashSet<EntityId> = HashSet::new();
+
+        for ent in &self.entities {
+            match *ent {
+                SketchEntity::Point { id, .. } => {
+                    points.insert(id);
+                }
+                SketchEntity::Line { id, .. } => {
+                    lines.insert(id);
+                }
+                SketchEntity::Circle { id, .. } => {
+                    circles.insert(id);
+                }
+                _ => {}
+            }
+        }
+
+        for ent in &self.entities {
+            match *ent {
+                SketchEntity::Point { id, x, y, .. } => {
+                    if !ok_coord(x) || !ok_coord(y) {
+                        errs.push(format!("Punkt #{id} hat ungültige Koordinaten ({x}, {y})"));
+                    }
+                }
+                SketchEntity::Line { id, start, end, .. } => {
+                    if start == end {
+                        errs.push(format!("Linie #{id} hat identische Start- und Endpunkte (#{start})"));
+                    }
+                    if !points.contains(&start) || !points.contains(&end) {
+                        errs.push(format!("Linie #{id} verweist auf fehlenden Punkt (#{start} -> #{end})"));
+                    }
+                }
+                SketchEntity::Circle { id, center, radius, .. } => {
+                    if !points.contains(&center) {
+                        errs.push(format!("Kreis #{id} verweist auf fehlenden Mittelpunkt #{center}"));
+                    }
+                    if !ok_pos(radius) {
+                        errs.push(format!("Kreis #{id} hat ungültigen Radius ({radius})"));
+                    }
+                }
+                SketchEntity::Arc { id, center, start, end, .. } => {
+                    if !points.contains(&center) || !points.contains(&start) || !points.contains(&end) {
+                        errs.push(format!("Bogen #{id} verweist auf fehlende Punkte (#{center}, #{start}, #{end})"));
+                    }
+                    if start == center || end == center {
+                        errs.push(format!("Bogen #{id} hat entarteten Start- oder Endpunkt"));
+                    }
+                }
+                SketchEntity::Rectangle { id, cx, cy, width, height, .. } => {
+                    if !ok_coord(cx) || !ok_coord(cy) {
+                        errs.push(format!("Rechteck #{id} hat ungültigen Mittelpunkt ({cx}, {cy})"));
+                    }
+                    if !ok_pos(width) || !ok_pos(height) {
+                        errs.push(format!("Rechteck #{id} hat ungültige Abmessungen ({width} x {height})"));
+                    }
+                }
+                SketchEntity::Slot { id, x1, y1, x2, y2, width, .. } => {
+                    if !ok_coord(x1) || !ok_coord(y1) || !ok_coord(x2) || !ok_coord(y2) {
+                        errs.push(format!("Langloch #{id} hat ungültige Endpunkte"));
+                    }
+                    if !ok_pos(width) {
+                        errs.push(format!("Langloch #{id} hat ungültige Breite ({width})"));
+                    }
+                }
+            }
+        }
+
+        for c in &self.constraints {
+            match *c {
+                SketchConstraint::Fixed { id, point, x, y } => {
+                    if !points.contains(&point) {
+                        errs.push(format!("Bedingung #{id} (Fixed): Punkt #{point} fehlt"));
+                    }
+                    if !ok_coord(x) || !ok_coord(y) {
+                        errs.push(format!("Bedingung #{id} (Fixed): ungültige Zielkoordinaten"));
+                    }
+                }
+                SketchConstraint::Coincident { id, a, b }
+                | SketchConstraint::Horizontal { id, a, b }
+                | SketchConstraint::Vertical { id, a, b } => {
+                    if !points.contains(&a) || !points.contains(&b) {
+                        errs.push(format!("Bedingung #{id}: Punkt #{a} oder #{b} fehlt"));
+                    }
+                }
+                SketchConstraint::Distance { id, a, b, value } => {
+                    if !points.contains(&a) || !points.contains(&b) {
+                        errs.push(format!("Bedingung #{id} (Distance): Punkt #{a} oder #{b} fehlt"));
+                    }
+                    if !value.is_finite() || value < 0.0 || value > MAX_SKETCH_DIM_MM {
+                        errs.push(format!("Bedingung #{id} (Distance): ungültiger Wert {value}"));
+                    }
+                }
+                SketchConstraint::HorizontalDistance { id, a, b, value }
+                | SketchConstraint::VerticalDistance { id, a, b, value } => {
+                    if !points.contains(&a) || !points.contains(&b) {
+                        errs.push(format!("Bedingung #{id}: Punkt #{a} oder #{b} fehlt"));
+                    }
+                    if !ok_coord(value) {
+                        errs.push(format!("Bedingung #{id}: ungültiger Abstandswert {value}"));
+                    }
+                }
+                SketchConstraint::Radius { id, circle, value } => {
+                    if !circles.contains(&circle) {
+                        errs.push(format!("Bedingung #{id} (Radius): Kreis #{circle} fehlt"));
+                    }
+                    if !ok_pos(value) {
+                        errs.push(format!("Bedingung #{id} (Radius): ungültiger Radius {value}"));
+                    }
+                }
+                SketchConstraint::Parallel { id, line_a, line_b }
+                | SketchConstraint::Perpendicular { id, line_a, line_b }
+                | SketchConstraint::EqualLength { id, line_a, line_b } => {
+                    if !lines.contains(&line_a) || !lines.contains(&line_b) {
+                        errs.push(format!("Bedingung #{id}: Linie #{line_a} oder #{line_b} fehlt"));
+                    }
+                }
+                SketchConstraint::EqualRadius { id, circle_a, circle_b }
+                | SketchConstraint::Concentric { id, circle_a, circle_b } => {
+                    if !circles.contains(&circle_a) || !circles.contains(&circle_b) {
+                        errs.push(format!("Bedingung #{id}: Kreis #{circle_a} oder #{circle_b} fehlt"));
+                    }
+                }
+                SketchConstraint::TangentLineCircle { id, line, circle } => {
+                    if !lines.contains(&line) || !circles.contains(&circle) {
+                        errs.push(format!("Bedingung #{id} (Tangent): Linie #{line} oder Kreis #{circle} fehlt"));
+                    }
+                }
+                SketchConstraint::Symmetric { id, a, b, axis_line } => {
+                    if !points.contains(&a) || !points.contains(&b) || !lines.contains(&axis_line) {
+                        errs.push(format!("Bedingung #{id} (Symmetric): Referenz fehlt"));
+                    }
+                }
+                SketchConstraint::Angle { id, line_a, line_b, angle_deg } => {
+                    if !lines.contains(&line_a) || !lines.contains(&line_b) {
+                        errs.push(format!("Bedingung #{id} (Angle): Linie #{line_a} oder #{line_b} fehlt"));
+                    }
+                    if !angle_deg.is_finite() || angle_deg.abs() > 360.0 {
+                        errs.push(format!("Bedingung #{id} (Angle): ungültiger Winkel {angle_deg}"));
+                    }
+                }
+            }
+        }
+        errs
     }
 
     /// Adds a fully constrained rectangular loop using 4 points + 4 lines + constraints.
@@ -1077,8 +1238,8 @@ impl Sketch2D {
         sides: usize,
         construction: bool,
     ) -> Vec<EntityId> {
-        let n = sides.max(3);
-        let r = circumradius.max(0.5);
+        let n = sides.max(3).min(256);
+        let r = if circumradius.is_finite() { circumradius.max(0.5) } else { circumradius };
         let mut pts = Vec::with_capacity(n);
         for i in 0..n {
             let a = (i as f64) * std::f64::consts::TAU / (n as f64);
@@ -3479,6 +3640,25 @@ mod tests {
         // Centerline is construction geometry
         let cl = sk.add_centerline(0.0, 0.0, 0.0, 50.0);
         assert!(sk.entities.iter().find(|e| e.id() == cl).unwrap().is_construction());
+    }
+
+    #[test]
+    fn sketch_validate_inputs_rejects_nan_inf_negative_and_stale_ids() {
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, f64::NAN, false);
+        assert!(!sk.validate_inputs().is_empty(), "NaN circle radius must fail validation");
+
+        let mut sk2 = Sketch2D::new();
+        sk2.add_rectangle(f64::INFINITY, 0.0, 10.0, 10.0, false);
+        assert!(!sk2.validate_inputs().is_empty(), "Inf rectangle center must fail validation");
+
+        let mut sk3 = Sketch2D::new();
+        sk3.add_line(99, 100, false);
+        assert!(!sk3.validate_inputs().is_empty(), "Stale point IDs in line must fail validation");
+
+        let mut sk4 = Sketch2D::new();
+        sk4.add_circle(0.0, 0.0, 20.0, false);
+        assert!(sk4.validate_inputs().is_empty(), "Valid sketch must pass validation");
     }
 }
 
