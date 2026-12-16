@@ -218,7 +218,7 @@ pub fn draw_dialogs(
                 ));
             }
         }
-        egui::Window::new("Geometriepruefung & FeatureWorks")
+        egui::Window::new("Hainbuch CAD Geometriepruefung & Feature-Erkennung")
             .open(&mut open)
             .default_width(520.0)
             .resizable(true)
@@ -227,7 +227,7 @@ pub fn draw_dialogs(
                     if ui
                         .add_enabled(
                             ctrl.solid.is_some(),
-                            egui::Button::new("FeatureWorks neu analysieren"),
+                            egui::Button::new("Features neu erkennen"),
                         )
                         .clicked()
                     {
@@ -298,7 +298,7 @@ pub fn draw_dialogs(
 
                 ui.separator();
                 ui.strong(
-                    RichText::new("FeatureWorks Erkennung (Klick markiert Flaeche im 3D-Viewport)")
+                    RichText::new("Erkannte Features (Klick markiert Flaeche im 3D-Viewport)")
                         .color(CAD_NAVY),
                 );
                 if let Some(ref rep) = featureworks_report {
@@ -531,13 +531,13 @@ pub fn draw_dialogs(
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new("3D-Navigation (SOLIDWORKS & Trackpad)").strong().color(CAD_NAVY));
+                ui.label(RichText::new("3D-Navigation (Hainbuch CAD Maus & Trackpad)").strong().color(CAD_NAVY));
                 ui.label("- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)");
                 ui.label("- Shift + Mittlere / Linke Maustaste ziehen: Verschieben (Pan)");
                 ui.label("- Rechtsklick-Ziehen: Mausgesten-Rad (4-/8-Wege Schnellbefehle)");
                 ui.label("- Mausrad / 2-Finger-Scrollen / Trackpad-Pinch: Zoomen");
                 ui.label("- Alt + Linksklick ziehen: Fenster-/Kreuzungsauswahl");
-                ui.label("- Instant3D Lineal & Triade: Standard 1 mm | Shift = 5 mm | Alt = 0.1 mm");
+                ui.label("- Direkt-Lineal & 3D-Triade: Standard 1 mm | Shift = 5 mm | Alt = 0.1 mm");
                 ui.separator();
                 ui.label(RichText::new("Tastenkuerzel").strong().color(CAD_NAVY));
                 ui.label("- 1 .. 6: Standardansichten (Vorne, Hinten, Oben, Unten, Rechts, Links)");

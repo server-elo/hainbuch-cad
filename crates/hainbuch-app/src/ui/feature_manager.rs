@@ -309,7 +309,7 @@ pub fn draw_feature_manager_contents(
             ui.horizontal(|ui| {
                 if ui
                     .small_button("CSV exportieren")
-                    .on_hover_text("Konfigurationstabelle als CSV exportieren (SOLIDWORKS Design Table)")
+                    .on_hover_text("Konfigurationstabelle als CSV exportieren (Hainbuch CAD Design-Tabelle)")
                     .clicked()
                 {
                     let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);

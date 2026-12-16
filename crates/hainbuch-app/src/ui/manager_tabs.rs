@@ -214,7 +214,7 @@ pub fn left_tab_label(tab: LeftManagerTab) -> &'static str {
         LeftManagerTab::FeatureManager => "Baum",
         LeftManagerTab::PropertyManager => "Eigensch.",
         LeftManagerTab::ConfigurationManager => "Konfig.",
-        LeftManagerTab::DimXpertManager => "DimXpert",
+        LeftManagerTab::DimXpertManager => "Toleranz",
     }
 }
 
@@ -224,7 +224,7 @@ pub fn left_tab_rail_code(tab: LeftManagerTab) -> &'static str {
         LeftManagerTab::FeatureManager => "B",
         LeftManagerTab::PropertyManager => "E",
         LeftManagerTab::ConfigurationManager => "K",
-        LeftManagerTab::DimXpertManager => "D",
+        LeftManagerTab::DimXpertManager => "T",
     }
 }
 
@@ -401,7 +401,7 @@ pub fn draw_left_manager_panel(
                             "ConfigurationManager (Varianten & Design Table)"
                         }
                         LeftManagerTab::DimXpertManager => {
-                            "DimXpert (ISO-Toleranzen, Bezuege & Gewinde)"
+                            "Toleranz-Manager (ISO-Toleranzen, Bezuege & Gewinde)"
                         }
                     });
                     if is_active {
@@ -795,7 +795,7 @@ pub fn draw_dimxpert_manager_contents(
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("DimXpertManager")
+            RichText::new("Hainbuch CAD Toleranz-Manager")
                 .size(13.5)
                 .strong()
                 .color(CAD_NAVY),

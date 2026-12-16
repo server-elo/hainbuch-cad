@@ -2050,7 +2050,7 @@ impl HainbuchCadApp {
                                     ctx_align_face = Some(fm.id);
                                     ui.close_menu();
                                 }
-                                if ui.button("Geometrie pruefen & FeatureWorks").clicked() {
+                                if ui.button("Geometrie pruefen & Feature-Erkennung").clicked() {
                                     ctx_open_featureworks = true;
                                     ui.close_menu();
                                 }
@@ -3803,7 +3803,7 @@ impl eframe::App for HainbuchCadApp {
                     self.tree_state.selected_std_plane = None;
                     self.selection.selected_faces.push(fid);
                     self.status_toast =
-                        format!("DimXpert: Flaeche #{fid} im 3D-Viewport markiert");
+                        format!("Toleranz-Manager: Flaeche #{fid} im 3D-Viewport markiert");
                 }
                 DimXpertAction::Toast(msg) => self.status_toast = msg,
             }
@@ -4117,7 +4117,7 @@ impl eframe::App for HainbuchCadApp {
                 self.selection.clear();
                 self.selected_plane = None;
                 self.selection.selected_faces.push(fid);
-                self.status_toast = format!("FeatureWorks: Flaeche #{fid} im 3D-Viewport markiert");
+                self.status_toast = format!("Feature-Erkennung: Flaeche #{fid} im 3D-Viewport markiert");
             }
             DialogAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);

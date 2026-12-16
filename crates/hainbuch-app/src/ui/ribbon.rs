@@ -454,7 +454,7 @@ pub fn draw_command_ribbon(
                     ui.separator();
                     let mut unified = panels.unified_left_tabs;
                     if ui
-                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (SOLIDWORKS-Modus)")
+                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)")
                         .changed()
                     {
                         panels.toggle_unified_left_tabs();
@@ -598,7 +598,7 @@ pub fn draw_command_ribbon(
                         action = RibbonAction::ToggleProfilerModal;
                         ui.close_menu();
                     }
-                    if ui.button("Geometriepruefung & FeatureWorks...").clicked() {
+                    if ui.button("Geometriepruefung & Feature-Erkennung...").clicked() {
                         action = RibbonAction::ToggleFeatureWorksModal;
                         ui.close_menu();
                     }
@@ -649,9 +649,9 @@ pub fn draw_command_ribbon(
                 ui.menu_button("Fenster", |ui| {
                     let mut unified = panels.unified_left_tabs;
                     if ui
-                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (SOLIDWORKS-Modus)")
+                        .checkbox(&mut unified, "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)")
                         .on_hover_text(
-                            "Vereint FeatureManager, PropertyManager, Konfig. und DimXpert links",
+                            "Vereint Modellbaum, Eigenschaften, Konfigurationen und Toleranzen links",
                         )
                         .changed()
                     {
@@ -1302,7 +1302,7 @@ pub fn draw_command_ribbon(
                             action = RibbonAction::ToggleProfilerModal;
                         }
                         if ui
-                            .button(RichText::new("FeatureWorks").strong().color(CAD_BLUE))
+                            .button(RichText::new("Feature-Erkennung").strong().color(CAD_BLUE))
                             .on_hover_text("B-Rep Geometriepruefung & automatische Feature-Erkennung")
                             .clicked()
                         {

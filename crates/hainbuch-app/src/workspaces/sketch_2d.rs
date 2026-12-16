@@ -420,9 +420,9 @@ pub fn ui_sketch_canvas(
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let hdr = if is_conflict {
-                        "SketchXpert: Widerspruechliche Bedingungen erkannt!"
+                        "Skizzen-Diagnose: Widerspruechliche Bedingungen erkannt!"
                     } else {
-                        "SketchXpert: Ueberbestimmte (redundante) Skizze erkannt!"
+                        "Skizzen-Diagnose: Ueberbestimmte (redundante) Skizze erkannt!"
                     };
                     ui.label(RichText::new(hdr).strong().color(accent));
                     if ui
