@@ -515,13 +515,23 @@ pub fn lookup_thread_spec(designation: &str) -> Option<&'static IsoThreadSpec> {
         return None;
     }
 
-    // Strip common trailing handedness / ISO tolerance class tokens (e.g. "-LH", "LH", "-6H", "-6G")
-    for suffix in ["-LH", "-RH", "LH", "RH", "-6H", "-6G", "-5H", "-4G", "-7H"] {
-        if let Some(stripped) = norm.strip_suffix(suffix) {
-            if !stripped.is_empty() {
-                norm = stripped.to_string();
-                break;
+    // Strip common trailing handedness / ISO tolerance class tokens iteratively
+    // so combined designations like "M8-6H LH" or "M12x1.5-6g-LH" resolve cleanly.
+    loop {
+        let mut stripped_any = false;
+        for suffix in [
+            "-LH", "-RH", "LH", "RH", "-6H", "-6G", "-5H", "-4G", "-4H", "-7H", "-8G", "6H", "6G",
+        ] {
+            if let Some(stripped) = norm.strip_suffix(suffix) {
+                if !stripped.is_empty() {
+                    norm = stripped.to_string();
+                    stripped_any = true;
+                    break;
+                }
             }
+        }
+        if !stripped_any {
+            break;
         }
     }
 
@@ -1436,6 +1446,8 @@ fn detect_modeled_3d_helix_clusters(
 
         // Estimate diameter, axial span, and internal/external orientation
         let cluster_face_ids: Vec<u32> = cluster.iter().map(|f| f.id).collect();
+        let cluster_face_id_set: std::collections::HashSet<u32> =
+            cluster_face_ids.iter().copied().collect();
         let mut est_dia: Option<f64> = None;
         let mut est_internal_votes_in = 0usize;
         let mut est_internal_votes_out = 0usize;
@@ -1452,7 +1464,7 @@ fn detect_modeled_3d_helix_clusters(
                 .zip(mesh.vert_face_ids.iter())
                 .enumerate()
             {
-                if !cluster_face_ids.contains(&fid) {
+                if !cluster_face_id_set.contains(&fid) {
                     continue;
                 }
                 let p = to_f64_3(pos);
@@ -1828,7 +1840,9 @@ pub fn recognize_threads_from_mesh(
         });
     }
 
-    // 3. Match external cylindrical shafts against ISO nominal diameters (span >= 1.5 * pitch)
+    // 3. Match external cylindrical shafts against ISO nominal diameters (span >= 1.5 * pitch),
+    //    requiring geometric thread-end evidence (coaxial lead-in chamfer cone or DIN 76 undercut
+    //    groove) so smooth pins/dowels/journals (e.g. wrist pins) are NOT falsely tagged as threads.
     for g in &cyl_groups {
         if g.is_internal {
             continue;
@@ -1844,6 +1858,54 @@ pub fn recognize_threads_from_mesh(
         };
         let len = g.length_mm();
         if len < 1.5 * spec.pitch_mm {
+            continue;
+        }
+        let shaft_r = g.avg_radius();
+        let end_tol = (2.0 * spec.pitch_mm).max(2.0);
+        let radial_tol = (0.25 * shaft_r).max(0.6);
+        let has_thread_end_evidence = mesh.faces.iter().any(|f| {
+            if g.face_ids.contains(&f.id) {
+                return false;
+            }
+            let fc = to_f64_3(f.centroid);
+            if point_to_axis_dist(fc, g.axis_ref, g.axis_dir) > radial_tol {
+                return false;
+            }
+            let bmin = to_f64_3(f.bbox_min);
+            let bmax = to_f64_3(f.bbox_max);
+            let mut ft_min = f64::INFINITY;
+            let mut ft_max = f64::NEG_INFINITY;
+            for &x in &[bmin[0], bmax[0]] {
+                for &y in &[bmin[1], bmax[1]] {
+                    for &z in &[bmin[2], bmax[2]] {
+                        let t = v3_dot(v3_sub([x, y, z], g.axis_ref), g.axis_dir);
+                        ft_min = ft_min.min(t);
+                        ft_max = ft_max.max(t);
+                    }
+                }
+            }
+            let near_start = (ft_max - g.t_min).abs() <= end_tol || (ft_min - g.t_min).abs() <= end_tol;
+            let near_end = (ft_min - g.t_max).abs() <= end_tol || (ft_max - g.t_max).abs() <= end_tol;
+            if !near_start && !near_end {
+                return false;
+            }
+            match f.surface_type {
+                SurfaceKind::Cone => {
+                    // Coaxial lead-in chamfer cone at shaft end
+                    let fnrm = v3_normalize(to_f64_3(f.normal)).unwrap_or(g.axis_dir);
+                    v3_dot(fnrm, g.axis_dir).abs() > 0.5 || point_to_axis_dist(fc, g.axis_ref, g.axis_dir) <= radial_tol
+                }
+                SurfaceKind::Cylinder if !f.is_internal => {
+                    // Coaxial DIN 76 thread undercut groove (smaller diameter neck beside shaft end)
+                    let f_len = (ft_max - ft_min).max(0.0);
+                    f.radius_mm >= 0.65 * shaft_r
+                        && f.radius_mm <= 0.96 * shaft_r
+                        && f_len <= 4.5 * spec.pitch_mm
+                }
+                _ => false,
+            }
+        });
+        if !has_thread_end_evidence {
             continue;
         }
         let origin = g.axis_midpoint();
@@ -2053,6 +2115,8 @@ mod tests {
         assert_eq!(lookup_thread_spec("M8×1.25").unwrap().designation, "M8");
         assert_eq!(lookup_thread_spec("M8 x 1,25").unwrap().designation, "M8");
         assert_eq!(lookup_thread_spec("M8x1.25 LH").unwrap().designation, "M8");
+        assert_eq!(lookup_thread_spec("M8-6H LH").unwrap().designation, "M8");
+        assert_eq!(lookup_thread_spec("M12x1.5-6g-LH").unwrap().designation, "M12x1.5");
         assert_eq!(lookup_thread_spec("m10").unwrap().designation, "M10");
         assert_eq!(lookup_thread_spec("M8x1").unwrap().designation, "M8x1.0");
         assert_eq!(lookup_thread_spec("M8×1.0").unwrap().designation, "M8x1.0");
@@ -2238,7 +2302,17 @@ mod tests {
     #[test]
     fn test_external_shaft_match_span_and_explicit_dedup() {
         let mut mesh = RenderMesh::default();
-        // External Ø12 mm shaft, length 20 mm (>= 1.5 * 1.75 = 2.625 mm) -> M12 external match
+        // Smooth Ø22 mm wrist-pin shaft with NO lead-in chamfer or undercut -> must NOT be falsely tagged!
+        mesh.faces.push(make_cyl_face(
+            4,
+            11.0,
+            60.0,
+            [-40.0, 10.0, 0.0],
+            [0.0, 1.0, 0.0],
+            false,
+            1.0,
+        ));
+        // External Ø12 mm threaded stud with coaxial lead-in chamfer cone at Y=20 -> M12 external match
         mesh.faces.push(make_cyl_face(
             5,
             6.0,
@@ -2248,6 +2322,20 @@ mod tests {
             false,
             1.0,
         ));
+        mesh.faces.push(FaceInfo {
+            id: 50,
+            area_mm2: 35.0,
+            centroid: [0.0, 20.5, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            is_planar: false,
+            is_cylindrical: false,
+            is_internal: false,
+            radius_mm: 5.5,
+            axis_origin: [0.0, 20.0, 0.0],
+            surface_type: SurfaceKind::Cone,
+            bbox_min: [-6.0, 20.0, -6.0],
+            bbox_max: [6.0, 21.5, 6.0],
+        });
         // Short Ø8 mm ring, length 1.2 mm (< 1.5 * 1.25 = 1.875 mm) -> must NOT match
         mesh.faces.push(make_cyl_face(
             6,

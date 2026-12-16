@@ -280,12 +280,82 @@ pub fn draw_feature_manager(
                     }
                 }
                 if ui.small_button("+").on_hover_text("Neue Konfiguration speichern").clicked() {
-                    ctrl.push_undo_atomic();
+                    ctrl.push_undo_labeled("Konfiguration speichern");
                     let next_n = ctrl.doc.configurations.len() + 1;
                     ctrl.doc.save_configuration(format!("Konfig {next_n}"));
                     action = FeatureTreeAction::Toast(format!(
                         "Konfiguration 'Konfig {next_n}' gespeichert"
                     ));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("CSV exportieren")
+                    .on_hover_text("Konfigurationstabelle als CSV exportieren (SOLIDWORKS Design Table)")
+                    .clicked()
+                {
+                    let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_file_name(format!("{}_konfigurationen.csv", ctrl.doc.name))
+                        .add_filter("CSV-Tabelle", &["csv"])
+                        .save_file()
+                    {
+                        match std::fs::write(&p, csv) {
+                            Ok(()) => {
+                                action = FeatureTreeAction::Toast(format!(
+                                    "CSV-Konfigurationstabelle exportiert: {}",
+                                    p.display()
+                                ));
+                            }
+                            Err(e) => {
+                                action = FeatureTreeAction::Toast(format!(
+                                    "CSV-Export fehlgeschlagen: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .small_button("CSV importieren")
+                    .on_hover_text("Konfigurationen & Parameter aus CSV-Tabelle importieren")
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("CSV-Tabelle", &["csv"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&p) {
+                            Ok(csv_text) => {
+                                let pre_snap = ctrl.doc.clone();
+                                match hainbuch_core::design_table::import_configurations_csv(
+                                    &mut ctrl.doc,
+                                    &csv_text,
+                                ) {
+                                    Ok(rep) => {
+                                        ctrl.push_undo_snapshot_labeled(
+                                            pre_snap,
+                                            "CSV-Konfigurationstabelle importieren",
+                                        );
+                                        ctrl.rebuild();
+                                        action = FeatureTreeAction::Toast(format!(
+                                            "CSV importiert: {} Konfig., {} Parameter",
+                                            rep.configs_imported, rep.parameters_mapped
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        action = FeatureTreeAction::Toast(format!(
+                                            "CSV-Import fehlgeschlagen: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                action = FeatureTreeAction::Toast(format!(
+                                    "CSV konnte nicht gelesen werden: {e}"
+                                ));
+                            }
+                        }
+                    }
                 }
             });
 

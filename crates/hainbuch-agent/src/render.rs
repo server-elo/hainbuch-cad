@@ -280,6 +280,13 @@ struct FaceBadge {
     is_cylindrical: bool,
 }
 
+/// Detailed output of a headless PNG render including section-cut fallback status.
+#[derive(Debug, Clone)]
+pub struct RenderResult {
+    pub png_bytes: Vec<u8>,
+    pub section_fallback: bool,
+}
+
 /// Renders the part into a PNG byte buffer according to `preset` at `width x height`
 /// using default [`RenderOptions`] (`ssaa: true`, `annotate_ids: false`).
 pub fn render_part_png(
@@ -315,12 +322,39 @@ pub fn render_part_png_with_options(
     height: u32,
     options: RenderOptions,
 ) -> Vec<u8> {
+    render_part_png_detailed(
+        solid,
+        mesh,
+        mass_props,
+        base_color,
+        preset,
+        width,
+        height,
+        options,
+    )
+    .png_bytes
+}
+
+/// Renders the part into a compressed PNG byte buffer and reports whether a requested
+/// section cut fell back to the unsectioned mesh.
+#[allow(clippy::too_many_arguments)]
+pub fn render_part_png_detailed(
+    solid: Option<&BrepSolid>,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    base_color: [f32; 3],
+    preset: RenderViewPreset,
+    width: u32,
+    height: u32,
+    options: RenderOptions,
+) -> RenderResult {
     let w = (width as usize).clamp(160, 2048);
     let h = (height as usize).clamp(120, 2048);
     let ss: usize = if options.ssaa { 2 } else { 1 };
     let mut fb_hi = FrameBuffer::new(w * ss, h * ss);
     let mut overlays: Vec<PaneOverlay> = Vec::new();
     let mut quad_dividers: Option<(usize, usize)> = None;
+    let mut section_fallback = false;
 
     match preset {
         RenderViewPreset::Quad => {
@@ -381,6 +415,7 @@ pub fn render_part_png_with_options(
                                 && (f.normal[0] as f64 * axis[0]
                                     + f.normal[1] as f64 * axis[1]
                                     + f.normal[2] as f64 * axis[2])
+                                    .abs()
                                     > 0.96
                                 && ((f.centroid[0] as f64 * axis[0]
                                     + f.centroid[1] as f64 * axis[1]
@@ -391,6 +426,23 @@ pub fn render_part_png_with_options(
                         })
                         .map(|f| f.id)
                         .collect();
+                    let mut cut_mass_props = mass_props.clone();
+                    if !cut_mesh.positions.is_empty() {
+                        let mut cmin = [f64::INFINITY; 3];
+                        let mut cmax = [f64::NEG_INFINITY; 3];
+                        for p in &cut_mesh.positions {
+                            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                                for k in 0..3 {
+                                    cmin[k] = cmin[k].min(p[k] as f64);
+                                    cmax[k] = cmax[k].max(p[k] as f64);
+                                }
+                            }
+                        }
+                        if cmin[0].is_finite() && cmax[0].is_finite() {
+                            cut_mass_props.bbox_min = cmin;
+                            cut_mass_props.bbox_max = cmax;
+                        }
+                    }
                     let ov = render_pane_geometry(
                         &mut fb_hi,
                         0,
@@ -399,7 +451,7 @@ pub fn render_part_png_with_options(
                         h,
                         ss,
                         &cut_mesh,
-                        mass_props,
+                        &cut_mass_props,
                         base_color,
                         dir,
                         Vec3::Y,
@@ -412,6 +464,8 @@ pub fn render_part_png_with_options(
                 }
             }
             if !rendered_section {
+                section_fallback = true;
+                let fallback_title = format!("{title} [FALLBACK]");
                 let ov = render_pane_geometry(
                     &mut fb_hi,
                     0,
@@ -424,7 +478,7 @@ pub fn render_part_png_with_options(
                     base_color,
                     dir,
                     Vec3::Y,
-                    title,
+                    &fallback_title,
                     &[],
                     options.annotate_ids,
                 );
@@ -508,7 +562,10 @@ pub fn render_part_png_with_options(
         }
     }
 
-    encode_png_rgb(w as u32, h as u32, &fb.rgb)
+    RenderResult {
+        png_bytes: encode_png_rgb(w as u32, h as u32, &fb.rgb),
+        section_fallback,
+    }
 }
 
 fn draw_face_badges(fb: &mut FrameBuffer, ov: &PaneOverlay) {
@@ -683,7 +740,13 @@ fn render_pane_geometry(
     // 1. Rasterize shaded B-Rep triangles with exact Z-buffer and per-pixel face IDs
     for tri in mesh.indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+        if i0 >= mesh.positions.len()
+            || i1 >= mesh.positions.len()
+            || i2 >= mesh.positions.len()
+            || i0 >= mesh.normals.len()
+            || i1 >= mesh.normals.len()
+            || i2 >= mesh.normals.len()
+        {
             continue;
         }
         let p0 = Vec3::from_array(mesh.positions[i0]);
@@ -696,6 +759,9 @@ fn render_pane_geometry(
         let s0 = project(p0);
         let s1 = project(p1);
         let s2 = project(p2);
+        if !s0.is_finite() || !s1.is_finite() || !s2.is_finite() {
+            continue;
+        }
 
         let area = edge_fn(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
         if area.abs() < 1e-4 {
@@ -768,17 +834,32 @@ fn render_pane_geometry(
         }
     }
 
-    // 2. Crisp depth-tested B-Rep silhouette & crease edges (scaled cleanly with SSAA)
+    // 2. Crisp depth-tested B-Rep silhouette & crease edges (clipped to viewport to prevent huge step counts)
     let edge_col = [22, 28, 38];
+    let max_edge_steps = ((vw + vh) as i32).max(1).saturating_mul(2);
     for seg in mesh.edge_positions.chunks_exact(2) {
         let a = project(Vec3::from_array(seg[0]));
         let b = project(Vec3::from_array(seg[1]));
-        let steps = ((a.x - b.x).abs().max((a.y - b.y).abs()).ceil() as i32).max(1);
+        let Some((ca, cb)) = clip_segment_2d(
+            a,
+            b,
+            min_px as f32 - 1.0,
+            max_px as f32 + 1.0,
+            min_py as f32 - 1.0,
+            max_py as f32 + 1.0,
+        ) else {
+            continue;
+        };
+        let span = (ca.x - cb.x).abs().max((ca.y - cb.y).abs());
+        if !span.is_finite() {
+            continue;
+        }
+        let steps = (span.ceil() as i32).clamp(1, max_edge_steps);
         for st in 0..=steps {
             let t = st as f32 / steps as f32;
-            let x = (a.x + (b.x - a.x) * t).round() as i32;
-            let y = (a.y + (b.y - a.y) * t).round() as i32;
-            let z = a.z + (b.z - a.z) * t - 0.0025;
+            let x = (ca.x + (cb.x - ca.x) * t).round() as i32;
+            let y = (ca.y + (cb.y - ca.y) * t).round() as i32;
+            let z = ca.z + (cb.z - ca.z) * t - 0.0004;
             if x >= min_px && x <= max_px && y >= min_py && y <= max_py {
                 fb.set_pixel(x as usize, y as usize, z, edge_col);
                 if ss > 1 {
@@ -866,6 +947,73 @@ fn render_pane_geometry(
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+/// Liang-Barsky 2D viewport clip in f64 with linear Z interpolation.
+/// Rejects non-finite endpoints and guarantees clipped endpoints lie inside the pane bounds.
+fn clip_segment_2d(
+    a: Vec3,
+    b: Vec3,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Option<(Vec3, Vec3)> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let az = a.z as f64;
+    let dx = b.x as f64 - ax;
+    let dy = b.y as f64 - ay;
+    let dz = b.z as f64 - az;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, ax - min_x as f64),
+        (dx, max_x as f64 - ax),
+        (-dy, ay - min_y as f64),
+        (dy, max_y as f64 - ay),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    let ca = Vec3::new(
+        (ax + dx * t0) as f32,
+        (ay + dy * t0) as f32,
+        (az + dz * t0) as f32,
+    );
+    let cb = Vec3::new(
+        (ax + dx * t1) as f32,
+        (ay + dy * t1) as f32,
+        (az + dz * t1) as f32,
+    );
+    if !ca.is_finite() || !cb.is_finite() {
+        return None;
+    }
+    Some((ca, cb))
 }
 
 // =============================================================================
@@ -1547,5 +1695,54 @@ mod tests {
             plain_rgb, ann_rgb,
             "annotate_ids=true must visibly draw face ID badges onto rendered PNG"
         );
+    }
+
+    #[test]
+    fn degenerate_and_offscreen_edges_clip_without_hang_or_panic() {
+        let mut mesh = RenderMesh::default();
+        mesh.positions = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [f32::NAN, 0.0, 0.0],
+        ];
+        // Intentionally shorter than `positions` to verify bounds checking against OOB panic
+        mesh.normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        mesh.indices = vec![0, 1, 2, 0, 1, 3];
+        mesh.edge_positions = vec![
+            [-1.0e9, -1.0e9, 0.0],
+            [1.0e9, 1.0e9, 0.0],
+            [f32::NAN, 0.0, 0.0],
+            [10.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+        ];
+        let mp = MassProperties {
+            volume_mm3: 100.0,
+            surface_area_mm2: 100.0,
+            center_of_mass: [5.0, 5.0, 0.0],
+            bbox_min: [0.0, 0.0, -1.0],
+            bbox_max: [10.0, 10.0, 1.0],
+            num_solids: 1,
+            num_faces: 1,
+            num_edges: 3,
+        };
+
+        let res = render_part_png_detailed(
+            None,
+            &mesh,
+            &mp,
+            [0.6, 0.65, 0.72],
+            RenderViewPreset::SectionZ,
+            240,
+            180,
+            RenderOptions {
+                ssaa: false,
+                annotate_ids: false,
+            },
+        );
+        assert!(res.section_fallback, "SectionZ without solid must report section_fallback");
+        let (dw, dh, _) = decode_and_verify_png_rgb(&res.png_bytes);
+        assert_eq!((dw, dh), (240, 180));
     }
 }

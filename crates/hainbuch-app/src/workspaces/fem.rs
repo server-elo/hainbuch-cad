@@ -6,7 +6,7 @@ use crate::viewport::SelectionEngine;
 use egui::RichText;
 use hainbuch_core::fem::{
     find_gmsh_binary, BoundarySide, FemConfig, FemMesherKind, FemResult, FemStatus,
-    MeshConvergenceReport,
+    MeshConvergenceReport, ModalAnalysisResult,
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::RenderMesh;
@@ -17,6 +17,7 @@ pub enum FemAction {
     None,
     RunAnalysis,
     RunConvergence,
+    RunModal,
     OpenHeatmapIn3D,
 }
 
@@ -25,8 +26,12 @@ pub struct FemWorkspaceState {
     pub fem_cfg: FemConfig,
     pub fem_out: Option<FemResult>,
     pub fem_conv: Option<MeshConvergenceReport>,
+    pub modal_out: Option<ModalAnalysisResult>,
+    pub selected_modal_mode: usize,
+    pub show_modal_in_3d: bool,
     pub show_3d_heatmap: bool,
     pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
+    pub cached_overlay_max: f32,
     pub overlay_revision: u64,
 }
 
@@ -34,13 +39,48 @@ impl FemWorkspaceState {
     pub fn apply_result(&mut self, res: FemResult) {
         if res.status == FemStatus::Valid && !res.vertex_von_mises_mpa.is_empty() {
             self.cached_vertex_stress = Some(Arc::new(res.vertex_von_mises_mpa.clone()));
+            self.cached_overlay_max = res.max_von_mises_mpa.max(1e-3) as f32;
             self.show_3d_heatmap = true;
+            self.show_modal_in_3d = false;
             self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
         } else {
             self.cached_vertex_stress = None;
+            self.cached_overlay_max = 1.0;
             self.show_3d_heatmap = false;
+            self.show_modal_in_3d = false;
         }
         self.fem_out = Some(res);
+    }
+
+    pub fn apply_modal_result(&mut self, res: ModalAnalysisResult) {
+        self.selected_modal_mode = 0;
+        if res.status == FemStatus::Valid {
+            if let Some(m0) = res.modes.first() {
+                if !m0.vertex_amplitudes.is_empty() {
+                    self.cached_vertex_stress = Some(Arc::new(m0.vertex_amplitudes.clone()));
+                    self.cached_overlay_max = 1.0;
+                    self.show_3d_heatmap = true;
+                    self.show_modal_in_3d = true;
+                    self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
+                }
+            }
+        }
+        self.modal_out = Some(res);
+    }
+
+    pub fn select_modal_mode_overlay(&mut self, idx: usize) {
+        if let Some(ref mres) = self.modal_out {
+            if let Some(m) = mres.modes.get(idx) {
+                self.selected_modal_mode = idx;
+                if !m.vertex_amplitudes.is_empty() {
+                    self.cached_vertex_stress = Some(Arc::new(m.vertex_amplitudes.clone()));
+                    self.cached_overlay_max = 1.0;
+                    self.show_3d_heatmap = true;
+                    self.show_modal_in_3d = true;
+                    self.overlay_revision = self.overlay_revision.wrapping_add(1).max(1);
+                }
+            }
+        }
     }
 }
 
@@ -231,17 +271,34 @@ pub fn ui_fem(
         {
             action = FemAction::RunConvergence;
         }
-        if let Some(ref r) = state.fem_out {
-            if r.status == FemStatus::Valid && state.cached_vertex_stress.is_some() {
-                ui.separator();
-                ui.checkbox(&mut state.show_3d_heatmap, "3D-Heatmap aktiv");
-                if ui
-                    .button(RichText::new("Heatmap im 3D-Viewport anzeigen").strong().color(CAD_BLUE))
-                    .clicked()
-                {
-                    state.show_3d_heatmap = true;
-                    action = FemAction::OpenHeatmapIn3D;
-                }
+        if ui
+            .add_enabled(
+                has_solid && !worker_busy,
+                egui::Button::new(
+                    RichText::new("Modalanalyse (4 Moden)")
+                        .strong()
+                        .color(CAD_BLUE),
+                ),
+            )
+            .on_hover_text("Berechnet die 4 niedrigsten Eigenfrequenzen (Hz) und Schwingungsformen")
+            .clicked()
+        {
+            action = FemAction::RunModal;
+        }
+        if state.cached_vertex_stress.is_some() {
+            ui.separator();
+            let overlay_lbl = if state.show_modal_in_3d {
+                "3D-Modal-Amplitude aktiv"
+            } else {
+                "3D-Heatmap aktiv"
+            };
+            ui.checkbox(&mut state.show_3d_heatmap, overlay_lbl);
+            if ui
+                .button(RichText::new("Im 3D-Viewport anzeigen").strong().color(CAD_BLUE))
+                .clicked()
+            {
+                state.show_3d_heatmap = true;
+                action = FemAction::OpenHeatmapIn3D;
             }
         }
         if worker_busy {
@@ -297,6 +354,57 @@ pub fn ui_fem(
         }
         for w in &r.warnings {
             ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
+        }
+    }
+
+    if let Some(ref mres) = state.modal_out.clone() {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("Modalanalyse - Eigenfrequenzen (K * u = omega² * M * u)")
+                .color(CAD_BLUE),
+        );
+        if mres.status != FemStatus::Valid {
+            ui.colored_label(
+                HAINBUCH_RED,
+                format!("Modalanalyse fehlgeschlagen ({:?}): {}", mres.status, mres.warnings.join(" | ")),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Vernetzer: {} | {} Elemente, {} Knoten ({:.1} ms)",
+                    mres.mesher_used, mres.num_elements, mres.num_nodes, mres.elapsed_ms
+                ))
+                .small(),
+            );
+            let mut pick_mode: Option<usize> = None;
+            egui::Grid::new("fem_modal_grid_v42").striped(true).show(ui, |ui| {
+                ui.strong("Mode");
+                ui.strong("Eigenfrequenz");
+                ui.strong("Kreisfrequenz");
+                ui.strong("3D-Darstellung");
+                ui.end_row();
+                for (idx, m) in mres.modes.iter().enumerate() {
+                    ui.label(format!("Mode {}", m.mode_index));
+                    ui.colored_label(CAD_GREEN, format!("{:.2} Hz", m.frequency_hz));
+                    ui.label(format!("{:.1} rad/s", m.omega_rad_s));
+                    let active = state.show_modal_in_3d && state.selected_modal_mode == idx;
+                    if ui
+                        .selectable_label(active, "3D-Amplitude zeigen")
+                        .clicked()
+                    {
+                        pick_mode = Some(idx);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(idx) = pick_mode {
+                state.select_modal_mode_overlay(idx);
+                action = FemAction::OpenHeatmapIn3D;
+            }
+            for w in &mres.warnings {
+                ui.colored_label(CAD_AMBER, format!("Hinweis: {w}"));
+            }
         }
     }
 

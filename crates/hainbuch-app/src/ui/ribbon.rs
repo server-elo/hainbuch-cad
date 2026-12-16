@@ -49,12 +49,18 @@ pub enum RibbonAction {
     OpenViewPopup,
     ToggleMeasure,
     ToggleMassModal,
+    ToggleProfilerModal,
+    ToggleFeatureWorksModal,
+    ToggleLibraryModal,
     OpenParameters,
     SaveNewConfiguration,
     ActivateConfiguration(String),
+    ExportConfigCsv,
+    ImportConfigCsv,
     OpenShortcutsDialog,
     OpenAboutDialog,
     Undo,
+    UndoSteps(usize),
     Redo,
     Rebuild,
 }
@@ -95,7 +101,7 @@ pub fn draw_command_ribbon(
         .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 4.1")
+                    RichText::new("HAINBUCH CAD 4.2")
                         .strong()
                         .size(12.5)
                         .color(HAINBUCH_RED),
@@ -207,6 +213,29 @@ pub fn draw_command_ribbon(
                         action = RibbonAction::Redo;
                         ui.close_menu();
                     }
+                    ui.menu_button(
+                        format!("Undo-Verlauf ({})", ctrl.undo_labels.len()),
+                        |ui| {
+                            if ctrl.undo_labels.is_empty() {
+                                ui.label(
+                                    RichText::new("(Keine gespeicherten Schritte)")
+                                        .small()
+                                        .color(CAD_MUTED),
+                                );
+                            } else {
+                                for (rev_idx, lbl) in ctrl.undo_labels.iter().rev().take(15).enumerate() {
+                                    let steps = rev_idx + 1;
+                                    if ui
+                                        .button(format!("-{steps}: {lbl}"))
+                                        .clicked()
+                                    {
+                                        action = RibbonAction::UndoSteps(steps);
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        },
+                    );
                     ui.separator();
                     if ui.button("Neu aufbauen   Ctrl+B").clicked() {
                         action = RibbonAction::Rebuild;
@@ -348,6 +377,13 @@ pub fn draw_command_ribbon(
                                 ui.close_menu();
                             }
                         });
+                        if ui
+                            .button(RichText::new("Norm-Bibliothek").color(CAD_BLUE))
+                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
+                            .clicked()
+                        {
+                            action = RibbonAction::ToggleLibraryModal;
+                        }
                     });
                     ui.menu_button("Referenzgeometrie", |ui| {
                         if ui.button("Ebene (Ref-Ebene)").clicked() {
@@ -366,6 +402,18 @@ pub fn draw_command_ribbon(
                             ui.close_menu();
                         }
                     });
+                    ui.separator();
+                    if ui
+                        .button(
+                            RichText::new("Design Library (Norm-Bausteine)...")
+                                .strong()
+                                .color(CAD_BLUE),
+                        )
+                        .clicked()
+                    {
+                        action = RibbonAction::ToggleLibraryModal;
+                        ui.close_menu();
+                    }
                 });
 
                 // 5. Extras
@@ -377,6 +425,14 @@ pub fn draw_command_ribbon(
                     }
                     if ui.button("Masseneigenschaften...").clicked() {
                         action = RibbonAction::ToggleMassModal;
+                        ui.close_menu();
+                    }
+                    if ui.button("Leistungsbewertung (Profiler)...").clicked() {
+                        action = RibbonAction::ToggleProfilerModal;
+                        ui.close_menu();
+                    }
+                    if ui.button("Geometriepruefung & FeatureWorks...").clicked() {
+                        action = RibbonAction::ToggleFeatureWorksModal;
                         ui.close_menu();
                     }
                     ui.separator();
@@ -409,6 +465,14 @@ pub fn draw_command_ribbon(
                         ui.separator();
                         if ui.button("+ Aktuellen Stand als Konfiguration speichern").clicked() {
                             action = RibbonAction::SaveNewConfiguration;
+                            ui.close_menu();
+                        }
+                        if ui.button("CSV exportieren (Konfigurationstabelle)...").clicked() {
+                            action = RibbonAction::ExportConfigCsv;
+                            ui.close_menu();
+                        }
+                        if ui.button("CSV importieren (Konfigurationstabelle)...").clicked() {
+                            action = RibbonAction::ImportConfigCsv;
                             ui.close_menu();
                         }
                     });
@@ -468,6 +532,28 @@ pub fn draw_command_ribbon(
                         .clicked()
                     {
                         action = RibbonAction::Undo;
+                    }
+                    if !ctrl.undo_labels.is_empty() {
+                        ui.menu_button(
+                            RichText::new(format!("Verlauf ({})", ctrl.undo_labels.len()))
+                                .small()
+                                .color(CAD_BLUE),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Visueller Undo-Verlauf (Klick springt N Schritte zurueck):")
+                                        .small()
+                                        .strong(),
+                                );
+                                ui.separator();
+                                for (rev_idx, lbl) in ctrl.undo_labels.iter().rev().take(15).enumerate() {
+                                    let steps = rev_idx + 1;
+                                    if ui.button(format!("-{steps}: {lbl}")).clicked() {
+                                        action = RibbonAction::UndoSteps(steps);
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
                     }
                     ui.separator();
                     let dirty_mark = if ctrl.dirty { " *" } else { "" };
@@ -673,6 +759,13 @@ pub fn draw_command_ribbon(
                                 }
                             }
                         });
+                        if ui
+                            .button(RichText::new("Norm-Bibliothek").color(CAD_BLUE))
+                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
+                            .clicked()
+                        {
+                            action = RibbonAction::ToggleLibraryModal;
+                        }
                     }
 
                     RibbonTab::Sketch => {
@@ -811,6 +904,20 @@ pub fn draw_command_ribbon(
                         }
                         if ui.button("Masseneigenschaften").clicked() {
                             action = RibbonAction::ToggleMassModal;
+                        }
+                        if ui
+                            .button("Leistungsbewertung")
+                            .on_hover_text("Feature-Rebuild-Profiler mit Zeiten & Cache-Status")
+                            .clicked()
+                        {
+                            action = RibbonAction::ToggleProfilerModal;
+                        }
+                        if ui
+                            .button(RichText::new("FeatureWorks").strong().color(CAD_BLUE))
+                            .on_hover_text("B-Rep Geometriepruefung & automatische Feature-Erkennung")
+                            .clicked()
+                        {
+                            action = RibbonAction::ToggleFeatureWorksModal;
                         }
                         if ui.selectable_label(section.enabled, "Schnittansicht").clicked() {
                             section.enabled = !section.enabled;

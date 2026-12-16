@@ -55,6 +55,7 @@ pub struct OrbitCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    pub max_distance: f32,
     pub fov_y_rad: f32,
     pub projection: ProjectionMode,
     transition: Option<CameraTransition>,
@@ -67,6 +68,7 @@ impl Default for OrbitCamera {
             yaw: 0.72,
             pitch: 0.52,
             distance: 230.0,
+            max_distance: 50_000.0,
             fov_y_rad: 38.0_f32.to_radians(),
             projection: ProjectionMode::Perspective,
             transition: None,
@@ -134,13 +136,15 @@ impl OrbitCamera {
     pub fn zoom(&mut self, scroll_delta: f32) {
         self.transition = None;
         let factor = (-scroll_delta * 0.0052).exp();
-        self.distance = (self.distance * factor).clamp(5.0, 5000.0);
+        let max_d = self.max_distance.max(50_000.0);
+        self.distance = (self.distance * factor).clamp(5.0, max_d);
     }
 
     pub fn zoom_by_factor(&mut self, factor: f32) {
         self.transition = None;
         if factor.is_finite() && factor > 0.05 {
-            self.distance = (self.distance / factor).clamp(5.0, 5000.0);
+            let max_d = self.max_distance.max(50_000.0);
+            self.distance = (self.distance / factor).clamp(5.0, max_d);
         }
     }
 
@@ -158,7 +162,8 @@ impl OrbitCamera {
             return;
         }
         let end_pitch = pitch.clamp(-1.535, 1.535);
-        let end_distance = distance.clamp(5.0, 5000.0);
+        let max_d = self.max_distance.max(50_000.0);
+        let end_distance = distance.clamp(5.0, max_d);
         if duration_s <= 1e-4 {
             self.target = target;
             self.yaw = yaw;
@@ -391,9 +396,10 @@ impl OrbitCamera {
         let lo = Vec3::new(min[0] as f32, min[1] as f32, min[2] as f32);
         let hi = Vec3::new(max[0] as f32, max[1] as f32, max[2] as f32);
         let diag = (hi - lo).length();
-        if diag > 1e-3 {
+        if diag.is_finite() && diag > 1e-3 {
             self.target = (lo + hi) * 0.5;
-            self.distance = (diag * 1.45).clamp(20.0, 4000.0);
+            self.max_distance = (diag * 20.0).max(50_000.0);
+            self.distance = (diag * 1.45).clamp(20.0, self.max_distance);
         }
     }
 
@@ -609,5 +615,26 @@ mod tests {
         assert!((cam.target - Vec3::new(20.0, 10.0, 0.0)).length() < 1e-4);
         assert!((cam.pitch - 0.8).abs() < 1e-4);
         assert!((cam.distance - 120.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_fit_and_zoom_scale_dynamically_for_5m_vehicle_bbox() {
+        let mut cam = OrbitCamera::default();
+        // 5.0m x 2.1m x 1.2m hypercar bounding box (diagonal ~5,554 mm -> ideal fit ~8,053 mm)
+        cam.fit_bbox([-2000.0, -420.0, -1050.0], [3000.0, 780.0, 1050.0]);
+        assert!(
+            cam.distance > 7500.0,
+            "5m vehicle fit distance must not be clamped at 4000 mm, got {}",
+            cam.distance
+        );
+        assert!(cam.max_distance >= 50_000.0);
+        // Zooming out further past 5,000 mm must work smoothly without clamping at 5,000 mm
+        let before = cam.distance;
+        cam.zoom(-400.0);
+        assert!(
+            cam.distance > before * 1.5,
+            "zoom-out must scale past 5000 mm, got {}",
+            cam.distance
+        );
     }
 }

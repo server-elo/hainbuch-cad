@@ -2,11 +2,13 @@
 //! and Crash-Recovery startup dialog.
 
 use crate::document::DocumentController;
-use crate::ui::theme::{CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::ui::ViewportTool;
 use crate::viewport::{OrbitCamera, StandardView};
 use egui::{RichText, Vec2};
 use glam::Vec3;
+use hainbuch_core::featureworks::{recognize_brep_features, FeatureWorksReport};
+use hainbuch_core::library::builtin_library;
 
 #[derive(Debug, Clone)]
 pub struct MeasurePick {
@@ -21,6 +23,8 @@ pub enum DialogAction {
     DiscardAutosave,
     SaveAndClose,
     DiscardAndClose,
+    HighlightFace(u32),
+    InsertLibraryItem(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +36,10 @@ pub fn draw_dialogs(
     tool: ViewportTool,
     measure_picks: &mut Vec<MeasurePick>,
     show_mass_modal: &mut bool,
+    show_profiler_modal: &mut bool,
+    show_featureworks_modal: &mut bool,
+    featureworks_report: &mut Option<FeatureWorksReport>,
+    show_library_modal: &mut bool,
     show_view_popup: &mut bool,
     show_shortcuts_modal: &mut bool,
     show_about_modal: &mut bool,
@@ -116,6 +124,319 @@ pub fn draw_dialogs(
                 ));
             });
         *show_mass_modal = open;
+    }
+
+    if *show_profiler_modal {
+        let mut open = *show_profiler_modal;
+        egui::Window::new("Leistungsbewertung (Feature-Rebuild-Profiler)")
+            .open(&mut open)
+            .default_width(490.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let total_ms = ctrl.rebuild_ms;
+                let cached_cnt = ctrl.feature_timings.iter().filter(|t| t.from_cache).count();
+                let live_cnt = ctrl.feature_timings.len().saturating_sub(cached_cnt);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Gesamtaufbauzeit: {total_ms:.2} ms"))
+                            .strong()
+                            .color(CAD_NAVY),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Features ({live_cnt} neu, {cached_cnt} Cache)",
+                            ctrl.feature_timings.len()
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                });
+                ui.separator();
+
+                if ctrl.feature_timings.is_empty() {
+                    ui.label(RichText::new("Keine Feature-Zeitdaten vorhanden.").color(CAD_MUTED));
+                } else {
+                    let max_ms = ctrl
+                        .feature_timings
+                        .iter()
+                        .map(|t| t.elapsed_ms)
+                        .fold(0.1_f64, f64::max);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("profiler_timings_grid")
+                                .striped(true)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Feature");
+                                    ui.strong("Zeitanteil");
+                                    ui.strong("Dauer");
+                                    ui.strong("Status");
+                                    ui.strong("Topologie");
+                                    ui.end_row();
+                                    for ft in &ctrl.feature_timings {
+                                        ui.label(format!("[{}] {}", ft.icon, ft.name));
+                                        let frac = (ft.elapsed_ms / max_ms).clamp(0.0, 1.0) as f32;
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .desired_width(120.0)
+                                                .desired_height(12.0),
+                                        );
+                                        ui.label(format!("{:.2} ms", ft.elapsed_ms));
+                                        if ft.from_cache {
+                                            ui.colored_label(CAD_GREEN, "[Cache]");
+                                        } else {
+                                            ui.colored_label(CAD_BLUE, "Live");
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} Fl. / {} K.",
+                                                ft.face_count, ft.edge_count
+                                            ))
+                                            .small()
+                                            .color(CAD_MUTED),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+        *show_profiler_modal = open;
+    }
+
+    if *show_featureworks_modal {
+        let mut open = *show_featureworks_modal;
+        // Auto-populate FeatureWorks report on first open when a solid is available
+        if featureworks_report.is_none() {
+            if let Some(ref solid) = ctrl.solid {
+                *featureworks_report = Some(recognize_brep_features(
+                    solid,
+                    &ctrl.mesh,
+                    &ctrl.detected_threads,
+                ));
+            }
+        }
+        egui::Window::new("Geometriepruefung & FeatureWorks")
+            .open(&mut open)
+            .default_width(520.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            ctrl.solid.is_some(),
+                            egui::Button::new("FeatureWorks neu analysieren"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ref solid) = ctrl.solid {
+                            *featureworks_report = Some(recognize_brep_features(
+                                solid,
+                                &ctrl.mesh,
+                                &ctrl.detected_threads,
+                            ));
+                        }
+                    }
+                    if let Some(ref rep) = featureworks_report {
+                        ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
+                    }
+                });
+                ui.separator();
+
+                let audit_opt = featureworks_report
+                    .as_ref()
+                    .map(|r| &r.geometry_audit)
+                    .or(ctrl.geometry_audit.as_ref());
+                if let Some(audit) = audit_opt {
+                    ui.strong(RichText::new("B-Rep Geometriepruefung (OCCT BRepCheck)").color(CAD_NAVY));
+                    egui::Grid::new("geom_audit_grid").striped(true).show(ui, |ui| {
+                        ui.label("B-Rep Gueltigkeit:");
+                        if audit.is_valid && audit.open_shell_count == 0 {
+                            ui.colored_label(CAD_GREEN, "OK - Wasserdicht & gueltig");
+                        } else {
+                            ui.colored_label(HAINBUCH_RED, "Warnung - Geometriefehler erkannt");
+                        }
+                        ui.end_row();
+                        ui.label("Koerper / Schalen:");
+                        ui.label(format!(
+                            "{} Koerper, {} Schalen ({} offen)",
+                            audit.solid_count, audit.shell_count, audit.open_shell_count
+                        ));
+                        ui.end_row();
+                        ui.label("Topologie:");
+                        ui.label(format!(
+                            "{} Flaechen, {} Kanten, {} Vertices",
+                            audit.face_count, audit.edge_count, audit.vertex_count
+                        ));
+                        ui.end_row();
+                        ui.label("Kurze Kanten / Sliver:");
+                        let warn_col = if audit.short_edge_ids.is_empty() && audit.sliver_face_ids.is_empty() {
+                            CAD_GREEN
+                        } else {
+                            CAD_AMBER
+                        };
+                        ui.colored_label(
+                            warn_col,
+                            format!(
+                                "{} kurze Kanten (<0.05mm, min {:.3}mm) | {} Sliver-Flaechen (min {:.3}mm²)",
+                                audit.short_edge_ids.len(),
+                                audit.min_edge_length_mm,
+                                audit.sliver_face_ids.len(),
+                                audit.min_face_area_mm2
+                            ),
+                        );
+                        ui.end_row();
+                    });
+                    for issue in &audit.issues {
+                        ui.colored_label(HAINBUCH_RED, format!("- {issue}"));
+                    }
+                } else {
+                    ui.label(RichText::new("Kein 3D-Koerper fuer Geometriepruefung vorhanden.").color(CAD_MUTED));
+                }
+
+                ui.separator();
+                ui.strong(
+                    RichText::new("FeatureWorks Erkennung (Klick markiert Flaeche im 3D-Viewport)")
+                        .color(CAD_NAVY),
+                );
+                if let Some(ref rep) = featureworks_report {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Bohrungen: {} | Gewinde: {} | Verrundungen: {} | Fasen: {} | Taschen: {}",
+                                    rep.holes.len(),
+                                    rep.threads.len(),
+                                    rep.fillets.len(),
+                                    rep.chamfers.len(),
+                                    rep.pockets.len()
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                            ui.add_space(4.0);
+                            for h in &rep.holes {
+                                let kind = if h.is_through { "Durchgang" } else { "Sackloch" };
+                                let txt = format!(
+                                    "[Bohrung] {} - Ø{:.2} x {:.1} mm ({kind})",
+                                    h.label_de, h.diameter_mm, h.depth_mm
+                                );
+                                if ui.selectable_label(false, txt).clicked() {
+                                    if let Some(&fid) = h.face_ids.first() {
+                                        action = DialogAction::HighlightFace(fid);
+                                    }
+                                }
+                            }
+                            for th in &rep.threads {
+                                let side = if th.is_internal { "Innen" } else { "Aussen" };
+                                let txt = format!(
+                                    "[Gewinde] {} ({side}, Ø{:.2}, P={:.2} mm, L={:.1} mm)",
+                                    th.designation, th.nominal_dia_mm, th.pitch_mm, th.length_mm
+                                );
+                                if ui.selectable_label(false, txt).clicked() && th.face_id > 0 {
+                                    action = DialogAction::HighlightFace(th.face_id);
+                                }
+                            }
+                            for f in &rep.fillets {
+                                let shape = if f.is_concave { "Innen-Verrundung" } else { "Aussen-Verrundung" };
+                                let txt = format!(
+                                    "[Fillet] R{:.2} mm ({shape}, Flaeche #{})",
+                                    f.radius_mm, f.face_id
+                                );
+                                if ui.selectable_label(false, txt).clicked() {
+                                    action = DialogAction::HighlightFace(f.face_id);
+                                }
+                            }
+                            for ch in &rep.chamfers {
+                                let txt = format!(
+                                    "[Fase] {:.2} mm x {:.0}° (Flaeche #{})",
+                                    ch.width_mm, ch.angle_deg, ch.face_id
+                                );
+                                if ui.selectable_label(false, txt).clicked() {
+                                    action = DialogAction::HighlightFace(ch.face_id);
+                                }
+                            }
+                            for pk in &rep.pockets {
+                                let txt = format!(
+                                    "[Tasche] {} - Tiefe {:.1} mm, Flaeche {:.1} mm² (#{})",
+                                    pk.label_de, pk.depth_mm, pk.area_mm2, pk.floor_face_id
+                                );
+                                if ui.selectable_label(false, txt).clicked() {
+                                    action = DialogAction::HighlightFace(pk.floor_face_id);
+                                }
+                            }
+                        });
+                }
+            });
+        *show_featureworks_modal = open;
+    }
+
+    if *show_library_modal {
+        let mut open = *show_library_modal;
+        egui::Window::new("Design Library (DIN / ISO Norm-Bausteine)")
+            .open(&mut open)
+            .default_width(500.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Parametrische Norm-Features mit 1 Klick in das aktive Bauteil einfuegen:")
+                        .small()
+                        .color(CAD_MUTED),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for item in builtin_library() {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&item.name_de)
+                                                    .strong()
+                                                    .color(CAD_NAVY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{} | {}]",
+                                                    item.category, item.standard
+                                                ))
+                                                .small()
+                                                .color(CAD_BLUE),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&item.description_de)
+                                                .small()
+                                                .color(CAD_MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .button(
+                                                    RichText::new("Einfuegen")
+                                                        .strong()
+                                                        .color(CAD_GREEN),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = DialogAction::InsertLibraryItem(item.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+                    });
+            });
+        *show_library_modal = open;
     }
 
     if *show_view_popup {
@@ -237,7 +558,7 @@ pub fn draw_dialogs(
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 4.1")
+                    RichText::new("HAINBUCH CAD 4.2")
                         .strong()
                         .size(16.0)
                         .color(HAINBUCH_RED),

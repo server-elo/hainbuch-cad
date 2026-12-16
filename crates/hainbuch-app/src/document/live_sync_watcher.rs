@@ -1,6 +1,7 @@
 //! Background non-blocking watcher + atomic publisher connecting `Hainbuch CAD.app`
 //! to `hainbuch-mcp` in real time.
 
+use hainbuch_core::assembly::AssemblyDocument;
 use hainbuch_core::live_sync::{self, LiveSyncEnvelope, LiveSyncSource};
 use hainbuch_core::PartDocument;
 use std::path::PathBuf;
@@ -31,7 +32,6 @@ impl LiveSyncBridge {
         let watch_path = path.clone();
         let watch_seq = Arc::clone(&last_seq);
         let watch_stop = Arc::clone(&stop);
-        let own_pid = std::process::id();
 
         let _ = std::thread::Builder::new()
             .name("hainbuch-live-sync-watcher".into())
@@ -51,7 +51,8 @@ impl LiveSyncBridge {
 
                     if let Some(env) = live_sync::read_from(&watch_path) {
                         let known = watch_seq.load(Ordering::Acquire);
-                        let from_mcp = env.source == LiveSyncSource::Mcp || env.source_pid != own_pid;
+                        // Only accept MCP-originated envelopes so two GUI windows never ping-pong
+                        let from_mcp = env.source == LiveSyncSource::Mcp;
                         if from_mcp && env.seq > known {
                             watch_seq.store(env.seq, Ordering::Release);
                             if tx.send(env).is_ok() {
@@ -91,6 +92,27 @@ impl LiveSyncBridge {
         if let Ok(new_seq) =
             live_sync::publish_to(&self.path, LiveSyncSource::Gui, event, false, doc, min_seq)
         {
+            self.last_seq.store(new_seq, Ordering::Release);
+        }
+    }
+
+    /// Publishes a committed GUI assembly update so `hainbuch-mcp` stays in sync with Assembly edits.
+    pub fn publish_gui_assembly(
+        &self,
+        event: &str,
+        doc: &PartDocument,
+        assembly: &AssemblyDocument,
+    ) {
+        let min_seq = self.last_seq.load(Ordering::Acquire);
+        if let Ok(new_seq) = live_sync::publish_assembly_to(
+            &self.path,
+            LiveSyncSource::Gui,
+            event,
+            false,
+            doc,
+            assembly,
+            min_seq,
+        ) {
             self.last_seq.store(new_seq, Ordering::Release);
         }
     }

@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 21 full-lifecycle typed CAD/DFM/FEM/CAM/Assembly/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 25 full-lifecycle typed CAD/DFM/FeatureWorks/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -31,8 +31,10 @@ const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
    or render with `cad_render_views(annotate_ids: true)` to see exact face IDs directly on the 3D PNG.
 4. Use `dry_run: true` to test risky features (`fillet`, `shell`, `draft`, sketch edits) before committing.
    By default `auto_rollback_on_error: true` guarantees a failed feature never corrupts the solid.
-5. Verify dimensions & manufacturability with `cad_measure`, `cad_dfm_check`, `cad_run_fem`, and `cad_cam_generate`.
-6. Build & verify multi-part assemblies via `cad_assembly_run` (6-DOF LM solver + collision check + BOM + STEP).
+   Use `cad_edit_sketch(auto_repair: true)` for SketchXpert repair and `convert_face_id` for Convert Entities.
+   Use `cad_add_feature(type: "library_item", item_id: "...")` for DIN/ISO norm features.
+5. Verify dimensions, geometry & dynamics with `cad_measure`, `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
+6. Manage variant families via `cad_design_table` (CSV export/import/activate), build & verify multi-part assemblies via `cad_assembly_run`, and sweep collisions with `cad_motion_study`.
 7. Annotate engineering drawings via `cad_drawing_annotate`, export SVG/PDF/DXF via `cad_generate_drawing`,
    and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.stl`/`.iges`).
 "#;
@@ -69,6 +71,9 @@ impl McpServer {
         if pull_initial {
             if let Some(env) = live_sync::read_from(&path) {
                 self.session.doc = env.doc;
+                if let Some(asm) = env.assembly {
+                    self.session.last_assembly = Some(asm);
+                }
                 self.session.cache = RebuildCache::default();
                 self.session.rebuild();
                 self.last_live_seq = env.seq;
@@ -98,11 +103,16 @@ impl McpServer {
         let Some(env) = live_sync::read_from(path) else {
             return;
         };
-        let from_peer = env.source == LiveSyncSource::Gui || env.source_pid != std::process::id();
-        if from_peer && env.seq > self.last_live_seq {
-            self.session.doc = env.doc;
-            self.session.cache = RebuildCache::default();
-            self.session.rebuild();
+        // Only pull edits originating from the desktop GUI so concurrent MCP processes do not fight each other
+        let from_gui = env.source == LiveSyncSource::Gui;
+        if from_gui && env.seq > self.last_live_seq {
+            if let Some(asm) = env.assembly {
+                self.session.last_assembly = Some(asm);
+            } else {
+                self.session.doc = env.doc;
+                self.session.cache = RebuildCache::default();
+                self.session.rebuild();
+            }
             self.last_live_seq = env.seq;
         }
     }
@@ -121,6 +131,40 @@ impl McpServer {
         {
             return;
         }
+        let opened_hcasm = tool_name == "cad_open"
+            && arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| p.to_ascii_lowercase().ends_with(".hcasm"))
+                .unwrap_or(false);
+        if tool_name == "cad_assembly_run" || opened_hcasm {
+            if let Some(ref asm) = self.session.last_assembly {
+                let event_label = if opened_hcasm {
+                    "cad_open:hcasm".to_string()
+                } else if let Some(mode) = arguments.get("mode").and_then(|v| v.as_str()) {
+                    format!("cad_assembly_run:{mode}")
+                } else {
+                    "cad_assembly_run".to_string()
+                };
+                match live_sync::publish_assembly_to(
+                    path,
+                    LiveSyncSource::Mcp,
+                    event_label,
+                    true,
+                    &self.session.doc,
+                    asm,
+                    self.last_live_seq,
+                ) {
+                    Ok(seq) => {
+                        self.last_live_seq = seq;
+                    }
+                    Err(e) => {
+                        eprintln!("[hainbuch-mcp] Live sync assembly publish warning: {e}");
+                    }
+                }
+            }
+            return;
+        }
         let mutates_doc = matches!(
             tool_name,
             "cad_new_part"
@@ -132,7 +176,11 @@ impl McpServer {
                 | "cad_edit_feature"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
-        );
+        ) || (tool_name == "cad_design_table"
+            && matches!(
+                arguments.get("action").and_then(|v| v.as_str()),
+                Some("import_csv" | "activate")
+            ));
         if !mutates_doc {
             return;
         }
@@ -162,6 +210,16 @@ impl McpServer {
     /// Processes a single JSON-RPC 2.0 request line.
     /// Returns `None` for notifications (requests without `"id"`).
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
+        if !msg.is_object() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: expected JSON-RPC object"
+                }
+            }));
+        }
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -210,7 +268,16 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                if !matches!(tool_name, "cad_new_part" | "cad_open") {
+                let skip_live_pull = matches!(tool_name, "cad_new_part" | "cad_open")
+                    || (tool_name == "cad_assembly_run"
+                        && matches!(
+                            arguments.get("mode").and_then(|v| v.as_str()),
+                            Some("open" | "sample_chuck" | "sample" | "chuck")
+                        ))
+                    || (tool_name == "cad_assembly_run"
+                        && arguments.get("mode").is_none()
+                        && arguments.get("path").is_some());
+                if !skip_live_pull {
                     self.pull_live_sync_if_newer();
                 }
                 let res = self.session.call_tool(tool_name, &arguments);
@@ -312,7 +379,8 @@ fn add_feature_schema_properties() -> Value {
         "type": { "type": "string" },
         "name": { "type": "string" },
         "sketch_id": { "type": "integer" },
-        "face_id": { "type": "integer", "description": "Target cylindrical face ID for thread, knurl, or groove" },
+        "face_id": { "type": "integer", "description": "Target face ID for thread, knurl, groove, or library_item" },
+        "item_id": { "type": "string", "description": "DIN/ISO Design Library template ID for type='library_item' (din6885_keyway, din3771_oring_groove, din76_thread_undercut, iso4762_m8_cbore, iso4762_m10_cbore, bolt_circle_6x_m8, din82_knurl_rge08)" },
         "depth_mm": { "type": "number" },
         "angle_deg": { "type": "number" },
         "radius_mm": { "type": "number" },
@@ -358,7 +426,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 21 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 25 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -369,7 +437,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "Part name (default: 'AgentPart')" },
                     "template": { "type": "string", "enum": ["empty", "sample_flange"], "default": "empty" },
-                    "material": { "type": "string", "enum": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM"] }
+                    "material": { "type": "string", "enum": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM", "CFRP", "Inconel718", "AZ91D", "CCMR", "Rubber"] }
                 }
             }
         }),
@@ -397,7 +465,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_get_state",
-            "description": "Inspect the full active part state: mass properties, bounding box, SHA-256 geometry fingerprint, feature tree with dependencies, 6+ reference planes, parameters, auto-recognized/explicit ISO threads (detected_threads), DIN 82 knurls (detected_knurls), and diagnostics.",
+            "description": "Inspect the full active part state: mass properties, bounding box, SHA-256 geometry fingerprint, feature tree with dependencies, per-feature rebuild profiler timings (feature_timings), B-Rep geometry quality audit (geometry_audit), configurations, 6+ reference planes, parameters, auto-recognized/explicit ISO threads (detected_threads), DIN 82 knurls (detected_knurls), and diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -469,7 +537,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_edit_sketch",
-            "description": "Edit an existing Sketch or SketchOnFace feature in-place (add_entities, add_constraints, remove_entity_ids, set_circle_radius, set_rect_dims, auto_infer_relations) with transactional dry-run and auto-rollback support.",
+            "description": "Edit an existing Sketch or SketchOnFace feature in-place (add_entities, add_constraints, remove_entity_ids, set_circle_radius, set_rect_dims, auto_infer_relations, SketchXpert auto_repair, and 3D Convert Entities convert_face_id) with transactional dry-run and auto-rollback support.",
             "inputSchema": {
                 "type": "object",
                 "required": ["feature_id"],
@@ -485,6 +553,10 @@ pub fn tool_definitions() -> Value {
                         "description": "Object or array of { entity_id?, width?, height?, cx?, cy? } to resize existing rectangles"
                     },
                     "auto_infer_relations": { "type": "boolean", "default": false },
+                    "auto_repair": { "type": "boolean", "default": false, "description": "Run SketchXpert auto_repair() to resolve OverDefined/Inconsistent constraints" },
+                    "convert_face_id": { "type": "integer", "description": "Convert Entities: project all boundary edges of this 1-based 3D face ID into the sketch" },
+                    "convert_construction": { "type": "boolean", "default": false },
+                    "convert_fix_points": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false },
                     "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
@@ -492,7 +564,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -741,6 +813,61 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "cad_featureworks",
+            "description": "Run automatic STEP / B-Rep FeatureWorks recognition and full OpenCASCADE geometry quality audit (validate_geometry_report) on the active solid, returning recognized holes, threads, fillets, chamfers, pockets/slots, geometry audit metrics, and German engineering summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "cad_design_table",
+            "description": "Manage CSV configuration design tables on the active part: export_csv, import_csv (validating parameter expressions, $MATERIAL, and $SUPPRESS:<FeatureName> columns), activate a configuration by config_name, or list configurations.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["export_csv", "import_csv", "activate", "list"] },
+                    "csv": { "type": "string", "description": "CSV content for action='import_csv'" },
+                    "config_name": { "type": "string", "description": "Configuration name for action='activate'" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_modal_analysis",
+            "description": "Run 3D linear elastic modal / natural frequency analysis (K u = omega^2 M u) on the active solid, returning ordered natural frequencies (frequency_hz, omega_rad_s), solver status, and mesh statistics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "num_modes": { "type": "integer", "default": 4, "minimum": 1, "maximum": 6 },
+                    "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
+                    "grid_resolution": { "type": "integer", "default": 8 },
+                    "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
+                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_motion_study",
+            "description": "Run a multi-frame kinematic motion study sweeping an assembly component (translation or rotation about a 3D axis) across N frames with exact OCCT collision & minimum clearance checks at every frame.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["sample_chuck", "custom", "active"], "default": "sample_chuck" },
+                    "name": { "type": "string" },
+                    "components": { "type": "array", "items": { "type": "object" } },
+                    "mates": { "type": "array", "items": { "type": "object" } },
+                    "component_id": { "type": "string", "description": "Target component ID, name, or part number to sweep" },
+                    "axis_origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "axis_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "motion_kind": { "type": "string", "enum": ["rotate_deg", "translate_mm"], "default": "translate_mm" },
+                    "start_val": { "type": "number", "default": 0.0 },
+                    "end_val": { "type": "number", "default": 20.0 },
+                    "steps": { "type": "integer", "default": 5, "minimum": 1, "maximum": 60 }
+                }
+            }
+        }),
     ])
 }
 
@@ -771,7 +898,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
 
         // 2. Create new empty part
         let r = srv
@@ -977,7 +1104,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 21 unique tools in tools/list
+        // 1. Verify all 25 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -987,12 +1114,12 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 25);
         let names: std::collections::HashSet<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 21, "all 21 tool names must be unique");
+        assert_eq!(names.len(), 25, "all 25 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -1884,5 +2011,429 @@ mod tests {
         let knurls = st_sh["detected_knurls"].as_array().expect("detected_knurls array");
         assert_eq!(knurls.len(), 1);
         assert_eq!(knurls[0]["callout"], "RGE 1,0 DIN 82");
+    }
+
+    #[test]
+    fn mcp_live_sync_publishes_assembly_and_switches_back_to_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_mcp_asm_sync_{}_{}",
+            std::process::id(),
+            live_sync::now_unix_ms()
+        ));
+        let path = dir.join("live_sync.json");
+
+        let mut srv = McpServer::default().with_live_sync(path.clone(), false);
+        let init_env = live_sync::read_from(&path).expect("initial preload envelope");
+        assert!(init_env.assembly.is_none());
+
+        // 1. cad_assembly_run publishes assembly payload with component colors
+        let r_asm = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "cad_assembly_run",
+                    "arguments": { "mode": "sample_chuck", "exploded_factor": 0.25 }
+                }
+            }))
+            .expect("assembly reply");
+        assert_eq!(r_asm["result"]["isError"], false);
+
+        let asm_env = live_sync::read_from(&path).expect("assembly live_sync envelope");
+        assert!(asm_env.seq > init_env.seq);
+        assert_eq!(asm_env.event, "cad_assembly_run:sample_chuck");
+        let asm = asm_env.assembly.expect("expected assembly in live_sync");
+        assert!(!asm.components.is_empty());
+        assert!((asm.exploded_factor - 0.25).abs() < 1e-9);
+
+        // 2. cad_new_part switches live_sync back to Part mode (assembly: None)
+        let r_part = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "cad_new_part",
+                    "arguments": { "name": "BackToPart", "material": "6061" }
+                }
+            }))
+            .expect("new_part reply");
+        assert_eq!(r_part["result"]["isError"], false);
+
+        let part_env = live_sync::read_from(&path).expect("part live_sync envelope");
+        assert!(part_env.seq > asm_env.seq);
+        assert!(part_env.assembly.is_none());
+        assert_eq!(part_env.doc.name, "BackToPart");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_rejects_non_object_json_rpc_payloads_with_invalid_request() {
+        let mut srv = McpServer::default();
+        for invalid in [json!(42), json!("hello"), json!([1, 2, 3]), Value::Null] {
+            let resp = srv
+                .handle_message(&invalid)
+                .expect("non-object JSON-RPC payload must return -32600 error");
+            assert_eq!(resp["error"]["code"], -32600);
+            assert_eq!(resp["id"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn mcp_live_sync_ignores_peer_mcp_and_pulls_only_gui_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_mcp_src_filter_{}_{}",
+            std::process::id(),
+            live_sync::now_unix_ms()
+        ));
+        let path = dir.join("live_sync.json");
+
+        let mut srv = McpServer::default().with_live_sync(path.clone(), false);
+        let base_seq = live_sync::read_from(&path).unwrap().seq;
+
+        // Publish from another MCP source (simulate concurrent MCP process)
+        let mcp_doc = hainbuch_core::PartDocument::empty("OtherMcpPart");
+        let seq_mcp = live_sync::publish_to(
+            &path,
+            live_sync::LiveSyncSource::Mcp,
+            "other_mcp",
+            false,
+            &mcp_doc,
+            base_seq,
+        )
+        .unwrap();
+
+        let _ = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "cad_get_state", "arguments": {} }
+        }));
+        assert_ne!(
+            srv.session.doc.name, "OtherMcpPart",
+            "MCP server must not pull another MCP process's live_sync envelope"
+        );
+
+        // Publish from GUI source -> must be pulled
+        let gui_doc = hainbuch_core::PartDocument::empty("GuiEditedPart");
+        let _seq_gui = live_sync::publish_to(
+            &path,
+            live_sync::LiveSyncSource::Gui,
+            "gui_edit",
+            false,
+            &gui_doc,
+            seq_mcp,
+        )
+        .unwrap();
+
+        let _ = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "cad_get_state", "arguments": {} }
+        }));
+        assert_eq!(
+            srv.session.doc.name, "GuiEditedPart",
+            "MCP server must pull newer GUI live_sync edits"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
+        let mut srv = McpServer::default();
+
+        // 0. Confirm tools/list exposes all 25 tools including the 4 new v4.2 tools
+        let list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("tools/list");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 25);
+        for req_name in [
+            "cad_featureworks",
+            "cad_design_table",
+            "cad_modal_analysis",
+            "cad_motion_study",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == req_name),
+                "missing tool {req_name}"
+            );
+        }
+
+        // 1. Load sample_flange -> verify cad_get_state exposes feature_timings & geometry_audit
+        let (r, st) = call_json(
+            &mut srv,
+            2,
+            "cad_new_part",
+            json!({ "template": "sample_flange" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(!st["feature_timings"].as_array().unwrap().is_empty());
+        assert_eq!(st["geometry_audit"]["is_valid"], true);
+
+        // 2. cad_featureworks on sample_flange
+        let (r, fw) = call_json(&mut srv, 3, "cad_featureworks", json!({}));
+        assert_eq!(r["result"]["isError"], false, "featureworks failed: {fw}");
+        assert_eq!(fw["ok"], true);
+        assert!(fw["hole_count"].as_u64().unwrap() >= 7);
+        assert!(fw["fillet_count"].as_u64().unwrap() >= 1);
+        assert_eq!(fw["geometry_audit"]["is_valid"], true);
+
+        // 3. cad_design_table: export_csv -> import_csv -> list -> activate -> verify volume changes
+        let (r, exp) = call_json(
+            &mut srv,
+            4,
+            "cad_design_table",
+            json!({ "action": "export_csv" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let base_csv = exp["csv"].as_str().unwrap();
+        assert!(base_csv.contains("ConfigName,"));
+        assert!(base_csv.contains("Flansch_D"));
+
+        let custom_csv = "\
+ConfigName,Flansch_D,Flansch_H,$MATERIAL
+DN110_Std,110,18,42CrMo4
+DN140_Big,140,24,Aluminum6061
+";
+        let (r, imp) = call_json(
+            &mut srv,
+            5,
+            "cad_design_table",
+            json!({ "action": "import_csv", "csv": custom_csv }),
+        );
+        assert_eq!(r["result"]["isError"], false, "import_csv failed: {imp}");
+        assert_eq!(imp["configs_imported"], 2);
+
+        let (r, act1) = call_json(
+            &mut srv,
+            6,
+            "cad_design_table",
+            json!({ "action": "activate", "config_name": "DN110_Std" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let vol_std = act1["mass_properties"]["volume_mm3"].as_f64().unwrap();
+
+        let (r, act2) = call_json(
+            &mut srv,
+            7,
+            "cad_design_table",
+            json!({ "action": "activate", "config_name": "DN140_Big" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let vol_big = act2["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(
+            vol_big > vol_std * 1.4,
+            "DN140_Big ({vol_big}) must be significantly larger than DN110_Std ({vol_std})"
+        );
+        assert_eq!(act2["material"], "Aluminum6061");
+
+        // 4. cad_add_feature(type="library_item") + cad_edit_sketch(convert_face_id)
+        let (r, _) = call_json(
+            &mut srv,
+            8,
+            "cad_new_part",
+            json!({ "name": "LibraryAndModalPart", "material": "42CrMo4" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let (_, sk_disc) = call_json(
+            &mut srv,
+            9,
+            "cad_add_sketch",
+            json!({
+                "plane": "top",
+                "entities": [{ "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 45.0 }]
+            }),
+        );
+        let (r, disc_ext) = call_json(
+            &mut srv,
+            10,
+            "cad_add_feature",
+            json!({
+                "type": "extrude_boss",
+                "sketch_id": sk_disc["feature_id"],
+                "depth_mm": 20.0
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let v_before_lib = disc_ext["mass_properties"]["volume_mm3"].as_f64().unwrap();
+
+        let (r, lib_res) = call_json(
+            &mut srv,
+            11,
+            "cad_add_feature",
+            json!({
+                "type": "library_item",
+                "item_id": "bolt_circle_6x_m8",
+                "plane": "top"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "library_item failed: {lib_res}");
+        let v_after_lib = lib_res["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(v_after_lib < v_before_lib - 5_000.0);
+
+        // Convert Entities on top planar face into a new sketch
+        let (_, topo_top) = call_json(
+            &mut srv,
+            12,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true, "normal_hint": [0.0, 1.0, 0.0], "min_y": 19.0 }),
+        );
+        let top_fid = topo_top["faces"][0]["id"].as_u64().unwrap();
+        let (r, sk_conv) = call_json(
+            &mut srv,
+            13,
+            "cad_add_sketch",
+            json!({
+                "name": "ConvertTarget",
+                "plane": "top",
+                "offset_mm": 20.0,
+                "entities": []
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let (r, conv_res) = call_json(
+            &mut srv,
+            14,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_conv["feature_id"],
+                "convert_face_id": top_fid
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "convert_face_id failed: {conv_res}");
+        assert!(
+            conv_res["extra"]["converted_entity_ids"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 7,
+            "expected outer circle + 6 bolt holes projected: {conv_res}"
+        );
+
+        // 5. SketchXpert auto_repair via cad_edit_sketch(auto_repair=true)
+        let (r, sk_over) = call_json(
+            &mut srv,
+            15,
+            "cad_add_sketch",
+            json!({
+                "name": "OverDefinedSketch",
+                "plane": "front",
+                "entities": [
+                    { "type": "point", "x": 0.0, "y": 0.0, "fixed": true },
+                    { "type": "point", "x": 20.0, "y": 0.0, "fixed": false }
+                ],
+                "constraints": [
+                    { "type": "horizontal", "a": 1, "b": 2 },
+                    { "type": "distance", "a": 1, "b": 2, "value": 20.0 },
+                    { "type": "horizontal_distance", "a": 1, "b": 2, "value": 20.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "overdefined sketch failed: {sk_over}");
+        assert_eq!(sk_over["solve_report"]["status"], "OverDefined");
+
+        let (r, repaired) = call_json(
+            &mut srv,
+            16,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk_over["feature_id"],
+                "auto_repair": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "auto_repair failed: {repaired}");
+        assert_eq!(repaired["solve_report"]["status"], "FullyDefined");
+        assert!(
+            !repaired["extra"]["applied_repair"].is_null(),
+            "expected applied_repair report: {repaired}"
+        );
+
+        // 6. cad_modal_analysis on a clean bar
+        let (r, _) = call_json(
+            &mut srv,
+            17,
+            "cad_new_part",
+            json!({ "name": "ModalBar", "material": "42CrMo4" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let (_, sk_bar) = call_json(
+            &mut srv,
+            18,
+            "cad_add_sketch",
+            json!({
+                "plane": "front",
+                "entities": [{ "type": "rectangle", "cx": 50.0, "cy": 0.0, "width": 100.0, "height": 15.0 }]
+            }),
+        );
+        let (r, _) = call_json(
+            &mut srv,
+            19,
+            "cad_add_feature",
+            json!({
+                "type": "extrude_boss",
+                "sketch_id": sk_bar["feature_id"],
+                "depth_mm": 15.0
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, modal) = call_json(
+            &mut srv,
+            20,
+            "cad_modal_analysis",
+            json!({
+                "num_modes": 3,
+                "mesher": "hex8",
+                "grid_resolution": 6,
+                "fixed_side": "left"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "modal analysis failed: {modal}");
+        assert_eq!(modal["ok"], true, "modal analysis not ok: {modal}");
+        assert_eq!(modal["status"], "Valid");
+        let modes = modal["modes"].as_array().unwrap();
+        assert_eq!(modes.len(), 3);
+        let f1 = modes[0]["frequency_hz"].as_f64().unwrap();
+        let f2 = modes[1]["frequency_hz"].as_f64().unwrap();
+        let f3 = modes[2]["frequency_hz"].as_f64().unwrap();
+        assert!(f1 > 0.0 && f1 <= f2 + 1e-6 && f2 <= f3 + 1e-6);
+
+        // 7. cad_motion_study: sweep a moving block into a fixed block -> detects collision transition
+        let (r, motion) = call_json(
+            &mut srv,
+            21,
+            "cad_motion_study",
+            json!({
+                "mode": "custom",
+                "name": "MotionSweepTest",
+                "components": [
+                    { "name": "Base", "source": "box", "size_mm": [20.0, 20.0, 20.0], "translation_mm": [0.0, 0.0, 0.0], "fixed": true },
+                    { "name": "Slider", "source": "box", "size_mm": [20.0, 20.0, 20.0], "translation_mm": [30.0, 0.0, 0.0], "fixed": false }
+                ],
+                "component_id": "Slider",
+                "axis_origin": [0.0, 0.0, 0.0],
+                "axis_dir": [-1.0, 0.0, 0.0],
+                "motion_kind": "translate_mm",
+                "start_val": 0.0,
+                "end_val": 20.0,
+                "steps": 5
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "motion study failed: {motion}");
+        assert_eq!(motion["ok"], true);
+        assert_eq!(motion["frames"].as_array().unwrap().len(), 5);
+        assert_eq!(motion["any_collision"], true);
+        assert_eq!(motion["frames"][0]["has_collision"], false);
+        assert_eq!(motion["frames"][4]["has_collision"], true);
     }
 }

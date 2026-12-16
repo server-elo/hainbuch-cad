@@ -14,7 +14,7 @@ pub mod session;
 
 pub use mcp::{McpServer, MCP_PROTOCOL_VERSION};
 pub use render::{
-    encode_base64, encode_png_rgb, render_part_png, render_part_png_with_options, RenderOptions,
-    RenderViewPreset,
+    encode_base64, encode_png_rgb, render_part_png, render_part_png_detailed,
+    render_part_png_with_options, RenderOptions, RenderResult, RenderViewPreset,
 };
 pub use session::{AgentSession, ToolResult};

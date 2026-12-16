@@ -70,7 +70,13 @@ pub struct HainbuchCadApp {
     worker: BackgroundWorker,
     live_sync: LiveSyncBridge,
     last_published_mesh_rev: u64,
+    last_published_asm_rev: u64,
+    last_asm_publish_at: Option<std::time::Instant>,
     show_mass_modal: bool,
+    show_profiler_modal: bool,
+    show_featureworks_modal: bool,
+    featureworks_report: Option<hainbuch_core::featureworks::FeatureWorksReport>,
+    show_library_modal: bool,
     show_view_popup: bool,
     show_shortcuts_modal: bool,
     show_about_modal: bool,
@@ -99,22 +105,32 @@ impl HainbuchCadApp {
         apply_hainbuch_theme(&cc.egui_ctx);
 
         let sync_path = hainbuch_core::live_sync::live_sync_path();
-        let (initial_doc, initial_seq, initial_toast, initial_from_mcp) =
+        let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
             if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
                 let age_ms = hainbuch_core::live_sync::now_unix_ms().saturating_sub(env.timestamp_ms);
                 if env.source == hainbuch_core::live_sync::LiveSyncSource::Mcp
                     && age_ms < 10 * 60 * 1000
                 {
-                    let toast = format!(
-                        "Hainbuch CAD 4.1 bereit - MCP Live-Sync geladen: {} [{}]",
-                        env.doc.name, env.event
-                    );
-                    (env.doc, env.seq, toast, true)
+                    let toast = if let Some(ref asm) = env.assembly {
+                        format!(
+                            "Hainbuch CAD 4.2 bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
+                            asm.name,
+                            asm.components.len(),
+                            env.event
+                        )
+                    } else {
+                        format!(
+                            "Hainbuch CAD 4.2 bereit - MCP Live-Sync geladen: {} [{}]",
+                            env.doc.name, env.event
+                        )
+                    };
+                    (env.doc, env.assembly, env.seq, toast, true)
                 } else {
                     (
                         PartDocument::sample_hainbuch_flange(),
+                        None,
                         env.seq,
-                        "Hainbuch CAD 4.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                        "Hainbuch CAD 4.2 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
                             .to_string(),
                         false,
                     )
@@ -122,8 +138,9 @@ impl HainbuchCadApp {
             } else {
                 (
                     PartDocument::sample_hainbuch_flange(),
+                    None,
                     0,
-                    "Hainbuch CAD 4.1 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                    "Hainbuch CAD 4.2 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
                         .to_string(),
                     false,
                 )
@@ -134,6 +151,14 @@ impl HainbuchCadApp {
         let mut camera = OrbitCamera::default();
         camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
         let last_published_mesh_rev = ctrl.mesh_revision;
+        let mut workspaces = EngineeringWorkspaces::default();
+        let (initial_ribbon_tab, initial_center_mode) = if let Some(asm) = initial_assembly {
+            workspaces.assembly.load_assembly(asm);
+            (RibbonTab::Assembly, CenterMode::Assembly)
+        } else {
+            (RibbonTab::Features, CenterMode::Viewport3D)
+        };
+        let last_published_asm_rev = workspaces.assembly.revision;
         let live_sync = LiveSyncBridge::start(sync_path, cc.egui_ctx.clone(), initial_seq);
         if !initial_from_mcp {
             live_sync.publish_gui("gui_init", &ctrl.doc);
@@ -155,8 +180,8 @@ impl HainbuchCadApp {
             banner_hover_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
-            ribbon_tab: RibbonTab::Features,
-            center_mode: CenterMode::Viewport3D,
+            ribbon_tab: initial_ribbon_tab,
+            center_mode: initial_center_mode,
             panels: PanelVisibility::default(),
             cursor_world_pos: None,
             active_sketch_id: None,
@@ -164,7 +189,7 @@ impl HainbuchCadApp {
             tool: ViewportTool::Select,
             tree_state: FeatureManagerState::default(),
             pending_cmd: None,
-            workspaces: EngineeringWorkspaces::default(),
+            workspaces,
             marquee_mode_active: false,
             marquee_start: None,
             marquee_current: None,
@@ -173,7 +198,13 @@ impl HainbuchCadApp {
             worker: BackgroundWorker::default(),
             live_sync,
             last_published_mesh_rev,
+            last_published_asm_rev,
+            last_asm_publish_at: None,
             show_mass_modal: false,
+            show_profiler_modal: false,
+            show_featureworks_modal: false,
+            featureworks_report: None,
+            show_library_modal: false,
             show_view_popup: false,
             show_shortcuts_modal: false,
             show_about_modal: false,
@@ -708,10 +739,11 @@ impl HainbuchCadApp {
         let Some(cmd) = self.pending_cmd.take() else {
             return;
         };
-        self.ctrl.push_undo_atomic();
+        self.ctrl.push_undo_labeled(format!("Feature: {}", cmd.name));
         let fid = self.ctrl.doc.push_feature(cmd.name.clone(), cmd.kind);
         self.tree_state.selected_feature = Some(fid);
         self.ctrl.rebuild();
+        self.featureworks_report = None;
         self.status_toast = format!(
             "Feature '{}' (#{fid}) uebernommen ({:.1} ms)",
             cmd.name, self.ctrl.rebuild_ms
@@ -925,8 +957,8 @@ impl HainbuchCadApp {
                                 self.workspaces.drawing.drawing_out = None;
                             }
                             if let Some(asm) = pkg.assembly {
-                                self.workspaces.assembly.assembly = asm;
-                                self.workspaces.assembly.assembly_out = None;
+                                self.workspaces.assembly.load_assembly(asm);
+                                self.last_published_asm_rev = self.workspaces.assembly.revision;
                             }
                             self.ctrl
                                 .replace_document(pkg.part, None, Some(p.clone()), true);
@@ -1091,38 +1123,114 @@ impl HainbuchCadApp {
                 };
             }
             RibbonAction::ToggleMassModal => self.show_mass_modal = !self.show_mass_modal,
+            RibbonAction::ToggleProfilerModal => {
+                self.show_profiler_modal = !self.show_profiler_modal;
+            }
+            RibbonAction::ToggleFeatureWorksModal => {
+                self.show_featureworks_modal = !self.show_featureworks_modal;
+                if self.show_featureworks_modal {
+                    self.featureworks_report = None;
+                }
+            }
+            RibbonAction::ToggleLibraryModal => {
+                self.show_library_modal = !self.show_library_modal;
+            }
             RibbonAction::OpenParameters => {
                 self.ribbon_tab = RibbonTab::Engineering;
                 self.center_mode = CenterMode::Parameters;
             }
             RibbonAction::SaveNewConfiguration => {
-                self.ctrl.push_undo_atomic();
+                self.ctrl.push_undo_labeled("Konfiguration speichern");
                 let next_n = self.ctrl.doc.configurations.len() + 1;
                 let cname = format!("Konfig {next_n}");
                 self.ctrl.doc.save_configuration(cname.clone());
                 self.status_toast = format!("Konfiguration '{cname}' gespeichert");
             }
             RibbonAction::ActivateConfiguration(cname) => {
-                self.ctrl.push_undo_atomic();
+                self.ctrl.push_undo_labeled(format!("Konfiguration: {cname}"));
                 if self.ctrl.doc.activate_configuration(&cname) {
                     self.ctrl.rebuild();
+                    self.featureworks_report = None;
                     self.status_toast = format!("Konfiguration '{cname}' aktiviert");
+                }
+            }
+            RibbonAction::ExportConfigCsv => {
+                let csv = hainbuch_core::design_table::export_configurations_csv(&self.ctrl.doc);
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}_konfigurationen.csv", self.ctrl.doc.name))
+                    .add_filter("CSV-Tabelle", &["csv"])
+                    .save_file()
+                {
+                    match std::fs::write(&p, csv) {
+                        Ok(()) => {
+                            self.status_toast =
+                                format!("CSV-Konfigurationstabelle exportiert: {}", p.display());
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("CSV-Export fehlgeschlagen: {e}");
+                        }
+                    }
+                }
+            }
+            RibbonAction::ImportConfigCsv => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("CSV-Tabelle", &["csv"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&p) {
+                        Ok(csv_text) => {
+                            let pre_snap = self.ctrl.doc.clone();
+                            match hainbuch_core::design_table::import_configurations_csv(
+                                &mut self.ctrl.doc,
+                                &csv_text,
+                            ) {
+                                Ok(rep) => {
+                                    self.ctrl.push_undo_snapshot_labeled(
+                                        pre_snap,
+                                        "CSV-Konfigurationstabelle importieren",
+                                    );
+                                    self.ctrl.rebuild();
+                                    self.featureworks_report = None;
+                                    self.status_toast = format!(
+                                        "CSV importiert: {} Konfig., {} Parameter",
+                                        rep.configs_imported, rep.parameters_mapped
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_toast = format!("CSV-Import fehlgeschlagen: {e}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("CSV konnte nicht gelesen werden: {e}");
+                        }
+                    }
                 }
             }
             RibbonAction::OpenShortcutsDialog => self.show_shortcuts_modal = true,
             RibbonAction::OpenAboutDialog => self.show_about_modal = true,
             RibbonAction::Undo => {
                 if self.ctrl.undo_step() {
+                    self.featureworks_report = None;
                     self.status_toast = "Rueckgaengig (Ctrl+Z)".into();
+                }
+            }
+            RibbonAction::UndoSteps(n) => {
+                let done = self.ctrl.undo_steps(n);
+                if done > 0 {
+                    self.featureworks_report = None;
+                    self.status_toast = format!("{done} Schritt(e) rueckgaengig gemacht");
                 }
             }
             RibbonAction::Redo => {
                 if self.ctrl.redo_step() {
+                    self.featureworks_report = None;
                     self.status_toast = "Wiederhergestellt (Ctrl+Y)".into();
                 }
             }
             RibbonAction::Rebuild => {
                 self.ctrl.rebuild();
+                self.featureworks_report = None;
                 self.status_toast = format!("Neu aufgebaut in {:.1} ms", self.ctrl.rebuild_ms);
             }
         }
@@ -1545,56 +1653,254 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // 3D Viewport Right-Click Context Menu when hovering or selecting a reference plane
+                // Dynamic SOLIDWORKS 3D Viewport Right-Click Context Menu:
+                // adapts to hovered/selected Planar Face, Cylindrical Face, 3D Edge, or Reference Plane!
                 let ctx_plane_target = self.hover_plane.or(self.selected_plane);
+                let ctx_face_id = if self.selection.hover_face != 0 {
+                    Some(self.selection.hover_face)
+                } else if self.selection.primary_face() != 0 {
+                    Some(self.selection.primary_face())
+                } else {
+                    None
+                };
+                let ctx_edge_id = if self.selection.hover_edge != 0 {
+                    Some(self.selection.hover_edge)
+                } else if !self.selection.selected_edges.is_empty() {
+                    Some(self.selection.selected_edges[0])
+                } else {
+                    None
+                };
+                let ctx_face_meta = ctx_face_id
+                    .and_then(|fid| display_mesh.faces.iter().find(|f| f.id == fid).cloned());
+
                 let mut ctx_new_sketch_std: Option<BasePlane> = None;
                 let mut ctx_new_sketch_ref: Option<FeatureId> = None;
                 let mut ctx_offset_target: Option<PlaneTarget> = None;
                 let mut ctx_align_plane: Option<PlaneTarget> = None;
                 let mut ctx_hide_plane: Option<PlaneTarget> = None;
+                let mut ctx_sketch_on_face: Option<u32> = None;
+                let mut ctx_align_face: Option<u32> = None;
+                let mut ctx_parallel_plane_face: Option<u32> = None;
+                let mut ctx_tangent_plane_face: Option<u32> = None;
+                let mut ctx_open_featureworks = false;
+                let mut ctx_start_face_cmd: Option<(u32, PendingFeatureType)> = None;
+                let mut ctx_start_edge_cmd: Option<(u32, PendingFeatureType)> = None;
                 let mut ctx_pivot_sel = false;
 
                 if !self.awaiting_sketch_plane && self.right_drag_accum < 5.0 {
                     response.context_menu(|ui| {
-                    if let Some(pt) = ctx_plane_target {
-                        let pname = self.plane_display_name(pt);
-                        ui.label(egui::RichText::new(pname).strong());
-                        ui.separator();
-                        if ui.button("Neue Skizze auf dieser Ebene").clicked() {
-                            match pt {
-                                PlaneTarget::Standard(bp) => ctx_new_sketch_std = Some(bp),
-                                PlaneTarget::Feature(fid) => ctx_new_sketch_ref = Some(fid),
+                        // 1. 3D Edge context menu (Fillet / Chamfer / Asymmetric Chamfer)
+                        if let Some(eid) = ctx_edge_id {
+                            ui.label(egui::RichText::new(format!("3D-Kante #{eid}")).strong().color(CAD_NAVY));
+                            ui.separator();
+                            if ui.button("Verrunden (Fillet)...").clicked() {
+                                ctx_start_edge_cmd = Some((eid, PendingFeatureType::Fillet));
+                                ui.close_menu();
                             }
+                            if ui.button("Fasen (Chamfer)...").clicked() {
+                                ctx_start_edge_cmd = Some((eid, PendingFeatureType::Chamfer));
+                                ui.close_menu();
+                            }
+                            if ui.button("Asymmetrische Fase...").clicked() {
+                                ctx_start_edge_cmd =
+                                    Some((eid, PendingFeatureType::AsymmetricChamfer));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                        }
+
+                        // 2. Planar or Cylindrical 3D Face context menu
+                        if let Some(ref fm) = ctx_face_meta {
+                            if fm.is_planar {
+                                ui.label(
+                                    egui::RichText::new(format!("Planare Flaeche #{}", fm.id))
+                                        .strong()
+                                        .color(CAD_NAVY),
+                                );
+                                ui.separator();
+                                if ui.button("Skizze auf dieser Flaeche").clicked() {
+                                    ctx_sketch_on_face = Some(fm.id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Bohrung hier").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::HoleWizard));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Schale (Flaeche oeffnen)").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Shell));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Parallele Ebene...").clicked() {
+                                    ctx_parallel_plane_face = Some(fm.id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Normal auf Flaeche").clicked() {
+                                    ctx_align_face = Some(fm.id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Geometrie pruefen & FeatureWorks").clicked() {
+                                    ctx_open_featureworks = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            } else if fm.is_cylindrical {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Zylinderflaeche #{} (Ø{:.1} mm)",
+                                        fm.id,
+                                        fm.radius_mm * 2.0
+                                    ))
+                                    .strong()
+                                    .color(CAD_NAVY),
+                                );
+                                ui.separator();
+                                if ui.button("Gewinde (ISO Innen/Aussen)...").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Thread));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Raendeln (DIN 82)...").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Knurl));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Einstich / Freistich...").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::Groove));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Tangentialebene...").clicked() {
+                                    ctx_tangent_plane_face = Some(fm.id);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            }
+                        }
+
+                        // 3. Reference Plane context menu (preserved SOLIDWORKS plane actions)
+                        if let Some(pt) = ctx_plane_target {
+                            let pname = self.plane_display_name(pt);
+                            ui.label(egui::RichText::new(pname).strong());
+                            ui.separator();
+                            if ui.button("Neue Skizze auf dieser Ebene").clicked() {
+                                match pt {
+                                    PlaneTarget::Standard(bp) => ctx_new_sketch_std = Some(bp),
+                                    PlaneTarget::Feature(fid) => ctx_new_sketch_ref = Some(fid),
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("Versatz-Ebene erstellen...").clicked() {
+                                ctx_offset_target = Some(pt);
+                                ui.close_menu();
+                            }
+                            if ui.button("Ansicht normal zur Ebene").clicked() {
+                                ctx_align_plane = Some(pt);
+                                ui.close_menu();
+                            }
+                            if ui.button("Ebene ausblenden").clicked() {
+                                ctx_hide_plane = Some(pt);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("Drehpunkt auf Auswahl setzen (P)").clicked() {
+                            ctx_pivot_sel = true;
                             ui.close_menu();
                         }
-                        if ui.button("Versatz-Ebene erstellen...").clicked() {
-                            ctx_offset_target = Some(pt);
+                        if ui.button("Auf Modell einpassen (F)").clicked() {
+                            self.camera.fit_bbox(
+                                self.ctrl.mass_props.bbox_min,
+                                self.ctrl.mass_props.bbox_max,
+                            );
                             ui.close_menu();
                         }
-                        if ui.button("Ansicht normal zur Ebene").clicked() {
-                            ctx_align_plane = Some(pt);
-                            ui.close_menu();
-                        }
-                        if ui.button("Ebene ausblenden").clicked() {
-                            ctx_hide_plane = Some(pt);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                    }
-                    if ui.button("Drehpunkt auf Auswahl setzen (P)").clicked() {
-                        ctx_pivot_sel = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("Auf Modell einpassen (F)").clicked() {
-                        self.camera.fit_bbox(
-                            self.ctrl.mass_props.bbox_min,
-                            self.ctrl.mass_props.bbox_max,
-                        );
-                        ui.close_menu();
-                    }
-                });
+                    });
                 }
 
+                if let Some((eid, cmd_ty)) = ctx_start_edge_cmd {
+                    if !self.selection.selected_edges.contains(&eid) {
+                        self.selection.selected_edges = vec![eid];
+                    }
+                    self.start_feature_command(cmd_ty);
+                }
+                if let Some((fid, cmd_ty)) = ctx_start_face_cmd {
+                    if !self.selection.selected_faces.contains(&fid) {
+                        self.selection.selected_faces = vec![fid];
+                    }
+                    self.start_feature_command(cmd_ty);
+                }
+                if let Some(fid) = ctx_sketch_on_face {
+                    self.create_sketch_on_face_id(fid);
+                }
+                if let Some(fid) = ctx_align_face {
+                    if let Some(frame) = self.plane_frame_for_face(fid) {
+                        self.camera.transition_to_frame(&frame);
+                        self.status_toast = format!("Kamera normal zu Flaeche #{fid} ausgerichtet");
+                    }
+                }
+                if let Some(fid) = ctx_parallel_plane_face {
+                    let sig = self
+                        .ctrl
+                        .mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                        .unwrap_or_default();
+                    self.selection.selected_faces = vec![fid];
+                    self.start_feature_command(PendingFeatureType::RefPlane);
+                    if let Some(ref mut cmd) = self.pending_cmd {
+                        cmd.name = format!("Parallele Ebene (Fl. #{fid})");
+                        cmd.kind = FeatureKind::RefPlane {
+                            plane: PlaneRef::new(BasePlane::Top, 20.0),
+                            definition: Some(RefPlaneDef::ParallelToFace {
+                                face_id: fid,
+                                face_signature: sig,
+                                offset_mm: 20.0,
+                            }),
+                            visible: true,
+                        };
+                        cmd.preview_dirty = true;
+                        cmd.update_preview_if_needed(
+                            &self.ctrl.doc,
+                            &self.ctrl.resolved_planes,
+                            self.ctrl.solid.as_ref(),
+                            Some(&self.ctrl.mesh),
+                        );
+                    }
+                }
+                if let Some(fid) = ctx_tangent_plane_face {
+                    let sig = self
+                        .ctrl
+                        .mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                        .unwrap_or_default();
+                    self.selection.selected_faces = vec![fid];
+                    self.start_feature_command(PendingFeatureType::RefPlane);
+                    if let Some(ref mut cmd) = self.pending_cmd {
+                        cmd.name = format!("Tangentialebene (Zyl. #{fid})");
+                        cmd.kind = FeatureKind::RefPlane {
+                            plane: PlaneRef::new(BasePlane::Top, 0.0),
+                            definition: Some(RefPlaneDef::TangentToCylinder {
+                                face_id: fid,
+                                face_signature: sig,
+                                angle_deg: 0.0,
+                            }),
+                            visible: true,
+                        };
+                        cmd.preview_dirty = true;
+                        cmd.update_preview_if_needed(
+                            &self.ctrl.doc,
+                            &self.ctrl.resolved_planes,
+                            self.ctrl.solid.as_ref(),
+                            Some(&self.ctrl.mesh),
+                        );
+                    }
+                }
+                if ctx_open_featureworks {
+                    self.featureworks_report = None;
+                    self.show_featureworks_modal = true;
+                }
                 if let Some(bp) = ctx_new_sketch_std {
                     self.create_new_sketch_on_plane(bp);
                 }
@@ -1654,16 +1960,13 @@ impl HainbuchCadApp {
                     ),
                     _ => (None, 0, [0.14, 0.72, 0.46, 0.42]),
                 };
-                // Resolve optional 3D FEM Von-Mises Heatmap & 3D CAM Toolpath Overlays
+                // Resolve optional 3D FEM Von-Mises Heatmap OR 3D Modal Amplitude Overlay
                 let (fem_vertex_stress, fem_max_stress_mpa, fem_overlay_revision) =
                     if self.workspaces.fem.show_3d_heatmap && !self.section.enabled {
-                        if let (Some(ref stress), Some(ref res)) = (
-                            &self.workspaces.fem.cached_vertex_stress,
-                            &self.workspaces.fem.fem_out,
-                        ) {
+                        if let Some(ref stress) = self.workspaces.fem.cached_vertex_stress {
                             (
                                 Some(stress.clone()),
-                                res.max_von_mises_mpa.max(1e-3) as f32,
+                                self.workspaces.fem.cached_overlay_max.max(1e-3),
                                 self.workspaces.fem.overlay_revision,
                             )
                         } else {
@@ -1705,6 +2008,7 @@ impl HainbuchCadApp {
                     view_proj,
                     eye_pos: self.camera.eye().to_array(),
                     base_color: self.ctrl.doc.material.base_color(),
+                    vertex_colors: None,
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,
@@ -2755,7 +3059,6 @@ impl eframe::App for HainbuchCadApp {
 
         // Poll live MCP-to-GUI synchronization bridge
         if let Some(env) = self.live_sync.poll_latest() {
-            let had_solid = self.ctrl.solid.is_some();
             self.awaiting_sketch_plane = false;
             self.banner_hover_plane = None;
             self.pending_cmd = None;
@@ -2763,24 +3066,49 @@ impl eframe::App for HainbuchCadApp {
             self.active_sketch_is_new = false;
             self.selection.clear();
             self.tree_state.selected_feature = None;
-            if self.center_mode == CenterMode::Sketch2D {
-                self.center_mode = CenterMode::Viewport3D;
+
+            if let Some(asm_doc) = env.assembly {
+                let asm_name = asm_doc.name.clone();
+                let comp_count = asm_doc.components.len();
+                self.workspaces.assembly.load_assembly(asm_doc);
+                self.last_published_asm_rev = self.workspaces.assembly.revision;
+                self.center_mode = CenterMode::Assembly;
+                self.ribbon_tab = RibbonTab::Assembly;
+                self.status_toast = format!(
+                    "MCP Live-Sync Baugruppe: {asm_name} ({comp_count} Komp.) [{}]",
+                    env.event
+                );
+            } else {
+                let had_solid = self.ctrl.solid.is_some();
+                if matches!(self.center_mode, CenterMode::Sketch2D | CenterMode::Assembly) {
+                    self.center_mode = CenterMode::Viewport3D;
+                    self.ribbon_tab = RibbonTab::Features;
+                }
+                let cur_file = self.ctrl.current_file.clone();
+                let cur_proj = self.ctrl.current_project_file.clone();
+                let had_unsaved = self.ctrl.dirty || self.ctrl.in_transaction();
+                self.ctrl
+                    .replace_document_live_sync(env.doc, cur_file, cur_proj);
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.last_published_mesh_rev = self.ctrl.mesh_revision;
+                if env.fit_camera || (!had_solid && self.ctrl.solid.is_some()) {
+                    self.camera
+                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                }
+                self.status_toast = if had_unsaved {
+                    format!(
+                        "MCP Live-Sync: {} [{}] (Vorherige lokale Aenderungen per Strg+Z wiederherstellbar)",
+                        self.ctrl.doc.name, env.event
+                    )
+                } else {
+                    format!(
+                        "MCP Live-Sync: {} [{}] ({} Features)",
+                        self.ctrl.doc.name,
+                        env.event,
+                        self.ctrl.doc.features.len()
+                    )
+                };
             }
-            let cur_file = self.ctrl.current_file.clone();
-            let cur_proj = self.ctrl.current_project_file.clone();
-            self.ctrl.replace_document(env.doc, cur_file, cur_proj, true);
-            self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-            self.last_published_mesh_rev = self.ctrl.mesh_revision;
-            if env.fit_camera || (!had_solid && self.ctrl.solid.is_some()) {
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-            }
-            self.status_toast = format!(
-                "MCP Live-Sync: {} [{}] ({} Features)",
-                self.ctrl.doc.name,
-                env.event,
-                self.ctrl.doc.features.len()
-            );
             ctx.request_repaint();
         }
 
@@ -2793,18 +3121,57 @@ impl eframe::App for HainbuchCadApp {
         // Poll non-blocking background engineering worker (FEM / Mesh Convergence)
         if let Some(bg_res) = self.worker.poll_result() {
             match bg_res {
-                BackgroundResult::FemAnalysis(res) => {
-                    let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
-                    self.workspaces.fem.apply_result(res);
-                    self.status_toast = if ok {
-                        "3D-FEM-Analyse abgeschlossen (3D-Heatmap verfuegbar)".into()
+                BackgroundResult::FemAnalysis {
+                    doc_name,
+                    mesh_revision,
+                    result: res,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        let ok = res.status == hainbuch_core::fem::FemStatus::Valid;
+                        self.workspaces.fem.apply_result(res);
+                        self.status_toast = if ok {
+                            "3D-FEM-Analyse abgeschlossen (3D-Heatmap verfuegbar)".into()
+                        } else {
+                            "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
+                        };
                     } else {
-                        "3D-FEM-Analyse mit Fehler/Warnung beendet".into()
-                    };
+                        self.status_toast =
+                            "Veraltetes FEM-Ergebnis verworfen (Bauteil zwischenzeitlich geaendert)"
+                                .into();
+                    }
                 }
-                BackgroundResult::FemConvergence(conv) => {
-                    self.workspaces.fem.fem_conv = Some(conv);
-                    self.status_toast = "Netzkonvergenzstudie abgeschlossen".into();
+                BackgroundResult::FemConvergence {
+                    doc_name,
+                    mesh_revision,
+                    report: conv,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.workspaces.fem.fem_conv = Some(conv);
+                        self.status_toast = "Netzkonvergenzstudie abgeschlossen".into();
+                    }
+                }
+                BackgroundResult::FemModal {
+                    doc_name,
+                    mesh_revision,
+                    result: mres,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        let ok = mres.status == hainbuch_core::fem::FemStatus::Valid;
+                        let f1_msg = mres
+                            .modes
+                            .first()
+                            .map(|m| format!("f1 = {:.2} Hz", m.frequency_hz))
+                            .unwrap_or_default();
+                        self.workspaces.fem.apply_modal_result(mres);
+                        self.status_toast = if ok {
+                            format!("Modalanalyse abgeschlossen ({f1_msg} | 3D-Amplitude aktiv)")
+                        } else {
+                            "Modalanalyse mit Fehler/Warnung beendet".into()
+                        };
+                    } else {
+                        self.status_toast =
+                            "Veraltetes Modalanalyse-Ergebnis verworfen (Bauteil geaendert)".into();
+                    }
                 }
             }
         }
@@ -2972,6 +3339,11 @@ impl eframe::App for HainbuchCadApp {
                         ui,
                         &mut self.ctrl.doc,
                         self.active_sketch_id,
+                        self.ctrl.solid.as_ref(),
+                        &self.ctrl.resolved_planes,
+                        &self.ctrl.mesh,
+                        &self.selection.selected_faces,
+                        &self.selection.selected_edges,
                     );
                 });
                 if changed {
@@ -3052,6 +3424,8 @@ impl eframe::App for HainbuchCadApp {
                     FemAction::RunAnalysis => {
                         if let Some(ref solid) = self.ctrl.solid {
                             match self.worker.submit_fem_analysis(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
                                 solid,
                                 self.ctrl.mesh.clone(),
                                 self.ctrl.mass_props,
@@ -3068,6 +3442,8 @@ impl eframe::App for HainbuchCadApp {
                     FemAction::RunConvergence => {
                         if let Some(ref solid) = self.ctrl.solid {
                             match self.worker.submit_fem_convergence(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
                                 solid,
                                 self.ctrl.mesh.clone(),
                                 self.ctrl.mass_props,
@@ -3082,11 +3458,38 @@ impl eframe::App for HainbuchCadApp {
                             }
                         }
                     }
+                    FemAction::RunModal => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            match self.worker.submit_fem_modal(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                4,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "Modalanalyse (4 Eigenmoden) im Hintergrund gestartet..."
+                                            .into();
+                                }
+                                Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
+                            }
+                        }
+                    }
                     FemAction::OpenHeatmapIn3D => {
                         self.section.enabled = false;
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
-                        self.status_toast = "3D FEM Von-Mises Heatmap im Viewport aktiviert".into();
+                        self.status_toast = if self.workspaces.fem.show_modal_in_3d {
+                            format!(
+                                "3D Modal-Amplitude (Mode {}) im Viewport aktiviert",
+                                self.workspaces.fem.selected_modal_mode + 1
+                            )
+                        } else {
+                            "3D FEM Von-Mises Heatmap im Viewport aktiviert".into()
+                        };
                     }
                 }
             }
@@ -3121,6 +3524,10 @@ impl eframe::App for HainbuchCadApp {
             self.tool,
             &mut self.measure_picks,
             &mut self.show_mass_modal,
+            &mut self.show_profiler_modal,
+            &mut self.show_featureworks_modal,
+            &mut self.featureworks_report,
+            &mut self.show_library_modal,
             &mut self.show_view_popup,
             &mut self.show_shortcuts_modal,
             &mut self.show_about_modal,
@@ -3149,12 +3556,82 @@ impl eframe::App for HainbuchCadApp {
                 autosave::clear_autosave();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            DialogAction::HighlightFace(fid) => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.selection.clear();
+                self.selected_plane = None;
+                self.selection.selected_faces.push(fid);
+                self.status_toast = format!("FeatureWorks: Flaeche #{fid} im 3D-Viewport markiert");
+            }
+            DialogAction::InsertLibraryItem(item_id) => {
+                let plane = match self.selected_plane {
+                    Some(PlaneTarget::Standard(bp)) => PlaneRef::new(bp, 0.0),
+                    _ => PlaneRef::new(BasePlane::Top, 0.0),
+                };
+                let sel_face = {
+                    let pf = self.selection.primary_face();
+                    if pf != 0 {
+                        self.ctrl
+                            .mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == pf)
+                            .map(|fm| (pf, FaceSignature::from(fm)))
+                    } else {
+                        None
+                    }
+                };
+                let pre_snap = self.ctrl.doc.clone();
+                match hainbuch_core::library::insert_library_item(
+                    &mut self.ctrl.doc,
+                    &item_id,
+                    plane,
+                    sel_face,
+                ) {
+                    Ok(fids) => {
+                        self.ctrl
+                            .push_undo_snapshot_labeled(pre_snap, format!("Norm-Baustein: {item_id}"));
+                        if let Some(&last_id) = fids.last() {
+                            self.tree_state.selected_feature = Some(last_id);
+                        }
+                        self.ctrl.rebuild();
+                        self.featureworks_report = None;
+                        self.status_toast = format!(
+                            "Norm-Baustein '{item_id}' eingefuegt ({} Feature(s))",
+                            fids.len()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Design Library Fehler: {e}");
+                    }
+                }
+            }
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
         if self.ctrl.mesh_revision != self.last_published_mesh_rev && !self.ctrl.in_transaction() {
             self.last_published_mesh_rev = self.ctrl.mesh_revision;
             self.live_sync.publish_gui("gui_edit", &self.ctrl.doc);
+        }
+        // Debounce continuous assembly slider drags (>= 250 ms or on pointer release)
+        // to avoid writing multi-MB live_sync.json at 60 Hz on the UI thread
+        if self.workspaces.assembly.revision != self.last_published_asm_rev {
+            let pointer_down = ctx.input(|i| i.pointer.any_down());
+            let elapsed_ok = self
+                .last_asm_publish_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+                .unwrap_or(true);
+            if !pointer_down || elapsed_ok {
+                self.last_published_asm_rev = self.workspaces.assembly.revision;
+                self.last_asm_publish_at = Some(std::time::Instant::now());
+                self.live_sync.publish_gui_assembly(
+                    "gui_assembly_edit",
+                    &self.ctrl.doc,
+                    &self.workspaces.assembly.assembly,
+                );
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
         }
     }
 }
@@ -3273,5 +3750,74 @@ mod tests {
         assert_eq!(out.mass_props.num_faces, final_faces);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v42_library_featureworks_design_table_and_modal_overlay_work() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(!ctrl.feature_timings.is_empty());
+        assert!(ctrl.geometry_audit.as_ref().is_some_and(|a| a.is_valid));
+
+        // 1. FeatureWorks on active flange solid recognizes holes & fillets
+        let fw = hainbuch_core::featureworks::recognize_brep_features(
+            ctrl.solid.as_ref().unwrap(),
+            &ctrl.mesh,
+            &ctrl.detected_threads,
+        );
+        assert!(!fw.holes.is_empty());
+        assert!(fw.geometry_audit.is_valid);
+
+        // 2. Design Library insertion adds parametric feature & rebuilds cleanly
+        let before_feats = ctrl.doc.features.len();
+        let added = hainbuch_core::library::insert_library_item(
+            &mut ctrl.doc,
+            "iso4762_m8_cbore",
+            PlaneRef::new(BasePlane::Top, 0.0),
+            None,
+        )
+        .expect("insert library item");
+        assert!(!added.is_empty());
+        assert!(ctrl.doc.features.len() > before_feats);
+        ctrl.rebuild_no_autosave();
+        assert!(ctrl.solid.is_some());
+
+        // 3. CSV Design Table roundtrip
+        ctrl.doc.save_configuration("Std_v42");
+        let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);
+        assert!(csv.contains("Std_v42"));
+        let rep = hainbuch_core::design_table::import_configurations_csv(&mut ctrl.doc, &csv)
+            .expect("import csv");
+        assert!(rep.configs_imported >= 1);
+
+        // 4. FEM Workspace modal overlay wiring
+        let mut fem_ws = crate::workspaces::fem::FemWorkspaceState::default();
+        let modal_res = hainbuch_core::fem::ModalAnalysisResult {
+            status: hainbuch_core::fem::FemStatus::Valid,
+            mesher_used: "Test".into(),
+            num_elements: 10,
+            num_nodes: 20,
+            modes: vec![
+                hainbuch_core::fem::ModalMode {
+                    mode_index: 1,
+                    frequency_hz: 210.0,
+                    omega_rad_s: 210.0 * std::f64::consts::TAU,
+                    vertex_amplitudes: vec![0.5; ctrl.mesh.positions.len()],
+                },
+                hainbuch_core::fem::ModalMode {
+                    mode_index: 2,
+                    frequency_hz: 420.0,
+                    omega_rad_s: 420.0 * std::f64::consts::TAU,
+                    vertex_amplitudes: vec![0.8; ctrl.mesh.positions.len()],
+                },
+            ],
+            elapsed_ms: 12.0,
+            warnings: Vec::new(),
+        };
+        fem_ws.apply_modal_result(modal_res);
+        assert!(fem_ws.show_modal_in_3d);
+        assert!(fem_ws.show_3d_heatmap);
+        assert_eq!(fem_ws.selected_modal_mode, 0);
+        fem_ws.select_modal_mode_overlay(1);
+        assert_eq!(fem_ws.selected_modal_mode, 1);
     }
 }

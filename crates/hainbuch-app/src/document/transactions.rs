@@ -5,9 +5,9 @@
 use crate::document::autosave;
 use hainbuch_core::{
     DependencyGraph, DetectedKnurl, DetectedThread, FeatureDiagnostic, FeatureId, FeatureKind,
-    PartDocument, RebuildCache, ResolvedRefPlane, UndoHistory,
+    FeatureTiming, PartDocument, RebuildCache, ResolvedRefPlane, UndoHistory,
 };
-use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+use hainbuch_kernel::{BrepSolid, GeometryAuditReport, MassProperties, RenderMesh};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +23,8 @@ pub struct ActiveTransaction {
 pub struct DocumentController {
     pub doc: PartDocument,
     pub undo: UndoHistory,
+    pub undo_labels: Vec<String>,
+    pub redo_labels: Vec<String>,
     pub rebuild_cache: RebuildCache,
     pub current_file: Option<PathBuf>,
     pub current_project_file: Option<PathBuf>,
@@ -39,6 +41,8 @@ pub struct DocumentController {
     pub resolved_parameters: HashMap<String, f64>,
     pub detected_threads: Vec<DetectedThread>,
     pub detected_knurls: Vec<DetectedKnurl>,
+    pub feature_timings: Vec<FeatureTiming>,
+    pub geometry_audit: Option<GeometryAuditReport>,
     pub dag: DependencyGraph,
     pub rebuild_ms: f64,
 }
@@ -48,6 +52,8 @@ impl DocumentController {
         let mut ctrl = Self {
             doc,
             undo: UndoHistory::default(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
             rebuild_cache: RebuildCache::default(),
             current_file: None,
             current_project_file: None,
@@ -63,6 +69,8 @@ impl DocumentController {
             resolved_parameters: HashMap::new(),
             detected_threads: Vec::new(),
             detected_knurls: Vec::new(),
+            feature_timings: Vec::new(),
+            geometry_audit: None,
             dag: DependencyGraph::default(),
             rebuild_ms: 0.0,
         };
@@ -100,11 +108,20 @@ impl DocumentController {
         self.rebuild_no_autosave();
     }
 
+    fn record_undo_entry(&mut self, snapshot: PartDocument, label: String) {
+        self.undo.push(snapshot);
+        self.undo_labels.push(label);
+        if self.undo_labels.len() > 50 {
+            self.undo_labels.remove(0);
+        }
+        self.redo_labels.clear();
+    }
+
     /// Commits the active transaction as ONE atomic Undo step (or discards silently if unmodified).
     pub fn commit_transaction(&mut self) -> Option<String> {
         let tx = self.active_tx.take()?;
         if tx.modified {
-            self.undo.push(tx.snapshot);
+            self.record_undo_entry(tx.snapshot, tx.label.clone());
             self.dirty = true;
             self.rebuild();
             Some(tx.label)
@@ -131,23 +148,38 @@ impl DocumentController {
         self.dirty = true;
     }
 
-    /// Pushes a pre-captured `PartDocument` snapshot as ONE atomic Undo step (used when a UI widget
-    /// mutates `self.doc` directly before returning `changed = true`).
-    pub fn push_undo_snapshot(&mut self, snapshot: PartDocument) {
+    /// Pushes a pre-captured `PartDocument` snapshot as ONE atomic Undo step with a label.
+    pub fn push_undo_snapshot_labeled(
+        &mut self,
+        snapshot: PartDocument,
+        label: impl Into<String>,
+    ) {
         if self.active_tx.is_some() {
             self.commit_transaction();
         }
-        self.undo.push(snapshot);
+        self.record_undo_entry(snapshot, label.into());
+        self.dirty = true;
+    }
+
+    /// Pushes a pre-captured `PartDocument` snapshot as ONE atomic Undo step (used when a UI widget
+    /// mutates `self.doc` directly before returning `changed = true`).
+    pub fn push_undo_snapshot(&mut self, snapshot: PartDocument) {
+        self.push_undo_snapshot_labeled(snapshot, "Parameter / Aenderung");
+    }
+
+    /// Pushes one labeled atomic Undo checkpoint (committing any open transaction first) and marks dirty.
+    pub fn push_undo_labeled(&mut self, label: impl Into<String>) {
+        if self.active_tx.is_some() {
+            self.commit_transaction();
+        }
+        let snap = self.doc.clone();
+        self.record_undo_entry(snap, label.into());
         self.dirty = true;
     }
 
     /// Pushes one atomic Undo checkpoint (committing any open transaction first) and marks dirty.
     pub fn push_undo_atomic(&mut self) {
-        if self.active_tx.is_some() {
-            self.commit_transaction();
-        }
-        self.undo.push(self.doc.clone());
-        self.dirty = true;
+        self.push_undo_labeled("Modell-Aenderung");
     }
 
     pub fn undo_step(&mut self) -> bool {
@@ -156,6 +188,11 @@ impl DocumentController {
             return true;
         }
         if let Some(prev) = self.undo.undo(self.doc.clone()) {
+            let lbl = self
+                .undo_labels
+                .pop()
+                .unwrap_or_else(|| "Aenderung".to_string());
+            self.redo_labels.push(lbl);
             self.doc = prev;
             self.dirty = true;
             self.rebuild();
@@ -165,11 +202,46 @@ impl DocumentController {
         }
     }
 
+    /// Jumps back `count` undo steps in one action (used by Visual Undo History dropdown).
+    pub fn undo_steps(&mut self, count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let mut undone = 0usize;
+        if self.active_tx.is_some() {
+            self.rollback_transaction();
+            undone += 1;
+        }
+        while undone < count {
+            if let Some(prev) = self.undo.undo(self.doc.clone()) {
+                let lbl = self
+                    .undo_labels
+                    .pop()
+                    .unwrap_or_else(|| "Aenderung".to_string());
+                self.redo_labels.push(lbl);
+                self.doc = prev;
+                self.dirty = true;
+                undone += 1;
+            } else {
+                break;
+            }
+        }
+        if undone > 0 {
+            self.rebuild();
+        }
+        undone
+    }
+
     pub fn redo_step(&mut self) -> bool {
         if self.active_tx.is_some() {
             self.commit_transaction();
         }
         if let Some(next) = self.undo.redo(self.doc.clone()) {
+            let lbl = self
+                .redo_labels
+                .pop()
+                .unwrap_or_else(|| "Aenderung".to_string());
+            self.undo_labels.push(lbl);
             self.doc = next;
             self.dirty = true;
             self.rebuild();
@@ -196,6 +268,8 @@ impl DocumentController {
         self.resolved_parameters = out.resolved_parameters;
         self.detected_threads = out.detected_threads;
         self.detected_knurls = out.detected_knurls;
+        self.feature_timings = out.feature_timings;
+        self.geometry_audit = out.geometry_audit;
         self.dag = out.dag;
         self.rebuild_ms = out.elapsed_ms;
     }
@@ -236,14 +310,44 @@ impl DocumentController {
     ) {
         self.active_tx = None;
         if push_undo {
-            self.undo.push(self.doc.clone());
+            let snap = self.doc.clone();
+            self.record_undo_entry(snap, format!("Dokument: {}", new_doc.name));
         } else {
             self.undo = UndoHistory::default();
+            self.undo_labels.clear();
+            self.redo_labels.clear();
         }
         self.doc = new_doc;
         self.current_file = file;
         self.current_project_file = project_file;
         self.dirty = false;
+        self.rebuild_cache = RebuildCache::default();
+        self.rebuild_no_autosave();
+    }
+
+    /// Replaces the document from an incoming MCP live-sync envelope without ever clobbering
+    /// unsaved local edits or an active transaction:
+    /// - If an interactive transaction was open and modified, saves its pre-edit snapshot onto Undo.
+    /// - Always saves the current document onto Undo so a single Ctrl+Z restores local work.
+    /// - Preserves `dirty = true` if unsaved local changes existed prior to the live-sync push.
+    pub fn replace_document_live_sync(
+        &mut self,
+        new_doc: PartDocument,
+        file: Option<PathBuf>,
+        project_file: Option<PathBuf>,
+    ) {
+        let had_unsaved = self.dirty || self.active_tx.as_ref().is_some_and(|tx| tx.modified);
+        if let Some(tx) = self.active_tx.take() {
+            if tx.modified {
+                self.record_undo_entry(tx.snapshot, tx.label);
+            }
+        }
+        let snap = self.doc.clone();
+        self.record_undo_entry(snap, format!("MCP Live-Sync: {}", new_doc.name));
+        self.doc = new_doc;
+        self.current_file = file;
+        self.current_project_file = project_file;
+        self.dirty = had_unsaved;
         self.rebuild_cache = RebuildCache::default();
         self.rebuild_no_autosave();
     }
@@ -333,5 +437,69 @@ mod tests {
         // Redo must restore 145.0
         assert!(ctrl.redo_step());
         assert_eq!(ctrl.resolved_parameters.get("Test_D").copied(), Some(145.0));
+    }
+
+    #[test]
+    fn live_sync_replace_preserves_unsaved_edits_and_open_transaction_on_undo_stack() {
+        let mut ctrl = DocumentController::new(PartDocument::empty("LocalUnsaved"));
+        ctrl.begin_transaction("LocalEdit", None);
+        ctrl.doc.set_parameter("KeepMe", "42", "mm", "Local");
+        ctrl.mark_tx_modified_metadata();
+        assert!(ctrl.dirty);
+
+        // Incoming MCP push must not silently lose local dirty flag or local doc
+        let incoming = PartDocument::empty("FromMcp");
+        ctrl.replace_document_live_sync(incoming, None, None);
+        assert_eq!(ctrl.doc.name, "FromMcp");
+        assert!(
+            ctrl.dirty,
+            "dirty flag must stay true when unsaved local edits existed before live-sync"
+        );
+        assert!(ctrl.undo.can_undo());
+
+        // Single undo restores the local modified document; second undo restores pre-transaction snapshot
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.name, "LocalUnsaved");
+        assert!(ctrl.doc.parameters.iter().any(|p| p.name == "KeepMe"));
+        assert!(ctrl.undo_step());
+        assert!(ctrl.doc.parameters.is_empty());
+    }
+
+    #[test]
+    fn visual_undo_history_labels_multi_step_jump_and_profiler_audit_populate() {
+        let mut ctrl = DocumentController::new(PartDocument::sample_hainbuch_flange());
+        assert!(
+            !ctrl.feature_timings.is_empty(),
+            "rebuild must populate per-feature timings for Leistungsbewertung"
+        );
+        let audit = ctrl
+            .geometry_audit
+            .as_ref()
+            .expect("rebuild must populate B-Rep geometry_audit");
+        assert!(audit.is_valid);
+        assert_eq!(audit.open_shell_count, 0);
+
+        ctrl.push_undo_labeled("Parameter A = 10");
+        ctrl.doc.set_parameter("A", "10", "mm", "Step 1");
+        ctrl.push_undo_labeled("Parameter B = 20");
+        ctrl.doc.set_parameter("B", "20", "mm", "Step 2");
+        ctrl.push_undo_labeled("Parameter C = 30");
+        ctrl.doc.set_parameter("C", "30", "mm", "Step 3");
+        assert_eq!(ctrl.undo_labels.len(), 3);
+        assert_eq!(ctrl.undo_labels[2], "Parameter C = 30");
+
+        // Jump back 2 steps in one action -> restores state after Step 1 (only A present)
+        let undone = ctrl.undo_steps(2);
+        assert_eq!(undone, 2);
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert_eq!(ctrl.redo_labels.len(), 2);
+        assert!(ctrl.doc.parameters.iter().any(|p| p.name == "A"));
+        assert!(!ctrl.doc.parameters.iter().any(|p| p.name == "B"));
+        assert!(!ctrl.doc.parameters.iter().any(|p| p.name == "C"));
+
+        // Redo restores Step 2 label & parameter B
+        assert!(ctrl.redo_step());
+        assert_eq!(ctrl.undo_labels.len(), 2);
+        assert!(ctrl.doc.parameters.iter().any(|p| p.name == "B"));
     }
 }

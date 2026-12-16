@@ -157,5 +157,15 @@ fn main() {
         if lib_exists(&lib_dir, "TKIGES") {
             println!("cargo:rustc-link-lib=TKIGES");
         }
+        if lib_exists(&lib_dir, "TKXDESTEP") {
+            println!("cargo:rustc-link-lib=TKXDESTEP");
+        }
+    }
+
+    // OCCT XDE / OCAF libraries for flat named + colored AP214 assembly STEP export (STEPCAFControl_Writer).
+    for xde_lib in ["TKXCAF", "TKCAF", "TKLCAF", "TKCDF", "TKVCAF", "TKService"] {
+        if lib_exists(&lib_dir, xde_lib) {
+            println!("cargo:rustc-link-lib={xde_lib}");
+        }
     }
 }

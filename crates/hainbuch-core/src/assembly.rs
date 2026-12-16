@@ -1,9 +1,275 @@
 use crate::{CoreError, MaterialKind, PartDocument};
-use hainbuch_kernel::{BrepSolid, CollisionReport, RenderMesh};
+use hainbuch_kernel::{
+    AssemblyStepPart, BrepSolid, CollisionReport, KernelError, KernelErrorCode, MassProperties,
+    RenderMesh,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
+
+const MAX_ASSEMBLY_SOLID_CACHE_ENTRIES: usize = 128;
+const MAX_MESH_DEFLECTIONS_PER_ENTRY: usize = 4;
+
+/// Two 3D AABBs separated by strictly more than this distance (mm) are provably
+/// disjoint and cannot overlap volumetrically.
+const INTERFERENCE_AABB_EPS_MM: f64 = 1e-6;
+
+/// Pairs whose AABB gap is within this threshold (mm) always run exact OCCT
+/// `BRepExtrema_DistShapeShape`; distant pairs beyond this threshold are pruned
+/// via branch-and-bound whenever a closer exact clearance is already known.
+const EXACT_CLEARANCE_RADIUS_MM: f64 = 50.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SolidCacheKey {
+    EmbeddedPart {
+        h1: u64,
+        h2: u64,
+        len: usize,
+    },
+    StepFile {
+        path: PathBuf,
+        file_len: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+    },
+}
+
+struct CachedLocalPart {
+    solid: BrepSolid,
+    mass_props: MassProperties,
+    meshes: Vec<(u64, RenderMesh)>,
+    diagnostics: Vec<String>,
+    last_used: u64,
+}
+
+struct AssemblySolidCache {
+    entries: HashMap<SolidCacheKey, CachedLocalPart>,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl AssemblySolidCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_lru(&mut self, key: SolidCacheKey, mut entry: CachedLocalPart) {
+        entry.last_used = self.next_tick();
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_ASSEMBLY_SOLID_CACHE_ENTRIES {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+fn assembly_solid_cache() -> &'static Mutex<AssemblySolidCache> {
+    static CACHE: OnceLock<Mutex<AssemblySolidCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AssemblySolidCache::new()))
+}
+
+/// Clears the global thread-safe assembly B-Rep solid cache.
+pub fn clear_assembly_solid_cache() {
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.entries.clear();
+        guard.hits = 0;
+        guard.misses = 0;
+        guard.tick = 0;
+    }
+}
+
+/// Returns `(cached_entries, cache_hits, cache_misses)` for the global assembly B-Rep cache.
+pub fn assembly_solid_cache_stats() -> (usize, u64, u64) {
+    match assembly_solid_cache().lock() {
+        Ok(guard) => (guard.entries.len(), guard.hits, guard.misses),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+/// Deterministic 128-bit double-FNV1a hash over canonical byte slices (no random seed).
+fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x00000100000001b3);
+        h2 ^= (b as u64).wrapping_add(0x9e);
+    }
+    (h1, h2)
+}
+
+fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
+    let mut bytes = serde_json::to_vec(part).ok()?;
+    // Mix external file metadata for any unsuppressed ImportedStep features so modifying an
+    // external STEP file on disk immediately invalidates cached EmbeddedPart solids!
+    for feat in &part.features {
+        if feat.suppressed {
+            continue;
+        }
+        if let crate::FeatureKind::ImportedStep { path } = &feat.kind {
+            let p = Path::new(path);
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            bytes.extend_from_slice(b"|STEP:");
+            bytes.extend_from_slice(canon.to_string_lossy().as_bytes());
+            if let Ok(meta) = std::fs::metadata(p) {
+                bytes.extend_from_slice(&meta.len().to_le_bytes());
+                let (secs, nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                bytes.extend_from_slice(&secs.to_le_bytes());
+                bytes.extend_from_slice(&nanos.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(b"|MISSING");
+            }
+        }
+    }
+    let (h1, h2) = hash_bytes_128(&bytes);
+    Some(SolidCacheKey::EmbeddedPart {
+        h1,
+        h2,
+        len: bytes.len(),
+    })
+}
+
+fn step_file_cache_key(path: &Path) -> Option<SolidCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let file_len = meta.len();
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let key_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(SolidCacheKey::StepFile {
+        path: key_path,
+        file_len,
+        mtime_secs,
+        mtime_nanos,
+    })
+}
+
+fn lookup_cached_part(
+    key: &SolidCacheKey,
+    deflection_bits: u64,
+) -> Option<(BrepSolid, MassProperties, Option<RenderMesh>, Vec<String>)> {
+    let mut guard = assembly_solid_cache().lock().ok()?;
+    let tick = guard.next_tick();
+    let entry = guard.entries.get_mut(key)?;
+    entry.last_used = tick;
+    let solid = entry.solid.deep_copy().ok()?;
+    let mp = entry.mass_props.clone();
+    let mesh = entry
+        .meshes
+        .iter()
+        .find(|(bits, _)| *bits == deflection_bits)
+        .map(|(_, m)| m.clone());
+    let diags = entry.diagnostics.clone();
+    guard.hits = guard.hits.wrapping_add(1);
+    Some((solid, mp, mesh, diags))
+}
+
+fn record_cache_miss() {
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.misses = guard.misses.wrapping_add(1);
+    }
+}
+
+fn insert_cached_part(
+    key: SolidCacheKey,
+    solid: &BrepSolid,
+    mass_props: MassProperties,
+    mesh: Option<(u64, RenderMesh)>,
+    diagnostics: Vec<String>,
+) {
+    let Ok(solid_copy) = solid.deep_copy() else {
+        return;
+    };
+    let mut meshes = Vec::new();
+    if let Some(m) = mesh {
+        meshes.push(m);
+    }
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        guard.insert_lru(
+            key,
+            CachedLocalPart {
+                solid: solid_copy,
+                mass_props,
+                meshes,
+                diagnostics,
+                last_used: 0,
+            },
+        );
+    }
+}
+
+fn store_cached_mesh(key: &SolidCacheKey, deflection_bits: u64, mesh: RenderMesh) {
+    if let Ok(mut guard) = assembly_solid_cache().lock() {
+        if let Some(entry) = guard.entries.get_mut(key) {
+            if !entry.meshes.iter().any(|(b, _)| *b == deflection_bits) {
+                if entry.meshes.len() >= MAX_MESH_DEFLECTIONS_PER_ENTRY {
+                    entry.meshes.remove(0);
+                }
+                entry.meshes.push((deflection_bits, mesh));
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_zero_vec3(v: [f64; 3]) -> bool {
+    v[0].abs() < 1e-9 && v[1].abs() < 1e-9 && v[2].abs() < 1e-9
+}
+
+#[inline]
+fn translate_mass_props(mp: &MassProperties, p: [f64; 3]) -> MassProperties {
+    let mut out = mp.clone();
+    out.center_of_mass = v3_add(mp.center_of_mass, p);
+    out.bbox_min = v3_add(mp.bbox_min, p);
+    out.bbox_max = v3_add(mp.bbox_max, p);
+    out
+}
+
+/// Branch-and-bound predicate deciding whether a provably non-overlapping pair
+/// (`aabb_dist > INTERFERENCE_AABB_EPS_MM`) can safely skip OCCT `BRepExtrema`.
+///
+/// Exactness guarantee:
+/// - Whenever `aabb_dist <= INTERFERENCE_AABB_EPS_MM`, never prunes (must check interference).
+/// - Whenever `aabb_dist <= EXACT_CLEARANCE_RADIUS_MM` (50 mm), never prunes (exact near clearance).
+/// - Whenever `best_min_clearance` is `None` or `aabb_dist < best`, never prunes (exact global min clearance).
+#[inline]
+fn should_prune_exact_distance(aabb_dist: f64, best_min_clearance: Option<f64>) -> bool {
+    if aabb_dist <= INTERFERENCE_AABB_EPS_MM || aabb_dist <= EXACT_CLEARANCE_RADIUS_MM {
+        return false;
+    }
+    match best_min_clearance {
+        Some(best) => aabb_dist >= best,
+        None => false,
+    }
+}
 
 pub const ASSEMBLY_SCHEMA_VERSION: u32 = 1;
 
@@ -34,6 +300,8 @@ pub struct AssemblyComponent {
     pub suppressed: bool,
     #[serde(default = "default_comp_color")]
     pub color: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<MaterialKind>,
 }
 
 fn default_comp_color() -> [f32; 3] {
@@ -126,13 +394,74 @@ pub enum MateStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MateDiagnostic {
     pub mate_id: MateId,
+    #[serde(default)]
+    pub mate_index: usize,
     pub name: String,
     pub status: MateStatus,
+    /// Diagnostic severity: `"ok"`, `"warning"`, or `"error"`.
+    #[serde(default)]
+    pub severity: String,
+    /// Human-readable German root-cause explanation for conflicting or redundant mates.
+    #[serde(default)]
+    pub cause_de: String,
+    /// Actionable German repair suggestion.
+    #[serde(default)]
+    pub suggestion_de: String,
     /// Strictly linear position residual in millimetres (never mixed with degrees).
     pub residual_mm: f64,
     /// Strictly angular orientation residual in degrees.
     #[serde(default)]
     pub angular_residual_deg: f64,
+}
+
+/// Assembly-level machining feature applied in world space across assembled component solids.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AssemblyFeature {
+    CutHole {
+        name: String,
+        origin: [f64; 3],
+        axis_dir: [f64; 3],
+        diameter_mm: f64,
+        depth_mm: f64,
+        #[serde(default)]
+        target_components: Vec<String>,
+    },
+}
+
+/// Motion sweep type for kinematic interference & clearance studies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionKind {
+    RotateDeg,
+    TranslateMm,
+}
+
+/// Per-frame collision & clearance evaluation produced by [`run_motion_study`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MotionFrameResult {
+    pub step_index: usize,
+    pub value: f64,
+    pub has_collision: bool,
+    pub collision_count: usize,
+    pub max_interference_volume_mm3: f64,
+    pub min_clearance_mm: Option<f64>,
+    pub colliding_pairs: Vec<(String, String)>,
+}
+
+/// Full multi-frame kinematic sweep report returned by [`run_motion_study`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MotionStudyReport {
+    pub component_id: String,
+    pub component_name: String,
+    pub kind: MotionKind,
+    pub start_val: f64,
+    pub end_val: f64,
+    pub steps: usize,
+    pub frames: Vec<MotionFrameResult>,
+    pub any_collision: bool,
+    pub first_collision_value: Option<f64>,
+    pub overall_min_clearance_mm: Option<f64>,
+    pub elapsed_ms: f64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +487,8 @@ pub struct AssemblyDocument {
     pub components: Vec<AssemblyComponent>,
     #[serde(default)]
     pub mates: Vec<AssemblyMate>,
+    #[serde(default)]
+    pub assembly_features: Vec<AssemblyFeature>,
     #[serde(default)]
     pub exploded_factor: f64,
     #[serde(default = "default_next_id")]
@@ -209,6 +540,15 @@ pub struct ComponentRenderData {
     pub mesh: RenderMesh,
 }
 
+/// Built, world-positioned component solid with its display name, part number, and RGB color
+/// for flat named + colored AP214 XDE assembly STEP export.
+pub struct BuiltAssemblyPart {
+    pub name: String,
+    pub part_number: String,
+    pub color: [f32; 3],
+    pub solid: BrepSolid,
+}
+
 pub struct AssemblyBuildOutput {
     pub components: Vec<ComponentRenderData>,
     pub collisions: Vec<AssemblyCollision>,
@@ -225,8 +565,51 @@ pub struct AssemblyBuildOutput {
     /// Maximum angular orientation residual across all active mates (strictly in degrees).
     pub mate_angular_residual_deg: f64,
     pub compound_solid: Option<BrepSolid>,
+    /// Exploded display compound built from `display_solid`s when `exploded_factor > 0` (for exploded drawings).
+    pub exploded_compound_solid: Option<BrepSolid>,
+    pub component_parts: Vec<BuiltAssemblyPart>,
     pub diagnostics: Vec<String>,
     pub elapsed_ms: f64,
+}
+
+pub type AssemblySolveOutput = AssemblyBuildOutput;
+
+impl AssemblyBuildOutput {
+    /// Exports this solved assembly as a flat 1-level named + colored AP214 XDE STEP file.
+    pub fn export_assembly_step(
+        &self,
+        path: &Path,
+        assembly_name: &str,
+    ) -> Result<(), KernelError> {
+        if !self.component_parts.is_empty() {
+            let parts: Vec<AssemblyStepPart<'_>> = self
+                .component_parts
+                .iter()
+                .map(|p| {
+                    let label = if !p.name.trim().is_empty() {
+                        p.name.clone()
+                    } else if !p.part_number.trim().is_empty() {
+                        p.part_number.clone()
+                    } else {
+                        "Component".to_string()
+                    };
+                    AssemblyStepPart {
+                        solid: &p.solid,
+                        name: label,
+                        rgba: [p.color[0], p.color[1], p.color[2], 1.0],
+                    }
+                })
+                .collect();
+            BrepSolid::export_assembly_step(path, assembly_name, &parts)
+        } else if let Some(ref compound) = self.compound_solid {
+            compound.export_step(path)
+        } else {
+            Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "Cannot export STEP: assembly produced no geometry".to_string(),
+            })
+        }
+    }
 }
 
 impl AssemblyDocument {
@@ -236,6 +619,7 @@ impl AssemblyDocument {
             name: name.into(),
             components: Vec::new(),
             mates: Vec::new(),
+            assembly_features: Vec::new(),
             exploded_factor: 0.0,
             next_comp_id: 1,
             next_mate_id: 1,
@@ -264,6 +648,7 @@ impl AssemblyDocument {
             fixed,
             suppressed: false,
             color,
+            material: None,
         });
         id
     }
@@ -290,6 +675,7 @@ impl AssemblyDocument {
             fixed,
             suppressed: false,
             color,
+            material: None,
         });
         id
     }
@@ -316,6 +702,7 @@ impl AssemblyDocument {
             fixed,
             suppressed: false,
             color,
+            material: None,
         });
         id
     }
@@ -578,6 +965,7 @@ impl AssemblyDocument {
         // 1. Build 6-DOF SE(3) pose state (translation + unit quaternion) for all active components
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
+        let mut active_ids: std::collections::HashSet<ComponentId> = std::collections::HashSet::new();
         let mut fixed_poses: HashMap<ComponentId, Pose3D> = HashMap::new();
         let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
         let mut free_ids: Vec<ComponentId> = Vec::new();
@@ -585,11 +973,15 @@ impl AssemblyDocument {
         for c in &self.components {
             pos.insert(c.id, c.translation_mm);
             rot.insert(c.id, c.rotation_deg);
+            if c.suppressed {
+                continue;
+            }
+            active_ids.insert(c.id);
             let p3 = Pose3D {
                 t: c.translation_mm,
                 q: Quat::from_euler_xyz_deg(c.rotation_deg),
             };
-            if !c.suppressed && !c.fixed {
+            if !c.fixed {
                 let idx = free_ids.len();
                 free_index.insert(c.id, idx);
                 free_ids.push(c.id);
@@ -604,11 +996,17 @@ impl AssemblyDocument {
         // Characteristic length L_CHAR scales angular residuals (rad) into mm-equivalent units
         // for well-conditioned least-squares solves without mixing units in diagnostics.
         const L_CHAR_MM: f64 = 50.0;
-        let active_mates: Vec<&AssemblyMate> = self
+        let comp_meta: HashMap<ComponentId, (&str, bool)> = self
+            .components
+            .iter()
+            .map(|c| (c.id, (c.name.as_str(), c.fixed)))
+            .collect();
+        let active_mates: Vec<(usize, &AssemblyMate)> = self
             .mates
             .iter()
-            .filter(|m| {
-                !m.suppressed && pos.contains_key(&m.comp_a) && pos.contains_key(&m.comp_b)
+            .enumerate()
+            .filter(|(_, m)| {
+                !m.suppressed && active_ids.contains(&m.comp_a) && active_ids.contains(&m.comp_b)
             })
             .collect();
 
@@ -639,7 +1037,12 @@ impl AssemblyDocument {
         }
 
         // Returns (scaled_residuals, raw_residuals, is_angular_rad, mate_spans)
-        let eval_residuals = |poses: &[Pose3D]| -> (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>) {
+        // Optional `frozen_bases` locks each mate's `(ua, va)` tangent basis during finite-difference
+        // Jacobian evaluation so `ortho_basis` threshold switching at `|n[0]| == 0.8` never injects
+        // a discontinuous Jacobian jump.
+        let eval_residuals_with_bases = |poses: &[Pose3D],
+                                         frozen_bases: Option<&[([f64; 3], [f64; 3])]>|
+         -> (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>) {
             let mut buf = ResidualBuf {
                 scaled: Vec::new(),
                 raw: Vec::new(),
@@ -647,7 +1050,7 @@ impl AssemblyDocument {
             };
             let mut spans = Vec::with_capacity(active_mates.len());
 
-            for mate in &active_mates {
+            for (mi, &(_, mate)) in active_mates.iter().enumerate() {
                 let start = buf.scaled.len();
                 let pa_pose = eval_pose(poses, mate.comp_a);
                 let pb_pose = eval_pose(poses, mate.comp_b);
@@ -677,7 +1080,21 @@ impl AssemblyDocument {
                 let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
                 let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
                 let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
-                let (ua, va) = ortho_basis(wa_n);
+                let (ua, va) = if let Some(fb) = frozen_bases {
+                    // Gram-Schmidt re-orthogonalize frozen tangent basis against perturbed wa_n smoothly
+                    let u0 = fb[mi].0;
+                    let d = v3_dot(u0, wa_n);
+                    let u_proj = [u0[0] - d * wa_n[0], u0[1] - d * wa_n[1], u0[2] - d * wa_n[2]];
+                    let u_len = v3_dot(u_proj, u_proj).sqrt();
+                    if u_len > 1e-8 {
+                        let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
+                        (u, v3_cross(wa_n, u))
+                    } else {
+                        ortho_basis(wa_n)
+                    }
+                } else {
+                    ortho_basis(wa_n)
+                };
                 let dp = v3_sub(wb_p, wa_p);
 
                 match &mate.kind {
@@ -763,6 +1180,7 @@ impl AssemblyDocument {
             }
             (buf.scaled, buf.raw, buf.is_ang, spans)
         };
+        let eval_residuals = |poses: &[Pose3D]| eval_residuals_with_bases(poses, None);
 
         let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
             let mut out = base.to_vec();
@@ -786,6 +1204,31 @@ impl AssemblyDocument {
             if m_rows == 0 || n_vars == 0 {
                 return jac;
             }
+            // Freeze each mate's tangent basis `(ua, va)` at the linearization point `poses`
+            let frozen_bases: Vec<([f64; 3], [f64; 3])> = active_mates
+                .iter()
+                .map(|&(_, mate)| {
+                    let pa_pose = eval_pose(poses, mate.comp_a);
+                    let default_axis = match &mate.kind {
+                        MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+                        MateKind::Coincident { axis, .. }
+                        | MateKind::Concentric { axis }
+                        | MateKind::Distance { axis, .. }
+                        | MateKind::Revolute { axis, .. }
+                        | MateKind::Slider { axis, .. }
+                        | MateKind::Parallel { axis }
+                        | MateKind::Perpendicular { axis }
+                        | MateKind::Angle { axis, .. }
+                        | MateKind::LimitDistance { axis, .. }
+                        | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+                    };
+                    let anc_a = mate
+                        .anchor_a
+                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+                    ortho_basis(wa_n)
+                })
+                .collect();
             let eps = 1e-6_f64;
             let mut dx = vec![0.0_f64; n_vars];
             for c in 0..n_vars {
@@ -794,8 +1237,8 @@ impl AssemblyDocument {
                 dx[c] = -eps;
                 let pm = apply_tangent_step(poses, &dx);
                 dx[c] = 0.0;
-                let (rp, _, _, _) = eval_residuals(&pp);
-                let (rm, _, _, _) = eval_residuals(&pm);
+                let (rp, _, _, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
+                let (rm, _, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
                 let inv_2eps = 0.5 / eps;
                 for row in 0..m_rows.min(rp.len()).min(rm.len()) {
                     jac[row * n_vars + c] = (rp[row] - rm[row]) * inv_2eps;
@@ -922,7 +1365,7 @@ impl AssemblyDocument {
         let mut any_conflicting = false;
         let mut any_redundant = false;
 
-        for (mi, mate) in active_mates.iter().enumerate() {
+        for (mi, &(orig_mate_idx, mate)) in active_mates.iter().enumerate() {
             let (start, cnt) = mate_spans[mi];
             let mut m_lin_mm = 0.0_f64;
             let mut m_ang_deg = 0.0_f64;
@@ -947,13 +1390,45 @@ impl AssemblyDocument {
                 }
             }
 
-            let status = if m_lin_mm > 1e-2 || m_ang_deg > 0.1 {
+            let (comp_a_name, comp_a_fixed) = comp_meta
+                .get(&mate.comp_a)
+                .copied()
+                .unwrap_or(("Komponente A", false));
+            let (comp_b_name, comp_b_fixed) = comp_meta
+                .get(&mate.comp_b)
+                .copied()
+                .unwrap_or(("Komponente B", false));
+
+            let (status, severity, cause_de, suggestion_de) = if m_lin_mm > 1e-2 || m_ang_deg > 0.1 {
                 any_conflicting = true;
                 diagnostics.push(format!(
                     "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
                     mate.name, m_lin_mm, m_ang_deg
                 ));
-                MateStatus::Conflicting
+                let (cause, sugg) = if comp_a_fixed && comp_b_fixed {
+                    (
+                        format!(
+                            "Konflikt in Verknüpfung '{}': Beide Komponenten ('{}' und '{}') sind fixiert (Restfehler {:.3} mm / {:.2}°).",
+                            mate.name, comp_a_name, comp_b_name, m_lin_mm, m_ang_deg
+                        ),
+                        format!(
+                            "Fixierung von '{}' aufheben oder Zielwert der Verknüpfung '{}' anpassen.",
+                            comp_b_name, mate.name
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Konflikt in Verknüpfung '{}' ({} ↔ {}): Restfehler {:.3} mm / {:.2}° widerspricht bestehenden Verknüpfungen.",
+                            mate.name, comp_a_name, comp_b_name, m_lin_mm, m_ang_deg
+                        ),
+                        format!(
+                            "Zielwert der Verknüpfung '{}' prüfen oder eine konkurrierende Verknüpfung unterdrücken.",
+                            mate.name
+                        ),
+                    )
+                };
+                (MateStatus::Conflicting, "error".to_string(), cause, sugg)
             } else if !mate_active_rows.is_empty() {
                 let mut candidate_rows = basis_rows.clone();
                 candidate_rows.extend_from_slice(&mate_active_rows);
@@ -967,18 +1442,43 @@ impl AssemblyDocument {
                         "Überbestimmt / Redundant: Verknüpfung '{}' fügt keine neuen unabhängigen Zwangsbedingungen hinzu",
                         mate.name
                     ));
-                    MateStatus::Redundant
+                    (
+                        MateStatus::Redundant,
+                        "warning".to_string(),
+                        format!(
+                            "Verknüpfung '{}' ({} ↔ {}) ist redundant / überbestimmt durch bereits definierte Verknüpfungen.",
+                            mate.name, comp_a_name, comp_b_name
+                        ),
+                        format!(
+                            "Verknüpfung '{}' unterdrücken oder entfernen, um Überbestimmung zu beseitigen.",
+                            mate.name
+                        ),
+                    )
                 } else {
-                    MateStatus::Satisfied
+                    (
+                        MateStatus::Satisfied,
+                        "ok".to_string(),
+                        String::new(),
+                        String::new(),
+                    )
                 }
             } else {
-                MateStatus::Satisfied
+                (
+                    MateStatus::Satisfied,
+                    "ok".to_string(),
+                    String::new(),
+                    String::new(),
+                )
             };
 
             mate_diagnostics.push(MateDiagnostic {
                 mate_id: mate.id,
+                mate_index: orig_mate_idx,
                 name: mate.name.clone(),
                 status,
+                severity,
+                cause_de,
+                suggestion_de,
                 residual_mm: m_lin_mm,
                 angular_residual_deg: m_ang_deg,
             });
@@ -1026,14 +1526,19 @@ impl AssemblyDocument {
             dof_status.insert(c.id, st);
         }
 
-        // 3. Build local B-Rep solids and apply solved + exploded transforms
+        // 3. Build local B-Rep solids (via thread-safe LRU cache) and apply solved + exploded transforms
+        // Note: `BrepSolid` is `Send`, and all OCCT C++ FFI entrypoints serialize through
+        // `g_occt_kernel_mutex` in `hainbuch-kernel`, so B-Rep evaluation runs cleanly on the
+        // calling thread while reusing cached B-Rep solids, mass properties, and local meshes.
         struct BuiltComp {
             id: ComponentId,
             name: String,
             part_number: String,
             material_name: String,
+            density_g_cm3: f64,
             color: [f32; 3],
             translation: [f64; 3],
+            assembled_translation: [f64; 3],
             rotation: [f64; 3],
             mass_grams: f64,
             volume_mm3: f64,
@@ -1042,67 +1547,223 @@ impl AssemblyDocument {
             bbox_max: [f64; 3],
             sub_bom: Option<Vec<BomItem>>,
             solid: BrepSolid,
-            display_solid: BrepSolid,
+            display_solid: Option<BrepSolid>,
+            cached_mesh: Option<RenderMesh>,
+            cache_key: Option<SolidCacheKey>,
         }
 
         let mut built: Vec<BuiltComp> = Vec::new();
         let active_count = self.components.iter().filter(|c| !c.suppressed).count();
         let exp_f = self.exploded_factor.clamp(0.0, 2.5);
+        let deflection_bits = linear_deflection.to_bits();
 
         for (ord, comp) in self.components.iter().enumerate() {
             if comp.suppressed {
                 continue;
             }
-            let (local_solid_opt, mat_kind, sub_override) = match &comp.source {
-                ComponentSource::EmbeddedPart(part) => {
-                    let out = part.rebuild(linear_deflection);
-                    for d in &out.diagnostics {
-                        diagnostics.push(format!("{}: {}", comp.name, d.message));
+            let (local_solid_opt, local_mp_opt, local_mesh_opt, mat_kind, sub_override, cache_key) =
+                match &comp.source {
+                    ComponentSource::EmbeddedPart(part) => {
+                        let key_opt = embedded_part_cache_key(part);
+                        if let Some(ref key) = key_opt {
+                            if let Some((solid, mp, mesh, diags)) =
+                                lookup_cached_part(key, deflection_bits)
+                            {
+                                for d in diags {
+                                    diagnostics.push(format!("{}: {}", comp.name, d));
+                                }
+                                (Some(solid), Some(mp), mesh, part.material, None, key_opt)
+                            } else {
+                                record_cache_miss();
+                                let out = part.rebuild(linear_deflection);
+                                let raw_diags: Vec<String> =
+                                    out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                                for d in &raw_diags {
+                                    diagnostics.push(format!("{}: {}", comp.name, d));
+                                }
+                                if let Some(ref solid) = out.solid {
+                                    insert_cached_part(
+                                        key.clone(),
+                                        solid,
+                                        out.mass_props.clone(),
+                                        Some((deflection_bits, out.mesh.clone())),
+                                        raw_diags,
+                                    );
+                                }
+                                (
+                                    out.solid,
+                                    Some(out.mass_props),
+                                    Some(out.mesh),
+                                    part.material,
+                                    None,
+                                    key_opt,
+                                )
+                            }
+                        } else {
+                            let out = part.rebuild(linear_deflection);
+                            for d in &out.diagnostics {
+                                diagnostics.push(format!("{}: {}", comp.name, d.message));
+                            }
+                            (
+                                out.solid,
+                                Some(out.mass_props),
+                                Some(out.mesh),
+                                part.material,
+                                None,
+                                None,
+                            )
+                        }
                     }
-                    (out.solid, part.material, None)
-                }
-                ComponentSource::StepFile { path } => match BrepSolid::import_step(path) {
-                    Ok(s) => (Some(s), MaterialKind::AlloySteel42CrMo4, None),
-                    Err(e) => {
-                        diagnostics.push(format!("{}: STEP-Import fehlgeschlagen ({})", comp.name, e));
-                        (None, MaterialKind::AlloySteel42CrMo4, None)
+                    ComponentSource::StepFile { path } => {
+                        let step_mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
+                        let key_opt = step_file_cache_key(path);
+                        if let Some(ref key) = key_opt {
+                            if let Some((solid, mp, mesh, _)) =
+                                lookup_cached_part(key, deflection_bits)
+                            {
+                                (
+                                    Some(solid),
+                                    Some(mp),
+                                    mesh,
+                                    step_mat,
+                                    None,
+                                    key_opt,
+                                )
+                            } else {
+                                record_cache_miss();
+                                match BrepSolid::import_step(path) {
+                                    Ok(s) => {
+                                        let mp = s.mass_properties();
+                                        insert_cached_part(
+                                            key.clone(),
+                                            &s,
+                                            mp.clone(),
+                                            None,
+                                            Vec::new(),
+                                        );
+                                        (
+                                            Some(s),
+                                            Some(mp),
+                                            None,
+                                            step_mat,
+                                            None,
+                                            key_opt,
+                                        )
+                                    }
+                                    Err(e) => {
+                                        diagnostics.push(format!(
+                                            "{}: STEP-Import fehlgeschlagen ({})",
+                                            comp.name, e
+                                        ));
+                                        (None, None, None, step_mat, None, None)
+                                    }
+                                }
+                            }
+                        } else {
+                            match BrepSolid::import_step(path) {
+                                Ok(s) => {
+                                    let mp = s.mass_properties();
+                                    (
+                                        Some(s),
+                                        Some(mp),
+                                        None,
+                                        step_mat,
+                                        None,
+                                        None,
+                                    )
+                                }
+                                Err(e) => {
+                                    diagnostics.push(format!(
+                                        "{}: STEP-Import fehlgeschlagen ({})",
+                                        comp.name, e
+                                    ));
+                                    (None, None, None, step_mat, None, None)
+                                }
+                            }
+                        }
                     }
-                },
-                ComponentSource::SubAssembly(sub) => {
-                    let sub_out = sub.solve_and_build(linear_deflection);
-                    for d in sub_out.diagnostics {
-                        diagnostics.push(format!("{} > {}", comp.name, d));
+                    ComponentSource::SubAssembly(sub) => {
+                        let sub_out = sub.solve_and_build(linear_deflection);
+                        for d in sub_out.diagnostics {
+                            diagnostics.push(format!("{} > {}", comp.name, d));
+                        }
+                        let sub_vol_mm3: f64 = sub_out
+                            .bom
+                            .iter()
+                            .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
+                            .sum();
+                        (
+                            sub_out.compound_solid,
+                            None,
+                            None,
+                            MaterialKind::AlloySteel42CrMo4,
+                            Some((
+                                sub_out.total_mass_grams,
+                                sub_out.center_of_gravity_mm,
+                                sub_vol_mm3,
+                                sub_out.bom,
+                            )),
+                            None,
+                        )
                     }
-                    let sub_vol_mm3: f64 = sub_out
-                        .bom
-                        .iter()
-                        .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
-                        .sum();
-                    (
-                        sub_out.compound_solid,
-                        MaterialKind::AlloySteel42CrMo4,
-                        Some((
-                            sub_out.total_mass_grams,
-                            sub_out.center_of_gravity_mm,
-                            sub_vol_mm3,
-                            sub_out.bom,
-                        )),
-                    )
-                }
-            };
+                };
             let Some(local_solid) = local_solid_opt else {
                 continue;
             };
             let p = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
             let r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
-            let assembled = match local_solid.transformed(p, r) {
-                Ok(s) => s,
-                Err(e) => {
-                    diagnostics.push(format!("{}: Transformation fehlgeschlagen ({})", comp.name, e));
-                    continue;
+            let is_identity = is_zero_vec3(p) && is_zero_vec3(r);
+            let is_pure_translation = is_zero_vec3(r);
+
+            // Exploded displacement along spindle Y axis relative to fixed anchor
+            let is_exploded = exp_f > 1e-4 && !comp.fixed;
+            let display_p = if is_exploded {
+                let sign = if p[1] >= 0.0 { 1.0 } else { -1.0 };
+                let rank = if active_count > 1 {
+                    (ord as f64) * 28.0
+                } else {
+                    0.0
+                };
+                [p[0], p[1] + sign * exp_f * (22.0 + rank), p[2]]
+            } else {
+                p
+            };
+            let display_is_identity = is_zero_vec3(display_p) && is_zero_vec3(r);
+
+            // Build transformed display solid only when exploded (avoids redundant OCCT deep_copy!)
+            let display_solid = if is_exploded {
+                local_solid.transformed(display_p, r).ok()
+            } else {
+                None
+            };
+
+            let assembled = if is_identity {
+                local_solid
+            } else {
+                match local_solid.transformed(p, r) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        diagnostics.push(format!(
+                            "{}: Transformation fehlgeschlagen ({})",
+                            comp.name, e
+                        ));
+                        continue;
+                    }
                 }
             };
-            let mp = assembled.mass_properties();
+
+            let mp = if is_identity {
+                local_mp_opt.unwrap_or_else(|| assembled.mass_properties())
+            } else if is_pure_translation {
+                if let Some(ref lmp) = local_mp_opt {
+                    translate_mass_props(lmp, p)
+                } else {
+                    assembled.mass_properties()
+                }
+            } else {
+                assembled.mass_properties()
+            };
+
             let (mass_grams, volume_mm3, center_of_mass, sub_bom) =
                 if let Some((sub_mass, sub_cog_local, sub_vol, sbom)) = sub_override {
                     let world_cog = if sub_mass > 1e-6 {
@@ -1117,24 +1778,10 @@ impl AssemblyDocument {
                     (mg, mp.volume_mm3, mp.center_of_mass, None)
                 };
 
-            // Exploded displacement along spindle Y axis relative to fixed anchor
-            let display_p = if exp_f > 1e-4 && !comp.fixed {
-                let sign = if p[1] >= 0.0 { 1.0 } else { -1.0 };
-                let rank = if active_count > 1 {
-                    (ord as f64) * 28.0
-                } else {
-                    0.0
-                };
-                [p[0], p[1] + sign * exp_f * (22.0 + rank), p[2]]
+            let cached_mesh = if display_is_identity {
+                local_mesh_opt
             } else {
-                p
-            };
-            let display_solid = if exp_f > 1e-4 && !comp.fixed {
-                local_solid
-                    .transformed(display_p, r)
-                    .unwrap_or_else(|_| assembled.deep_copy().expect("copy"))
-            } else {
-                assembled.deep_copy().expect("copy")
+                None
             };
 
             built.push(BuiltComp {
@@ -1142,8 +1789,10 @@ impl AssemblyDocument {
                 name: comp.name.clone(),
                 part_number: comp.part_number.clone(),
                 material_name: mat_kind.name().to_string(),
+                density_g_cm3: mat_kind.density_g_cm3(),
                 color: comp.color,
                 translation: display_p,
+                assembled_translation: p,
                 rotation: r,
                 mass_grams,
                 volume_mm3,
@@ -1153,49 +1802,206 @@ impl AssemblyDocument {
                 sub_bom,
                 solid: assembled,
                 display_solid,
+                cached_mesh,
+                cache_key: if display_is_identity { cache_key } else { None },
             });
         }
 
-        // 4. Pairwise Collision Check with fast AABB broadphase pre-filter before OCCT narrowphase
-        const BROADPHASE_MARGIN_MM: f64 = 1e-3;
-        let mut collisions = Vec::new();
-        let mut interfering_ids: HashMap<ComponentId, bool> = HashMap::new();
-        for i in 0..built.len() {
-            for j in (i + 1)..built.len() {
+        // 3b. Apply Assembly-Level Machining Features (e.g. aligned CutHole across assembled solids)
+        for feat in &self.assembly_features {
+            match feat {
+                AssemblyFeature::CutHole {
+                    name,
+                    origin,
+                    axis_dir,
+                    diameter_mm,
+                    depth_mm,
+                    target_components,
+                } => {
+                    if !diameter_mm.is_finite()
+                        || !depth_mm.is_finite()
+                        || *diameter_mm <= 0.1
+                        || *depth_mm <= 0.1
+                        || origin.iter().any(|v| !v.is_finite())
+                        || axis_dir.iter().any(|v| !v.is_finite())
+                    {
+                        diagnostics.push(format!(
+                            "Baugruppen-Feature '{}': ungültige Bohrungsparameter (Ø={} mm, Tiefe={} mm)",
+                            name, diameter_mm, depth_mm
+                        ));
+                        continue;
+                    }
+                    let dir = v3_norm(*axis_dir);
+                    let lead_in = 0.1_f64;
+                    let start_pt = [
+                        origin[0] - dir[0] * lead_in,
+                        origin[1] - dir[1] * lead_in,
+                        origin[2] - dir[2] * lead_in,
+                    ];
+                    let tool = match BrepSolid::make_cylinder(
+                        *diameter_mm * 0.5,
+                        *depth_mm + lead_in,
+                        start_pt,
+                        dir,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            diagnostics.push(format!(
+                                "Baugruppen-Feature '{}': Werkzeugzylinder fehlgeschlagen ({})",
+                                name, e
+                            ));
+                            continue;
+                        }
+                    };
+                    let tool_mp = tool.mass_properties();
+
+                    for b in &mut built {
+                        let targeted = target_components.is_empty()
+                            || target_components.iter().any(|t| {
+                                t == &b.name || t == &b.part_number || t == &b.id.to_string()
+                            });
+                        if !targeted {
+                            continue;
+                        }
+                        let (aabb_d, _, _) = aabb_closest_points(
+                            b.bbox_min,
+                            b.bbox_max,
+                            tool_mp.bbox_min,
+                            tool_mp.bbox_max,
+                        );
+                        if aabb_d > 1e-3 {
+                            continue;
+                        }
+                        match b.solid.cut(&tool) {
+                            Ok(cut_solid) => {
+                                let new_mp = cut_solid.mass_properties();
+                                let old_vol = b.volume_mm3.max(1e-9);
+                                b.volume_mm3 = new_mp.volume_mm3;
+                                b.mass_grams = if b.sub_bom.is_some() {
+                                    b.mass_grams * (new_mp.volume_mm3 / old_vol)
+                                } else {
+                                    (new_mp.volume_mm3 / 1000.0) * b.density_g_cm3
+                                };
+                                b.center_of_mass = new_mp.center_of_mass;
+                                b.bbox_min = new_mp.bbox_min;
+                                b.bbox_max = new_mp.bbox_max;
+                                b.solid = cut_solid;
+                                if b.display_solid.is_some() {
+                                    let exp_delta = v3_sub(b.translation, b.assembled_translation);
+                                    b.display_solid = b.solid.transformed(exp_delta, [0.0; 3]).ok();
+                                }
+                                b.cached_mesh = None;
+                                b.cache_key = None;
+                            }
+                            Err(e) => {
+                                diagnostics.push(format!(
+                                    "Baugruppen-Feature '{}' auf '{}': Schnitt fehlgeschlagen ({})",
+                                    name, b.name, e
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Exact 3D AABB Pre-Filter & Branch-and-Bound Pairwise Collision Pruning
+        struct PairCandidate {
+            pair_idx: usize,
+            i: usize,
+            j: usize,
+            aabb_dist: f64,
+            pa: [f64; 3],
+            pb: [f64; 3],
+        }
+
+        let n_built = built.len();
+        let n_pairs = n_built.saturating_mul(n_built.saturating_sub(1)) / 2;
+        let mut pair_candidates = Vec::with_capacity(n_pairs);
+        let mut pair_idx = 0usize;
+        for i in 0..n_built {
+            for j in (i + 1)..n_built {
                 let (aabb_dist, pa, pb) = aabb_closest_points(
                     built[i].bbox_min,
                     built[i].bbox_max,
                     built[j].bbox_min,
                     built[j].bbox_max,
                 );
-                let rep = if aabb_dist > BROADPHASE_MARGIN_MM {
-                    // Disjoint AABBs cannot collide: skip expensive OCCT narrowphase check.
-                    CollisionReport {
-                        min_distance_mm: aabb_dist,
-                        interferes: false,
-                        interference_volume_mm3: 0.0,
-                        point_a: pa,
-                        point_b: pb,
-                    }
-                } else {
-                    built[i].solid.check_collision(&built[j].solid)
-                };
-                if rep.interferes {
-                    interfering_ids.insert(built[i].id, true);
-                    interfering_ids.insert(built[j].id, true);
-                }
-                collisions.push(AssemblyCollision {
-                    comp_a_id: built[i].id,
-                    comp_a_name: built[i].name.clone(),
-                    comp_b_id: built[j].id,
-                    comp_b_name: built[j].name.clone(),
-                    report: rep,
+                pair_candidates.push(PairCandidate {
+                    pair_idx,
+                    i,
+                    j,
+                    aabb_dist,
+                    pa,
+                    pb,
                 });
+                pair_idx += 1;
             }
         }
 
-        // 5. Build combined assembled STEP compound (non-exploded), assembly CoG, clearance & render meshes
+        // Sort by ascending AABB lower-bound distance so closest pairs tighten
+        // `best_min_clearance` first, maximizing branch-and-bound pruning on distant pairs.
+        pair_candidates.sort_by(|a, b| {
+            a.aabb_dist
+                .total_cmp(&b.aabb_dist)
+                .then_with(|| a.pair_idx.cmp(&b.pair_idx))
+        });
+
+        let mut collision_slots: Vec<Option<AssemblyCollision>> = vec![None; n_pairs];
+        let mut interfering_ids: HashMap<ComponentId, bool> = HashMap::new();
+        let mut best_min_clearance: Option<f64> = None;
+
+        for cand in pair_candidates {
+            let rep = if cand.aabb_dist <= INTERFERENCE_AABB_EPS_MM {
+                // Overlapping or touching AABBs: full exact OCCT narrowphase check.
+                built[cand.i].solid.check_collision(&built[cand.j].solid)
+            } else if should_prune_exact_distance(cand.aabb_dist, best_min_clearance) {
+                // Distant disjoint AABBs cannot interfere and cannot beat `best_min_clearance`:
+                // skip OCCT `BRepExtrema_DistShapeShape` using exact AABB lower bound.
+                CollisionReport {
+                    min_distance_mm: cand.aabb_dist,
+                    interferes: false,
+                    interference_volume_mm3: 0.0,
+                    point_a: cand.pa,
+                    point_b: cand.pb,
+                }
+            } else {
+                // Disjoint AABBs within exact clearance radius (<= 50 mm) or capable of
+                // improving `best_min_clearance`: compute exact OCCT surface distance while
+                // guaranteeing `interferes = false` (disjoint AABBs cannot overlap).
+                let mut exact = built[cand.i].solid.check_collision(&built[cand.j].solid);
+                exact.interferes = false;
+                exact.interference_volume_mm3 = 0.0;
+                exact.min_distance_mm = exact.min_distance_mm.max(cand.aabb_dist);
+                exact
+            };
+
+            if rep.interferes {
+                interfering_ids.insert(built[cand.i].id, true);
+                interfering_ids.insert(built[cand.j].id, true);
+            } else {
+                best_min_clearance = Some(match best_min_clearance {
+                    Some(prev) => prev.min(rep.min_distance_mm),
+                    None => rep.min_distance_mm,
+                });
+            }
+
+            collision_slots[cand.pair_idx] = Some(AssemblyCollision {
+                comp_a_id: built[cand.i].id,
+                comp_a_name: built[cand.i].name.clone(),
+                comp_b_id: built[cand.j].id,
+                comp_b_name: built[cand.j].name.clone(),
+                report: rep,
+            });
+        }
+
+        let collisions: Vec<AssemblyCollision> = collision_slots.into_iter().flatten().collect();
+
+        // 5. Build combined assembled STEP compound (non-exploded), exploded compound (when exploded),
+        // assembly CoG, clearance & render meshes
         let mut compound_solid: Option<BrepSolid> = None;
+        let mut exploded_compound_solid: Option<BrepSolid> = None;
+        let any_exploded = exp_f > 1e-4;
         let mut render_components = Vec::with_capacity(built.len());
         let mut total_mass_grams = 0.0;
         let mut cog_accum = [0.0_f64; 3];
@@ -1208,7 +2014,23 @@ impl AssemblyDocument {
                 None => b.solid.deep_copy().ok(),
                 Some(acc) => acc.combine_compound(&b.solid).ok().or(Some(acc)),
             };
-            let mesh = b.display_solid.tessellate(linear_deflection, 0.25);
+            if any_exploded {
+                let disp = b.display_solid.as_ref().unwrap_or(&b.solid);
+                exploded_compound_solid = match exploded_compound_solid {
+                    None => disp.deep_copy().ok(),
+                    Some(acc) => acc.combine_compound(disp).ok().or(Some(acc)),
+                };
+            }
+            let mesh = if let Some(ref m) = b.cached_mesh {
+                m.clone()
+            } else {
+                let target_solid = b.display_solid.as_ref().unwrap_or(&b.solid);
+                let m = target_solid.tessellate(linear_deflection, 0.25);
+                if let Some(ref key) = b.cache_key {
+                    store_cached_mesh(key, deflection_bits, m.clone());
+                }
+                m
+            };
             render_components.push(ComponentRenderData {
                 id: b.id,
                 name: b.name.clone(),
@@ -1285,6 +2107,16 @@ impl AssemblyDocument {
             })
             .collect();
 
+        let component_parts: Vec<BuiltAssemblyPart> = built
+            .into_iter()
+            .map(|b| BuiltAssemblyPart {
+                name: b.name,
+                part_number: b.part_number,
+                color: b.color,
+                solid: b.solid,
+            })
+            .collect();
+
         AssemblyBuildOutput {
             components: render_components,
             collisions,
@@ -1299,9 +2131,283 @@ impl AssemblyDocument {
             mate_residual_mm,
             mate_angular_residual_deg,
             compound_solid,
+            exploded_compound_solid,
+            component_parts,
             diagnostics,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+}
+
+/// Sweeps a single assembly component across `steps` kinematic frames (translation along or rotation
+/// around an arbitrary 3D axis) and evaluates exact OCCT volumetric collisions and minimum clearance
+/// at every frame.
+pub fn run_motion_study(
+    doc: &AssemblyDocument,
+    component_id: &str,
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+    kind: MotionKind,
+    start_val: f64,
+    end_val: f64,
+    steps: usize,
+) -> MotionStudyReport {
+    let t0 = Instant::now();
+    let n_steps = steps.max(1);
+    let mut warnings = Vec::new();
+
+    if !start_val.is_finite()
+        || !end_val.is_finite()
+        || axis_origin.iter().any(|v| !v.is_finite())
+        || axis_dir.iter().any(|v| !v.is_finite())
+    {
+        warnings.push("Ungültige (nicht-finite) Bewegungsachsen- oder Bereichsparameter.".into());
+        return MotionStudyReport {
+            component_id: component_id.to_string(),
+            component_name: String::new(),
+            kind,
+            start_val,
+            end_val,
+            steps: n_steps,
+            frames: Vec::new(),
+            any_collision: false,
+            first_collision_value: None,
+            overall_min_clearance_mm: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            warnings,
+        };
+    }
+
+    // Build baseline solved assembly once (non-exploded) so all static & moving solids are positioned
+    let mut base_doc = doc.clone();
+    base_doc.exploded_factor = 0.0;
+    let base_out = base_doc.solve_and_build(0.4);
+
+    // Match component by numeric ID, exact name, part number, or case-insensitive name
+    let target_idx = base_out
+        .components
+        .iter()
+        .enumerate()
+        .find(|(_, c)| {
+            c.id.to_string() == component_id
+                || c.name == component_id
+                || (!c.part_number.is_empty() && c.part_number == component_id)
+        })
+        .or_else(|| {
+            let needle = component_id.to_lowercase();
+            base_out
+                .components
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name.to_lowercase() == needle)
+        })
+        .map(|(idx, _)| idx);
+
+    let Some(target_idx) = target_idx else {
+        warnings.push(format!(
+            "Komponente '{}' wurde in der Baugruppe nicht gefunden (oder ist unterdrückt).",
+            component_id
+        ));
+        return MotionStudyReport {
+            component_id: component_id.to_string(),
+            component_name: String::new(),
+            kind,
+            start_val,
+            end_val,
+            steps: n_steps,
+            frames: Vec::new(),
+            any_collision: false,
+            first_collision_value: None,
+            overall_min_clearance_mm: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            warnings,
+        };
+    };
+
+    if target_idx >= base_out.component_parts.len() {
+        warnings.push("Keine B-Rep-Geometrie für Zielkomponente verfügbar.".into());
+        return MotionStudyReport {
+            component_id: component_id.to_string(),
+            component_name: base_out.components[target_idx].name.clone(),
+            kind,
+            start_val,
+            end_val,
+            steps: n_steps,
+            frames: Vec::new(),
+            any_collision: false,
+            first_collision_value: None,
+            overall_min_clearance_mm: None,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            warnings,
+        };
+    }
+
+    let comp_name = base_out.components[target_idx].name.clone();
+    let target_comp_id = base_out.components[target_idx].id;
+    let dir = v3_norm(axis_dir);
+
+    // Precompute static component bounding boxes & baseline static-vs-static interference/clearance
+    let static_bboxes: Vec<([f64; 3], [f64; 3])> = base_out
+        .component_parts
+        .iter()
+        .map(|p| {
+            let mp = p.solid.mass_properties();
+            (mp.bbox_min, mp.bbox_max)
+        })
+        .collect();
+
+    let mut static_collisions: Vec<(String, String, f64)> = Vec::new();
+    let mut static_min_clearance: Option<f64> = None;
+    for col in &base_out.collisions {
+        if col.comp_a_id == target_comp_id || col.comp_b_id == target_comp_id {
+            continue;
+        }
+        if col.report.interferes {
+            static_collisions.push((
+                col.comp_a_name.clone(),
+                col.comp_b_name.clone(),
+                col.report.interference_volume_mm3,
+            ));
+        } else {
+            static_min_clearance = Some(match static_min_clearance {
+                Some(prev) => prev.min(col.report.min_distance_mm),
+                None => col.report.min_distance_mm,
+            });
+        }
+    }
+
+    let base_solid = &base_out.component_parts[target_idx].solid;
+    let mut frames = Vec::with_capacity(n_steps);
+    let mut any_collision = false;
+    let mut first_collision_value: Option<f64> = None;
+    let mut overall_min_clearance_mm: Option<f64> = None;
+
+    for step_index in 0..n_steps {
+        let frac = if n_steps <= 1 {
+            0.0
+        } else {
+            step_index as f64 / (n_steps - 1) as f64
+        };
+        let value = start_val + (end_val - start_val) * frac;
+
+        let swept_res = match kind {
+            MotionKind::TranslateMm => {
+                let delta = [dir[0] * value, dir[1] * value, dir[2] * value];
+                if is_zero_vec3(delta) {
+                    base_solid.deep_copy()
+                } else {
+                    base_solid.transformed(delta, [0.0; 3])
+                }
+            }
+            MotionKind::RotateDeg => {
+                if value.abs() < 1e-9 {
+                    base_solid.deep_copy()
+                } else {
+                    let rad = value.to_radians();
+                    let q_rot = Quat::from_rotvec([dir[0] * rad, dir[1] * rad, dir[2] * rad]);
+                    let euler = q_rot.to_euler_xyz_deg();
+                    let t = v3_sub(axis_origin, q_rot.rot_vec(axis_origin));
+                    base_solid.transformed(t, euler)
+                }
+            }
+        };
+
+        let swept_solid = match swept_res {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!(
+                    "Schritt {step_index} (Wert={value:.3}): Transformation fehlgeschlagen ({e})"
+                ));
+                continue;
+            }
+        };
+        let swept_mp = swept_solid.mass_properties();
+
+        let mut frame_collisions: Vec<(String, String)> = static_collisions
+            .iter()
+            .map(|(a, b, _)| (a.clone(), b.clone()))
+            .collect();
+        let mut max_vol: f64 = static_collisions
+            .iter()
+            .map(|(_, _, v)| *v)
+            .fold(0.0_f64, f64::max);
+        let mut frame_min_clearance = static_min_clearance;
+
+        for (other_idx, other_part) in base_out.component_parts.iter().enumerate() {
+            if other_idx == target_idx {
+                continue;
+            }
+            let (ob_min, ob_max) = static_bboxes[other_idx];
+            let (aabb_dist, _, _) =
+                aabb_closest_points(swept_mp.bbox_min, swept_mp.bbox_max, ob_min, ob_max);
+
+            let rep = if aabb_dist <= INTERFERENCE_AABB_EPS_MM {
+                swept_solid.check_collision(&other_part.solid)
+            } else if should_prune_exact_distance(aabb_dist, frame_min_clearance) {
+                CollisionReport {
+                    min_distance_mm: aabb_dist,
+                    interferes: false,
+                    interference_volume_mm3: 0.0,
+                    point_a: [0.0; 3],
+                    point_b: [0.0; 3],
+                }
+            } else {
+                let mut exact = swept_solid.check_collision(&other_part.solid);
+                exact.interferes = false;
+                exact.interference_volume_mm3 = 0.0;
+                exact.min_distance_mm = exact.min_distance_mm.max(aabb_dist);
+                exact
+            };
+
+            if rep.interferes {
+                frame_collisions.push((comp_name.clone(), other_part.name.clone()));
+                max_vol = max_vol.max(rep.interference_volume_mm3);
+            } else {
+                frame_min_clearance = Some(match frame_min_clearance {
+                    Some(prev) => prev.min(rep.min_distance_mm),
+                    None => rep.min_distance_mm,
+                });
+            }
+        }
+
+        let has_collision = !frame_collisions.is_empty();
+        if has_collision {
+            any_collision = true;
+            if first_collision_value.is_none() {
+                first_collision_value = Some(value);
+            }
+        }
+        if let Some(c) = frame_min_clearance {
+            overall_min_clearance_mm = Some(match overall_min_clearance_mm {
+                Some(prev) => prev.min(c),
+                None => c,
+            });
+        }
+
+        frames.push(MotionFrameResult {
+            step_index,
+            value,
+            has_collision,
+            collision_count: frame_collisions.len(),
+            max_interference_volume_mm3: max_vol,
+            min_clearance_mm: frame_min_clearance,
+            colliding_pairs: frame_collisions,
+        });
+    }
+
+    MotionStudyReport {
+        component_id: component_id.to_string(),
+        component_name: comp_name,
+        kind,
+        start_val,
+        end_val,
+        steps: n_steps,
+        frames,
+        any_collision,
+        first_collision_value,
+        overall_min_clearance_mm,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        warnings,
     }
 }
 
@@ -1373,16 +2479,24 @@ impl Quat {
         qz.mul(qy).mul(qx).normalized()
     }
 
-    /// Extracts extrinsic XYZ degrees (`R = Rz(rz) * Ry(ry) * Rx(rx)`).
+    /// Extracts extrinsic XYZ degrees (`R = Rz(rz) * Ry(ry) * Rx(rx)`) with explicit
+    /// gimbal-lock handling when `ry -> ±90°` (`|sinp| >= 1 - 1e-7`).
     fn to_euler_xyz_deg(self) -> [f64; 3] {
         let q = self.normalized();
+        let sinp = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0);
+        if sinp.abs() >= 1.0 - 1e-7 {
+            let sgn = sinp.signum();
+            let ry = sgn * std::f64::consts::FRAC_PI_2;
+            let r01 = 2.0 * (q.x * q.y - q.w * q.z);
+            let r11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
+            let rx = (sgn * r01).atan2(r11);
+            let rz = 0.0_f64;
+            return [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+        }
         let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
         let cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
         let rx = sinr_cosp.atan2(cosr_cosp);
-
-        let sinp = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0);
         let ry = sinp.asin();
-
         let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
         let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
         let rz = siny_cosp.atan2(cosy_cosp);
@@ -1481,14 +2595,16 @@ fn ortho_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (u, v)
 }
 
-fn wrap_rad(mut a: f64) -> f64 {
-    while a > std::f64::consts::PI {
-        a -= std::f64::consts::TAU;
+fn wrap_rad(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a < -std::f64::consts::PI {
-        a += std::f64::consts::TAU;
+    let w = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    if w <= -std::f64::consts::PI {
+        std::f64::consts::PI
+    } else {
+        w
     }
-    a
 }
 
 /// Geodesic 2D axis-alignment residual (in radians) projecting the exact minimal rotation vector
@@ -2066,5 +3182,504 @@ mod tests {
         assert_eq!(out.bom.len(), 1);
         assert_eq!(out.bom[0].quantity, 2);
         assert!((out.total_mass_grams - 2.0 * expected_alu_mass).abs() < 0.2);
+    }
+
+    #[test]
+    fn aabb_closest_points_and_branch_and_bound_pruning_are_exact() {
+        // 1. Overlapping AABBs -> 0.0 distance
+        let (d_ov, _, _) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [5.0, 5.0, 5.0], [15.0, 15.0, 15.0]);
+        assert_eq!(d_ov, 0.0);
+
+        // 2. Touching AABBs along X -> 0.0 distance
+        let (d_touch, pa, pb) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+        assert_eq!(d_touch, 0.0);
+        assert!((pa[0] - 10.0).abs() < 1e-12 && (pb[0] - 10.0).abs() < 1e-12);
+
+        // 3. Separated along single axis (+Y by 12.5 mm)
+        let (d_y, pa, pb) = aabb_closest_points([-5.0, 0.0, -5.0], [5.0, 10.0, 5.0], [-2.0, 22.5, -2.0], [2.0, 30.0, 2.0]);
+        assert!((d_y - 12.5).abs() < 1e-12);
+        assert!((pa[1] - 10.0).abs() < 1e-12 && (pb[1] - 22.5).abs() < 1e-12);
+
+        // 4. Separated in 3D by (3, 4, 12) -> exact Euclidean distance 13.0 mm
+        let (d_3d, pa, pb) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [13.0, 14.0, 22.0], [20.0, 20.0, 30.0]);
+        assert!((d_3d - 13.0).abs() < 1e-12);
+        assert_eq!(pa, [10.0, 10.0, 10.0]);
+        assert_eq!(pb, [13.0, 14.0, 22.0]);
+
+        // 5. Branch-and-bound pruning predicate exactness
+        assert!(!should_prune_exact_distance(0.0, Some(0.0)));
+        assert!(!should_prune_exact_distance(1e-7, Some(0.0)));
+        assert!(!should_prune_exact_distance(25.0, Some(1.0))); // <= 50 mm always exact
+        assert!(!should_prune_exact_distance(50.0, Some(1.0))); // boundary <= 50 mm always exact
+        assert!(!should_prune_exact_distance(120.0, None)); // no clearance known yet -> must evaluate
+        assert!(!should_prune_exact_distance(80.0, Some(100.0))); // could improve best_min_clearance -> must evaluate
+        assert!(should_prune_exact_distance(80.0, Some(5.0))); // > 50 mm and >= best -> safely pruned!
+        assert!(should_prune_exact_distance(80.0, Some(80.0))); // > 50 mm and >= best -> safely pruned!
+    }
+
+    #[test]
+    fn brep_solid_cache_reuses_embedded_and_step_solids_with_identical_results() {
+        let mut block = PartDocument::empty("CacheTestBlock");
+        block.material = MaterialKind::Aluminum6061;
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 30.0, 20.0, false);
+        let sid = block.push_feature(
+            "Rect",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        block.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut asm = AssemblyDocument::empty("CacheConsistencyAsm");
+        asm.add_part_component("B1", "BLK-1", block.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        // Identical part placed 5 mm above -> 2nd instance hits cache on the very same build!
+        asm.add_part_component("B2", "BLK-2", block.clone(), [0.0, 20.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        // Distant 3rd instance 200 mm away -> exercises branch-and-bound pruning (> 50 mm & > 5 mm)
+        asm.add_part_component("B3", "BLK-3", block, [0.0, 220.0, 0.0], [0.0; 3], true, [0.9; 3]);
+
+        let (_, hits_before, _) = assembly_solid_cache_stats();
+        let out1 = asm.solve_and_build(0.35);
+        let (_, hits_after_1, _) = assembly_solid_cache_stats();
+        let out2 = asm.solve_and_build(0.35);
+        let (entries_after_2, hits_after_2, _) = assembly_solid_cache_stats();
+
+        assert!(entries_after_2 >= 1);
+        assert!(
+            hits_after_1 >= hits_before + 2,
+            "expected at least 2 cache hits for duplicate components on first run ({hits_before} -> {hits_after_1})"
+        );
+        assert!(
+            hits_after_2 >= hits_after_1 + 3,
+            "expected all 3 components to hit cache on warm run ({hits_after_1} -> {hits_after_2})"
+        );
+
+        // Cold vs warm outputs must match exactly
+        assert!((out1.total_mass_grams - out2.total_mass_grams).abs() < 1e-6);
+        assert_eq!(out1.collisions.len(), 3);
+        assert_eq!(out2.collisions.len(), 3);
+        assert!(out1.collisions.iter().all(|c| !c.report.interferes));
+        assert!(out2.collisions.iter().all(|c| !c.report.interferes));
+        // Exact min clearance is 5.0 mm between B1 (Y=0..15) and B2 (Y=20..35)
+        assert!((out1.min_clearance_mm.unwrap() - 5.0).abs() < 1e-3);
+        assert!((out2.min_clearance_mm.unwrap() - 5.0).abs() < 1e-3);
+        assert_eq!(out1.components[0].mesh.indices.len(), out2.components[0].mesh.indices.len());
+    }
+
+    #[test]
+    fn branch_and_bound_preserves_exact_collision_and_clearance_with_mixed_distances() {
+        let mut cube = PartDocument::empty("UnitCube20");
+        cube.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = cube.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        cube.push_feature(
+            "Ext",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut asm = AssemblyDocument::empty("MixedDistanceAsm");
+        // C1: Y in [0, 20], C2: Y in [15, 35] -> 5 mm volumetric overlap (20*20*5 = 2000 mm3)
+        asm.add_part_component("C1", "C-1", cube.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        asm.add_part_component("C2", "C-2", cube.clone(), [0.0, 15.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        // C3: Y in [45, 65] -> 10 mm gap above C2 (within 50 mm exact radius)
+        asm.add_part_component("C3", "C-3", cube.clone(), [0.0, 45.0, 0.0], [0.0; 3], true, [0.9; 3]);
+        // C4: Y in [300, 320] -> 235 mm above C3 (pruned via branch-and-bound)
+        asm.add_part_component("C4", "C-4", cube, [0.0, 300.0, 0.0], [0.0; 3], true, [0.6; 3]);
+
+        let out = asm.solve_and_build(0.4);
+        let hits: Vec<_> = out.collisions.iter().filter(|c| c.report.interferes).collect();
+        assert_eq!(hits.len(), 1, "expected exactly 1 interfering pair (C1-C2)");
+        assert!((hits[0].report.interference_volume_mm3 - 2000.0).abs() < 25.0);
+        // Closest non-interfering pair is C2-C3 with exact 10.0 mm clearance
+        assert!((out.min_clearance_mm.unwrap() - 10.0).abs() < 1e-3);
+        assert!(out.components[0].interferes);
+        assert!(out.components[1].interferes);
+        assert!(!out.components[2].interferes);
+        assert!(!out.components[3].interferes);
+    }
+
+    #[test]
+    fn wave1_assembly_gimbal_lock_wrap_rad_suppressed_mates_and_step_cache_key() {
+        // 1. Quat::to_euler_xyz_deg exact round-trip at gimbal lock ry = ±90 deg
+        let test_vec = [1.3, -2.7, 4.1];
+        for &(rx, ry, rz) in &[
+            (37.0, 90.0, 25.0),
+            (-112.0, 90.0, -45.0),
+            (63.5, -90.0, 18.0),
+            (-140.0, -90.0, 77.0),
+            (0.0, 90.0, 90.0),
+            (90.0, -90.0, 0.0),
+        ] {
+            let q_orig = Quat::from_euler_xyz_deg([rx, ry, rz]);
+            let euler_rt = q_orig.to_euler_xyz_deg();
+            assert!(euler_rt.iter().all(|v| v.is_finite()));
+            let q_rt = Quat::from_euler_xyz_deg(euler_rt);
+            let v1 = q_orig.rot_vec(test_vec);
+            let v2 = q_rt.rot_vec(test_vec);
+            let err = ((v1[0] - v2[0]).powi(2) + (v1[1] - v2[1]).powi(2) + (v1[2] - v2[2]).powi(2)).sqrt();
+            assert!(
+                err < 1e-6,
+                "gimbal lock round-trip failed for [{rx},{ry},{rz}] -> {:?}, err={err}",
+                euler_rt
+            );
+        }
+
+        // 2. wrap_rad handles non-finite inputs without hanging and wraps large angles accurately
+        assert_eq!(wrap_rad(f64::INFINITY), 0.0);
+        assert_eq!(wrap_rad(f64::NEG_INFINITY), 0.0);
+        assert_eq!(wrap_rad(f64::NAN), 0.0);
+        assert!((wrap_rad(3.0 * std::f64::consts::PI) - std::f64::consts::PI).abs() < 1e-12);
+        assert!((wrap_rad(-1.5 * std::f64::consts::PI) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+
+        // 3. Mates referencing suppressed components must be ignored (no ghost fixed anchor!)
+        let mut cube = PartDocument::empty("SupCube");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 10.0, 10.0, false);
+        let sid = cube.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        cube.push_feature(
+            "Ext",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut asm = AssemblyDocument::empty("SuppressedMateTest");
+        let id_ghost = asm.add_part_component("Ghost", "G-1", cube.clone(), [100.0, 0.0, 0.0], [0.0; 3], true, [0.5; 3]);
+        asm.components[0].suppressed = true;
+        let id_live = asm.add_part_component("Live", "L-1", cube, [0.0, 0.0, 0.0], [0.0; 3], false, [0.8; 3]);
+        asm.add_mate("GhostRigid", id_ghost, id_live, MateKind::Rigid { offset_mm: [0.0; 3] });
+        let out = asm.solve_and_build(0.4);
+        assert!(out.mate_diagnostics.is_empty(), "mate to suppressed component must be inactive");
+        assert!(
+            out.components[0].translation_mm[0].abs() < 1e-6,
+            "live component must not snap to suppressed ghost anchor: {:?}",
+            out.components[0].translation_mm
+        );
+
+        // 4. EmbeddedPart cache key changes when external ImportedStep file changes on disk
+        let tmp_step = std::env::temp_dir().join(format!("hainbuch_cache_inval_{}.step", std::process::id()));
+        let s1 = hainbuch_kernel::BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
+        s1.export_step(&tmp_step).unwrap();
+        let mut p_doc = PartDocument::empty("StepWrap");
+        p_doc.push_feature(
+            "Import",
+            crate::FeatureKind::ImportedStep {
+                path: tmp_step.clone(),
+            },
+        );
+        let k1 = embedded_part_cache_key(&p_doc).unwrap();
+        let s2 = hainbuch_kernel::BrepSolid::make_box([25.0, 15.0, 12.0], [0.0; 3]).unwrap();
+        s2.export_step(&tmp_step).unwrap();
+        let k2 = embedded_part_cache_key(&p_doc).unwrap();
+        let _ = std::fs::remove_file(&tmp_step);
+        assert_ne!(k1, k2, "EmbeddedPart cache key must invalidate when external STEP file changes");
+
+        // 5. StepFile component respects optional `material` override for BOM/mass
+        let tmp_step2 = std::env::temp_dir().join(format!("hainbuch_step_mat_{}.step", std::process::id()));
+        let b10 = hainbuch_kernel::BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
+        b10.export_step(&tmp_step2).unwrap();
+        let mut mat_asm = AssemblyDocument::empty("StepMatAsm");
+        mat_asm.add_step_component("CfrpBlock", "CF-1", tmp_step2.clone(), [0.0; 3], [0.0; 3], true, [0.2; 3]);
+        mat_asm.components[0].material = Some(MaterialKind::CarbonFiberCFRP);
+        let mat_out = mat_asm.solve_and_build(0.4);
+        let _ = std::fs::remove_file(&tmp_step2);
+        // 1 cm3 * 1.58 g/cm3 = 1.58 g (NOT 7.85 g steel!)
+        assert!(
+            (mat_out.total_mass_grams - 1.58).abs() < 0.05,
+            "StepFile component must use custom CFRP density (1.58 g), got {:.3} g",
+            mat_out.total_mass_grams
+        );
+    }
+
+    #[test]
+    fn assembly_export_step_produces_flat_named_colored_ap214_step() {
+        let mut p1 = PartDocument::empty("Housing");
+        let mut sk1 = hainbuch_sketch::Sketch2D::new();
+        sk1.add_rectangle(0.0, 0.0, 30.0, 20.0, false);
+        let sk1_id = p1.push_feature(
+            "Sk1",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk1,
+            },
+        );
+        p1.push_feature(
+            "Box1",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk1_id,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut p2 = PartDocument::empty("Pin");
+        let mut sk2 = hainbuch_sketch::Sketch2D::new();
+        sk2.add_circle(0.0, 0.0, 6.0, false);
+        let sk2_id = p2.push_feature(
+            "Sk2",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk2,
+            },
+        );
+        p2.push_feature(
+            "Cyl2",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk2_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut asm = AssemblyDocument::empty("MiniGearbox");
+        asm.add_part_component("GearA", "GA-01", p1, [0.0, 0.0, 0.0], [0.0; 3], true, [0.82, 0.22, 0.18]);
+        asm.add_part_component("ShaftB", "SB-02", p2, [50.0, 0.0, 0.0], [0.0; 3], true, [0.22, 0.50, 0.85]);
+
+        let out = asm.solve_and_build(0.35);
+        assert_eq!(out.component_parts.len(), 2);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "core_flat_asm_export_{}.step",
+            std::process::id()
+        ));
+        out.export_assembly_step(&tmp, &asm.name)
+            .expect("export_assembly_step");
+        let text = std::fs::read_to_string(&tmp).expect("read step");
+
+        assert!(text.contains("PRODUCT('MiniGearbox'"));
+        assert!(text.contains("PRODUCT('GearA'"));
+        assert!(text.contains("PRODUCT('ShaftB'"));
+        assert!(text.contains("COLOUR_RGB"));
+        assert!(text.contains("MILLI") && text.contains("METRE"));
+        assert!(!text.contains("OPEN_SHELL"));
+        assert!(!text.contains("1.1.1"));
+
+        let reimported = BrepSolid::import_step(&tmp).expect("reimport step");
+        let _ = std::fs::remove_file(&tmp);
+        let expected_vol: f64 = out.components.iter().map(|c| c.volume_mm3).sum();
+        assert!(
+            (reimported.mass_properties().volume_mm3 - expected_vol).abs() < 1.0,
+            "volume mismatch after round-trip"
+        );
+    }
+
+    #[test]
+    fn mate_diagnostics_report_severity_cause_and_suggestion_for_conflicts_and_redundancies() {
+        let mut block = PartDocument::empty("DiagBlock");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = block.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        block.push_feature(
+            "Ext",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // 1) Two fixed components with impossible distance mate -> error diagnostic mentioning fixed parts
+        let mut asm_fix = AssemblyDocument::empty("FixedConflictDiag");
+        let a = asm_fix.add_part_component("PlatteA", "P-A", block.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        let b = asm_fix.add_part_component("PlatteB", "P-B", block.clone(), [0.0, 40.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        asm_fix.add_mate("Abstand15", a, b, MateKind::Distance { axis: MateAxis::Y, distance_mm: 15.0 });
+
+        let out_fix = asm_fix.solve_and_build(0.4);
+        assert_eq!(out_fix.solve_status, AssemblySolveStatus::Inconsistent);
+        assert_eq!(out_fix.mate_diagnostics.len(), 1);
+        let md = &out_fix.mate_diagnostics[0];
+        assert_eq!(md.mate_index, 0);
+        assert_eq!(md.severity, "error");
+        assert!(md.cause_de.contains("fixiert"), "cause_de={}", md.cause_de);
+        assert!(!md.suggestion_de.is_empty());
+
+        // 2) Duplicate coincident mate -> warning diagnostic for mate_index 1
+        let mut asm_red = AssemblyDocument::empty("RedundantDiag");
+        let ra = asm_red.add_part_component("Base", "B-1", block.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+        let rb = asm_red.add_part_component("Top", "T-1", block, [0.0, 25.0, 0.0], [0.0; 3], false, [0.8; 3]);
+        asm_red.add_mate("Auflage1", ra, rb, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
+        asm_red.add_mate("Auflage2Dup", ra, rb, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
+
+        let out_red = asm_red.solve_and_build(0.4);
+        assert_eq!(out_red.solve_status, AssemblySolveStatus::OverConstrained);
+        assert_eq!(out_red.mate_diagnostics[0].severity, "ok");
+        assert_eq!(out_red.mate_diagnostics[1].mate_index, 1);
+        assert_eq!(out_red.mate_diagnostics[1].severity, "warning");
+        assert!(out_red.mate_diagnostics[1].cause_de.contains("redundant"));
+        assert!(!out_red.mate_diagnostics[1].suggestion_de.is_empty());
+    }
+
+    #[test]
+    fn assembly_cut_hole_feature_cuts_aligned_bore_through_stacked_plates() {
+        let mut plate = PartDocument::empty("Plate40x40x15");
+        plate.material = MaterialKind::Aluminum6061;
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sid = plate.push_feature(
+            "Rect",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        plate.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Each plate uncut volume = 40 * 40 * 15 = 24_000 mm^3
+
+        let mut asm = AssemblyDocument::empty("DrilledStack");
+        asm.add_part_component("LowerPlate", "LP-1", plate.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        asm.add_part_component("UpperPlate", "UP-2", plate.clone(), [0.0, 16.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        asm.add_part_component("UntargetedPlate", "NT-3", plate, [0.0, 32.0, 0.0], [0.0; 3], true, [0.9; 3]);
+
+        // Drill Ø10 mm through LowerPlate + UpperPlate along +Y (depth 40 mm), excluding UntargetedPlate
+        asm.assembly_features.push(AssemblyFeature::CutHole {
+            name: "Passstiftbohrung Ø10".into(),
+            origin: [0.0, 0.0, 0.0],
+            axis_dir: [0.0, 1.0, 0.0],
+            diameter_mm: 10.0,
+            depth_mm: 40.0,
+            target_components: vec!["LowerPlate".into(), "UpperPlate".into()],
+        });
+
+        let out = asm.solve_and_build(0.35);
+        let hole_vol_per_plate = std::f64::consts::PI * 5.0 * 5.0 * 15.0; // ~1178.10 mm^3
+        let expected_cut_vol = 24_000.0 - hole_vol_per_plate;
+
+        assert!(
+            (out.components[0].volume_mm3 - expected_cut_vol).abs() < 2.0,
+            "LowerPlate volume should reflect Ø10 hole: got {:.2}, expected {:.2}",
+            out.components[0].volume_mm3,
+            expected_cut_vol
+        );
+        assert!(
+            (out.components[1].volume_mm3 - expected_cut_vol).abs() < 2.0,
+            "UpperPlate volume should reflect Ø10 hole: got {:.2}, expected {:.2}",
+            out.components[1].volume_mm3,
+            expected_cut_vol
+        );
+        assert!(
+            (out.components[2].volume_mm3 - 24_000.0).abs() < 1.0,
+            "UntargetedPlate must remain uncut: got {:.2}",
+            out.components[2].volume_mm3
+        );
+    }
+
+    #[test]
+    fn motion_study_sweeps_component_and_detects_collision_transition() {
+        let mut cube = PartDocument::empty("MotionCube20");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sid = cube.push_feature(
+            "Rect",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        cube.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut asm = AssemblyDocument::empty("LinearMotionStudy");
+        // Base spans Y=[0..20], Slider starts at Y=[30..50] -> initial clearance = 10 mm
+        asm.add_part_component("Base", "B-1", cube.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        asm.add_part_component("Slider", "S-2", cube, [0.0, 30.0, 0.0], [0.0; 3], true, [0.8; 3]);
+
+        // Sweep Slider downward along -Y from 0 mm to 16 mm in 5 steps: [0, 4, 8, 12, 16]
+        // Clearances: 10 mm, 6 mm, 2 mm, COLLISION (2 mm overlap), COLLISION (6 mm overlap)
+        let rep = run_motion_study(
+            &asm,
+            "Slider",
+            [0.0, 30.0, 0.0],
+            [0.0, -1.0, 0.0],
+            MotionKind::TranslateMm,
+            0.0,
+            16.0,
+            5,
+        );
+        assert_eq!(rep.frames.len(), 5);
+        assert!(rep.any_collision, "expected collision at end of downward sweep");
+        assert!(!rep.frames[0].has_collision);
+        assert!((rep.frames[0].min_clearance_mm.unwrap() - 10.0).abs() < 1e-2);
+        assert!(!rep.frames[1].has_collision);
+        assert!((rep.frames[1].min_clearance_mm.unwrap() - 6.0).abs() < 1e-2);
+        assert!(!rep.frames[2].has_collision);
+        assert!((rep.frames[2].min_clearance_mm.unwrap() - 2.0).abs() < 1e-2);
+        assert!(rep.frames[3].has_collision);
+        assert!(rep.frames[4].has_collision);
+        assert!((rep.first_collision_value.unwrap() - 12.0).abs() < 1e-6);
+
+        // Also test collision-free rotation sweep around Y axis
+        let rot_rep = run_motion_study(
+            &asm,
+            "Slider",
+            [0.0, 30.0, 0.0],
+            [0.0, 1.0, 0.0],
+            MotionKind::RotateDeg,
+            0.0,
+            90.0,
+            4,
+        );
+        assert_eq!(rot_rep.frames.len(), 4);
+        assert!(!rot_rep.any_collision, "pure Y spin 10 mm above base must stay collision-free");
+        assert!((rot_rep.overall_min_clearance_mm.unwrap() - 10.0).abs() < 1e-2);
     }
 }

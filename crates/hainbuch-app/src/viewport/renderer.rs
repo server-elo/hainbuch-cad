@@ -63,6 +63,10 @@ struct MeshVertex {
     normal: [f32; 3],
     face_id: u32,
     stress_norm: f32,
+    /// Per-vertex RGB color for multi-part colored assemblies; negative X means use `u.base_color.rgb`.
+    color: [f32; 3],
+    /// >0.5 marks a true OpenCASCADE section-cap face (eliminates 64-face uniform truncation).
+    is_cap: f32,
 }
 
 #[repr(C)]
@@ -139,6 +143,8 @@ struct VsIn {
     @location(1) normal: vec3<f32>,
     @location(2) face_id: u32,
     @location(3) stress_norm: f32,
+    @location(4) color: vec3<f32>,
+    @location(5) is_cap: f32,
 };
 
 struct VsOut {
@@ -147,6 +153,8 @@ struct VsOut {
     @location(1) world_norm: vec3<f32>,
     @location(2) @interpolate(flat) face_id: u32,
     @location(3) stress_norm: f32,
+    @location(4) vert_color: vec3<f32>,
+    @location(5) is_cap: f32,
 };
 
 fn fem_heatmap_rgb(t_raw: f32) -> vec3<f32> {
@@ -236,6 +244,8 @@ fn vs_main(v_in: VsIn) -> VsOut {
     v_out.world_norm = normalize(v_in.normal);
     v_out.face_id = v_in.face_id;
     v_out.stress_norm = v_in.stress_norm;
+    v_out.vert_color = v_in.color;
+    v_out.is_cap = v_in.is_cap;
     return v_out;
 }
 
@@ -252,7 +262,7 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
     let fill_dir = normalize(vec3<f32>(-0.65, 0.35, -0.50));
     let rim_dir = normalize(vec3<f32>(0.10, -0.45, -0.88));
 
-    var albedo = u.base_color.rgb;
+    var albedo = select(u.base_color.rgb, f_in.vert_color, f_in.vert_color.x >= 0.0);
     var alpha = u.base_color.a;
     var metalness: f32 = 0.62;
     var rough: f32 = 0.28;
@@ -266,7 +276,7 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
         return vec4<f32>(clamp(ghost_lit, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
 
-    let is_cap = contains_id(u.cap_faces, u.cap_body_flags.x, f_in.face_id);
+    let is_cap = (f_in.is_cap > 0.5) || contains_id(u.cap_faces, u.cap_body_flags.x, f_in.face_id);
     if (u.cap_body_flags.z != 0u && f_in.stress_norm >= 0.0) {
         // FEM Von-Mises Stress Heatmap mode
         albedo = fem_heatmap_rgb(f_in.stress_norm);
@@ -578,6 +588,16 @@ impl CadGpuResources {
                                 offset: 28,
                                 shader_location: 3,
                             },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 32,
+                                shader_location: 4,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32,
+                                offset: 44,
+                                shader_location: 5,
+                            },
                         ],
                     }],
                     compilation_options: Default::default(),
@@ -773,6 +793,7 @@ impl CadGpuResources {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_mesh_if_needed(
         &mut self,
         device: &wgpu::Device,
@@ -781,6 +802,8 @@ impl CadGpuResources {
         fem_stress: Option<&[f32]>,
         fem_max_mpa: f32,
         fem_revision: u64,
+        vertex_colors: Option<&[[f32; 3]]>,
+        cap_faces: &[u32],
     ) {
         if self.uploaded_revision == revision && self.uploaded_fem_revision == fem_revision {
             return;
@@ -798,59 +821,90 @@ impl CadGpuResources {
             } else {
                 0.0
             };
-            let stress_slice = fem_stress.filter(|s| s.len() == mesh.positions.len());
-            let verts: Vec<MeshVertex> = mesh
-                .positions
-                .iter()
-                .zip(mesh.normals.iter())
-                .zip(mesh.vert_face_ids.iter())
-                .enumerate()
-                .map(|(idx, ((&pos, &normal), &face_id))| MeshVertex {
-                    pos,
-                    normal,
-                    face_id,
-                    stress_norm: stress_slice
-                        .map(|s| (s[idx] * inv_max).clamp(0.0, 1.0))
-                        .unwrap_or(-1.0),
+            let n_verts = mesh.positions.len();
+            let stress_slice = fem_stress.filter(|s| s.len() == n_verts);
+            let color_slice = vertex_colors.filter(|c| c.len() == n_verts);
+            let cap_set: std::collections::HashSet<u32> = cap_faces.iter().copied().collect();
+
+            // Guarantee 1:1 vertex attribute alignment so GPU index fetches never read OOB
+            let verts: Vec<MeshVertex> = (0..n_verts)
+                .map(|idx| {
+                    let pos = mesh.positions[idx];
+                    let normal = mesh.normals.get(idx).copied().unwrap_or([0.0, 1.0, 0.0]);
+                    let face_id = mesh.vert_face_ids.get(idx).copied().unwrap_or(0);
+                    let color = color_slice
+                        .map(|c| c[idx])
+                        .unwrap_or([-1.0, -1.0, -1.0]);
+                    let is_cap = if face_id != 0 && cap_set.contains(&face_id) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    MeshVertex {
+                        pos,
+                        normal,
+                        face_id,
+                        stress_norm: stress_slice
+                            .map(|s| (s[idx] * inv_max).clamp(0.0, 1.0))
+                            .unwrap_or(-1.0),
+                        color,
+                        is_cap,
+                    }
                 })
                 .collect();
-            self.mesh_vbuf = Some(create_buf(
-                device,
-                "cad_mesh_vb",
-                &verts,
-                wgpu::BufferUsages::VERTEX,
-            ));
-            self.mesh_ibuf = Some(create_buf(
-                device,
-                "cad_mesh_ib",
-                &mesh.indices,
-                wgpu::BufferUsages::INDEX,
-            ));
-            self.mesh_index_count = mesh.indices.len() as u32;
+
+            // Guard against wgpu max_buffer_size panics on extreme meshes
+            let max_buf = device.limits().max_buffer_size as usize;
+            let vb_bytes = verts.len().saturating_mul(std::mem::size_of::<MeshVertex>());
+            let ib_bytes = mesh.indices.len().saturating_mul(std::mem::size_of::<u32>());
+            if vb_bytes > max_buf || ib_bytes > max_buf {
+                self.mesh_vbuf = None;
+                self.mesh_ibuf = None;
+                self.mesh_index_count = 0;
+            } else {
+                self.mesh_vbuf = Some(create_buf(
+                    device,
+                    "cad_mesh_vb",
+                    &verts,
+                    wgpu::BufferUsages::VERTEX,
+                ));
+                self.mesh_ibuf = Some(create_buf(
+                    device,
+                    "cad_mesh_ib",
+                    &mesh.indices,
+                    wgpu::BufferUsages::INDEX,
+                ));
+                self.mesh_index_count = mesh.indices.len().min(u32::MAX as usize) as u32;
+            }
         }
 
         if mesh.edge_positions.is_empty() {
             self.edge_vbuf = None;
             self.edge_vert_count = 0;
         } else {
-            let edges: Vec<LineVertex> = mesh
-                .edge_positions
-                .iter()
-                .zip(mesh.edge_segment_ids.iter())
-                .map(|(&pos, &edge_id)| LineVertex {
-                    pos,
+            let n_edges = mesh.edge_positions.len();
+            let edges: Vec<LineVertex> = (0..n_edges)
+                .map(|idx| LineVertex {
+                    pos: mesh.edge_positions[idx],
                     color: [0.08, 0.10, 0.14, 0.95],
-                    edge_id,
+                    edge_id: mesh.edge_segment_ids.get(idx).copied().unwrap_or(0),
                     _pad: [0; 3],
                 })
                 .collect();
-            self.edge_vbuf = Some(create_buf(
-                device,
-                "cad_edge_vb",
-                &edges,
-                wgpu::BufferUsages::VERTEX,
-            ));
-            self.edge_vert_count = edges.len() as u32;
+            let max_buf = device.limits().max_buffer_size as usize;
+            let eb_bytes = edges.len().saturating_mul(std::mem::size_of::<LineVertex>());
+            if eb_bytes > max_buf {
+                self.edge_vbuf = None;
+                self.edge_vert_count = 0;
+            } else {
+                self.edge_vbuf = Some(create_buf(
+                    device,
+                    "cad_edge_vb",
+                    &edges,
+                    wgpu::BufferUsages::VERTEX,
+                ));
+                self.edge_vert_count = edges.len().min(u32::MAX as usize) as u32;
+            }
         }
     }
 
@@ -877,16 +931,15 @@ impl CadGpuResources {
             self.ghost_index_count = 0;
             return;
         }
-        let verts: Vec<MeshVertex> = mesh
-            .positions
-            .iter()
-            .zip(mesh.normals.iter())
-            .zip(mesh.vert_face_ids.iter())
-            .map(|((&pos, &normal), &face_id)| MeshVertex {
-                pos,
-                normal,
-                face_id,
+        let n_ghost = mesh.positions.len();
+        let verts: Vec<MeshVertex> = (0..n_ghost)
+            .map(|idx| MeshVertex {
+                pos: mesh.positions[idx],
+                normal: mesh.normals.get(idx).copied().unwrap_or([0.0, 1.0, 0.0]),
+                face_id: mesh.vert_face_ids.get(idx).copied().unwrap_or(0),
                 stress_norm: -1.0,
+                color: [-1.0, -1.0, -1.0],
+                is_cap: 0.0,
             })
             .collect();
         self.ghost_vbuf = Some(create_buf(
@@ -1092,6 +1145,7 @@ pub struct CadViewportCallback {
     pub view_proj: Mat4,
     pub eye_pos: [f32; 3],
     pub base_color: [f32; 3],
+    pub vertex_colors: Option<Arc<Vec<[f32; 3]>>>,
     pub cap_color: [f32; 3],
     pub display_mode: DisplayMode,
     pub show_grid: bool,
@@ -1146,6 +1200,8 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             },
             self.fem_max_stress_mpa,
             fem_rev,
+            self.vertex_colors.as_deref().map(|v| v.as_slice()),
+            &self.cap_faces,
         );
         res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
         if self.show_planes {

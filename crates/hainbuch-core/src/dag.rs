@@ -155,7 +155,10 @@ impl DependencyGraph {
             parents.insert(node.id, p);
             children.entry(node.id).or_default();
 
-            if produces_solid && !node.suppressed {
+            if produces_solid
+                && !node.suppressed
+                && (Self::creates_base_solid(&node.kind) || last_solid_id.is_some())
+            {
                 last_solid_id = Some(node.id);
             }
         }
@@ -275,6 +278,7 @@ impl DependencyGraph {
             .collect();
 
         let mut has_active_solid = false;
+        let mut has_any_solid = false;
         for (i, f) in order.iter().enumerate() {
             // 1. Explicit sketch/plane/axis references
             let direct_refs: Vec<FeatureId> = match &f.kind {
@@ -329,15 +333,26 @@ impl DependencyGraph {
                 }
             }
 
-            // 3. Body-history prerequisite: modifying features cannot precede the first active solid creator
-            if !f.suppressed && Self::requires_base_body(&f.kind) && !has_active_solid {
-                return Err(format!(
-                    "Ungültige Körper-Historie: '{}' (#{}) benötigt einen vorhandenen Grundkörper davor",
-                    f.name, f.id
-                ));
+            // 3. Body-history prerequisite: modifying features cannot precede the first solid creator
+            if Self::requires_base_body(&f.kind) {
+                if !f.suppressed && !has_active_solid {
+                    return Err(format!(
+                        "Ungültige Körper-Historie: '{}' (#{}) benötigt einen vorhandenen Grundkörper davor",
+                        f.name, f.id
+                    ));
+                }
+                if f.suppressed && !has_any_solid {
+                    return Err(format!(
+                        "Ungültige Körper-Historie: unterdrücktes Feature '{}' (#{}) kann nicht vor den ersten Grundkörper verschoben werden",
+                        f.name, f.id
+                    ));
+                }
             }
-            if !f.suppressed && Self::creates_base_solid(&f.kind) {
-                has_active_solid = true;
+            if Self::creates_base_solid(&f.kind) {
+                has_any_solid = true;
+                if !f.suppressed {
+                    has_active_solid = true;
+                }
             }
         }
         Ok(())
@@ -405,25 +420,78 @@ impl DependencyGraph {
 
     /// Computes all downstream features that must be cascade-suppressed when suppressing `id`
     /// (SOLIDWORKS-style parent->child suppression cascade).
+    ///
+    /// Preserves the original topological DAG (toggling `suppressed = true` in-place rather than
+    /// removing nodes) so intermediate solid suppressions never re-parent downstream topological
+    /// features onto an earlier unrelated body.
     pub fn suppression_cascade(features: &[FeatureNode], id: FeatureId) -> Vec<FeatureId> {
+        let orig_dag = Self::build(features);
         let mut to_suppress = HashSet::new();
         let mut ordered = Vec::new();
-        let mut queue = vec![id];
         to_suppress.insert(id);
 
-        while let Some(cur) = queue.pop() {
-            let active_view: Vec<FeatureNode> = features
-                .iter()
-                .filter(|f| !to_suppress.contains(&f.id) || f.id == cur)
-                .cloned()
-                .collect();
-            if let Err(deps) = Self::can_delete(&active_view, cur) {
-                for (dep_id, _) in deps {
-                    if to_suppress.insert(dep_id) {
-                        ordered.push(dep_id);
-                        queue.push(dep_id);
-                    }
+        loop {
+            let mut added_any = false;
+            let mut has_active_solid = false;
+
+            for f in features {
+                let is_suppressed_now = f.suppressed || to_suppress.contains(&f.id);
+                if is_suppressed_now {
+                    continue;
                 }
+
+                let explicit_ref = match &f.kind {
+                    FeatureKind::Sketch {
+                        plane_feature_id, ..
+                    } => plane_feature_id.is_some_and(|pid| to_suppress.contains(&pid)),
+                    FeatureKind::RefPlane {
+                        definition:
+                            Some(RefPlaneDef::OffsetAngle {
+                                parent_plane_id: Some(pid),
+                                ..
+                            }),
+                        ..
+                    } => to_suppress.contains(pid),
+                    FeatureKind::ExtrudeBoss { sketch_id, .. }
+                    | FeatureKind::ExtrudeCut { sketch_id, .. }
+                    | FeatureKind::RevolveBoss { sketch_id, .. }
+                    | FeatureKind::RevolveCut { sketch_id, .. }
+                    | FeatureKind::SweepProfile { sketch_id, .. } => {
+                        to_suppress.contains(sketch_id)
+                    }
+                    FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
+                        sketch_ids.iter().any(|sid| to_suppress.contains(sid))
+                    }
+                    FeatureKind::BooleanCombine {
+                        secondary_sketch_id,
+                        ..
+                    } => to_suppress.contains(secondary_sketch_id),
+                    FeatureKind::CircularBodyPattern { axis_ref, .. } => {
+                        axis_ref.is_some_and(|aid| to_suppress.contains(&aid))
+                    }
+                    _ => false,
+                };
+
+                let topo_ref = Self::has_topological_body_ref(&f.kind)
+                    && orig_dag
+                        .parents_of(f.id)
+                        .iter()
+                        .any(|pid| to_suppress.contains(pid));
+
+                let orphaned_body_mod = Self::requires_base_body(&f.kind) && !has_active_solid;
+
+                if explicit_ref || topo_ref || orphaned_body_mod {
+                    if to_suppress.insert(f.id) {
+                        ordered.push(f.id);
+                        added_any = true;
+                    }
+                } else if Self::creates_base_solid(&f.kind) {
+                    has_active_solid = true;
+                }
+            }
+
+            if !added_any {
+                break;
             }
         }
         ordered

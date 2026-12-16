@@ -2,15 +2,29 @@
 //! Keeps the desktop egui / wgpu UI running smoothly at 60+ FPS while Gmsh / PCG solves run.
 
 use hainbuch_core::fem::{
-    run_fem_analysis, run_mesh_convergence, FemConfig, FemResult, MeshConvergenceReport,
+    run_fem_analysis, run_mesh_convergence, run_modal_analysis, FemConfig, FemResult,
+    MeshConvergenceReport, ModalAnalysisResult,
 };
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
 pub enum BackgroundResult {
-    FemAnalysis(FemResult),
-    FemConvergence(MeshConvergenceReport),
+    FemAnalysis {
+        doc_name: String,
+        mesh_revision: u64,
+        result: FemResult,
+    },
+    FemConvergence {
+        doc_name: String,
+        mesh_revision: u64,
+        report: MeshConvergenceReport,
+    },
+    FemModal {
+        doc_name: String,
+        mesh_revision: u64,
+        result: ModalAnalysisResult,
+    },
 }
 
 pub struct BackgroundWorker {
@@ -36,8 +50,11 @@ impl BackgroundWorker {
         self.active_label.as_deref()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_fem_analysis(
         &mut self,
+        doc_name: String,
+        mesh_revision: u64,
         solid: &BrepSolid,
         mesh: Arc<RenderMesh>,
         mass_props: MassProperties,
@@ -51,14 +68,21 @@ impl BackgroundWorker {
         self.active_label = Some("FEM-Analyse".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let res = run_fem_analysis(&solid_copy, &mesh, &mass_props, &cfg);
-            let _ = tx.send(BackgroundResult::FemAnalysis(res));
+            let result = run_fem_analysis(&solid_copy, &mesh, &mass_props, &cfg);
+            let _ = tx.send(BackgroundResult::FemAnalysis {
+                doc_name,
+                mesh_revision,
+                result,
+            });
         });
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_fem_convergence(
         &mut self,
+        doc_name: String,
+        mesh_revision: u64,
         solid: &BrepSolid,
         mesh: Arc<RenderMesh>,
         mass_props: MassProperties,
@@ -73,8 +97,41 @@ impl BackgroundWorker {
         self.active_label = Some("Netzkonvergenz (3 Stufen)".into());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let res = run_mesh_convergence(&solid_copy, &mesh, &mass_props, &cfg, &levels);
-            let _ = tx.send(BackgroundResult::FemConvergence(res));
+            let report = run_mesh_convergence(&solid_copy, &mesh, &mass_props, &cfg, &levels);
+            let _ = tx.send(BackgroundResult::FemConvergence {
+                doc_name,
+                mesh_revision,
+                report,
+            });
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fem_modal(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        solid: &BrepSolid,
+        mesh: Arc<RenderMesh>,
+        mass_props: MassProperties,
+        cfg: FemConfig,
+        num_modes: usize,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        self.active_label = Some(format!("Modalanalyse ({num_modes} Moden)"));
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = run_modal_analysis(&solid_copy, &mesh, &mass_props, &cfg, num_modes);
+            let _ = tx.send(BackgroundResult::FemModal {
+                doc_name,
+                mesh_revision,
+                result,
+            });
         });
         Ok(())
     }

@@ -110,15 +110,17 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, ParamError> {
         if c.is_ascii_digit() || c == '.' {
             let start = i;
             let mut has_dot = c == '.';
+            let mut has_exp = false;
             i += 1;
             while i < bytes.len() {
                 let ch = bytes[i] as char;
                 if ch.is_ascii_digit() {
                     i += 1;
-                } else if ch == '.' && !has_dot {
+                } else if ch == '.' && !has_dot && !has_exp {
                     has_dot = true;
                     i += 1;
-                } else if (ch == 'e' || ch == 'E') && i > start {
+                } else if (ch == 'e' || ch == 'E') && !has_exp && i > start {
+                    has_exp = true;
                     i += 1;
                     if i < bytes.len() && (bytes[i] as char == '+' || bytes[i] as char == '-') {
                         i += 1;
@@ -216,16 +218,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mul_div(&mut self) -> Result<f64, ParamError> {
-        let mut lhs = self.parse_power()?;
+        let mut lhs = self.parse_unary()?;
         loop {
             match self.peek() {
                 Some(Token::Star) => {
                     self.pos += 1;
-                    lhs *= self.parse_power()?;
+                    lhs *= self.parse_unary()?;
                 }
                 Some(Token::Slash) => {
                     self.pos += 1;
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs.abs() < 1e-15 {
                         return Err(ParamError::DivisionByZero(self.expr.to_string()));
                     }
@@ -235,17 +237,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(lhs)
-    }
-
-    fn parse_power(&mut self) -> Result<f64, ParamError> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Token::Caret)) {
-            self.pos += 1;
-            let exp = self.parse_power()?;
-            Ok(base.powf(exp))
-        } else {
-            Ok(base)
-        }
     }
 
     fn parse_unary(&mut self) -> Result<f64, ParamError> {
@@ -258,7 +249,22 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(-self.parse_unary()?)
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> Result<f64, ParamError> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Some(Token::Caret)) {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            let res = base.powf(exp);
+            if !res.is_finite() {
+                return Err(ParamError::NonFinite(self.expr.to_string()));
+            }
+            Ok(res)
+        } else {
+            Ok(base)
         }
     }
 
@@ -320,6 +326,9 @@ impl<'a> Parser<'a> {
 }
 
 fn eval_builtin(name: &str, args: &[f64], expr: &str) -> Result<f64, ParamError> {
+    if args.iter().any(|a| !a.is_finite()) {
+        return Err(ParamError::NonFinite(expr.to_string()));
+    }
     let require = |n: usize| -> Result<(), ParamError> {
         if args.len() != n {
             Err(ParamError::Syntax {
@@ -426,13 +435,23 @@ pub fn eval_expression(expr: &str, env: &HashMap<String, f64>) -> Result<f64, Pa
 pub fn resolve_parameters(
     params: &[GlobalParameter],
 ) -> (HashMap<String, f64>, Vec<(String, ParamError)>) {
-    let map: HashMap<&str, &GlobalParameter> = params
-        .iter()
-        .map(|p| (p.name.as_str(), p))
-        .collect();
+    let mut map: HashMap<&str, &GlobalParameter> = HashMap::with_capacity(params.len());
+    let mut errors = Vec::new();
+    let mut duplicates = HashSet::new();
+    for p in params {
+        if map.insert(p.name.as_str(), p).is_some() {
+            duplicates.insert(p.name.as_str());
+            errors.push((
+                p.name.clone(),
+                ParamError::Syntax {
+                    expr: p.expr.clone(),
+                    msg: format!("Doppelter Parametername '{}'", p.name),
+                },
+            ));
+        }
+    }
 
     let mut resolved = HashMap::new();
-    let mut errors = Vec::new();
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     let mut stack = Vec::new();
@@ -440,19 +459,28 @@ pub fn resolve_parameters(
     fn visit<'a>(
         name: &'a str,
         map: &HashMap<&'a str, &'a GlobalParameter>,
+        duplicates: &HashSet<&'a str>,
         resolved: &mut HashMap<String, f64>,
         errors: &mut Vec<(String, ParamError)>,
         visiting: &mut HashSet<&'a str>,
         visited: &mut HashSet<&'a str>,
         stack: &mut Vec<&'a str>,
     ) {
-        if visited.contains(name) {
+        if visited.contains(name) || duplicates.contains(name) {
             return;
         }
         if visiting.contains(name) {
-            let mut cycle: Vec<&str> = stack.iter().copied().collect();
+            let start_idx = stack.iter().position(|&s| s == name).unwrap_or(0);
+            let mut cycle: Vec<&str> = stack[start_idx..].to_vec();
             cycle.push(name);
-            errors.push((name.to_string(), ParamError::Cycle(cycle.join(" -> "))));
+            let cycle_desc = cycle.join(" -> ");
+            // Record the cycle error for EVERY participant so unwinding nodes do not emit
+            // spurious UnknownIdentifier errors.
+            for &member in &stack[start_idx..] {
+                if !errors.iter().any(|(n, _)| n == member) {
+                    errors.push((member.to_string(), ParamError::Cycle(cycle_desc.clone())));
+                }
+            }
             return;
         }
         let Some(param) = map.get(name) else {
@@ -465,7 +493,9 @@ pub fn resolve_parameters(
             Ok(deps) => {
                 for dep in &deps {
                     if let Some((&dep_key, _)) = map.get_key_value(dep.as_str()) {
-                        visit(dep_key, map, resolved, errors, visiting, visited, stack);
+                        visit(
+                            dep_key, map, duplicates, resolved, errors, visiting, visited, stack,
+                        );
                     }
                 }
                 if !errors.iter().any(|(n, _)| n == name) {
@@ -491,6 +521,7 @@ pub fn resolve_parameters(
         visit(
             p.name.as_str(),
             &map,
+            &duplicates,
             &mut resolved,
             &mut errors,
             &mut visiting,
@@ -548,5 +579,49 @@ mod tests {
             eval_expression("MissingVar + 1", &env),
             Err(ParamError::UnknownIdentifier(_))
         ));
+    }
+
+    #[test]
+    fn rejects_nan_in_min_max_duplicate_names_and_propagates_cycles() {
+        let env = HashMap::new();
+        assert!(matches!(
+            eval_expression("max(0, sqrt(-1))", &env),
+            Err(ParamError::NonFinite(_))
+        ));
+        assert!(matches!(
+            eval_expression("min(1, (-1)^0.5)", &env),
+            Err(ParamError::NonFinite(_))
+        ));
+        // Standard unary vs exponentiation precedence: -2^2 = -4, (-2)^2 = 4, 2^-3 = 0.125
+        assert!((eval_expression("-2^2", &env).unwrap() + 4.0).abs() < 1e-12);
+        assert!((eval_expression("(-2)^2", &env).unwrap() - 4.0).abs() < 1e-12);
+        assert!((eval_expression("2^-3", &env).unwrap() - 0.125).abs() < 1e-12);
+        assert!(matches!(
+            eval_expression("1e2e3", &env),
+            Err(ParamError::Syntax { .. })
+        ));
+
+        // Cycle A -> B -> A must report Cycle on BOTH A and B (never spurious UnknownIdentifier)
+        let cyc = vec![
+            GlobalParameter::new("A", "B + 1"),
+            GlobalParameter::new("B", "A * 2"),
+        ];
+        let (_vals, errs) = resolve_parameters(&cyc);
+        assert_eq!(errs.len(), 2, "expected cycle errors for both A and B: {errs:?}");
+        assert!(
+            errs.iter().all(|(_, e)| matches!(e, ParamError::Cycle(_))),
+            "all cycle participants must get ParamError::Cycle, got: {errs:?}"
+        );
+
+        // Duplicate parameter names must produce an explicit error
+        let dups = vec![
+            GlobalParameter::new("D", "10"),
+            GlobalParameter::new("D", "20"),
+        ];
+        let (_vals, dup_errs) = resolve_parameters(&dups);
+        assert!(
+            dup_errs.iter().any(|(n, e)| n == "D" && matches!(e, ParamError::Syntax { .. })),
+            "expected duplicate parameter error, got: {dup_errs:?}"
+        );
     }
 }

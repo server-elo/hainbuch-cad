@@ -480,11 +480,36 @@ pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &st
             d.y_mm
         );
     }
+    if cfg.exploded {
+        payload.push_str("|exploded:true");
+    }
+    if let Some(ref tpl) = cfg.title_block_template {
+        let _ = write!(
+            payload,
+            "|tpl:{}:{}:{}",
+            tpl.company.trim(),
+            tpl.standard.trim(),
+            tpl.accent_hex.trim()
+        );
+        for (k, v) in &tpl.extra_fields {
+            let _ = write!(payload, "|tf:{}={}", k.trim(), v.trim());
+        }
+    }
     sha256_hex(payload.as_bytes())
 }
 
 fn default_revision() -> String {
     "A".into()
+}
+
+/// Customizable ISO 7200 title-block branding & metadata template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleBlockTemplate {
+    pub company: String,
+    pub standard: String,
+    pub accent_hex: String,
+    #[serde(default)]
+    pub extra_fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,13 +542,19 @@ pub struct DrawingDocument {
     pub manual_dimensions: Vec<ManualDimension>,
     #[serde(default)]
     pub datum_tags: Vec<DatumTag>,
-    /// Optional user drag offsets `[dx_mm, dy_mm]` per view name (`"front"`, `"right"`, `"top"`, `"section"`, `"iso"`).
+    /// Optional user drag offsets `[dx_mm, dy_mm]` per view name (`"front"`, `"left"`, `"top"`, `"section"`, `"iso"`).
     #[serde(default)]
     pub view_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
     #[serde(default)]
     pub approval: Option<DrawingSignOff>,
     #[serde(default)]
     pub revision_history: Vec<DrawingRevisionEntry>,
+    /// When `true` on an assembly drawing, projects the exploded assembly (`display_solid`s) and labels the exploded view `"EXPLOSIONSANSICHT"`.
+    #[serde(default)]
+    pub exploded: bool,
+    /// Optional custom company/standard/accent/extra-field title block template.
+    #[serde(default)]
+    pub title_block_template: Option<TitleBlockTemplate>,
 }
 
 fn default_surface_finish() -> String {
@@ -570,6 +601,8 @@ impl Default for DrawingDocument {
             view_offsets_mm: std::collections::BTreeMap::new(),
             approval: None,
             revision_history: Vec::new(),
+            exploded: false,
+            title_block_template: None,
         }
     }
 }
@@ -813,20 +846,30 @@ pub struct DrawingOutput {
 }
 
 fn pick_iso_scale(raw_scale: f64) -> (f64, String) {
+    // ISO 5455 standard scales; strictly requires raw_scale >= s so views never overflow borders.
     let standards: &[(f64, &str)] = &[
+        (10.0, "10:1"),
+        (5.0, "5:1"),
         (2.0, "2:1"),
         (1.0, "1:1"),
         (0.5, "1:2"),
         (0.25, "1:4"),
         (0.2, "1:5"),
         (0.1, "1:10"),
+        (0.05, "1:20"),
+        (0.04, "1:25"),
+        (0.02, "1:50"),
+        (0.01, "1:100"),
+        (0.005, "1:200"),
+        (0.002, "1:500"),
     ];
     for &(s, lbl) in standards {
-        if raw_scale >= s * 0.92 {
+        if raw_scale >= s {
             return (s, lbl.to_string());
         }
     }
-    (0.1, "1:10".to_string())
+    let denom = (1.0 / raw_scale.max(1e-6)).ceil().max(1000.0) as u64;
+    (1.0 / denom as f64, format!("1:{denom}"))
 }
 
 pub fn generate_drawing(
@@ -839,10 +882,13 @@ pub fn generate_drawing(
 ) -> DrawingOutput {
     let (sw, sh) = config.sheet_size.dims_mm();
 
-    // 1. Project 4 views via OpenCASCADE HLRBRep_Algo
+    // 1. Project 4 views via OpenCASCADE HLRBRep_Algo (ISO 128-30 First-Angle / Method E):
+    //    - Front (+Z) top-left
+    //    - Left side view (-X) placed to the RIGHT of Front
+    //    - Top (+Y) placed BELOW Front
     let front = solid.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25);
     let top = solid.project_hlr([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 0.25);
-    let right = solid.project_hlr([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.25);
+    let left = solid.project_hlr([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.25);
     let iso = solid.project_hlr([1.0, 0.78, 1.0], [0.0, 1.0, 0.0], 0.30);
 
     // Optional section view (half-cut at Z midpoint via scale-free section_half_space + OCCT section_slice_2d contour)
@@ -864,8 +910,8 @@ pub fn generate_drawing(
         front.max_y - front.min_y,
         top.max_x - top.min_x,
         top.max_y - top.min_y,
-        right.max_x - right.min_x,
-        right.max_y - right.min_y,
+        left.max_x - left.min_x,
+        left.max_y - left.min_y,
         iso.max_x - iso.min_x,
         iso.max_y - iso.min_y,
     ]
@@ -879,14 +925,25 @@ pub fn generate_drawing(
 
     // Quadrant centers (ISO First-Angle / European projection layout) + user interactive view offsets
     let shift_view = |name: &str, base: [f64; 2]| -> [f64; 2] {
-        let off = config.view_offsets_mm.get(name).copied().unwrap_or([0.0, 0.0]);
+        let off = config
+            .view_offsets_mm
+            .get(name)
+            .or_else(|| {
+                if name == "left" {
+                    config.view_offsets_mm.get("right")
+                } else {
+                    None
+                }
+            })
+            .copied()
+            .unwrap_or([0.0, 0.0]);
         [
             (base[0] + off[0]).clamp(30.0, sw - 30.0),
             (base[1] + off[1]).clamp(24.0, sh - 44.0),
         ]
     };
     let c_front = shift_view("front", [sw * 0.27, sh * 0.30]);
-    let c_right = shift_view("right", [sw * 0.70, sh * 0.30]);
+    let c_left = shift_view("left", [sw * 0.70, sh * 0.30]);
     let c_top = shift_view("top", [sw * 0.27, sh * 0.72]);
     let c_fourth = shift_view(
         if section_hlr.is_some() { "section" } else { "iso" },
@@ -902,11 +959,11 @@ pub fn generate_drawing(
             hlr: front,
         },
         DrawingViewSheet {
-            name: "right".into(),
-            label: "SEITENANSICHT RECHTS".into(),
-            center_mm: c_right,
+            name: "left".into(),
+            label: "SEITENANSICHT LINKS".into(),
+            center_mm: c_left,
             scale,
-            hlr: right,
+            hlr: left,
         },
         DrawingViewSheet {
             name: "top".into(),
@@ -1027,18 +1084,57 @@ pub fn generate_drawing(
 }
 
 /// Generates a full ISO assembly drawing with live BOM table, numbered balloons,
-/// real assembly material summary, and true assembly B-Rep + BOM cryptographic fingerprint.
+/// real assembly material summary, optional exploded view (`config.exploded`), and
+/// true assembly B-Rep + BOM cryptographic fingerprint.
 pub fn generate_assembly_drawing(
     asm_name: &str,
     asm_out: &AssemblyBuildOutput,
     base_cfg: Option<&DrawingDocument>,
 ) -> Option<DrawingOutput> {
-    let solid = asm_out.compound_solid.as_ref()?;
-    let mp = solid.mass_properties();
-    let mesh = solid.tessellate(0.3, 0.3);
     let mut cfg = base_cfg.cloned().unwrap_or_default();
     cfg.title = asm_name.to_string();
     cfg.bom_items = asm_out.bom.clone();
+
+    let synthesized_exploded = if cfg.exploded && asm_out.exploded_compound_solid.is_none() {
+        let mut acc: Option<BrepSolid> = None;
+        for (ord, part) in asm_out.component_parts.iter().enumerate() {
+            let shifted = if ord == 0 {
+                part.solid.deep_copy().ok()
+            } else {
+                let mp_p = part.solid.mass_properties();
+                let sign = if mp_p.center_of_mass[1] >= 0.0 { 1.0 } else { -1.0 };
+                let dy = sign * (22.0 + (ord as f64) * 28.0);
+                part.solid.transformed([0.0, dy, 0.0], [0.0; 3]).ok()
+            };
+            if let Some(s) = shifted {
+                acc = match acc {
+                    None => Some(s),
+                    Some(cur) => cur.combine_compound(&s).ok().or(Some(cur)),
+                };
+            }
+        }
+        acc
+    } else {
+        None
+    };
+
+    let solid = if cfg.exploded {
+        asm_out
+            .exploded_compound_solid
+            .as_ref()
+            .or(synthesized_exploded.as_ref())
+            .or(asm_out.compound_solid.as_ref())?
+    } else {
+        asm_out.compound_solid.as_ref()?
+    };
+
+    if cfg.exploded {
+        // Exploded assemblies display an isometric exploded view instead of a cut section
+        cfg.include_section_view = false;
+    }
+
+    let mp = solid.mass_properties();
+    let mesh = solid.tessellate(0.3, 0.3);
     let dummy_part = PartDocument::empty(asm_name);
     let mut out = generate_drawing(
         &dummy_part,
@@ -1048,6 +1144,13 @@ pub fn generate_assembly_drawing(
         asm_out.total_mass_grams,
         &cfg,
     );
+
+    if cfg.exploded {
+        if let Some(iso_view) = out.views.iter_mut().find(|v| v.name == "iso") {
+            iso_view.name = "exploded".into();
+            iso_view.label = "EXPLOSIONSANSICHT".into();
+        }
+    }
 
     // Derive real assembly material description from BOM items
     let mut unique_mats: Vec<String> = Vec::new();
@@ -1275,6 +1378,7 @@ fn orthogonal_view_frame(view_name: &str) -> Option<([f64; 3], [f64; 3], [f64; 3
     match view_name {
         "front" => Some(([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
         "top" => Some(([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
+        "left" => Some(([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])),
         "right" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0])),
         _ => None,
     }
@@ -1345,6 +1449,8 @@ fn compute_section_hatch_lines(
     }
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
     let mut segs_uv: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(contours.len());
+    let mut seen_segs: std::collections::HashSet<((i64, i64), (i64, i64))> =
+        std::collections::HashSet::with_capacity(contours.len());
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
 
@@ -1356,6 +1462,15 @@ fn compute_section_hatch_lines(
         let v0 = (y0 - x0) * inv_sqrt2;
         let u1 = (x1 + y1) * inv_sqrt2;
         let v1 = (y1 - x1) * inv_sqrt2;
+        let q0 = ((u0 * 1000.0).round() as i64, (v0 * 1000.0).round() as i64);
+        let q1 = ((u1 * 1000.0).round() as i64, (v1 * 1000.0).round() as i64);
+        if q0 == q1 {
+            continue;
+        }
+        let canon = if q0 <= q1 { (q0, q1) } else { (q1, q0) };
+        if !seen_segs.insert(canon) {
+            continue;
+        }
         v_min = v_min.min(v0).min(v1);
         v_max = v_max.max(v0).max(v1);
         segs_uv.push((u0, v0, u1, v1));
@@ -1364,28 +1479,45 @@ fn compute_section_hatch_lines(
         return Vec::new();
     }
 
+    let intersect_scanline = |v_scan: f64, buf: &mut Vec<f64>| {
+        buf.clear();
+        for &(u0, v0, u1, v1) in &segs_uv {
+            if (v0 <= v_scan && v1 > v_scan) || (v1 <= v_scan && v0 > v_scan) {
+                let t = (v_scan - v0) / (v1 - v0);
+                buf.push(u0 + t * (u1 - u0));
+            }
+        }
+    };
+
     let mut hatch = Vec::new();
     let mut v = v_min + spacing_mm * 0.5;
     let mut xs: Vec<f64> = Vec::with_capacity(16);
     while v < v_max {
-        xs.clear();
-        for &(u0, v0, u1, v1) in &segs_uv {
-            if (v0 <= v && v1 > v) || (v1 <= v && v0 > v) {
-                let t = (v - v0) / (v1 - v0);
-                xs.push(u0 + t * (u1 - u0));
+        let mut v_eff = v;
+        intersect_scanline(v_eff, &mut xs);
+        if xs.len() % 2 == 1 {
+            // Perturb scanline slightly off any singular vertex / tolerance seam to preserve even-odd parity
+            for eps in [1e-4_f64, -1e-4, 3e-4, -3e-4] {
+                intersect_scanline(v + eps, &mut xs);
+                if xs.len() % 2 == 0 {
+                    v_eff = v + eps;
+                    break;
+                }
             }
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
-            let ua = pair[0];
-            let ub = pair[1];
-            if ub - ua > 0.25 {
-                // Inverse rotation back to sheet (x, y)
-                let xa = (ua - v) * inv_sqrt2;
-                let ya = (ua + v) * inv_sqrt2;
-                let xb = (ub - v) * inv_sqrt2;
-                let yb = (ub + v) * inv_sqrt2;
-                hatch.push([xa, ya, xb, yb]);
+        if xs.len() % 2 == 0 {
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in xs.chunks_exact(2) {
+                let ua = pair[0];
+                let ub = pair[1];
+                if ub - ua > 0.25 {
+                    // Inverse rotation back to sheet (x, y)
+                    let xa = (ua - v_eff) * inv_sqrt2;
+                    let ya = (ua + v_eff) * inv_sqrt2;
+                    let xb = (ub - v_eff) * inv_sqrt2;
+                    let yb = (ub + v_eff) * inv_sqrt2;
+                    hatch.push([xa, ya, xb, yb]);
+                }
             }
         }
         v += spacing_mm;
@@ -1551,7 +1683,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             );
         }
 
-        // Automatic ISO bounding dimensions on front & top views
+        // Automatic ISO reference dimensions on front view (lighter slate-gray italic, explicitly "(REF)")
         if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
             let x0 = cx - w_mm * 0.5;
             let x1 = cx + w_mm * 0.5;
@@ -1559,23 +1691,23 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             let val_w = v.hlr.max_x - v.hlr.min_x;
             let _ = writeln!(
                 svg,
-                r##"<line x1="{x0:.2}" y1="{:.2}" x2="{x0:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.2"/>"##,
+                r##"<line x1="{x0:.2}" y1="{:.2}" x2="{x0:.2}" y2="{:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
                 cy + h_mm * 0.5 + 1.0,
                 y_dim + 1.8
             );
             let _ = writeln!(
                 svg,
-                r##"<line x1="{x1:.2}" y1="{:.2}" x2="{x1:.2}" y2="{:.2}" stroke="#155ec2" stroke-width="0.2"/>"##,
+                r##"<line x1="{x1:.2}" y1="{:.2}" x2="{x1:.2}" y2="{:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
                 cy + h_mm * 0.5 + 1.0,
                 y_dim + 1.8
             );
             let _ = writeln!(
                 svg,
-                r##"<line x1="{x0:.2}" y1="{y_dim:.2}" x2="{x1:.2}" y2="{y_dim:.2}" stroke="#155ec2" stroke-width="0.25"/>"##
+                r##"<line x1="{x0:.2}" y1="{y_dim:.2}" x2="{x1:.2}" y2="{y_dim:.2}" stroke="#64748b" stroke-width="0.20"/>"##
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{cx:.2}" y="{:.2}" font-size="2.8" font-weight="bold" fill="#155ec2" text-anchor="middle">({:.1}) REF</text>"##,
+                r##"<text x="{cx:.2}" y="{:.2}" font-size="2.7" font-style="italic" fill="#64748b" text-anchor="middle">({:.1}) (REF)</text>"##,
                 y_dim - 1.2,
                 val_w
             );
@@ -1587,23 +1719,23 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             let val_h = v.hlr.max_y - v.hlr.min_y;
             let _ = writeln!(
                 svg,
-                r##"<line x1="{:.2}" y1="{y0:.2}" x2="{:.2}" y2="{y0:.2}" stroke="#155ec2" stroke-width="0.2"/>"##,
+                r##"<line x1="{:.2}" y1="{y0:.2}" x2="{:.2}" y2="{y0:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
                 x1 + 1.0,
                 x_dim + 1.8
             );
             let _ = writeln!(
                 svg,
-                r##"<line x1="{:.2}" y1="{y1:.2}" x2="{:.2}" y2="{y1:.2}" stroke="#155ec2" stroke-width="0.2"/>"##,
+                r##"<line x1="{:.2}" y1="{y1:.2}" x2="{:.2}" y2="{y1:.2}" stroke="#64748b" stroke-width="0.18"/>"##,
                 x1 + 1.0,
                 x_dim + 1.8
             );
             let _ = writeln!(
                 svg,
-                r##"<line x1="{x_dim:.2}" y1="{y0:.2}" x2="{x_dim:.2}" y2="{y1:.2}" stroke="#155ec2" stroke-width="0.25"/>"##
+                r##"<line x1="{x_dim:.2}" y1="{y0:.2}" x2="{x_dim:.2}" y2="{y1:.2}" stroke="#64748b" stroke-width="0.20"/>"##
             );
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.2}" y="{cy:.2}" font-size="2.8" font-weight="bold" fill="#155ec2" text-anchor="start">({:.1}) REF</text>"##,
+                r##"<text x="{:.2}" y="{cy:.2}" font-size="2.7" font-style="italic" fill="#64748b" text-anchor="start">({:.1}) (REF)</text>"##,
                 x_dim + 1.4,
                 val_h
             );
@@ -1788,9 +1920,11 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         );
     }
 
-    // ISO Title Block (Bottom Right)
+    // ISO Title Block (Bottom Right) with optional TitleBlockTemplate overrides
+    let (tb_company, tb_standard, tb_accent_hex, _tb_accent_rgb, tb_extras) =
+        resolve_title_block(&drw.config);
     let tb_w = 122.0;
-    let tb_h = 30.0;
+    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
     let tb_x = bx + bw - tb_w;
     let tb_y = by + bh - tb_h;
     let _ = writeln!(
@@ -1799,13 +1933,14 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
     );
     let _ = writeln!(
         svg,
-        r##"<rect x="{tb_x:.1}" y="{tb_y:.1}" width="26" height="10" fill="#c8102e"/>"##
+        r##"<rect x="{tb_x:.1}" y="{tb_y:.1}" width="26" height="10" fill="{tb_accent_hex}"/>"##
     );
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="3.6" font-weight="bold" fill="#ffffff" text-anchor="middle">HAINBUCH</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="3.2" font-weight="bold" fill="#ffffff" text-anchor="middle">{}</text>"##,
         tb_x + 13.0,
-        tb_y + 6.3
+        tb_y + 6.3,
+        escape_xml(&tb_company)
     );
     let _ = writeln!(
         svg,
@@ -1828,12 +1963,17 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         tb_y + 6.4,
         escape_xml(&drw.config.title)
     );
+    let mat_line = if tb_standard.is_empty() {
+        format!("Werkstoff: {}", drw.material_name)
+    } else {
+        format!("Werkstoff: {}  |  Norm: {}", drw.material_name, tb_standard)
+    };
     let _ = writeln!(
         svg,
-        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">Werkstoff: {}</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" font-size="2.7" fill="#374151">{}</text>"##,
         tb_x + 3.0,
         tb_y + 16.0,
-        escape_xml(&drw.material_name)
+        escape_xml(&mat_line)
     );
     let _ = writeln!(
         svg,
@@ -1847,6 +1987,23 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         escape_xml(&drw.config.surface_finish),
         drw.config.sheet_size.label()
     );
+    if !tb_extras.is_empty() {
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{tb_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#111827" stroke-width="0.30"/>"##,
+            tb_y + 30.0,
+            tb_x + tb_w,
+            tb_y + 30.0
+        );
+        let extra_line = format_title_block_extras(&tb_extras);
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" fill="#374151">{}</text>"##,
+            tb_x + 3.0,
+            tb_y + 34.8,
+            escape_xml(&extra_line)
+        );
+    }
 
     if !drw.config.bom_items.is_empty() {
         let row_h = 4.6;
@@ -1915,7 +2072,7 @@ fn pdf_escape(s: &str) -> String {
             '(' => "\\(",
             ')' => "\\)",
             '\\' => "\\\\",
-            _ if ch.is_ascii() => {
+            _ if ch.is_ascii() && !ch.is_ascii_control() => {
                 out.push(ch);
                 continue;
             }
@@ -2076,6 +2233,47 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
             }
         }
 
+        // Automatic ISO (REF) bounding dimensions on front view in lighter slate-gray italic (/F2)
+        if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+            let x0 = cx - w_mm * 0.5;
+            let x1 = cx + w_mm * 0.5;
+            let y_dim = cy + h_mm * 0.5 + 7.0;
+            let val_w = v.hlr.max_x - v.hlr.min_x;
+            let _ = writeln!(
+                content,
+                "0.40 0.45 0.55 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(x0), y_pdf(cy + h_mm * 0.5 + 1.0), x_pdf(x0), y_pdf(y_dim + 1.8),
+                x_pdf(x1), y_pdf(cy + h_mm * 0.5 + 1.0), x_pdf(x1), y_pdf(y_dim + 1.8),
+                x_pdf(x0), y_pdf(y_dim), x_pdf(x1), y_pdf(y_dim)
+            );
+            let _ = writeln!(
+                content,
+                "BT /F2 7.5 Tf 0.40 0.45 0.55 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(cx - 10.0),
+                y_pdf(y_dim - 1.2),
+                pdf_escape(&format!("({val_w:.1}) (REF)"))
+            );
+
+            let x_dim = x1 + 7.5;
+            let y0 = cy - h_mm * 0.5;
+            let y1 = cy + h_mm * 0.5;
+            let val_h = v.hlr.max_y - v.hlr.min_y;
+            let _ = writeln!(
+                content,
+                "0.40 0.45 0.55 RG 0.45 w {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(x1 + 1.0), y_pdf(y0), x_pdf(x_dim + 1.8), y_pdf(y0),
+                x_pdf(x1 + 1.0), y_pdf(y1), x_pdf(x_dim + 1.8), y_pdf(y1),
+                x_pdf(x_dim), y_pdf(y0), x_pdf(x_dim), y_pdf(y1)
+            );
+            let _ = writeln!(
+                content,
+                "BT /F2 7.5 Tf 0.40 0.45 0.55 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(x_dim + 1.4),
+                y_pdf(cy),
+                pdf_escape(&format!("({val_h:.1}) (REF)"))
+            );
+        }
+
         let lbl_y = v.center_mm[1] - h_mm * 0.5 - 3.5;
         let _ = writeln!(
             content,
@@ -2166,9 +2364,11 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         );
     }
 
-    // Title block
+    // Title block with optional TitleBlockTemplate overrides
+    let (tb_company, tb_standard, _tb_accent_hex, (ar, ag, ab), tb_extras) =
+        resolve_title_block(&drw.config);
     let tb_w = 122.0;
-    let tb_h = 30.0;
+    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
     let tb_x = bx + bw - tb_w;
     let tb_y = by + bh - tb_h;
     let _ = writeln!(
@@ -2181,7 +2381,7 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     );
     let _ = writeln!(
         content,
-        "0.78 0.06 0.18 rg {:.2} {:.2} {:.2} {:.2} re f",
+        "{ar:.2} {ag:.2} {ab:.2} rg {:.2} {:.2} {:.2} {:.2} re f",
         x_pdf(tb_x),
         y_pdf(tb_y + 10.0),
         26.0 * MM_TO_PT,
@@ -2189,9 +2389,10 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     );
     let _ = writeln!(
         content,
-        "BT /F1 9 Tf 1 1 1 rg {:.2} {:.2} Td (HAINBUCH) Tj ET",
-        x_pdf(tb_x + 4.0),
-        y_pdf(tb_y + 6.5)
+        "BT /F1 8.5 Tf 1 1 1 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 3.0),
+        y_pdf(tb_y + 6.5),
+        pdf_escape(&tb_company)
     );
     let _ = writeln!(
         content,
@@ -2200,12 +2401,17 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         y_pdf(tb_y + 6.5),
         pdf_escape(&drw.config.title)
     );
+    let pdf_mat_line = if tb_standard.is_empty() {
+        format!("Werkstoff: {}", drw.material_name)
+    } else {
+        format!("Werkstoff: {} | Norm: {}", drw.material_name, tb_standard)
+    };
     let _ = writeln!(
         content,
-        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Werkstoff: {}) Tj ET",
+        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
         x_pdf(tb_x + 3.0),
         y_pdf(tb_y + 16.0),
-        pdf_escape(&drw.material_name)
+        pdf_escape(&pdf_mat_line)
     );
     let _ = writeln!(
         content,
@@ -2216,6 +2422,24 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         pdf_escape(&drw.scale_label),
         drw.mass_grams
     );
+    if !tb_extras.is_empty() {
+        let extra_line = format_title_block_extras(&tb_extras);
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.6 w {:.2} {:.2} m {:.2} {:.2} l S",
+            x_pdf(tb_x),
+            y_pdf(tb_y + 30.0),
+            x_pdf(tb_x + tb_w),
+            y_pdf(tb_y + 30.0)
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 7 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(tb_x + 3.0),
+            y_pdf(tb_y + 34.8),
+            pdf_escape(&extra_line)
+        );
+    }
 
     // DIN 82 Knurling callouts in PDF
     if !drw.detected_knurls.is_empty() {
@@ -2366,13 +2590,14 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     push_obj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
     push_obj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
     push_obj(&format!(
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R >>\nendobj\n"
     ));
     push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
     push_obj(&format!(
         "5 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
         content.len()
     ));
+    push_obj("6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>\nendobj\n");
 
     let xref_pos = pdf.len();
     let _ = write!(
@@ -2417,14 +2642,44 @@ fn dxf_sanitize(s: &str) -> String {
 /// DIMENSIONS, DATUMS, GDT, BOM, BALLOONS, and BORDER layers (using LINE, CIRCLE & TEXT entities).
 pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     let mut dxf = String::with_capacity(48 * 1024);
-    dxf.push_str("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
+    dxf.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
+    // Valid R12 TABLES section defining standard ISO linetypes (CONTINUOUS, DASHED, CENTER) & layers
+    dxf.push_str(
+        "0\nSECTION\n2\nTABLES\n\
+         0\nTABLE\n2\nLTYPE\n70\n3\n\
+         0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n\
+         0\nLTYPE\n2\nDASHED\n70\n0\n3\nDashed __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n\
+         0\nLTYPE\n2\nCENTER\n70\n0\n3\nCenter ____ _ ____\n72\n65\n73\n4\n40\n10.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n\
+         0\nENDTAB\n\
+         0\nTABLE\n2\nLAYER\n70\n13\n\
+         0\nLAYER\n2\nBORDER\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nVISIBLE\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n\
+         0\nLAYER\n2\nCENTER\n70\n0\n62\n1\n6\nCENTER\n\
+         0\nLAYER\n2\nHATCH\n70\n0\n62\n8\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nTHREADS\n70\n0\n62\n3\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nKNURL\n70\n0\n62\n5\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nDIMENSIONS\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nDIMENSIONS_REF\n70\n0\n62\n8\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nDATUMS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nGDT\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nBOM\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nBALLOONS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+         0\nENDTAB\n\
+         0\nENDSEC\n",
+    );
     dxf.push_str("0\nSECTION\n2\nENTITIES\n");
 
     let sh = drw.sheet_height_mm;
     let emit_line = |buf: &mut String, layer: &str, color: u8, x0: f64, y0: f64, x1: f64, y1: f64| {
+        let ltype = match layer {
+            "HIDDEN" => "6\nDASHED\n",
+            "CENTER" => "6\nCENTER\n",
+            _ => "",
+        };
         let _ = write!(
             buf,
-            "0\nLINE\n8\n{layer}\n62\n{color}\n10\n{x0:.3}\n20\n{:.3}\n30\n0.0\n11\n{x1:.3}\n21\n{:.3}\n31\n0.0\n",
+            "0\nLINE\n8\n{layer}\n{ltype}62\n{color}\n10\n{x0:.3}\n20\n{:.3}\n30\n0.0\n11\n{x1:.3}\n21\n{:.3}\n31\n0.0\n",
             sh - y0,
             sh - y1
         );
@@ -2458,6 +2713,14 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             sh - y
         );
     };
+    let emit_italic_text = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, height: f64, text: &str| {
+        let clean = dxf_sanitize(text);
+        let _ = write!(
+            buf,
+            "0\nTEXT\n8\n{layer}\n62\n{color}\n10\n{x:.3}\n20\n{:.3}\n30\n0.0\n40\n{height:.2}\n51\n12.0\n1\n{clean}\n",
+            sh - y
+        );
+    };
     let emit_rect = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, w: f64, h: f64| {
         emit_line(buf, layer, color, x, y, x + w, y);
         emit_line(buf, layer, color, x + w, y, x + w, y + h);
@@ -2465,22 +2728,36 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         emit_line(buf, layer, color, x, y + h, x, y);
     };
 
-    // Border rectangle & ISO title block
+    // Border rectangle & ISO title block (respecting TitleBlockTemplate when provided)
     let bx = 18.0;
     let by = 8.0;
     let bw = drw.sheet_width_mm - 26.0;
     let bh = drw.sheet_height_mm - 16.0;
     emit_rect(&mut dxf, "BORDER", 7, bx, by, bw, bh);
 
+    let (tb_company, tb_standard, _tb_hex, _tb_rgb, tb_extras) = resolve_title_block(&drw.config);
     let tb_w = 122.0;
-    let tb_h = 30.0;
+    let tb_h = if tb_extras.is_empty() { 30.0 } else { 37.0 };
     let tb_x = bx + bw - tb_w;
     let tb_y = by + bh - tb_h;
     emit_rect(&mut dxf, "BORDER", 7, tb_x, tb_y, tb_w, tb_h);
     emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 10.0, tb_x + tb_w, tb_y + 10.0);
     emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 20.0, tb_x + tb_w, tb_y + 20.0);
-    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 6.5, 3.2, &format!("HAINBUCH | {}", drw.config.title));
-    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 16.0, 2.5, &format!("Werkstoff: {}", drw.material_name));
+    emit_text(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x + 3.0,
+        tb_y + 6.5,
+        3.2,
+        &format!("{tb_company} | {}", drw.config.title),
+    );
+    let dxf_mat_line = if tb_standard.is_empty() {
+        format!("Werkstoff: {}", drw.material_name)
+    } else {
+        format!("Werkstoff: {} | Norm: {}", drw.material_name, tb_standard)
+    };
+    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 16.0, 2.5, &dxf_mat_line);
     emit_text(
         &mut dxf,
         "BORDER",
@@ -2497,6 +2774,11 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             drw.config.surface_finish
         ),
     );
+    if !tb_extras.is_empty() {
+        emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 30.0, tb_x + tb_w, tb_y + 30.0);
+        let extra_line = format_title_block_extras(&tb_extras);
+        emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 34.8, 2.2, &extra_line);
+    }
 
     for v in &drw.views {
         let w_mm = (v.hlr.max_x - v.hlr.min_x) * v.scale;
@@ -2554,6 +2836,43 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             );
         }
 
+        // Automatic ISO (REF) bounding dimensions on front view (light gray ACI 8 + italic oblique 12 deg)
+        if v.name == "front" && w_mm > 2.0 && h_mm > 2.0 {
+            let x0 = cx - w_mm * 0.5;
+            let x1 = cx + w_mm * 0.5;
+            let y_dim = cy + h_mm * 0.5 + 7.0;
+            let val_w = v.hlr.max_x - v.hlr.min_x;
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x0, cy + h_mm * 0.5 + 1.0, x0, y_dim + 1.8);
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1, cy + h_mm * 0.5 + 1.0, x1, y_dim + 1.8);
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x0, y_dim, x1, y_dim);
+            emit_italic_text(
+                &mut dxf,
+                "DIMENSIONS_REF",
+                8,
+                cx - 8.0,
+                y_dim - 1.2,
+                2.5,
+                &format!("({val_w:.1}) (REF)"),
+            );
+
+            let x_dim = x1 + 7.5;
+            let y0 = cy - h_mm * 0.5;
+            let y1 = cy + h_mm * 0.5;
+            let val_h = v.hlr.max_y - v.hlr.min_y;
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1 + 1.0, y0, x_dim + 1.8, y0);
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1 + 1.0, y1, x_dim + 1.8, y1);
+            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x_dim, y0, x_dim, y1);
+            emit_italic_text(
+                &mut dxf,
+                "DIMENSIONS_REF",
+                8,
+                x_dim + 1.4,
+                cy,
+                2.5,
+                &format!("({val_h:.1}) (REF)"),
+            );
+        }
+
         let lbl_y = cy - h_mm * 0.5 - 3.5;
         emit_text(
             &mut dxf,
@@ -2566,15 +2885,15 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         );
     }
 
-    // Manual verified dimensions
+    // Manual/associative verified dimensions (crisp solid ink ACI 7 on DIMENSIONS layer)
     for m in &drw.config.manual_dimensions {
-        emit_line(&mut dxf, "DIMENSIONS", 5, m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm);
+        emit_line(&mut dxf, "DIMENSIONS", 7, m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm);
         let full_lbl = if m.tolerance_fit.trim().is_empty() {
             format!("{}{}", m.kind.prefix(), m.value_text)
         } else {
             format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
         };
-        emit_text(&mut dxf, "DIMENSIONS", 5, m.text_x_mm - 4.0, m.text_y_mm - 1.0, 2.8, &full_lbl);
+        emit_text(&mut dxf, "DIMENSIONS", 7, m.text_x_mm - 4.0, m.text_y_mm - 1.0, 2.8, &full_lbl);
     }
 
     // ISO Datum feature tags
@@ -2664,6 +2983,70 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
     dxf.push_str("0\nENDSEC\n0\nEOF\n");
     dxf
+}
+
+/// Parses `#RRGGBB` (or `RRGGBB`) into a sanitized `#rrggbb` SVG hex string and `(r, g, b)` PDF color.
+fn parse_accent_hex(raw: &str) -> (String, (f64, f64, f64)) {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        ) {
+            return (
+                format!("#{}", trimmed.to_ascii_lowercase()),
+                (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0),
+            );
+        }
+    }
+    ("#c8102e".to_string(), (0.78, 0.06, 0.18))
+}
+
+/// Resolves effective title-block company, standard, accent color, and extra metadata fields.
+fn resolve_title_block(
+    cfg: &DrawingDocument,
+) -> (String, String, String, (f64, f64, f64), Vec<(String, String)>) {
+    if let Some(ref tpl) = cfg.title_block_template {
+        let company = if tpl.company.trim().is_empty() {
+            "HAINBUCH".to_string()
+        } else {
+            tpl.company.trim().to_string()
+        };
+        let standard = tpl.standard.trim().to_string();
+        let (hex, rgb) = parse_accent_hex(&tpl.accent_hex);
+        let extras: Vec<(String, String)> = tpl
+            .extra_fields
+            .iter()
+            .filter(|(k, v)| !k.trim().is_empty() || !v.trim().is_empty())
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        (company, standard, hex, rgb, extras)
+    } else {
+        (
+            "HAINBUCH".to_string(),
+            String::new(),
+            "#c8102e".to_string(),
+            (0.78, 0.06, 0.18),
+            Vec::new(),
+        )
+    }
+}
+
+fn format_title_block_extras(extras: &[(String, String)]) -> String {
+    extras
+        .iter()
+        .map(|(k, v)| {
+            if k.is_empty() {
+                v.clone()
+            } else if v.is_empty() {
+                k.clone()
+            } else {
+                format!("{k}: {v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  |  ")
 }
 
 #[cfg(test)]
@@ -3022,5 +3405,163 @@ mod tests {
             dxf.contains("0\nTEXT\n8\nKNURL\n") && dxf.contains("RGE 0,8 DIN 82"),
             "DXF missing DIN 82 knurl TEXT entity"
         );
+    }
+
+    #[test]
+    fn wave1_drawing_iso_first_angle_scale_pdf_escape_dxf_tables_and_hatch_dedup() {
+        // 1. ISO 5455 scale selection must strictly fit (no 0.92 overflow!) and support large assemblies
+        let (s_over, lbl_over) = pick_iso_scale(0.95);
+        assert!(s_over <= 0.95, "scale {lbl_over} ({s_over}) must not overflow raw_scale 0.95");
+        assert_eq!(lbl_over, "1:2");
+
+        // 4270 mm hypercar on A3 cell (~100 mm) -> raw_scale ~ 0.0234 -> must pick 1:50 (0.02), NOT 1:10!
+        let (s_car, lbl_car) = pick_iso_scale(100.0 / 4270.0);
+        assert_eq!(lbl_car, "1:50");
+        assert!((s_car - 0.02).abs() < 1e-9);
+
+        // Micro watch gear -> supports 10:1 and 5:1
+        assert_eq!(pick_iso_scale(6.2).1, "5:1");
+        assert_eq!(pick_iso_scale(12.0).1, "10:1");
+
+        // 2. PDF string escaping must strip CR/LF/control chars so literal strings cannot break PDF syntax
+        let escaped = pdf_escape("Line1\n(Evil)\r\nLine2\tØ10");
+        assert!(!escaped.contains('\n') && !escaped.contains('\r') && !escaped.contains('\t'));
+        assert!(escaped.contains("\\(Evil\\)") && escaped.contains("D10"));
+
+        // 3. ISO First-Angle projection: view placed right of Front is Left-side view (-X)
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        let solid = out.solid.as_ref().unwrap();
+        let cfg = DrawingDocument::for_part(&doc);
+        let drw = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        let side = drw.views.iter().find(|v| v.name == "left").expect("ISO First-Angle left view");
+        let front = drw.views.iter().find(|v| v.name == "front").expect("front view");
+        assert_eq!(side.label, "SEITENANSICHT LINKS");
+        assert!(side.center_mm[0] > front.center_mm[0], "First-Angle left view sits right of Front");
+        assert_eq!(orthogonal_view_frame("left"), Some(([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])));
+
+        // 4. DXF must include R12 TABLES section with LTYPE (DASHED, CENTER) & LAYER definitions
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("0\nSECTION\n2\nTABLES\n"), "DXF missing TABLES section");
+        assert!(dxf.contains("0\nLTYPE\n2\nDASHED\n"), "DXF missing DASHED LTYPE");
+        assert!(dxf.contains("0\nLTYPE\n2\nCENTER\n"), "DXF missing CENTER LTYPE");
+        assert!(dxf.contains("0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n"), "DXF HIDDEN layer missing DASHED linetype");
+
+        // 5. Section hatch deduplication: duplicating a square's edge in reversed order must NOT break hatch parity
+        let dummy_view = DrawingViewSheet {
+            name: "section".into(),
+            label: "SCHNITT".into(),
+            center_mm: [100.0, 100.0],
+            scale: 1.0,
+            hlr: HlrView2D {
+                visible: Vec::new(),
+                hidden: Vec::new(),
+                min_x: -10.0,
+                max_x: 10.0,
+                min_y: -10.0,
+                max_y: 10.0,
+            },
+        };
+        let clean_square = [
+            [-10.0_f32, -10.0, 10.0, -10.0],
+            [10.0, -10.0, 10.0, 10.0],
+            [10.0, 10.0, -10.0, 10.0],
+            [-10.0, 10.0, -10.0, -10.0],
+        ];
+        let dup_square = [
+            [-10.0_f32, -10.0, 10.0, -10.0],
+            [10.0, -10.0, 10.0, 10.0],
+            [10.0, 10.0, 10.0, -10.0], // exact reversed duplicate seam edge!
+            [10.0, 10.0, -10.0, 10.0],
+            [-10.0, 10.0, -10.0, -10.0],
+        ];
+        let h_clean = compute_section_hatch_lines(&dummy_view, &clean_square, 2.0);
+        let h_dup = compute_section_hatch_lines(&dummy_view, &dup_square, 2.0);
+        assert!(!h_clean.is_empty());
+        assert_eq!(h_clean.len(), h_dup.len(), "duplicate contour edge must not corrupt hatch parity");
+    }
+
+    #[test]
+    fn exploded_assembly_drawing_and_custom_title_block_template_render_in_svg_pdf_and_dxf() {
+        let mut asm = crate::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let asm_compact = asm.solve_and_build(0.35);
+        asm.exploded_factor = 1.0;
+        let asm_exploded = asm.solve_and_build(0.35);
+        assert!(asm_exploded.exploded_compound_solid.is_some());
+
+        let mut cfg = DrawingDocument::default();
+        cfg.exploded = true;
+        cfg.title_block_template = Some(TitleBlockTemplate {
+            company: "ACME Precision".into(),
+            standard: "DIN ISO 7200".into(),
+            accent_hex: "#0055a5".into(),
+            extra_fields: vec![
+                ("Projekt".into(), "TOPlus-65".into()),
+                ("Pruefer".into(), "M. Weber".into()),
+            ],
+        });
+        cfg.manual_dimensions.push(ManualDimension {
+            id: 1,
+            kind: ManualDimensionKind::Linear,
+            x1_mm: 55.0,
+            y1_mm: 60.0,
+            x2_mm: 105.0,
+            y2_mm: 60.0,
+            text_x_mm: 80.0,
+            text_y_mm: 57.0,
+            value_text: "110.0".into(),
+            tolerance_fit: "h6".into(),
+        });
+
+        let drw_compact = generate_assembly_drawing(&asm.name, &asm_compact, None).expect("compact");
+        let drw_exp = generate_assembly_drawing(&asm.name, &asm_exploded, Some(&cfg)).expect("exploded");
+
+        // Exploded view must be labeled EXPLOSIONSANSICHT and have taller HLR projection than compact
+        let exp_view = drw_exp
+            .views
+            .iter()
+            .find(|v| v.label == "EXPLOSIONSANSICHT")
+            .expect("expected EXPLOSIONSANSICHT view");
+        assert_eq!(exp_view.name, "exploded");
+        let compact_front = drw_compact.views.iter().find(|v| v.name == "front").unwrap();
+        let exp_front = drw_exp.views.iter().find(|v| v.name == "front").unwrap();
+        assert!(
+            (exp_front.hlr.max_y - exp_front.hlr.min_y) > (compact_front.hlr.max_y - compact_front.hlr.min_y) + 20.0,
+            "exploded assembly projection must span taller height than assembled view"
+        );
+
+        // SVG assertions: EXPLOSIONSANSICHT, custom TitleBlockTemplate, and distinct associative vs (REF) style
+        assert!(drw_exp.svg.contains("EXPLOSIONSANSICHT"));
+        assert!(drw_exp.svg.contains("ACME Precision"));
+        assert!(drw_exp.svg.contains("DIN ISO 7200"));
+        assert!(drw_exp.svg.contains("#0055a5"));
+        assert!(drw_exp.svg.contains("Projekt: TOPlus-65"));
+        assert!(drw_exp.svg.contains("Pruefer: M. Weber"));
+        assert!(drw_exp.svg.contains(r##"font-style="italic" fill="#64748b""##));
+        assert!(drw_exp.svg.contains("(REF)"));
+        assert!(drw_exp.svg.contains("110.0 h6"));
+
+        // PDF assertions: EXPLOSIONSANSICHT, custom template, /F2 Helvetica-Oblique for (REF), crisp ink for manual
+        let pdf_bytes = export_drawing_pdf(&drw_exp);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.starts_with("%PDF-1.4"));
+        assert!(pdf_str.contains("EXPLOSIONSANSICHT"));
+        assert!(pdf_str.contains("ACME Precision"));
+        assert!(pdf_str.contains("DIN ISO 7200"));
+        assert!(pdf_str.contains("0.00 0.33 0.65 rg"));
+        assert!(pdf_str.contains("Projekt: TOPlus-65"));
+        assert!(pdf_str.contains("/BaseFont /Helvetica-Oblique"));
+        assert!(pdf_str.contains("/F2 7.5 Tf 0.40 0.45 0.55 rg"));
+        assert!(pdf_str.contains("110.0 h6"));
+
+        // DXF assertions: EXPLOSIONSANSICHT, custom template, DIMENSIONS vs DIMENSIONS_REF + oblique angle
+        let dxf = export_drawing_dxf(&drw_exp);
+        assert!(dxf.contains("EXPLOSIONSANSICHT"));
+        assert!(dxf.contains("ACME Precision"));
+        assert!(dxf.contains("DIN ISO 7200"));
+        assert!(dxf.contains("Projekt: TOPlus-65"));
+        assert!(dxf.contains("\n8\nDIMENSIONS_REF\n"));
+        assert!(dxf.contains("\n51\n12.0\n"));
+        assert!(dxf.contains("110.0 h6"));
     }
 }

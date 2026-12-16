@@ -112,6 +112,7 @@ pub fn ui_drawing(
             });
         need_regen |= ui.checkbox(&mut state.drawing_cfg.show_hidden_lines, "Verdeckte").changed();
         need_regen |= ui.checkbox(&mut state.drawing_cfg.include_section_view, "Schnitt A-A").changed();
+        need_regen |= ui.checkbox(&mut state.drawing_cfg.exploded, "Explosionsansicht").changed();
         ui.checkbox(&mut state.auto_update_3d, "Auto-Update 3D");
         ui.label("Zeichn.-Nr.:");
         ui.add(egui::TextEdit::singleline(&mut state.drawing_cfg.part_number).desired_width(82.0));

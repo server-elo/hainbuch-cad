@@ -234,7 +234,7 @@ impl SectionViewManager {
                     + f.centroid[2] as f64 * n[2]
                     - off)
                     .abs();
-                if dot_n > 0.985 && dist < 0.08 {
+                if dot_n.abs() > 0.985 && dist < 0.08 {
                     caps.push(f.id);
                     break;
                 }

@@ -1,24 +1,31 @@
-//! Stateful transactional CAD session providing 21 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 25 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{
-    encode_base64, render_part_png_with_options, RenderOptions, RenderViewPreset,
+    encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset,
 };
-use hainbuch_core::assembly::{AssemblyDocument, MateAnchor, MateAxis, MateKind};
+use hainbuch_core::assembly::{
+    run_motion_study, AssemblyDocument, MateAnchor, MateAxis, MateKind, MotionKind,
+};
 use hainbuch_core::cam::{generate_cam_program, CamConfig, CamVerificationStatus, PostProcessor};
+use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
 use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
     export_drawing_pdf, generate_drawing, render_drawing_svg, DatumTag, DrawingDocument,
     GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind, SheetSize,
 };
-use hainbuch_core::fem::{run_fem_analysis, BoundarySide, FemConfig, FemMesherKind};
+use hainbuch_core::featureworks::recognize_brep_features;
+use hainbuch_core::fem::{
+    run_fem_analysis, run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus,
+};
+use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::{
     lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
-    FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, RebuildCache,
-    RebuildOutput, RefPlaneDef, Severity, SurfaceKind, UndoHistory,
+    FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
+    RebuildCache, RebuildOutput, RefPlaneDef, Severity, SurfaceKind, UndoHistory,
 };
-use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
+use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -70,6 +77,7 @@ pub struct AgentSession {
     pub deflection: f64,
     pub last_drawing: Option<DrawingDocument>,
     pub last_assembly: Option<AssemblyDocument>,
+    pub last_assembly_build: Option<hainbuch_core::assembly::AssemblyBuildOutput>,
 }
 
 impl Default for AgentSession {
@@ -91,6 +99,7 @@ impl AgentSession {
             deflection: 0.22,
             last_drawing: None,
             last_assembly: None,
+            last_assembly_build: None,
         }
     }
 
@@ -106,6 +115,7 @@ impl AgentSession {
             deflection: 0.22,
             last_drawing: None,
             last_assembly: None,
+            last_assembly_build: None,
         }
     }
 
@@ -115,7 +125,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 21 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 25 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -132,9 +142,13 @@ impl AgentSession {
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
             "cad_dfm_check" => self.tool_dfm_check(args),
+            "cad_featureworks" => self.tool_featureworks(),
+            "cad_design_table" => self.tool_design_table(args),
             "cad_render_views" => self.tool_render_views(args),
             "cad_run_fem" => self.tool_run_fem(args),
+            "cad_modal_analysis" => self.tool_modal_analysis(args),
             "cad_assembly_run" => self.tool_assembly_run(args),
+            "cad_motion_study" => self.tool_motion_study(args),
             "cad_cam_generate" => self.tool_cam_generate(args),
             "cad_drawing_annotate" => self.tool_drawing_annotate(args),
             "cad_generate_drawing" => self.tool_generate_drawing(args),
@@ -277,6 +291,17 @@ impl AgentSession {
             })
             .collect();
 
+        let feature_timings =
+            serde_json::to_value(&self.last_build.feature_timings).unwrap_or_else(|_| json!([]));
+        let geometry_audit =
+            serde_json::to_value(&self.last_build.geometry_audit).unwrap_or(Value::Null);
+        let config_names: Vec<String> = self
+            .doc
+            .configurations
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+
         json!({
             "ok": !self.last_build.has_errors(),
             "part_name": self.doc.name,
@@ -285,6 +310,10 @@ impl AgentSession {
             "model_fingerprint_sha256": self.model_fingerprint(),
             "mass_properties": Self::mass_props_json(&self.last_build),
             "features": features,
+            "feature_timings": feature_timings,
+            "geometry_audit": geometry_audit,
+            "configurations": config_names,
+            "active_configuration": self.doc.active_configuration,
             "reference_planes": planes,
             "parameters": params,
             "parameter_bindings": bindings,
@@ -440,6 +469,7 @@ impl AgentSession {
             }
         }
         self.cache = RebuildCache::default();
+        self.last_assembly_build = None;
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -458,11 +488,61 @@ impl AgentSession {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        if ext == "hcasm" {
+            return self.tool_assembly_run(&json!({
+                "mode": "open",
+                "path": path_str,
+            }));
+        }
+
+        if ext == "step" || ext == "stp" {
+            if !path.is_file() {
+                return ToolResult::err(
+                    format!("STEP file not found: {}", path.display()),
+                    json!({ "path": path_str }),
+                );
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ImportedSTEP");
+            let mut imported_doc = PartDocument::empty(stem);
+            imported_doc.push_feature(
+                format!("STEP_Import_{stem}"),
+                FeatureKind::ImportedStep { path: path.clone() },
+            );
+            let prev_doc = std::mem::replace(&mut self.doc, imported_doc);
+            let prev_cache = std::mem::take(&mut self.cache);
+            self.rebuild();
+            if self.last_build.solid.is_none() {
+                let diags = Self::diagnostics_json(&self.last_build);
+                self.doc = prev_doc;
+                self.cache = prev_cache;
+                self.rebuild();
+                return ToolResult::err(
+                    format!("Failed to import STEP '{}': no valid solid produced", path.display()),
+                    json!({ "diagnostics": diags }),
+                );
+            }
+            self.history.push(prev_doc);
+            self.last_assembly_build = None;
+            return ToolResult::ok(self.state_summary_json());
+        }
+
         let loaded = if ext == "hcproj" {
-            let extract_dir = std::env::temp_dir().join("hainbuch_agent_hcproj");
+            static HCPROJ_EXTRACT_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = HCPROJ_EXTRACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let extract_dir = std::env::temp_dir().join(format!(
+                "hainbuch_agent_hcproj_{}_{}",
+                std::process::id(),
+                seq
+            ));
             match ProjectPackage::open_hcproj(&path, &extract_dir) {
                 Ok(pkg) => {
                     self.last_drawing = pkg.drawing;
+                    self.last_assembly = pkg.assembly;
                     pkg.part
                 }
                 Err(e) => return ToolResult::err(format!("Failed to open .hcproj: {e}"), json!({})),
@@ -477,6 +557,7 @@ impl AgentSession {
         self.history.push(self.doc.clone());
         self.doc = loaded;
         self.cache = RebuildCache::default();
+        self.last_assembly_build = None;
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -501,7 +582,11 @@ impl AgentSession {
             .to_ascii_lowercase();
 
         if ext == "hcproj" {
-            let pkg = ProjectPackage::from_part(self.doc.clone(), self.last_drawing.clone(), None);
+            let pkg = ProjectPackage::from_part(
+                self.doc.clone(),
+                self.last_drawing.clone(),
+                self.last_assembly.clone(),
+            );
             match pkg.save_hcproj(&path) {
                 Ok(manifest) => ToolResult::ok(json!({
                     "ok": true,
@@ -950,6 +1035,84 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+
+        // Optional Convert Entities: project 3D face boundary curves onto the sketch plane
+        let projected_curves_for_convert: Option<Vec<ProjectedInput2D>> =
+            if let Some(cfid) = args
+                .get("convert_face_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+            {
+                let Some(ref solid) = self.last_build.solid else {
+                    return ToolResult::err(
+                        "convert_face_id requires an active 3D solid",
+                        json!({ "convert_face_id": cfid }),
+                    );
+                };
+                let Some(feat) = self.doc.feature(fid) else {
+                    return ToolResult::err(format!("Feature #{fid} not found"), json!({}));
+                };
+                let target_frame = match &feat.kind {
+                    FeatureKind::Sketch {
+                        plane,
+                        plane_feature_id,
+                        ..
+                    } => {
+                        if let Some(pfid) = plane_feature_id {
+                            self.last_build
+                                .resolved_planes
+                                .iter()
+                                .find(|p| p.feature_id == Some(*pfid))
+                                .map(|p| p.frame)
+                                .unwrap_or_else(|| plane.to_frame())
+                        } else {
+                            plane.to_frame()
+                        }
+                    }
+                    FeatureKind::SketchOnFace {
+                        face_id,
+                        fallback_plane,
+                        ..
+                    } => solid
+                        .planar_face_frame(*face_id)
+                        .unwrap_or_else(|| fallback_plane.to_frame()),
+                    _ => {
+                        return ToolResult::err(
+                            format!(
+                                "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
+                                feat.name
+                            ),
+                            json!({}),
+                        );
+                    }
+                };
+                let curves = solid.project_face_boundary_2d(cfid, target_frame);
+                if curves.is_empty() {
+                    return ToolResult::err(
+                        format!("Face #{cfid} produced no projected 2D curves on sketch #{fid}"),
+                        json!({ "convert_face_id": cfid }),
+                    );
+                }
+                Some(
+                    curves
+                        .into_iter()
+                        .map(|c| match c {
+                            ProjectedCurve2D::Line { start, end } => {
+                                ProjectedInput2D::Line { start, end }
+                            }
+                            ProjectedCurve2D::Circle { cx, cy, radius } => {
+                                ProjectedInput2D::Circle { cx, cy, radius }
+                            }
+                            ProjectedCurve2D::Arc3Pt { start, mid, end } => {
+                                ProjectedInput2D::Arc3Pt { start, mid, end }
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
         let args_cloned = args.clone();
 
         match self.run_transactional(dry_run, auto_rollback, move |doc| {
@@ -1181,6 +1344,30 @@ impl AgentSession {
                 sketch.infer_relations(0.5, 2.0);
             }
 
+            let mut converted_entity_ids: Vec<EntityId> = Vec::new();
+            if let Some(ref projected) = projected_curves_for_convert {
+                let construction = args_cloned
+                    .get("convert_construction")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let fix_points = args_cloned
+                    .get("convert_fix_points")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                converted_entity_ids =
+                    sketch.add_projected_entities(projected, construction, fix_points);
+            }
+
+            let applied_repair = if args_cloned
+                .get("auto_repair")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sketch.auto_repair()
+            } else {
+                None
+            };
+
             let validation_errs = sketch.validate_inputs();
             if !validation_errs.is_empty() {
                 return Err(format!(
@@ -1197,6 +1384,8 @@ impl AgentSession {
                     "updated_circles": updated_circles,
                     "updated_rects": updated_rects,
                     "added_constraints": added_constraints,
+                    "converted_entity_ids": converted_entity_ids,
+                    "applied_repair": serde_json::to_value(&applied_repair).unwrap_or(Value::Null),
                     "entity_count": sketch.entities.len(),
                     "constraint_count": sketch.constraints.len(),
                 }),
@@ -1227,6 +1416,56 @@ impl AgentSession {
             .get("auto_rollback_on_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+
+        if ftype == "library_item" {
+            let Some(item_id) = args.get("item_id").and_then(|v| v.as_str()) else {
+                let valid_ids: Vec<String> = builtin_library().into_iter().map(|i| i.id).collect();
+                return ToolResult::err(
+                    "library_item requires 'item_id'",
+                    json!({ "valid_item_ids": valid_ids }),
+                );
+            };
+            let base = parse_base_plane(
+                args.get("plane")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("top"),
+            )
+            .unwrap_or(BasePlane::Top);
+            let offset_mm = args
+                .get("offset_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let plane_ref = PlaneRef::new(base, offset_mm);
+            let selected_face = args
+                .get("face_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .and_then(|fid| {
+                    self.last_build
+                        .mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(|fi| (fid, FaceSignature::from(fi)))
+                });
+            let item_id_owned = item_id.to_string();
+            return match self.run_transactional(dry_run, auto_rollback, move |doc| {
+                let created_ids =
+                    insert_library_item(doc, &item_id_owned, plane_ref, selected_face)?;
+                let primary_id = created_ids.last().copied();
+                Ok((
+                    primary_id,
+                    json!({
+                        "type": "library_item",
+                        "item_id": item_id_owned,
+                        "created_feature_ids": created_ids,
+                    }),
+                ))
+            }) {
+                Ok((_fid, payload)) => ToolResult::ok(payload),
+                Err(err_res) => err_res,
+            };
+        }
 
         let kind = match self.build_feature_kind_from_json(ftype, args) {
             Ok(k) => k,
@@ -2023,7 +2262,7 @@ impl AgentSession {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let png_bytes = render_part_png_with_options(
+        let render_res = render_part_png_detailed(
             self.last_build.solid.as_ref(),
             &self.last_build.mesh,
             &self.last_build.mass_props,
@@ -2033,6 +2272,7 @@ impl AgentSession {
             height,
             RenderOptions { ssaa, annotate_ids },
         );
+        let png_bytes = render_res.png_bytes;
 
         let saved_path = if let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) {
             let p = PathBuf::from(out_path);
@@ -2050,20 +2290,22 @@ impl AgentSession {
         };
 
         let b64 = encode_base64(&png_bytes);
-        ToolResult::ok_with_image(
-            json!({
-                "ok": true,
-                "preset": preset_str,
-                "width": width,
-                "height": height,
-                "ssaa": ssaa,
-                "annotate_ids": annotate_ids,
-                "png_bytes": png_bytes.len(),
-                "output_path": saved_path,
-                "mass_properties": Self::mass_props_json(&self.last_build),
-            }),
-            b64,
-        )
+        let mut payload = json!({
+            "ok": true,
+            "preset": preset_str,
+            "width": width,
+            "height": height,
+            "ssaa": ssaa,
+            "annotate_ids": annotate_ids,
+            "section_fallback": render_res.section_fallback,
+            "png_bytes": png_bytes.len(),
+            "output_path": saved_path,
+            "mass_properties": Self::mass_props_json(&self.last_build),
+        });
+        if render_res.section_fallback {
+            payload["warning"] = json!("OCCT section cut failed; rendered unsectioned part as fallback");
+        }
+        ToolResult::ok_with_image(payload, b64)
     }
 
     // -------------------------------------------------------------------------
@@ -2876,7 +3118,7 @@ impl AgentSession {
         // 6. Machinability notice for hard alloys
         if matches!(
             self.doc.material,
-            MaterialKind::TitaniumTi6Al4V | MaterialKind::Stainless304
+            MaterialKind::TitaniumTi6Al4V | MaterialKind::Stainless304 | MaterialKind::Inconel718
         ) {
             recommendations.push(format!(
                 "{} exhibits low thermal conductivity / work hardening — use rigid clamping, climb milling, and high-pressure coolant.",
@@ -2963,216 +3205,10 @@ impl AgentSession {
                     }
                 }
             }
-            "custom" => {
-                let asm_name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("AgentAssembly");
-                let mut doc = AssemblyDocument::empty(asm_name);
-                let Some(comps) = args.get("components").and_then(|v| v.as_array()) else {
-                    return ToolResult::err("mode='custom' requires 'components' array", json!({}));
-                };
-                for (idx, c) in comps.iter().enumerate() {
-                    let cname = c
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Component")
-                        .to_string();
-                    let pn = c
-                        .get("part_number")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("PART-{:03}", idx + 1));
-                    let translation = parse_vec3_opt(c.get("translation_mm")).unwrap_or([0.0, 0.0, 0.0]);
-                    let rotation = parse_vec3_opt(c.get("rotation_deg")).unwrap_or([0.0, 0.0, 0.0]);
-                    let fixed = c.get("fixed").and_then(|v| v.as_bool()).unwrap_or(idx == 0);
-                    let color = parse_vec3_opt(c.get("color"))
-                        .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                        .unwrap_or([0.72, 0.76, 0.80]);
-                    let src = c
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("active_part");
-
-                    match src.to_ascii_lowercase().as_str() {
-                        "active_part" | "current" => {
-                            doc.add_part_component(
-                                cname,
-                                pn,
-                                self.doc.clone(),
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        "sample_flange" | "flange" => {
-                            doc.add_part_component(
-                                cname,
-                                pn,
-                                PartDocument::sample_hainbuch_flange(),
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        "box" => {
-                            let sz = parse_vec3_opt(c.get("size_mm")).unwrap_or([40.0, 20.0, 40.0]);
-                            let mut part = PartDocument::empty(&cname);
-                            if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
-                                if let Some(m) = parse_material(ms) {
-                                    part.material = m;
-                                }
-                            }
-                            let mut sk = Sketch2D::new();
-                            sk.add_rectangle(0.0, 0.0, sz[0].max(0.5), sz[2].max(0.5), false);
-                            let sid = part.push_feature(
-                                "BoxSketch",
-                                FeatureKind::Sketch {
-                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    plane_feature_id: None,
-                                    sketch: sk,
-                                },
-                            );
-                            part.push_feature(
-                                "BoxExtrude",
-                                FeatureKind::ExtrudeBoss {
-                                    sketch_id: sid,
-                                    depth_mm: sz[1].max(0.5),
-                                    symmetric: false,
-                                    reverse: false,
-                                },
-                            );
-                            doc.add_part_component(
-                                cname,
-                                pn,
-                                part,
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        "cylinder" => {
-                            let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(30.0);
-                            let height = c.get("height_mm").and_then(|v| v.as_f64()).unwrap_or(40.0);
-                            let mut part = PartDocument::empty(&cname);
-                            if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
-                                if let Some(m) = parse_material(ms) {
-                                    part.material = m;
-                                }
-                            }
-                            let mut sk = Sketch2D::new();
-                            sk.add_circle(0.0, 0.0, (dia * 0.5).max(0.5), false);
-                            let sid = part.push_feature(
-                                "CylSketch",
-                                FeatureKind::Sketch {
-                                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                                    plane_feature_id: None,
-                                    sketch: sk,
-                                },
-                            );
-                            part.push_feature(
-                                "CylExtrude",
-                                FeatureKind::ExtrudeBoss {
-                                    sketch_id: sid,
-                                    depth_mm: height.max(0.5),
-                                    symmetric: false,
-                                    reverse: false,
-                                },
-                            );
-                            doc.add_part_component(
-                                cname,
-                                pn,
-                                part,
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        "hcad_path" => {
-                            let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
-                                return ToolResult::err(
-                                    format!("Component #{idx} source='hcad_path' requires 'path'"),
-                                    json!({}),
-                                );
-                            };
-                            let part = match PartDocument::load_from_file(&PathBuf::from(p)) {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    return ToolResult::err(
-                                        format!("Component #{idx}: failed to load '{p}': {e}"),
-                                        json!({}),
-                                    );
-                                }
-                            };
-                            doc.add_part_component(
-                                cname,
-                                pn,
-                                part,
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        "step_path" => {
-                            let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
-                                return ToolResult::err(
-                                    format!("Component #{idx} source='step_path' requires 'path'"),
-                                    json!({}),
-                                );
-                            };
-                            doc.add_step_component(
-                                cname,
-                                pn,
-                                PathBuf::from(p),
-                                translation,
-                                rotation,
-                                fixed,
-                                color,
-                            );
-                        }
-                        other => {
-                            return ToolResult::err(
-                                format!("Component #{idx}: unknown source '{other}'"),
-                                json!({ "valid": ["active_part", "sample_flange", "box", "cylinder", "hcad_path", "step_path"] }),
-                            );
-                        }
-                    }
-                }
-
-                if let Some(mates) = args.get("mates").and_then(|v| v.as_array()) {
-                    for (idx, m) in mates.iter().enumerate() {
-                        let mname = m
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                            .unwrap_or_else(|| format!("Mate_{}", idx + 1));
-                        let (Some(ca), Some(cb)) = (
-                            m.get("comp_a").and_then(|v| v.as_u64()).map(|n| n as u32),
-                            m.get("comp_b").and_then(|v| v.as_u64()).map(|n| n as u32),
-                        ) else {
-                            return ToolResult::err(
-                                format!("Mate #{idx} requires integer 'comp_a' and 'comp_b'"),
-                                json!({}),
-                            );
-                        };
-                        let mkind = match parse_mate_kind(m) {
-                            Ok(k) => k,
-                            Err(msg) => {
-                                return ToolResult::err(format!("Mate #{idx}: {msg}"), json!({}));
-                            }
-                        };
-                        let anchor_a = parse_mate_anchor(m.get("anchor_a"));
-                        let anchor_b = parse_mate_anchor(m.get("anchor_b"));
-                        doc.add_geometric_mate(mname, ca, cb, mkind, anchor_a, anchor_b);
-                    }
-                }
-                doc
-            }
+            "custom" => match self.build_custom_assembly(args) {
+                Ok(doc) => doc,
+                Err(err_res) => return err_res,
+            },
             other => {
                 return ToolResult::err(
                     format!("Unknown assembly mode '{other}'"),
@@ -3209,19 +3245,13 @@ impl AgentSession {
 
         let exported_step_path =
             if let Some(ep) = args.get("export_step_path").and_then(|v| v.as_str()) {
-                let Some(ref compound) = build.compound_solid else {
-                    return ToolResult::err(
-                        "Cannot export STEP: assembly produced no compound solid",
-                        json!({}),
-                    );
-                };
                 let p = PathBuf::from(ep);
                 if let Some(parent) = p.parent() {
                     if !parent.as_os_str().is_empty() {
                         let _ = std::fs::create_dir_all(parent);
                     }
                 }
-                if let Err(e) = compound.export_step(&p) {
+                if let Err(e) = build.export_assembly_step(&p, &asm.name) {
                     return ToolResult::err(format!("Failed to export assembly STEP: {e}"), json!({}));
                 }
                 Some(p.to_string_lossy().to_string())
@@ -3271,7 +3301,7 @@ impl AgentSession {
         let asm_name = asm.name.clone();
         self.last_assembly = Some(asm);
 
-        ToolResult::ok(json!({
+        let payload = json!({
             "ok": true,
             "assembly_name": asm_name,
             "solve_status": format!("{:?}", build.solve_status),
@@ -3293,7 +3323,9 @@ impl AgentSession {
             "exported_step_path": exported_step_path,
             "diagnostics": build.diagnostics,
             "elapsed_ms": build.elapsed_ms,
-        }))
+        });
+        self.last_assembly_build = Some(build);
+        ToolResult::ok(payload)
     }
 
     // -------------------------------------------------------------------------
@@ -3697,9 +3729,6 @@ impl AgentSession {
     // Tool 15: cad_export
     // -------------------------------------------------------------------------
     fn tool_export(&self, args: &Value) -> ToolResult {
-        let Some(ref solid) = self.last_build.solid else {
-            return ToolResult::err("No valid 3D solid available to export", json!({}));
-        };
         let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
@@ -3719,6 +3748,31 @@ impl AgentSession {
                     .unwrap_or("step")
                     .to_ascii_lowercase()
             });
+
+        if matches!(format.as_str(), "step" | "stp") {
+            if let (Some(ref asm_build), Some(ref asm)) =
+                (&self.last_assembly_build, &self.last_assembly)
+            {
+                return match asm_build.export_assembly_step(&p, &asm.name) {
+                    Ok(()) => {
+                        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        ToolResult::ok(json!({
+                            "ok": true,
+                            "format": format,
+                            "output_path": p.to_string_lossy(),
+                            "bytes_written": size,
+                            "assembly_name": asm.name,
+                            "component_count": asm_build.component_parts.len(),
+                        }))
+                    }
+                    Err(e) => ToolResult::err(format!("Assembly STEP export failed: {e}"), json!({})),
+                };
+            }
+        }
+
+        let Some(ref solid) = self.last_build.solid else {
+            return ToolResult::err("No valid 3D solid available to export", json!({}));
+        };
 
         let res = match format.as_str() {
             "step" | "stp" => solid.export_step(&p),
@@ -3755,6 +3809,562 @@ impl AgentSession {
             Err(e) => ToolResult::err(format!("Export failed: {e}"), json!({})),
         }
     }
+
+    fn build_custom_assembly(&self, args: &Value) -> Result<AssemblyDocument, ToolResult> {
+        let asm_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("AgentAssembly");
+        let mut doc = AssemblyDocument::empty(asm_name);
+        let Some(comps) = args.get("components").and_then(|v| v.as_array()) else {
+            return Err(ToolResult::err(
+                "mode='custom' requires 'components' array",
+                json!({}),
+            ));
+        };
+        for (idx, c) in comps.iter().enumerate() {
+            let cname = c
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Component")
+                .to_string();
+            let pn = c
+                .get("part_number")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("PART-{:03}", idx + 1));
+            let translation = parse_vec3_opt(c.get("translation_mm")).unwrap_or([0.0, 0.0, 0.0]);
+            let rotation = parse_vec3_opt(c.get("rotation_deg")).unwrap_or([0.0, 0.0, 0.0]);
+            let fixed = c.get("fixed").and_then(|v| v.as_bool()).unwrap_or(idx == 0);
+            let color = parse_vec3_opt(c.get("color"))
+                .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                .unwrap_or([0.72, 0.76, 0.80]);
+            let src = c
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active_part");
+
+            match src.to_ascii_lowercase().as_str() {
+                "active_part" | "current" => {
+                    doc.add_part_component(
+                        cname,
+                        pn,
+                        self.doc.clone(),
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                "sample_flange" | "flange" => {
+                    doc.add_part_component(
+                        cname,
+                        pn,
+                        PartDocument::sample_hainbuch_flange(),
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                "box" => {
+                    let sz = parse_vec3_opt(c.get("size_mm")).unwrap_or([40.0, 20.0, 40.0]);
+                    let mut part = PartDocument::empty(&cname);
+                    if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
+                        if let Some(m) = parse_material(ms) {
+                            part.material = m;
+                        }
+                    }
+                    let mut sk = Sketch2D::new();
+                    sk.add_rectangle(0.0, 0.0, sz[0].max(0.5), sz[2].max(0.5), false);
+                    let sid = part.push_feature(
+                        "BoxSketch",
+                        FeatureKind::Sketch {
+                            plane: PlaneRef::new(BasePlane::Top, 0.0),
+                            plane_feature_id: None,
+                            sketch: sk,
+                        },
+                    );
+                    part.push_feature(
+                        "BoxExtrude",
+                        FeatureKind::ExtrudeBoss {
+                            sketch_id: sid,
+                            depth_mm: sz[1].max(0.5),
+                            symmetric: false,
+                            reverse: false,
+                        },
+                    );
+                    doc.add_part_component(
+                        cname,
+                        pn,
+                        part,
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                "cylinder" => {
+                    let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                    let height = c.get("height_mm").and_then(|v| v.as_f64()).unwrap_or(40.0);
+                    let mut part = PartDocument::empty(&cname);
+                    if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
+                        if let Some(m) = parse_material(ms) {
+                            part.material = m;
+                        }
+                    }
+                    let mut sk = Sketch2D::new();
+                    sk.add_circle(0.0, 0.0, (dia * 0.5).max(0.5), false);
+                    let sid = part.push_feature(
+                        "CylSketch",
+                        FeatureKind::Sketch {
+                            plane: PlaneRef::new(BasePlane::Top, 0.0),
+                            plane_feature_id: None,
+                            sketch: sk,
+                        },
+                    );
+                    part.push_feature(
+                        "CylExtrude",
+                        FeatureKind::ExtrudeBoss {
+                            sketch_id: sid,
+                            depth_mm: height.max(0.5),
+                            symmetric: false,
+                            reverse: false,
+                        },
+                    );
+                    doc.add_part_component(
+                        cname,
+                        pn,
+                        part,
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                "hcad_path" => {
+                    let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx} source='hcad_path' requires 'path'"),
+                            json!({}),
+                        ));
+                    };
+                    let part = match PartDocument::load_from_file(&PathBuf::from(p)) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return Err(ToolResult::err(
+                                format!("Component #{idx}: failed to load '{p}': {e}"),
+                                json!({}),
+                            ));
+                        }
+                    };
+                    doc.add_part_component(
+                        cname,
+                        pn,
+                        part,
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                "step_path" => {
+                    let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx} source='step_path' requires 'path'"),
+                            json!({}),
+                        ));
+                    };
+                    doc.add_step_component(
+                        cname,
+                        pn,
+                        PathBuf::from(p),
+                        translation,
+                        rotation,
+                        fixed,
+                        color,
+                    );
+                }
+                other => {
+                    return Err(ToolResult::err(
+                        format!("Component #{idx}: unknown source '{other}'"),
+                        json!({ "valid": ["active_part", "sample_flange", "box", "cylinder", "hcad_path", "step_path"] }),
+                    ));
+                }
+            }
+        }
+
+        if let Some(mates) = args.get("mates").and_then(|v| v.as_array()) {
+            for (idx, m) in mates.iter().enumerate() {
+                let mname = m
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Mate_{}", idx + 1));
+                let (Some(ca), Some(cb)) = (
+                    m.get("comp_a").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    m.get("comp_b").and_then(|v| v.as_u64()).map(|n| n as u32),
+                ) else {
+                    return Err(ToolResult::err(
+                        format!("Mate #{idx} requires integer 'comp_a' and 'comp_b'"),
+                        json!({}),
+                    ));
+                };
+                let mkind = match parse_mate_kind(m) {
+                    Ok(k) => k,
+                    Err(msg) => {
+                        return Err(ToolResult::err(format!("Mate #{idx}: {msg}"), json!({})));
+                    }
+                };
+                let anchor_a = parse_mate_anchor(m.get("anchor_a"));
+                let anchor_b = parse_mate_anchor(m.get("anchor_b"));
+                doc.add_geometric_mate(mname, ca, cb, mkind, anchor_a, anchor_b);
+            }
+        }
+        Ok(doc)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 22: cad_featureworks
+    // -------------------------------------------------------------------------
+    fn tool_featureworks(&self) -> ToolResult {
+        let Some(ref solid) = self.last_build.solid else {
+            return ToolResult::err(
+                "No valid 3D solid available for FeatureWorks recognition",
+                json!({}),
+            );
+        };
+        let report = recognize_brep_features(
+            solid,
+            &self.last_build.mesh,
+            &self.last_build.detected_threads,
+        );
+        ToolResult::ok(json!({
+            "ok": true,
+            "part_name": self.doc.name,
+            "hole_count": report.holes.len(),
+            "thread_count": report.threads.len(),
+            "fillet_count": report.fillets.len(),
+            "chamfer_count": report.chamfers.len(),
+            "pocket_count": report.pockets.len(),
+            "holes": report.holes,
+            "threads": report.threads,
+            "fillets": report.fillets,
+            "chamfers": report.chamfers,
+            "pockets": report.pockets,
+            "geometry_audit": report.geometry_audit,
+            "summary_de": report.summary_de,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 23: cad_design_table
+    // -------------------------------------------------------------------------
+    fn tool_design_table(&mut self, args: &Value) -> ToolResult {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "list" => {
+                let configs: Vec<Value> = self
+                    .doc
+                    .configurations
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "name": c.name,
+                            "suppressed_features": c.suppressed_features,
+                            "parameter_overrides": c.parameter_overrides,
+                            "material_override": c.material_override.map(|m| format!("{m:?}")),
+                        })
+                    })
+                    .collect();
+                ToolResult::ok(json!({
+                    "ok": true,
+                    "action": "list",
+                    "active_configuration": self.doc.active_configuration,
+                    "configuration_count": configs.len(),
+                    "configurations": configs,
+                }))
+            }
+            "export_csv" => {
+                let csv = export_configurations_csv(&self.doc);
+                ToolResult::ok(json!({
+                    "ok": true,
+                    "action": "export_csv",
+                    "configuration_count": self.doc.configurations.len(),
+                    "csv": csv,
+                }))
+            }
+            "import_csv" => {
+                let Some(csv_str) = args.get("csv").and_then(|v| v.as_str()) else {
+                    return ToolResult::err("action='import_csv' requires 'csv' string", json!({}));
+                };
+                let mut working = self.doc.clone();
+                match import_configurations_csv(&mut working, csv_str) {
+                    Ok(report) => {
+                        self.history.push(self.doc.clone());
+                        self.doc = working;
+                        let config_names: Vec<String> = self
+                            .doc
+                            .configurations
+                            .iter()
+                            .map(|c| c.name.clone())
+                            .collect();
+                        ToolResult::ok(json!({
+                            "ok": true,
+                            "action": "import_csv",
+                            "configs_imported": report.configs_imported,
+                            "parameters_mapped": report.parameters_mapped,
+                            "warnings": report.warnings,
+                            "configurations": config_names,
+                        }))
+                    }
+                    Err(msg) => ToolResult::err(msg, json!({ "action": "import_csv" })),
+                }
+            }
+            "activate" => {
+                let cfg_name = args
+                    .get("config_name")
+                    .or_else(|| args.get("name"))
+                    .and_then(|v| v.as_str());
+                let Some(cfg_name) = cfg_name else {
+                    return ToolResult::err(
+                        "action='activate' requires 'config_name' string",
+                        json!({}),
+                    );
+                };
+                let prev = self.doc.clone();
+                if !self.doc.activate_configuration(cfg_name) {
+                    let available: Vec<String> = self
+                        .doc
+                        .configurations
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    return ToolResult::err(
+                        format!("Configuration '{cfg_name}' not found"),
+                        json!({ "available": available }),
+                    );
+                }
+                self.history.push(prev);
+                self.rebuild();
+                ToolResult::ok(json!({
+                    "ok": !self.last_build.has_errors(),
+                    "action": "activate",
+                    "active_configuration": self.doc.active_configuration,
+                    "material": format!("{:?}", self.doc.material),
+                    "mass_properties": Self::mass_props_json(&self.last_build),
+                    "resolved_parameters": self.last_build.resolved_parameters,
+                    "diagnostics": Self::diagnostics_json(&self.last_build),
+                }))
+            }
+            other => ToolResult::err(
+                format!("Unknown design_table action '{other}'"),
+                json!({ "valid": ["export_csv", "import_csv", "activate", "list"] }),
+            ),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 24: cad_modal_analysis
+    // -------------------------------------------------------------------------
+    fn tool_modal_analysis(&self, args: &Value) -> ToolResult {
+        let Some(ref solid) = self.last_build.solid else {
+            return ToolResult::err(
+                "No valid 3D solid available for modal analysis",
+                json!({}),
+            );
+        };
+        let num_modes = args
+            .get("num_modes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4)
+            .clamp(1, 6) as usize;
+        let mut cfg = FemConfig::default();
+        cfg.material = self.doc.material;
+        if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
+            cfg.grid_resolution = (res as usize).clamp(4, 20);
+        }
+        if let Some(m) = args.get("mesher").and_then(|v| v.as_str()) {
+            cfg.mesher = match m.to_ascii_lowercase().as_str() {
+                "tet4" | "gmsh" | "conformal" | "conformal_tet4" => {
+                    FemMesherKind::ConformalTet4Gmsh
+                }
+                "tet10" | "quadratic" | "conformal_tet10" => FemMesherKind::ConformalTet10Gmsh,
+                "hex8" | "voxel" => FemMesherKind::VoxelHex8,
+                _ => FemMesherKind::AutoConformalTet4,
+            };
+        }
+        if let Some(fs) = args.get("fixed_side").and_then(|v| v.as_str()) {
+            if let Some(side) = parse_boundary_side(fs) {
+                cfg.fixed_side = side;
+            }
+        }
+        let fixed_face_ids = parse_u32_vec(args.get("fixed_face_ids"));
+        if !fixed_face_ids.is_empty() {
+            cfg.fixed_face_ids = fixed_face_ids;
+        }
+
+        let res = run_modal_analysis(
+            solid,
+            &self.last_build.mesh,
+            &self.last_build.mass_props,
+            &cfg,
+            num_modes,
+        );
+        let modes_json: Vec<Value> = res
+            .modes
+            .iter()
+            .map(|m| {
+                json!({
+                    "mode_index": m.mode_index,
+                    "frequency_hz": m.frequency_hz,
+                    "omega_rad_s": m.omega_rad_s,
+                    "vertex_count": m.vertex_amplitudes.len(),
+                })
+            })
+            .collect();
+        ToolResult::ok(json!({
+            "ok": matches!(res.status, FemStatus::Valid) && !res.modes.is_empty(),
+            "status": format!("{:?}", res.status),
+            "mesher_used": res.mesher_used,
+            "num_elements": res.num_elements,
+            "num_nodes": res.num_nodes,
+            "fixed_face_ids": cfg.fixed_face_ids,
+            "mode_count": modes_json.len(),
+            "modes": modes_json,
+            "elapsed_ms": res.elapsed_ms,
+            "warnings": res.warnings,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 25: cad_motion_study
+    // -------------------------------------------------------------------------
+    fn tool_motion_study(&mut self, args: &Value) -> ToolResult {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                if args.get("components").is_some() {
+                    "custom"
+                } else if self.last_assembly.is_some() {
+                    "active"
+                } else {
+                    "sample_chuck"
+                }
+            });
+
+        let asm = match mode.to_ascii_lowercase().as_str() {
+            "sample_chuck" | "sample" | "chuck" => AssemblyDocument::sample_hainbuch_chuck_assembly(),
+            "active" | "inspect" => match self.last_assembly.clone() {
+                Some(a) => a,
+                None => {
+                    return ToolResult::err(
+                        "No active assembly in session; pass mode='sample_chuck' or mode='custom'",
+                        json!({}),
+                    );
+                }
+            },
+            "custom" => match self.build_custom_assembly(args) {
+                Ok(doc) => doc,
+                Err(err_res) => return err_res,
+            },
+            other => {
+                return ToolResult::err(
+                    format!("Unknown motion_study mode '{other}'"),
+                    json!({ "valid": ["sample_chuck", "custom", "active"] }),
+                );
+            }
+        };
+
+        let component_id = match args.get("component_id") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => asm
+                .components
+                .iter()
+                .find(|c| !c.fixed && !c.suppressed)
+                .or_else(|| asm.components.first())
+                .map(|c| c.id.to_string())
+                .unwrap_or_else(|| "1".to_string()),
+        };
+
+        let motion_kind_str = args
+            .get("motion_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("translate_mm")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match motion_kind_str.as_str() {
+            "rotate_deg" | "rotate" | "rotation" => MotionKind::RotateDeg,
+            "translate_mm" | "translate" | "translation" => MotionKind::TranslateMm,
+            other => {
+                return ToolResult::err(
+                    format!("Unknown motion_kind '{other}'"),
+                    json!({ "valid": ["rotate_deg", "translate_mm"] }),
+                );
+            }
+        };
+
+        let axis_origin = parse_vec3_opt(args.get("axis_origin")).unwrap_or([0.0, 0.0, 0.0]);
+        let axis_dir = parse_vec3_opt(args.get("axis_dir")).unwrap_or([0.0, 1.0, 0.0]);
+        let start_val = args
+            .get("start_val")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let default_end = match kind {
+            MotionKind::RotateDeg => 90.0,
+            MotionKind::TranslateMm => 20.0,
+        };
+        let end_val = args
+            .get("end_val")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default_end);
+        let steps = args
+            .get("steps")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .clamp(1, 60) as usize;
+
+        let report = run_motion_study(
+            &asm,
+            &component_id,
+            axis_origin,
+            axis_dir,
+            kind,
+            start_val,
+            end_val,
+            steps,
+        );
+        let asm_name = asm.name.clone();
+        self.last_assembly = Some(asm);
+
+        ToolResult::ok(json!({
+            "ok": !report.frames.is_empty(),
+            "assembly_name": asm_name,
+            "component_id": report.component_id,
+            "component_name": report.component_name,
+            "motion_kind": match report.kind {
+                MotionKind::RotateDeg => "rotate_deg",
+                MotionKind::TranslateMm => "translate_mm",
+            },
+            "start_val": report.start_val,
+            "end_val": report.end_val,
+            "steps": report.steps,
+            "any_collision": report.any_collision,
+            "first_collision_value": report.first_collision_value,
+            "overall_min_clearance_mm": report.overall_min_clearance_mm,
+            "frames": report.frames,
+            "elapsed_ms": report.elapsed_ms,
+            "warnings": report.warnings,
+        }))
+    }
 }
 
 // =============================================================================
@@ -3774,15 +4384,7 @@ fn parse_base_plane(s: &str) -> Option<BasePlane> {
 }
 
 fn parse_material(s: &str) -> Option<MaterialKind> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "42crmo4" | "steel" | "alloysteel42crmo4" => Some(MaterialKind::AlloySteel42CrMo4),
-        "6061" | "alu" | "aluminum" | "aluminum6061" => Some(MaterialKind::Aluminum6061),
-        "304" | "stainless" | "stainless304" => Some(MaterialKind::Stainless304),
-        "ti6al4v" | "titanium" | "titaniumti6al4v" => Some(MaterialKind::TitaniumTi6Al4V),
-        "brass" | "cuzn39pb3" | "brasscuzn39pb3" => Some(MaterialKind::BrassCuZn39Pb3),
-        "pom" | "delrin" | "pomdelrin" => Some(MaterialKind::PomDelrin),
-        _ => None,
-    }
+    MaterialKind::from_str_alias(s)
 }
 
 fn parse_boundary_side(s: &str) -> Option<BoundarySide> {
@@ -4384,4 +4986,62 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cad_open_supports_hcasm_and_hcproj_preserves_assembly_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_session_open_rt_{}_{}",
+            std::process::id(),
+            hainbuch_core::live_sync::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Save a sample assembly to .hcasm and open it via cad_open
+        let hcasm_path = dir.join("chuck.hcasm");
+        let sample_asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        sample_asm.save_to_file(&hcasm_path).unwrap();
+
+        let mut sess = AgentSession::new_sample_flange();
+        let res_open = sess.call_tool(
+            "cad_open",
+            &json!({ "path": hcasm_path.to_string_lossy() }),
+        );
+        assert!(!res_open.is_error, "cad_open(.hcasm) failed: {}", res_open.payload);
+        assert!(sess.last_assembly.is_some());
+        assert_eq!(
+            sess.last_assembly.as_ref().unwrap().components.len(),
+            sample_asm.components.len()
+        );
+
+        // 2. Save .hcproj and reopen in a fresh session -> last_assembly must survive roundtrip
+        let hcproj_path = dir.join("project.hcproj");
+        let res_save = sess.call_tool(
+            "cad_save",
+            &json!({ "path": hcproj_path.to_string_lossy() }),
+        );
+        assert!(!res_save.is_error, "cad_save(.hcproj) failed: {}", res_save.payload);
+
+        let mut sess2 = AgentSession::default();
+        assert!(sess2.last_assembly.is_none());
+        let res_reopen = sess2.call_tool(
+            "cad_open",
+            &json!({ "path": hcproj_path.to_string_lossy() }),
+        );
+        assert!(
+            !res_reopen.is_error,
+            "cad_open(.hcproj) failed: {}",
+            res_reopen.payload
+        );
+        let loaded_asm = sess2
+            .last_assembly
+            .expect("cad_open(.hcproj) must restore saved assembly");
+        assert_eq!(loaded_asm.components.len(), sample_asm.components.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

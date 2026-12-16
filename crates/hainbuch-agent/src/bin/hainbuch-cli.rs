@@ -7,8 +7,10 @@
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
+//!   hainbuch-cli featureworks <file.hcad|.hcproj|.step>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
+//!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]
 //!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
 //!   hainbuch-cli batch <script.json>
 //!       Executes a JSON array of `{ "tool": "cad_...", "args": { ... } }` steps in one session!
@@ -59,8 +61,10 @@ fn print_usage() {
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
+           featureworks <file.hcad|.hcproj|.step>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
+           modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]\n  \
            drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
            batch <steps.json>  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})\n",
         env!("CARGO_PKG_VERSION")
@@ -184,6 +188,40 @@ fn main() -> ExitCode {
                         "stock_allowance_mm": stock_allow,
                         "min_wall_mm": min_wall,
                         "min_fillet_mm": min_fillet,
+                    }),
+                )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "featureworks" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step>");
+                return ExitCode::FAILURE;
+            };
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool("cad_featureworks", &json!({}))),
+                Err(e) => print_result(&e),
+            }
+        }
+        "modal" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]");
+                return ExitCode::FAILURE;
+            };
+            let modes: u64 = flag_val(&args, "--modes")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4);
+            let res: u64 = flag_val(&args, "--res")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8);
+            match open_session(path) {
+                Ok(mut s) => print_result(&s.call_tool(
+                    "cad_modal_analysis",
+                    &json!({
+                        "num_modes": modes,
+                        "mesher": flag_val(&args, "--mesher").unwrap_or("auto"),
+                        "grid_resolution": res,
+                        "fixed_side": flag_val(&args, "--fixed").unwrap_or("bottom"),
                     }),
                 )),
                 Err(e) => print_result(&e),

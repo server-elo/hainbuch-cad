@@ -151,15 +151,24 @@ impl ProjectPackage {
         all_entries.push(("manifest.json".to_string(), manifest_bytes));
         all_entries.extend(entries);
 
-        let zip_bytes = write_zip_store(&all_entries);
+        let zip_bytes = write_zip_store(&all_entries)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp_path = path.with_extension("hcproj.tmp");
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project");
+        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
         std::fs::write(&tmp_path, &zip_bytes)?;
-        std::fs::rename(&tmp_path, path)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(manifest)
     }
 
@@ -181,6 +190,28 @@ impl ProjectPackage {
             });
         }
 
+        // Require primary manifest entries to be covered by the SHA-256 inventory
+        if !manifest.sha256_inventory.contains_key(&manifest.active_part_entry) {
+            return Err(CoreError::InvalidDocument(format!(
+                "Aktives Teil '{}' fehlt im SHA-256-Inventar",
+                manifest.active_part_entry
+            )));
+        }
+        if let Some(ref d_entry) = manifest.drawing_entry {
+            if !manifest.sha256_inventory.contains_key(d_entry) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Zeichnung '{d_entry}' fehlt im SHA-256-Inventar"
+                )));
+            }
+        }
+        if let Some(ref a_entry) = manifest.assembly_entry {
+            if !manifest.sha256_inventory.contains_key(a_entry) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Baugruppe '{a_entry}' fehlt im SHA-256-Inventar"
+                )));
+            }
+        }
+
         // Verify SHA-256 integrity of every archived asset
         for (entry_name, expected_sha) in &manifest.sha256_inventory {
             let bytes = files.get(entry_name).ok_or_else(|| {
@@ -194,11 +225,16 @@ impl ProjectPackage {
             }
         }
 
-        // Extract embedded imports safely (preventing path traversal)
+        // Extract ONLY verified embedded imports safely (preventing path traversal & unverified drops)
         std::fs::create_dir_all(extract_dir)?;
         for (entry_name, bytes) in &files {
             if let Some(fname) = entry_name.strip_prefix("imports/") {
-                if fname.is_empty() || fname.contains("..") || fname.contains('/') || fname.contains('\\') {
+                if !manifest.sha256_inventory.contains_key(entry_name) {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Unverifizierter Import-Eintrag nicht im SHA-256-Inventar: {entry_name}"
+                    )));
+                }
+                if !is_safe_import_filename(fname) {
                     return Err(CoreError::InvalidDocument(format!(
                         "Ungueltiger Import-Pfad im Paket: {entry_name}"
                     )));
@@ -220,8 +256,8 @@ impl ProjectPackage {
                 .map_err(|e| CoreError::InvalidDocument(format!("Ungueltiges UTF-8: {e}")))?,
         )?;
 
-        // Remap portable `imports/<file>` references to extracted local paths
-        remap_part_steps(&mut part, extract_dir);
+        // Remap portable `imports/<file>` references to extracted local paths (rejecting traversal/host paths)
+        remap_part_steps(&mut part, extract_dir, &manifest.sha256_inventory)?;
 
         let drawing = if let Some(ref d_entry) = manifest.drawing_entry {
             if let Some(b) = files.get(d_entry) {
@@ -240,7 +276,7 @@ impl ProjectPackage {
                 let s = std::str::from_utf8(b)
                     .map_err(|e| CoreError::InvalidDocument(format!("Assembly UTF-8: {e}")))?;
                 let mut asm = AssemblyDocument::from_json_str(s)?;
-                remap_assembly_steps(&mut asm, extract_dir);
+                remap_assembly_steps(&mut asm, extract_dir, &manifest.sha256_inventory)?;
                 Some(asm)
             } else {
                 None
@@ -346,35 +382,84 @@ fn embed_assembly_steps(
     Ok(())
 }
 
-fn remap_step_path(step_path: &mut PathBuf, extract_dir: &Path) {
-    let s = step_path.to_string_lossy().replace('\\', "/");
-    if let Some(fname) = s.strip_prefix("imports/") {
-        *step_path = extract_dir.join("imports").join(fname);
-    }
+fn is_safe_import_filename(fname: &str) -> bool {
+    !fname.is_empty()
+        && fname != "."
+        && fname != ".."
+        && !fname.contains("..")
+        && !fname.contains('/')
+        && !fname.contains('\\')
+        && !fname.contains('\0')
+        && !fname.contains(':')
+        && !Path::new(fname).is_absolute()
 }
 
-fn remap_part_steps(part: &mut PartDocument, extract_dir: &Path) {
+fn remap_step_path(
+    step_path: &mut PathBuf,
+    extract_dir: &Path,
+    inventory: &BTreeMap<String, String>,
+) -> Result<(), CoreError> {
+    let raw = step_path.to_string_lossy();
+    if step_path.is_absolute() || raw.contains('\\') || raw.contains('\0') {
+        return Err(CoreError::InvalidDocument(format!(
+            "Unsicherer STEP-Pfad im .hcproj Paket abgelehnt: '{}'",
+            step_path.display()
+        )));
+    }
+    let Some(fname) = raw.strip_prefix("imports/") else {
+        return Err(CoreError::InvalidDocument(format!(
+            "Externer STEP-Pfad ausserhalb von imports/ im .hcproj Paket abgelehnt: '{}'",
+            step_path.display()
+        )));
+    };
+    if !is_safe_import_filename(fname) {
+        return Err(CoreError::InvalidDocument(format!(
+            "Path-Traversal im STEP-Pfad abgelehnt: '{}'",
+            step_path.display()
+        )));
+    }
+    let canonical_key = format!("imports/{fname}");
+    if !inventory.contains_key(&canonical_key) {
+        return Err(CoreError::InvalidDocument(format!(
+            "Referenzierter STEP-Import '{canonical_key}' fehlt im SHA-256-Inventar"
+        )));
+    }
+    *step_path = extract_dir.join("imports").join(fname);
+    Ok(())
+}
+
+fn remap_part_steps(
+    part: &mut PartDocument,
+    extract_dir: &Path,
+    inventory: &BTreeMap<String, String>,
+) -> Result<(), CoreError> {
     for feat in &mut part.features {
         if let FeatureKind::ImportedStep { path: step_path } = &mut feat.kind {
-            remap_step_path(step_path, extract_dir);
+            remap_step_path(step_path, extract_dir, inventory)?;
         }
     }
+    Ok(())
 }
 
-fn remap_assembly_steps(asm: &mut AssemblyDocument, extract_dir: &Path) {
+fn remap_assembly_steps(
+    asm: &mut AssemblyDocument,
+    extract_dir: &Path,
+    inventory: &BTreeMap<String, String>,
+) -> Result<(), CoreError> {
     for comp in &mut asm.components {
         match &mut comp.source {
             ComponentSource::StepFile { path: step_path } => {
-                remap_step_path(step_path, extract_dir);
+                remap_step_path(step_path, extract_dir, inventory)?;
             }
             ComponentSource::EmbeddedPart(part) => {
-                remap_part_steps(part, extract_dir);
+                remap_part_steps(part, extract_dir, inventory)?;
             }
             ComponentSource::SubAssembly(sub) => {
-                remap_assembly_steps(sub, extract_dir);
+                remap_assembly_steps(sub, extract_dir, inventory)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Standard IEEE 802.3 CRC-32 for PKWARE ZIP archive compatibility.
@@ -394,15 +479,25 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Writes a valid standard PKWARE ZIP (STORE, version 2.0) archive readable by OS tools & ZIP libraries.
-fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, CoreError> {
+    let count = u16::try_from(entries.len()).map_err(|_| {
+        CoreError::InvalidDocument("Zu viele Eintraege fuer Standard-ZIP (max 65535)".into())
+    })?;
     let mut out = Vec::new();
     let mut central = Vec::new();
 
     for (name, data) in entries {
         let name_b = name.as_bytes();
+        let name_len = u16::try_from(name_b.len()).map_err(|_| {
+            CoreError::InvalidDocument(format!("ZIP-Dateiname zu lang: '{name}'"))
+        })?;
+        let size = u32::try_from(data.len()).map_err(|_| {
+            CoreError::InvalidDocument(format!("ZIP-Eintrag '{name}' ueberschreitet 4 GiB"))
+        })?;
+        let local_offset = u32::try_from(out.len()).map_err(|_| {
+            CoreError::InvalidDocument("ZIP-Archiv ueberschreitet 4 GiB".into())
+        })?;
         let crc = crc32_ieee(data);
-        let size = data.len() as u32;
-        let local_offset = out.len() as u32;
 
         // Local file header (PK\x03\x04)
         out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
@@ -414,7 +509,7 @@ fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_b);
         out.extend_from_slice(data);
@@ -430,7 +525,7 @@ fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central.extend_from_slice(&0u16.to_le_bytes()); // comment len
         central.extend_from_slice(&0u16.to_le_bytes()); // disk start
@@ -440,12 +535,15 @@ fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         central.extend_from_slice(name_b);
     }
 
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
+    let cd_offset = u32::try_from(out.len()).map_err(|_| {
+        CoreError::InvalidDocument("ZIP Central-Directory Offset ueberschreitet 4 GiB".into())
+    })?;
+    let cd_size = u32::try_from(central.len()).map_err(|_| {
+        CoreError::InvalidDocument("ZIP Central-Directory Groesse ueberschreitet 4 GiB".into())
+    })?;
     out.extend_from_slice(&central);
 
     // End of central directory record (PK\x05\x06)
-    let count = entries.len() as u16;
     out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -454,24 +552,31 @@ fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(&cd_size.to_le_bytes());
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out
+    Ok(out)
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "Offset-Ueberlauf im ZIP-Header".to_string())?;
     let slice = b
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| "Unerwartetes Dateiende im ZIP-Header".to_string())?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "Offset-Ueberlauf im ZIP-Header".to_string())?;
     let slice = b
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| "Unerwartetes Dateiende im ZIP-Header".to_string())?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    const MAX_ZIP_ENTRIES: usize = 16_384;
     if raw.len() < 22 {
         return Err("Datei ist zu kurz fuer ein .hcproj ZIP-Archiv".into());
     }
@@ -486,38 +591,69 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     }
     let eocd = eocd_off.ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
     let total_entries = read_u16_le(raw, eocd + 10)? as usize;
+    if total_entries > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Zu viele ZIP-Eintraege ({total_entries} > {MAX_ZIP_ENTRIES})"
+        ));
+    }
+    let cd_size = read_u32_le(raw, eocd + 12)? as usize;
     let cd_offset = read_u32_le(raw, eocd + 16)? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "Central-Directory Offset-Ueberlauf".to_string())?;
+    if cd_end > eocd {
+        return Err("Central Directory ueberlappt oder ueberschreitet EOCD".into());
+    }
 
     let mut out = BTreeMap::new();
     let mut pos = cd_offset;
     for _ in 0..total_entries {
+        if pos >= cd_end {
+            return Err("Unerwartetes Ende des Central Directory".into());
+        }
         if read_u32_le(raw, pos)? != 0x0201_4B50 {
             return Err("Ungueltige Central-Directory-Signatur".into());
         }
-        let method = read_u16_le(raw, pos + 10)?;
+        let method = read_u16_le(raw, pos.checked_add(10).ok_or("Offset-Ueberlauf")?)?;
         if method != 0 {
             return Err(format!("Nicht unterstuetzte ZIP-Kompressionsmethode {method} (erwartet STORE=0)"));
         }
-        let expected_crc = read_u32_le(raw, pos + 16)?;
-        let comp_size = read_u32_le(raw, pos + 20)? as usize;
-        let name_len = read_u16_le(raw, pos + 28)? as usize;
-        let extra_len = read_u16_le(raw, pos + 30)? as usize;
-        let comment_len = read_u16_le(raw, pos + 32)? as usize;
-        let local_off = read_u32_le(raw, pos + 42)? as usize;
+        let expected_crc = read_u32_le(raw, pos.checked_add(16).ok_or("Offset-Ueberlauf")?)?;
+        let comp_size = read_u32_le(raw, pos.checked_add(20).ok_or("Offset-Ueberlauf")?)? as usize;
+        let uncomp_size = read_u32_le(raw, pos.checked_add(24).ok_or("Offset-Ueberlauf")?)? as usize;
+        if comp_size != uncomp_size {
+            return Err(format!(
+                "STORE ZIP-Eintrag hat abweichende Groessen (comp={comp_size}, uncomp={uncomp_size})"
+            ));
+        }
+        let name_len = read_u16_le(raw, pos.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
+        let extra_len = read_u16_le(raw, pos.checked_add(30).ok_or("Offset-Ueberlauf")?)? as usize;
+        let comment_len = read_u16_le(raw, pos.checked_add(32).ok_or("Offset-Ueberlauf")?)? as usize;
+        let local_off = read_u32_le(raw, pos.checked_add(42).ok_or("Offset-Ueberlauf")?)? as usize;
 
+        let name_start = pos.checked_add(46).ok_or("Offset-Ueberlauf")?;
+        let name_end = name_start.checked_add(name_len).ok_or("Offset-Ueberlauf")?;
         let name_bytes = raw
-            .get(pos + 46..pos + 46 + name_len)
+            .get(name_start..name_end)
             .ok_or_else(|| "Ungueltige Dateinamenlaenge".to_string())?;
         let name = std::str::from_utf8(name_bytes)
             .map_err(|e| format!("Ungueltiger UTF-8 Dateiname im Archiv: {e}"))?
             .to_string();
 
+        if out.contains_key(&name) {
+            return Err(format!("Doppelter ZIP-Eintrag '{name}' abgelehnt"));
+        }
+
         if read_u32_le(raw, local_off)? != 0x0403_4B50 {
             return Err(format!("Ungueltiger Local-Header fuer '{name}'"));
         }
-        let l_name_len = read_u16_le(raw, local_off + 26)? as usize;
-        let l_extra_len = read_u16_le(raw, local_off + 28)? as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let l_name_len = read_u16_le(raw, local_off.checked_add(26).ok_or("Offset-Ueberlauf")?)? as usize;
+        let l_extra_len = read_u16_le(raw, local_off.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
+        let data_start = local_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(l_name_len))
+            .and_then(|v| v.checked_add(l_extra_len))
+            .ok_or_else(|| "Offset-Ueberlauf im Local-Header".to_string())?;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| "Groessenueberlauf im ZIP-Archiv".to_string())?;
@@ -529,7 +665,10 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
             return Err(format!("CRC-32 Fehler fuer '{name}'"));
         }
         out.insert(name, data.to_vec());
-        pos += 46 + name_len + extra_len + comment_len;
+        pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "Central-Directory Zeigerueberlauf".to_string())?;
     }
     Ok(out)
 }
@@ -628,6 +767,95 @@ mod tests {
         let out = loaded_asm.solve_and_build(0.3);
         assert_eq!(out.components.len(), 1);
         assert!((out.components[0].volume_mm3 - bolt_vol).abs() < 2.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn hcproj_rejects_zip_slip_external_host_paths_and_unverified_imports() {
+        let tmp_root = std::env::temp_dir().join("hainbuch_hcproj_zipslip_security_test");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        // Helper to pack a crafted .hcproj with valid manifest SHA-256 for the part JSON
+        let write_crafted = |name: &str, part: &PartDocument, extra_entries: Vec<(String, Vec<u8>)>| -> PathBuf {
+            let part_entry = "parts/Evil.hcad".to_string();
+            let part_bytes = serde_json::to_vec_pretty(part).unwrap();
+            let mut inv = BTreeMap::new();
+            inv.insert(part_entry.clone(), sha256_hex(&part_bytes));
+            let manifest = ProjectManifest {
+                schema_version: PROJECT_PACKAGE_VERSION,
+                project_name: "Evil".into(),
+                created_utc_epoch_s: 0,
+                active_part_entry: part_entry.clone(),
+                drawing_entry: None,
+                assembly_entry: None,
+                sha256_inventory: inv,
+            };
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            let mut entries = vec![
+                ("manifest.json".to_string(), manifest_bytes),
+                (part_entry, part_bytes),
+            ];
+            entries.extend(extra_entries);
+            let zip = write_zip_store(&entries).unwrap();
+            let p = tmp_root.join(name);
+            std::fs::write(&p, zip).unwrap();
+            p
+        };
+
+        // Case 1: Zip-Slip traversal in PartDocument ImportedStep ("imports/../../etc/passwd")
+        let mut p_trav = PartDocument::empty("EvilTrav");
+        p_trav.push_feature(
+            "Traversal",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from("imports/../../etc/passwd"),
+            },
+        );
+        let z1 = write_crafted("trav.hcproj", &p_trav, vec![]);
+        assert!(
+            ProjectPackage::open_hcproj(&z1, &tmp_root.join("out1")).is_err(),
+            "must reject imports/.. traversal path"
+        );
+
+        // Case 2: Absolute host path in PartDocument ImportedStep ("/etc/passwd")
+        let mut p_abs = PartDocument::empty("EvilAbs");
+        p_abs.push_feature(
+            "AbsHost",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from("/etc/passwd"),
+            },
+        );
+        let z2 = write_crafted("abs.hcproj", &p_abs, vec![]);
+        assert!(
+            ProjectPackage::open_hcproj(&z2, &tmp_root.join("out2")).is_err(),
+            "must reject absolute host path in .hcproj"
+        );
+
+        // Case 3: Unverified extra imports/* file not present in manifest.sha256_inventory
+        let p_clean = PartDocument::empty("Clean");
+        let z3 = write_crafted(
+            "unverified.hcproj",
+            &p_clean,
+            vec![("imports/sneaky.step".to_string(), b"FAKE".to_vec())],
+        );
+        assert!(
+            ProjectPackage::open_hcproj(&z3, &tmp_root.join("out3")).is_err(),
+            "must reject unverified imports/* entry absent from sha256_inventory"
+        );
+
+        // Case 4: Mismatched comp_size vs uncomp_size in STORE ZIP header
+        let mut zip_bad = write_zip_store(&[("a.txt".to_string(), b"hello".to_vec())]).unwrap();
+        // Find central directory header PK\x01\x02 and corrupt uncomp_size at +24
+        let cd_pos = zip_bad
+            .windows(4)
+            .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
+            .unwrap();
+        zip_bad[cd_pos + 24..cd_pos + 28].copy_from_slice(&999u32.to_le_bytes());
+        assert!(
+            read_zip_store(&zip_bad).is_err(),
+            "must reject STORE entry with comp_size != uncomp_size"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

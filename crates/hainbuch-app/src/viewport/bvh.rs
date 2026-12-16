@@ -116,7 +116,7 @@ impl MeshBvh {
             count: tri_count as u32,
         });
 
-        Self::subdivide(0, &mut nodes, &mut tri_order, &tri_aabbs, &centroids);
+        Self::subdivide(0, 0, &mut nodes, &mut tri_order, &tri_aabbs, &centroids);
 
         Self {
             nodes,
@@ -132,6 +132,7 @@ impl MeshBvh {
 
     fn subdivide(
         node_idx: usize,
+        depth: usize,
         nodes: &mut Vec<BvhNode>,
         tri_order: &mut [u32],
         tri_aabbs: &[Aabb],
@@ -150,7 +151,8 @@ impl MeshBvh {
         nodes[node_idx].bounds = bounds;
 
         const LEAF_MAX: usize = 6;
-        if count <= LEAF_MAX {
+        const MAX_BVH_DEPTH: usize = 48;
+        if count <= LEAF_MAX || depth >= MAX_BVH_DEPTH {
             return;
         }
 
@@ -203,8 +205,8 @@ impl MeshBvh {
         nodes[node_idx].first = left_child as u32;
         nodes[node_idx].count = 0;
 
-        Self::subdivide(left_child, nodes, tri_order, tri_aabbs, centroids);
-        Self::subdivide(left_child + 1, nodes, tri_order, tri_aabbs, centroids);
+        Self::subdivide(left_child, depth + 1, nodes, tri_order, tri_aabbs, centroids);
+        Self::subdivide(left_child + 1, depth + 1, nodes, tri_order, tri_aabbs, centroids);
     }
 
     /// Exact ray-triangle hit returning `(t_hit, face_id)` using front-to-back BVH traversal.
@@ -216,17 +218,14 @@ impl MeshBvh {
         let mut best_t = f32::INFINITY;
         let mut best_face: Option<u32> = None;
 
-        let mut stack = [0usize; 64];
-        let mut sp = 0usize;
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
         if self.nodes[0].bounds.intersect_ray(origin, dir, best_t).is_none() {
             return None;
         }
-        stack[sp] = 0;
-        sp += 1;
+        stack.push(0);
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
+        while let Some(node_id) = stack.pop() {
+            let node = &self.nodes[node_id];
             if node.count > 0 {
                 let start = node.first as usize;
                 let end = start + node.count as usize;
@@ -254,29 +253,15 @@ impl MeshBvh {
                     (Some(t0), Some(t1)) => {
                         // Push farther child first so nearer child is popped first
                         if t0 < t1 {
-                            if sp + 2 <= stack.len() {
-                                stack[sp] = c1;
-                                stack[sp + 1] = c0;
-                                sp += 2;
-                            }
-                        } else if sp + 2 <= stack.len() {
-                            stack[sp] = c0;
-                            stack[sp + 1] = c1;
-                            sp += 2;
+                            stack.push(c1);
+                            stack.push(c0);
+                        } else {
+                            stack.push(c0);
+                            stack.push(c1);
                         }
                     }
-                    (Some(_), None) => {
-                        if sp < stack.len() {
-                            stack[sp] = c0;
-                            sp += 1;
-                        }
-                    }
-                    (None, Some(_)) => {
-                        if sp < stack.len() {
-                            stack[sp] = c1;
-                            sp += 1;
-                        }
-                    }
+                    (Some(_), None) => stack.push(c0),
+                    (None, Some(_)) => stack.push(c1),
                     (None, None) => {}
                 }
             }

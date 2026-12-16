@@ -95,12 +95,16 @@ impl Mul for Dual {
 impl Div for Dual {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        let inv_sq = 1.0 / (rhs.v * rhs.v);
+        if !rhs.v.is_finite() || rhs.v.abs() < 1e-15 {
+            return Self::cst(0.0);
+        }
+        let inv = 1.0 / rhs.v;
+        let inv_sq = inv * inv;
         let mut d = [0.0; NV];
         for i in 0..NV {
             d[i] = (self.d[i] * rhs.v - self.v * rhs.d[i]) * inv_sq;
         }
-        Self { v: self.v / rhs.v, d }
+        Self { v: self.v * inv, d }
     }
 }
 
@@ -123,13 +127,14 @@ impl Real for Dual {
         self.v
     }
     fn sqrt(self) -> Self {
+        if !self.v.is_finite() || self.v <= 0.0 {
+            return Self::cst(0.0);
+        }
         let r = self.v.sqrt();
         let mut d = [0.0; NV];
-        if r >= 1e-300 {
-            let s = 0.5 / r;
-            for i in 0..NV {
-                d[i] = self.d[i] * s;
-            }
+        let s = 0.5 / r.max(1e-12);
+        for i in 0..NV {
+            d[i] = self.d[i] * s;
         }
         Self { v: r, d }
     }
@@ -180,5 +185,21 @@ mod tests {
         assert!((a.d[0] - (-4.0 / 25.0)).abs() < 1e-12);
         assert!((a.d[1] - (3.0 / 25.0)).abs() < 1e-12);
         assert!(a.d[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn dual_div_and_sqrt_guard_zero_and_negative_without_nan() {
+        let x = Dual::var(5.0, 0);
+        let zero = Dual::var(0.0, 1);
+        let q = x / zero;
+        assert!(q.val().is_finite() && q.d.iter().all(|v| v.is_finite()));
+
+        let neg = Dual::var(-4.0, 0).sqrt();
+        assert_eq!(neg.val(), 0.0);
+        assert!(neg.d.iter().all(|&v| v == 0.0));
+
+        let tiny = Dual::var(1e-30, 0).sqrt();
+        assert!(tiny.val().is_finite());
+        assert!(tiny.d.iter().all(|v| v.is_finite()));
     }
 }

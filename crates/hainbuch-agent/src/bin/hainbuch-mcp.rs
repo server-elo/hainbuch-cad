@@ -12,8 +12,11 @@
 use hainbuch_agent::{AgentSession, McpServer};
 use hainbuch_core::live_sync;
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+
+/// Maximum JSON-RPC request frame size accepted on stdin (64 MiB) to prevent OOM on unbounded lines.
+const MAX_RPC_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,11 +93,70 @@ fn main() {
     );
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout().lock();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    loop {
+        line_buf.clear();
+        let n = {
+            let mut limited = reader.by_ref().take((MAX_RPC_LINE_BYTES + 1) as u64);
+            match limited.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            }
+        };
+        if n > MAX_RPC_LINE_BYTES && !line_buf.ends_with(b"\n") {
+            // Drain remainder of oversized line up to '\n' or EOF so subsequent frames stay aligned
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(avail) => {
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            let consume_len = pos + 1;
+                            reader.consume(consume_len);
+                            break;
+                        } else {
+                            let consume_len = avail.len();
+                            reader.consume(consume_len);
+                        }
+                    }
+                }
+            }
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": format!("Parse error: JSON-RPC line exceeds maximum size of {} bytes", MAX_RPC_LINE_BYTES)
+                }
+            });
+            if let Ok(text) = serde_json::to_string(&resp) {
+                if writeln!(stdout, "{text}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+        let line = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s,
+            Err(e) => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: invalid UTF-8: {e}")
+                    }
+                });
+                if let Ok(text) = serde_json::to_string(&resp) {
+                    if writeln!(stdout, "{text}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {

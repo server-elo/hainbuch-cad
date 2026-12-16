@@ -157,3 +157,26 @@ Umfassende Härtung und industrielle Aufrüstung über alle 6 Crates (Kernel, 2D
   - Klassische Menüleiste (`Datei | Bearbeiten | Ansicht | Einfuegen | Extras | Fenster | Hilfe`), gruppierter CommandManager, einklapp- & skalierbarer FeatureManager (inkl. Drag-and-Drop-Reihenfolge & ziehbarer Rollback-Leiste) und PropertyManager, heller SOLIDWORKS-Studio-Viewport mit HAINBUCH-Rot-Selektion / CAD-Blau-Hover, SOLIDWORKS-Mittelmaustaste + Mac-Trackpad-Navigation sowie dauerhafte Statusleiste mit Live-3D-Koordinaten.
 - **KI-Agenten-Plattform 4.1 (`hainbuch-mcp` & `hainbuch-cli`):**
   - Volle Unterstützung für `thread`, `knurl`, `groove` und Gewinde-/Senkbohrungen in `cad_add_feature` & `cad_edit_feature` sowie automatische Ausgabe von `detected_threads` und `detected_knurls` in `cad_get_state`, `cad_inspect_topology` und `cad_dfm_check`.
+
+---
+
+## Release 4.2 – Deep SOLIDWORKS Workflow, Kernel-Selbstheilung, FeatureWorks, Modalanalyse & 25 MCP-Tools *(Umgesetzt)*
+
+- **OpenCASCADE-Kernel-Selbstheilung, exakte 3D->2D-Projektion & Geometrieprüfung (`hainbuch-kernel`):**
+  - 4-stufige Boolean-Selbstheilung (`run_boolean_with_healing<Op>` für `boolean_fuse`/`boolean_cut`/`boolean_common`: `fuzzy = 1e-5` -> `1e-4` -> `5e-4` -> `ShapeFix_Shape` auf Tiefenkopien + `5e-4`) mit automatischer Ablehnung degenerierter Sliver (`< 1e-5 mm³`).
+  - Exakte analytische 3D-zu-2D-Projektion (`BrepSolid::project_face_boundary_2d` & `project_edges_to_plane_2d` -> `ProjectedCurve2D::{Line, Circle, Arc3Pt}`) für „Elemente übernehmen“ (Convert Entities) inkl. `GCPnts_UniformDeflection`-Diskretisierung nicht-paralleler Kurven und Segment-Deduplizierung.
+  - Detaillierte B-Rep-Geometrieprüfung (`BrepSolid::validate_geometry_report` -> `GeometryAuditReport`) mit `BRepCheck_Analyzer`, Wasserdichtheitsprüfung (`open_shell_count`), Kurz-Kanten (`< 0,05 mm`) und Sliver-Flächen (`< 0,05 mm²`).
+- **SketchXpert Auto-Repair & 3D-Kurven-Importer (`hainbuch-sketch`):**
+  - Automatische Konflikt- & Redundanzreparatur (`Sketch2D::suggest_repairs` & `auto_repair`) mit mehrstufiger minimaler Bereinigung überdefinierter/widersprüchlicher Skizzen sowie `Sketch2D::add_projected_entities` mit Endpunkt-Verschmelzung (`1e-3 mm`) für geschlossene 2D-Konturen.
+- **Profiler, CSV-Konfigurationstabellen, Norm-Bibliothek, FeatureWorks, Modalanalyse & Kinematik (`hainbuch-core`):**
+  - **Leistungsbewertung (`FeatureTiming`) & Geometrieprüfung (`geometry_audit`)** direkt auf `RebuildOutput` sowie per-Konfiguration Parameter- & Werkstoff-Overrides in `PartConfiguration`.
+  - **CSV-Konfigurationstabellen (`design_table.rs`):** `export_configurations_csv` & atomar validierendes `import_configurations_csv` (`ConfigName`, globale Parameter, `$MATERIAL`, `$SUPPRESS:<FeatureName>`).
+  - **DIN/ISO-Norm-Konstruktionsbibliothek (`library.rs`):** 7 sofort einfügbare Normbausteine (`din6885_keyway`, `din3771_oring_groove`, `din76_thread_undercut`, `iso4762_m8_cbore`, `iso4762_m10_cbore`, `bolt_circle_6x_m8`, `din82_knurl_rge08`).
+  - **STEP/B-Rep-FeatureWorks (`featureworks.rs`):** Automatische Erkennung von Durchgangs-/Sacklochbohrungen, ISO-Gewinden, zylindrischen/toroidalen Verrundungen, Fasen und Taschen/Nuten inkl. eingebettetem `GeometryAuditReport`.
+  - **Baugruppen-Mate-Diagnose, Baugruppen-Features & Kinematik-Bewegungsstudie (`assembly.rs`):** `MateDiagnostic` (Ursache & Vorschlag), `AssemblyFeature::CutHole` sowie Mehrframe-Bewegungsstudie (`run_motion_study`: Rotation/Translation mit Kollisions- & Mindestabstandsprüfung).
+  - **Zeichnungs-Explosionsansichten & Schriftfeld-Vorlagen (`drawing.rs`):** `DrawingDocument::{exploded, title_block_template}` mit differenziertem Stil für assoziative vs. `(REF)`-Maße in SVG, PDF und DXF.
+  - **FEM-Modalanalyse (`fem.rs`):** Linear-elastische 3D-Eigenfrequenzanalyse (`run_modal_analysis`, Shift-Invert-Subspace-Iteration mit Rayleigh-Ritz-Jacobi für 1..6 Eigenmoden in Hz).
+- **Deep SOLIDWORKS Desktop-UX 4.2 (`hainbuch-app`):**
+  - Kontextabhängige 3D-Rechtsklick-Menüs für Planflächen, Zylinderflächen, Kanten und Bezugsebenen, 2D-Skizzierer mit „3D-Kanten übernehmen“, allen 12 farbigen Relations-Symbolen & SketchXpert-Reparaturbanner, Leistungsbewertung, Geometrieprüfung & FeatureWorks, CSV-Konfigurationstabellen, Norm-Bibliothek, visuellem Undo-Verlauf, Modalanalyse, Bewegungsstudie und Explosionsansicht.
+- **KI-Agenten-Plattform 4.2 — 25 MCP-Tools (`hainbuch-agent`):**
+  - 4 neue MCP-Tools (`cad_featureworks`, `cad_design_table`, `cad_modal_analysis`, `cad_motion_study`), erweiterte bestehende Tools (`cad_get_state` mit `feature_timings`/`geometry_audit`, `cad_edit_sketch` mit `auto_repair`/`convert_face_id`, `cad_add_feature` mit `type="library_item"`) sowie neue CLI-Befehle `hainbuch-cli featureworks` und `hainbuch-cli modal`.

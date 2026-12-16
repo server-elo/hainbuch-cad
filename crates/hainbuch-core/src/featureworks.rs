@@ -1,0 +1,829 @@
+//! STEP / B-Rep FeatureWorks Automatic Feature Recognizer.
+//!
+//! Analyzes any OpenCASCADE `BrepSolid` + `RenderMesh` (whether natively authored or imported
+//! from STEP/IGES) to recognize holes, threads, blend fillets, chamfers, recessed planar pockets
+//! and slots, and combines them with a full B-Rep `GeometryAuditReport`.
+
+use crate::threads::{recognize_threads_from_mesh, DetectedThread};
+use hainbuch_kernel::{
+    BrepSolid, EdgeInfo, FaceInfo, GeometryAuditReport, RenderMesh, SurfaceKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// A recognized cylindrical hole (through or blind) from B-Rep topology.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizedHole {
+    pub face_ids: Vec<u32>,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub is_through: bool,
+    pub label_de: String,
+}
+
+/// A recognized cylindrical or toroidal blend fillet face.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizedFillet {
+    pub face_id: u32,
+    pub radius_mm: f64,
+    pub is_concave: bool,
+    pub surface_kind: SurfaceKind,
+    pub centroid: [f32; 3],
+    pub area_mm2: f64,
+}
+
+/// A recognized planar or conical bevel chamfer face.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizedChamfer {
+    pub face_id: u32,
+    pub width_mm: f64,
+    pub angle_deg: f64,
+    pub centroid: [f32; 3],
+    pub area_mm2: f64,
+}
+
+/// A recognized recessed planar pocket or keyway slot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecognizedPocket {
+    pub floor_face_id: u32,
+    pub wall_face_ids: Vec<u32>,
+    pub depth_mm: f64,
+    pub area_mm2: f64,
+    pub normal: [f32; 3],
+    pub centroid: [f32; 3],
+    pub label_de: String,
+}
+
+/// Complete FeatureWorks B-Rep recognition and geometry quality audit report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureWorksReport {
+    pub holes: Vec<RecognizedHole>,
+    pub threads: Vec<DetectedThread>,
+    pub fillets: Vec<RecognizedFillet>,
+    pub chamfers: Vec<RecognizedChamfer>,
+    pub pockets: Vec<RecognizedPocket>,
+    pub geometry_audit: GeometryAuditReport,
+    pub summary_de: String,
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn norm3(v: [f64; 3]) -> f64 {
+    dot3(v, v).sqrt()
+}
+
+#[inline]
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let l = norm3(v);
+    if l > 1e-12 && l.is_finite() {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+#[inline]
+fn f32_to_f64_3(v: [f32; 3]) -> [f64; 3] {
+    [v[0] as f64, v[1] as f64, v[2] as f64]
+}
+
+fn bbox_projection_range(f: &FaceInfo, origin: [f64; 3], dir: [f64; 3]) -> (f64, f64) {
+    let xs = [f.bbox_min[0] as f64, f.bbox_max[0] as f64];
+    let ys = [f.bbox_min[1] as f64, f.bbox_max[1] as f64];
+    let zs = [f.bbox_min[2] as f64, f.bbox_max[2] as f64];
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let t = dot3(sub3([x, y, z], origin), dir);
+                if t < t_min {
+                    t_min = t;
+                }
+                if t > t_max {
+                    t_max = t;
+                }
+            }
+        }
+    }
+    if t_min.is_finite() && t_max.is_finite() {
+        (t_min, t_max)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn bbox_span_along(f: &FaceInfo, dir: [f64; 3]) -> f64 {
+    let (lo, hi) = bbox_projection_range(f, [0.0, 0.0, 0.0], dir);
+    (hi - lo).max(0.0)
+}
+
+fn point_to_line_dist(p: [f64; 3], line_origin: [f64; 3], line_dir: [f64; 3]) -> f64 {
+    let rel = sub3(p, line_origin);
+    let proj = dot3(rel, line_dir);
+    let perp = [
+        rel[0] - line_dir[0] * proj,
+        rel[1] - line_dir[1] * proj,
+        rel[2] - line_dir[2] * proj,
+    ];
+    norm3(perp)
+}
+
+fn canonicalize_dir(d: [f64; 3]) -> [f64; 3] {
+    let n = normalize3(d);
+    if n[0] < -1e-6 || (n[0].abs() <= 1e-6 && n[1] < -1e-6) || (n[0].abs() <= 1e-6 && n[1].abs() <= 1e-6 && n[2] < 0.0) {
+        [-n[0], -n[1], -n[2]]
+    } else {
+        n
+    }
+}
+
+/// Runs automatic B-Rep FeatureWorks recognition on `solid` and `mesh`, integrating
+/// `threads::recognize_threads_from_mesh` and `solid.validate_geometry_report()`.
+pub fn recognize_brep_features(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    explicit_threads: &[DetectedThread],
+) -> FeatureWorksReport {
+    let geometry_audit = solid.validate_geometry_report();
+    let threads = recognize_threads_from_mesh(mesh, explicit_threads);
+
+    let face_by_id: HashMap<u32, &FaceInfo> = mesh.faces.iter().map(|f| (f.id, f)).collect();
+    let mut adj_faces: HashMap<u32, Vec<u32>> = HashMap::with_capacity(mesh.faces.len());
+    let mut face_edges: HashMap<u32, Vec<&EdgeInfo>> = HashMap::with_capacity(mesh.faces.len());
+
+    for edge in &mesh.edges {
+        for &fid in &edge.face_ids {
+            face_edges.entry(fid).or_default().push(edge);
+        }
+        if edge.face_ids.len() >= 2 {
+            let a = edge.face_ids[0];
+            let b = edge.face_ids[1];
+            if a != b {
+                let la = adj_faces.entry(a).or_default();
+                if !la.contains(&b) {
+                    la.push(b);
+                }
+                let lb = adj_faces.entry(b).or_default();
+                if !lb.contains(&a) {
+                    lb.push(a);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Blend Fillet Recognition (Cylindrical & Toroidal small-radius blends)
+    // -------------------------------------------------------------------------
+    let mut fillets: Vec<RecognizedFillet> = Vec::new();
+    let mut fillet_face_ids: HashSet<u32> = HashSet::new();
+
+    for face in &mesh.faces {
+        if !face.area_mm2.is_finite() || face.area_mm2 <= 1e-4 {
+            continue;
+        }
+        let neighbors = adj_faces.get(&face.id).map(Vec::as_slice).unwrap_or(&[]);
+
+        match face.surface_type {
+            SurfaceKind::Torus => {
+                // Estimate minor radius of a toroidal fillet from circular boundary edge radii
+                // or axial bounding-box span along the torus axis.
+                let mut radius = if face.radius_mm.is_finite() && face.radius_mm > 0.05 {
+                    face.radius_mm
+                } else {
+                    0.0
+                };
+                if radius <= 0.05 {
+                    let circ_radii: Vec<f64> = face_edges
+                        .get(&face.id)
+                        .map(|es| {
+                            es.iter()
+                                .filter(|e| e.is_circular && e.radius_mm.is_finite() && e.radius_mm > 0.05)
+                                .map(|e| e.radius_mm)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if circ_radii.len() >= 2 {
+                        let r_min = circ_radii.iter().copied().fold(f64::INFINITY, f64::min);
+                        let r_max = circ_radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        if r_max - r_min > 0.05 && r_max - r_min <= 25.0 {
+                            radius = r_max - r_min;
+                        }
+                    }
+                }
+                if radius <= 0.05 {
+                    let axis = normalize3(f32_to_f64_3(face.normal));
+                    let span = bbox_span_along(face, axis);
+                    if span > 0.05 && span <= 25.0 {
+                        radius = span;
+                    }
+                }
+
+                if radius >= 0.05 && radius <= 25.0 && neighbors.len() >= 2 {
+                    fillet_face_ids.insert(face.id);
+                    fillets.push(RecognizedFillet {
+                        face_id: face.id,
+                        radius_mm: radius,
+                        is_concave: face.is_internal,
+                        surface_kind: SurfaceKind::Torus,
+                        centroid: face.centroid,
+                        area_mm2: face.area_mm2,
+                    });
+                }
+            }
+            SurfaceKind::Cylinder => {
+                if face.radius_mm >= 0.05 && face.radius_mm <= 25.0 && neighbors.len() >= 2 {
+                    let axis = normalize3(f32_to_f64_3(face.normal));
+                    let height = bbox_span_along(face, axis);
+                    if height > 0.05 {
+                        // A fillet blend is a partial cylindrical strip (typically ~90 deg = PI/2),
+                        // NOT a full 360-degree bore or shaft.
+                        let sweep_rad = face.area_mm2 / (face.radius_mm * height);
+                        let has_angled_neighbors = neighbors_span_distinct_orientations(
+                            neighbors,
+                            &face_by_id,
+                            axis,
+                        );
+                        if sweep_rad > 0.2 && sweep_rad < 3.4 && has_angled_neighbors {
+                            fillet_face_ids.insert(face.id);
+                            fillets.push(RecognizedFillet {
+                                face_id: face.id,
+                                radius_mm: face.radius_mm,
+                                is_concave: face.is_internal,
+                                surface_kind: SurfaceKind::Cylinder,
+                                centroid: face.centroid,
+                                area_mm2: face.area_mm2,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Internal Cylindrical Hole Recognition (grouped coaxial bores)
+    // -------------------------------------------------------------------------
+    struct HoleGroup {
+        face_ids: Vec<u32>,
+        radius_mm: f64,
+        axis_dir: [f64; 3],
+        axis_ref: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        total_area: f64,
+    }
+
+    let mut hole_groups: Vec<HoleGroup> = Vec::new();
+    for face in &mesh.faces {
+        if !face.is_cylindrical
+            || !face.is_internal
+            || fillet_face_ids.contains(&face.id)
+            || !face.radius_mm.is_finite()
+            || face.radius_mm < 0.25
+        {
+            continue;
+        }
+        let axis_dir = canonicalize_dir(f32_to_f64_3(face.normal));
+        let axis_ref = f32_to_f64_3(face.axis_origin);
+        let (t_lo, t_hi) = bbox_projection_range(face, axis_ref, axis_dir);
+        let span = (t_hi - t_lo).max(0.0);
+        if span < 0.1 {
+            continue;
+        }
+
+        // Try merging with an existing coaxial hole group of matching radius
+        let mut merged = false;
+        for grp in &mut hole_groups {
+            let parallel = dot3(grp.axis_dir, axis_dir).abs() > 0.99;
+            let same_rad = (grp.radius_mm - face.radius_mm).abs() < 0.08;
+            let same_axis = point_to_line_dist(axis_ref, grp.axis_ref, grp.axis_dir) < 0.15;
+            if parallel && same_rad && same_axis {
+                let (gt_lo, gt_hi) = bbox_projection_range(face, grp.axis_ref, grp.axis_dir);
+                let contiguous = gt_lo <= grp.t_max + 2.0 && gt_hi >= grp.t_min - 2.0;
+                if contiguous {
+                    grp.face_ids.push(face.id);
+                    grp.t_min = grp.t_min.min(gt_lo);
+                    grp.t_max = grp.t_max.max(gt_hi);
+                    grp.total_area += face.area_mm2;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if !merged {
+            hole_groups.push(HoleGroup {
+                face_ids: vec![face.id],
+                radius_mm: face.radius_mm,
+                axis_dir,
+                axis_ref,
+                t_min: t_lo,
+                t_max: t_hi,
+                total_area: face.area_mm2,
+            });
+        }
+    }
+
+    let mut holes: Vec<RecognizedHole> = Vec::new();
+    for grp in hole_groups {
+        let depth_mm = (grp.t_max - grp.t_min).max(0.0);
+        if depth_mm < 0.2 {
+            continue;
+        }
+        let sweep_rad = grp.total_area / (grp.radius_mm * depth_mm);
+        // Require at least ~170 degrees of cylindrical coverage so stray partial arcs aren't called holes.
+        if sweep_rad < 2.95 {
+            continue;
+        }
+
+        // Determine through vs blind: check if any adjacent planar or conical bottom cap
+        // closes one end of the cylindrical bore.
+        let mut has_bottom_cap = false;
+        let cap_area_limit = std::f64::consts::PI * grp.radius_mm * grp.radius_mm * 1.35 + 1.0;
+        let mut checked_neighbors: HashSet<u32> = HashSet::new();
+        for &fid in &grp.face_ids {
+            if let Some(nbs) = adj_faces.get(&fid) {
+                for &nb_id in nbs {
+                    if grp.face_ids.contains(&nb_id) || !checked_neighbors.insert(nb_id) {
+                        continue;
+                    }
+                    let Some(nb) = face_by_id.get(&nb_id) else {
+                        continue;
+                    };
+                    let nb_c = f32_to_f64_3(nb.centroid);
+                    let radial = point_to_line_dist(nb_c, grp.axis_ref, grp.axis_dir);
+                    if nb.is_planar {
+                        let nb_n = normalize3(f32_to_f64_3(nb.normal));
+                        let perp_to_axis = dot3(nb_n, grp.axis_dir).abs() > 0.95;
+                        if perp_to_axis && radial <= grp.radius_mm * 0.5 + 0.5 && nb.area_mm2 <= cap_area_limit {
+                            has_bottom_cap = true;
+                        }
+                    } else if nb.surface_type == SurfaceKind::Cone {
+                        let nb_ax = normalize3(f32_to_f64_3(nb.normal));
+                        if dot3(nb_ax, grp.axis_dir).abs() > 0.95
+                            && radial <= grp.radius_mm * 0.5 + 0.5
+                            && nb.area_mm2 <= cap_area_limit * 2.5
+                        {
+                            has_bottom_cap = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_through = !has_bottom_cap;
+        let t_mid = 0.5 * (grp.t_min + grp.t_max);
+        let axis_origin = [
+            grp.axis_ref[0] + grp.axis_dir[0] * t_mid,
+            grp.axis_ref[1] + grp.axis_dir[1] * t_mid,
+            grp.axis_ref[2] + grp.axis_dir[2] * t_mid,
+        ];
+        let diameter_mm = 2.0 * grp.radius_mm;
+        let label_de = if is_through {
+            format!("Durchgangsbohrung Ø{diameter_mm:.1} × {depth_mm:.1} mm")
+        } else {
+            format!("Sackloch Ø{diameter_mm:.1} × {depth_mm:.1} mm")
+        };
+
+        holes.push(RecognizedHole {
+            face_ids: grp.face_ids,
+            diameter_mm,
+            depth_mm,
+            axis_origin,
+            axis_dir: grp.axis_dir,
+            is_through,
+            label_de,
+        });
+    }
+    holes.sort_by(|a, b| {
+        b.diameter_mm
+            .partial_cmp(&a.diameter_mm)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // -------------------------------------------------------------------------
+    // 3. Chamfer Recognition (narrow planar bevel faces angled ~25°-65°, + conical chamfers)
+    // -------------------------------------------------------------------------
+    let mut chamfers: Vec<RecognizedChamfer> = Vec::new();
+    let mut chamfer_face_ids: HashSet<u32> = HashSet::new();
+
+    for face in &mesh.faces {
+        if !face.area_mm2.is_finite() || face.area_mm2 <= 0.01 {
+            continue;
+        }
+        let neighbors = adj_faces.get(&face.id).map(Vec::as_slice).unwrap_or(&[]);
+
+        if face.is_planar {
+            let n = normalize3(f32_to_f64_3(face.normal));
+            let mut bevel_angles: Vec<f64> = Vec::new();
+            for &nb_id in neighbors {
+                let Some(nb) = face_by_id.get(&nb_id) else {
+                    continue;
+                };
+                if nb.is_planar {
+                    let nn = normalize3(f32_to_f64_3(nb.normal));
+                    let ang = dot3(n, nn).abs().clamp(0.0, 1.0).acos().to_degrees();
+                    if (25.0..=65.0).contains(&ang) {
+                        bevel_angles.push(ang);
+                    }
+                }
+            }
+            if bevel_angles.len() >= 2 {
+                let max_edge = face_edges
+                    .get(&face.id)
+                    .and_then(|es| {
+                        es.iter()
+                            .map(|e| e.length_mm)
+                            .filter(|l| l.is_finite() && *l > 1e-4)
+                            .fold(None, |acc: Option<f64>, v| {
+                                Some(acc.map_or(v, |a| a.max(v)))
+                            })
+                    })
+                    .unwrap_or(0.0);
+                let width_mm = if max_edge > 1e-3 {
+                    face.area_mm2 / max_edge
+                } else {
+                    face.area_mm2.sqrt()
+                };
+                if width_mm >= 0.05 && width_mm <= 20.0 {
+                    let avg_angle =
+                        bevel_angles.iter().sum::<f64>() / (bevel_angles.len() as f64);
+                    chamfer_face_ids.insert(face.id);
+                    chamfers.push(RecognizedChamfer {
+                        face_id: face.id,
+                        width_mm,
+                        angle_deg: avg_angle,
+                        centroid: face.centroid,
+                        area_mm2: face.area_mm2,
+                    });
+                }
+            }
+        } else if face.surface_type == SurfaceKind::Cone && neighbors.len() >= 2 {
+            // Circular-edge chamfer produces a narrow conical frustum between a cylinder and plane.
+            let axis = normalize3(f32_to_f64_3(face.normal));
+            let axial_span = bbox_span_along(face, axis);
+            let has_plane_nb = neighbors
+                .iter()
+                .filter_map(|id| face_by_id.get(id))
+                .any(|nb| nb.is_planar);
+            let has_cyl_nb = neighbors
+                .iter()
+                .filter_map(|id| face_by_id.get(id))
+                .any(|nb| nb.is_cylindrical);
+            if has_plane_nb && has_cyl_nb && axial_span >= 0.05 && axial_span <= 15.0 {
+                chamfer_face_ids.insert(face.id);
+                chamfers.push(RecognizedChamfer {
+                    face_id: face.id,
+                    width_mm: axial_span,
+                    angle_deg: 45.0,
+                    centroid: face.centroid,
+                    area_mm2: face.area_mm2,
+                });
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Recessed Planar Pocket / Slot Recognition
+    // -------------------------------------------------------------------------
+    let mut pockets: Vec<RecognizedPocket> = Vec::new();
+    for face in &mesh.faces {
+        if !face.is_planar
+            || chamfer_face_ids.contains(&face.id)
+            || !face.area_mm2.is_finite()
+            || face.area_mm2 < 1.0
+        {
+            continue;
+        }
+        let n_floor = normalize3(f32_to_f64_3(face.normal));
+        let floor_c = f32_to_f64_3(face.centroid);
+
+        // Gather direct neighbors plus 1-hop neighbors across bottom blend fillets.
+        let mut candidate_walls: Vec<u32> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        seen.insert(face.id);
+        if let Some(direct) = adj_faces.get(&face.id) {
+            for &nb_id in direct {
+                if seen.insert(nb_id) {
+                    if fillet_face_ids.contains(&nb_id) {
+                        if let Some(hop2) = adj_faces.get(&nb_id) {
+                            for &w_id in hop2 {
+                                if seen.insert(w_id) {
+                                    candidate_walls.push(w_id);
+                                }
+                            }
+                        }
+                    } else {
+                        candidate_walls.push(nb_id);
+                    }
+                }
+            }
+        }
+
+        let mut rising_wall_ids: Vec<u32> = Vec::new();
+        let mut planar_rising_count = 0usize;
+        let mut max_rise = 0.0_f64;
+
+        for wid in candidate_walls {
+            let Some(w) = face_by_id.get(&wid) else {
+                continue;
+            };
+            if fillet_face_ids.contains(&wid) || chamfer_face_ids.contains(&wid) {
+                continue;
+            }
+            let is_orthogonal_wall = if w.is_planar {
+                let wn = normalize3(f32_to_f64_3(w.normal));
+                dot3(n_floor, wn).abs() < 0.15
+            } else if w.is_cylindrical && w.is_internal {
+                let wax = normalize3(f32_to_f64_3(w.normal));
+                dot3(n_floor, wax).abs() > 0.90
+            } else {
+                false
+            };
+
+            if !is_orthogonal_wall {
+                continue;
+            }
+
+            let wall_c = f32_to_f64_3(w.centroid);
+            let centroid_rise = dot3(sub3(wall_c, floor_c), n_floor);
+            if centroid_rise > 0.25 {
+                let (_w_lo, w_hi) = bbox_projection_range(w, floor_c, n_floor);
+                if w_hi > 0.5 {
+                    rising_wall_ids.push(wid);
+                    if w.is_planar {
+                        planar_rising_count += 1;
+                    }
+                    if w_hi > max_rise {
+                        max_rise = w_hi;
+                    }
+                }
+            }
+        }
+
+        // Require at least 2 orthogonal walls rising above the planar floor (pocket or keyway slot)
+        if rising_wall_ids.len() >= 2 && planar_rising_count >= 2 && max_rise >= 0.5 {
+            let kind_de = if rising_wall_ids.len() >= 4 {
+                "Tasche"
+            } else {
+                "Nut/Tasche"
+            };
+            pockets.push(RecognizedPocket {
+                floor_face_id: face.id,
+                wall_face_ids: rising_wall_ids,
+                depth_mm: max_rise,
+                area_mm2: face.area_mm2,
+                normal: face.normal,
+                centroid: face.centroid,
+                label_de: format!("{kind_de} (Tiefe {max_rise:.1} mm, Fläche {:.1} mm²)", face.area_mm2),
+            });
+        }
+    }
+
+    let validity_de = if geometry_audit.is_valid {
+        "Gültig (wasserdicht)"
+    } else {
+        "Fehler erkannt"
+    };
+    let summary_de = format!(
+        "FeatureWorks: {} Bohrung(en), {} Gewinde, {} Verrundung(en), {} Fase(n), {} Tasche(n)/Nut(en) | Geometrie: {}",
+        holes.len(),
+        threads.len(),
+        fillets.len(),
+        chamfers.len(),
+        pockets.len(),
+        validity_de
+    );
+
+    FeatureWorksReport {
+        holes,
+        threads,
+        fillets,
+        chamfers,
+        pockets,
+        geometry_audit,
+        summary_de,
+    }
+}
+
+fn neighbors_span_distinct_orientations(
+    neighbors: &[u32],
+    face_by_id: &HashMap<u32, &FaceInfo>,
+    cyl_axis: [f64; 3],
+) -> bool {
+    let mut dirs: Vec<[f64; 3]> = Vec::new();
+    for &nid in neighbors {
+        let Some(nb) = face_by_id.get(&nid) else {
+            continue;
+        };
+        if nb.is_planar {
+            let n = normalize3(f32_to_f64_3(nb.normal));
+            // Exclude end-cap planes perpendicular to the cylinder axis
+            if dot3(n, cyl_axis).abs() < 0.85 {
+                dirs.push(n);
+            }
+        } else if nb.is_cylindrical {
+            // Neighboring cylinder with roughly parallel axis (e.g. keyway wall vs cylinder)
+            dirs.push(normalize3(f32_to_f64_3(nb.centroid)));
+        }
+    }
+    for i in 0..dirs.len() {
+        for j in (i + 1)..dirs.len() {
+            if dot3(dirs[i], dirs[j]).abs() < 0.96 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BasePlane, FeatureKind, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    #[test]
+    fn featureworks_recognizes_holes_fillets_pockets_and_valid_audit_on_sample_flange() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.25);
+        assert!(!out.has_errors(), "sample flange errors: {:?}", out.diagnostics);
+        let solid = out.solid.as_ref().expect("sample flange solid");
+
+        let report = recognize_brep_features(solid, &out.mesh, &out.detected_threads);
+
+        // Must report a clean watertight geometry audit
+        assert!(
+            report.geometry_audit.is_valid,
+            "sample flange must pass geometry audit, issues={:?}",
+            report.geometry_audit.issues
+        );
+        assert_eq!(report.geometry_audit.solid_count, 1);
+        assert_eq!(report.geometry_audit.open_shell_count, 0);
+
+        // Must recognize central Ø34 bore + 6× Ø10.5 bolt holes = 7 through-holes
+        assert!(
+            report.holes.len() >= 7,
+            "expected >= 7 holes (central Ø34 + 6x Ø10.5), got {}: {:?}",
+            report.holes.len(),
+            report.holes
+        );
+        assert!(
+            report
+                .holes
+                .iter()
+                .any(|h| (h.diameter_mm - 34.0).abs() < 0.5 && h.is_through),
+            "expected central Ø34 through-bore, got: {:?}",
+            report.holes
+        );
+        let bolt_holes = report
+            .holes
+            .iter()
+            .filter(|h| (h.diameter_mm - 10.5).abs() < 0.5 && h.is_through)
+            .count();
+        assert_eq!(
+            bolt_holes, 6,
+            "expected 6x Ø10.5 bolt circle holes, got {bolt_holes}"
+        );
+
+        // Must recognize the R1.0 fillets across the machined flange
+        assert!(
+            !report.fillets.is_empty(),
+            "expected recognized R1.0 fillets on sample flange"
+        );
+        assert!(
+            report.fillets.iter().any(|f| (f.radius_mm - 1.0).abs() < 0.35),
+            "expected ~R1.0 fillet radius, got: {:?}",
+            report.fillets
+        );
+
+        // Must recognize the recessed Mitnehmernut keyway slot
+        assert!(
+            !report.pockets.is_empty(),
+            "expected recognized keyway pocket/slot on sample flange"
+        );
+        assert!(report.summary_de.contains("FeatureWorks:"));
+    }
+
+    #[test]
+    fn featureworks_recognizes_chamfers_blind_holes_and_milled_pocket() {
+        let mut doc = PartDocument::empty("FeatureWorksChamferPocketTest");
+        // Base block 80x25x60
+        let mut sk_base = Sketch2D::new();
+        sk_base.add_rectangle(0.0, 0.0, 80.0, 60.0, false);
+        let sk_base_id = doc.push_feature(
+            "SkizzeBasis",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_base,
+            },
+        );
+        doc.push_feature(
+            "Basisblock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_base_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Recessed rectangular pocket 30x20, 8mm deep from top face (Y=25 down to Y=17)
+        let mut sk_pocket = Sketch2D::new();
+        sk_pocket.add_rectangle(-15.0, 0.0, 30.0, 20.0, false);
+        let sk_pocket_id = doc.push_feature(
+            "SkizzeTasche",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 25.0),
+                plane_feature_id: None,
+                sketch: sk_pocket,
+            },
+        );
+        doc.push_feature(
+            "Tasche",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_pocket_id,
+                depth_mm: 8.0,
+                through_all: false,
+                symmetric: false,
+                reverse: true,
+            },
+        );
+
+        // Blind hole Ø10, depth 12mm at (+22, 0) from bottom upward
+        doc.push_feature(
+            "Sackloch",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 22.0,
+                y_mm: 0.0,
+                diameter_mm: 10.0,
+                depth_mm: 12.0,
+                through_all: false,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+
+        // 2mm 45-degree chamfer on outer top edges
+        let pre_mesh = doc.rebuild(0.3).mesh;
+        let top_outer_edge = pre_mesh
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] - 25.0).abs() < 0.1 && e.length_mm > 50.0)
+            .expect("long top edge");
+        doc.push_feature(
+            "Fase2mm",
+            FeatureKind::Chamfer {
+                edge_ids: vec![top_outer_edge.id],
+                edge_signatures: Vec::new(),
+                distance_mm: 2.0,
+            },
+        );
+
+        let out = doc.rebuild(0.25);
+        assert!(!out.has_errors(), "errors: {:?}", out.diagnostics);
+        let solid = out.solid.as_ref().expect("solid");
+        let rep = recognize_brep_features(solid, &out.mesh, &out.detected_threads);
+
+        assert!(rep.geometry_audit.is_valid);
+        assert!(
+            rep.chamfers
+                .iter()
+                .any(|c| (c.angle_deg - 45.0).abs() < 5.0),
+            "expected 45-deg chamfer, got: {:?}",
+            rep.chamfers
+        );
+        assert!(
+            rep.holes
+                .iter()
+                .any(|h| (h.diameter_mm - 10.0).abs() < 0.2 && !h.is_through),
+            "expected blind Ø10 hole, got: {:?}",
+            rep.holes
+        );
+        assert!(
+            rep.pockets
+                .iter()
+                .any(|p| (p.depth_mm - 8.0).abs() < 0.5 && p.wall_face_ids.len() >= 4),
+            "expected 4-walled 8mm pocket, got: {:?}",
+            rep.pockets
+        );
+    }
+}

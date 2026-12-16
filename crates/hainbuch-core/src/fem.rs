@@ -140,6 +140,27 @@ pub struct FemResult {
     pub warnings: Vec<String>,
 }
 
+/// Single natural vibration mode returned by [`run_modal_analysis`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalMode {
+    pub mode_index: usize,
+    pub frequency_hz: f64,
+    pub omega_rad_s: f64,
+    pub vertex_amplitudes: Vec<f32>,
+}
+
+/// Result of a 3D linear elastic modal / natural frequency analysis (`K u = omega^2 M u`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModalAnalysisResult {
+    pub status: FemStatus,
+    pub mesher_used: String,
+    pub num_elements: usize,
+    pub num_nodes: usize,
+    pub modes: Vec<ModalMode>,
+    pub elapsed_ms: f64,
+    pub warnings: Vec<String>,
+}
+
 const HEX_CORNERS: [[f64; 3]; 8] = [
     [-1.0, -1.0, -1.0],
     [1.0, -1.0, -1.0],
@@ -401,8 +422,86 @@ fn extract_exterior_tet4_faces(tets: &[[usize; 4]]) -> Vec<[usize; 3]> {
         .collect()
 }
 
+/// Checks that fixed Dirichlet nodes are not collinear (which would leave an unconstrained
+/// rigid-body rotation mode about the support axis, causing a singular stiffness matrix).
+fn fixed_nodes_are_non_collinear(
+    node_coords: &[[f64; 3]],
+    fixed_dof: &[bool],
+    bbox_diag: f64,
+) -> bool {
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0usize;
+    for (nid, &p) in node_coords.iter().enumerate() {
+        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            count += 1;
+        }
+    }
+    if count < 3 {
+        return false;
+    }
+    let inv = 1.0 / count as f64;
+    let centroid = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+
+    let mut p0 = centroid;
+    let mut best_d2 = -1.0_f64;
+    for (nid, &p) in node_coords.iter().enumerate() {
+        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
+            let d2 = (p[0] - centroid[0]).powi(2)
+                + (p[1] - centroid[1]).powi(2)
+                + (p[2] - centroid[2]).powi(2);
+            if d2 > best_d2 {
+                best_d2 = d2;
+                p0 = p;
+            }
+        }
+    }
+    if best_d2 <= 1e-24 {
+        return false;
+    }
+
+    let mut p1 = p0;
+    let mut axis_d2 = -1.0_f64;
+    for (nid, &p) in node_coords.iter().enumerate() {
+        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
+            let d2 = (p[0] - p0[0]).powi(2) + (p[1] - p0[1]).powi(2) + (p[2] - p0[2]).powi(2);
+            if d2 > axis_d2 {
+                axis_d2 = d2;
+                p1 = p;
+            }
+        }
+    }
+    let axis_len = axis_d2.sqrt();
+    if axis_len <= 1e-12 {
+        return false;
+    }
+    let dir = [
+        (p1[0] - p0[0]) / axis_len,
+        (p1[1] - p0[1]) / axis_len,
+        (p1[2] - p0[2]) / axis_len,
+    ];
+
+    let tol = (bbox_diag * 1e-4).max(1e-5);
+    let tol2 = tol * tol;
+    for (nid, &p) in node_coords.iter().enumerate() {
+        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
+            let v = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
+            let cx = v[1] * dir[2] - v[2] * dir[1];
+            let cy = v[2] * dir[0] - v[0] * dir[2];
+            let cz = v[0] * dir[1] - v[1] * dir[0];
+            if cx * cx + cy * cy + cz * cz > tol2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Computes consistent area-weighted nodal load weights over ONLY exterior boundary triangles
 /// whose vertices are all marked as free load nodes.
+#[cfg(test)]
 fn compute_tet4_exterior_load_weights(
     tets: &[[usize; 4]],
     node_coords: &[[f64; 3]],
@@ -427,6 +526,48 @@ fn compute_tet4_exterior_load_weights(
                 load_weight[b] += w;
                 load_weight[c] += w;
                 total_weight += tri_area;
+            }
+        }
+    }
+    (load_weight, total_weight)
+}
+
+/// Computes consistent area-weighted nodal load weights over exterior Tet4 triangles on `raw_load_mask`,
+/// including triangles bordering fixed Dirichlet edges so boundary traction is not dropped on adjacent faces.
+fn compute_tet4_exterior_load_weights_with_border(
+    tets: &[[usize; 4]],
+    node_coords: &[[f64; 3]],
+    raw_load_mask: &[bool],
+    anchored_node: &[bool],
+    fixed_dof: &[bool],
+) -> (Vec<f64>, f64) {
+    let mut load_weight = vec![0.0_f64; node_coords.len()];
+    let mut total_weight = 0.0_f64;
+    for [a, b, c] in extract_exterior_tet4_faces(tets) {
+        if raw_load_mask[a]
+            && raw_load_mask[b]
+            && raw_load_mask[c]
+            && anchored_node[a]
+            && anchored_node[b]
+            && anchored_node[c]
+        {
+            let pa = node_coords[a];
+            let pb = node_coords[b];
+            let pc = node_coords[c];
+            let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let cx = ab[1] * ac[2] - ab[2] * ac[1];
+            let cy = ab[2] * ac[0] - ab[0] * ac[2];
+            let cz = ab[0] * ac[1] - ab[1] * ac[0];
+            let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+            if tri_area > 1e-12 {
+                let w = tri_area / 3.0;
+                for nid in [a, b, c] {
+                    if !fixed_dof[3 * nid] {
+                        load_weight[nid] += w;
+                        total_weight += w;
+                    }
+                }
             }
         }
     }
@@ -682,6 +823,280 @@ pub fn compute_gmsh_clmax(bmin: [f64; 3], bmax: [f64; 3], grid_resolution: usize
     (max_span / (res * 1.15)).clamp(lo, hi)
 }
 
+/// Gmsh conformal 3D tetrahedral meshing strategies attempted in order before falling back to Voxel Hex8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GmshStrategy {
+    /// Stage 1: Frontal-Delaunay 2D + Delaunay 3D with OpenCASCADE geometry auto-healing.
+    Stage1DelaunayOccAutoFix,
+    /// Stage 2: MeshAdapt 2D + HXT 3D with relaxed OCC tolerance & edge-length tolerance.
+    Stage2HxtMeshAdapt,
+    /// Stage 3: MeshAdapt 2D + Frontal 3D with coarse tolerance & mesh optimization.
+    Stage3FrontalRelaxed,
+}
+
+impl GmshStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            GmshStrategy::Stage1DelaunayOccAutoFix => "Stage 1 Delaunay+OCC",
+            GmshStrategy::Stage2HxtMeshAdapt => "Stage 2 HXT+MeshAdapt",
+            GmshStrategy::Stage3FrontalRelaxed => "Stage 3 Frontal+Opt",
+        }
+    }
+
+    pub fn clmax_scale(self) -> f64 {
+        match self {
+            GmshStrategy::Stage1DelaunayOccAutoFix => 1.0,
+            GmshStrategy::Stage2HxtMeshAdapt => 1.25,
+            GmshStrategy::Stage3FrontalRelaxed => 1.25,
+        }
+    }
+}
+
+/// Builds a Gmsh `.geo` script enabling OpenCASCADE geometry healing (`OCCFixDegenerated`,
+/// `OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces`, `OCCAutoFix`, `OCCMakeSolids`) and
+/// curvature-adaptive sizing before merging the STEP solid, with automatic closed-shell volume recovery.
+pub fn build_gmsh_healing_geo(
+    step_path: &std::path::Path,
+    base_clmax: f64,
+    strategy: GmshStrategy,
+) -> String {
+    let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
+    let min_size = (eff_clmax * 0.25).max(1e-4);
+    let escaped_step = step_path.to_string_lossy().replace('\\', "/");
+    let strategy_opts = match strategy {
+        GmshStrategy::Stage1DelaunayOccAutoFix => format!(
+            "Mesh.Algorithm = 6;\n\
+             Mesh.Algorithm3D = 1;\n\
+             Mesh.MeshSizeMin = {min_size:.6};\n\
+             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+        ),
+        GmshStrategy::Stage2HxtMeshAdapt => format!(
+            "Geometry.Tolerance = 1e-4;\n\
+             Mesh.ToleranceEdgeLength = 0.05;\n\
+             Mesh.Algorithm = 1;\n\
+             Mesh.Algorithm3D = 10;\n\
+             Mesh.MeshSizeMin = {min_size:.6};\n\
+             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+        ),
+        GmshStrategy::Stage3FrontalRelaxed => format!(
+            "Geometry.Tolerance = 1e-3;\n\
+             Mesh.Optimize = 1;\n\
+             Mesh.Algorithm = 1;\n\
+             Mesh.Algorithm3D = 4;\n\
+             Mesh.MeshSizeMin = {min_size:.6};\n\
+             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+        ),
+    };
+    format!(
+        "SetFactory(\"OpenCASCADE\");\n\
+         Geometry.OCCFixDegenerated = 1;\n\
+         Geometry.OCCFixSmallEdges = 1;\n\
+         Geometry.OCCFixSmallFaces = 1;\n\
+         Geometry.OCCSewFaces = 1;\n\
+         Geometry.OCCAutoFix = 1;\n\
+         Geometry.OCCMakeSolids = 1;\n\
+         Mesh.MeshSizeFromCurvature = 10;\n\
+         {strategy_opts}\
+         Merge \"{escaped_step}\";\n\
+         v() = Volume{{:}};\n\
+         If (#v() == 0)\n\
+           s() = Surface{{:}};\n\
+           Surface Loop(1) = s();\n\
+           Volume(1) = {{1}};\n\
+         EndIf\n"
+    )
+}
+
+/// Checks whether a Gmsh MSH2 text payload contains at least one 3D tetrahedral volume element
+/// of the expected MSH2 element type (`4` for Tet4, `11` for Tet10).
+fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
+    let mut in_elems = false;
+    let mut skip_count = false;
+    for line in msh_txt.lines() {
+        let t = line.trim();
+        if t == "$Elements" {
+            in_elems = true;
+            skip_count = true;
+            continue;
+        } else if t == "$EndElements" {
+            break;
+        }
+        if !in_elems {
+            continue;
+        }
+        if skip_count {
+            skip_count = false;
+            continue;
+        }
+        let mut it = t.split_whitespace();
+        let _id = it.next();
+        if let Some(et) = it.next() {
+            if et.parse::<usize>().ok() == Some(expected_etype) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Executes Gmsh with a 3-stage OCC-healing conformal retry pipeline (`Stage1 -> Stage2 -> Stage3`).
+/// Returns `(msh2_text, winning_strategy, effective_clmax, diagnostic_warnings)`.
+fn run_gmsh_with_retry(
+    gmsh_bin: &PathBuf,
+    solid: &BrepSolid,
+    base_clmax: f64,
+    order: u8,
+    tag: &str,
+) -> Result<(String, GmshStrategy, f64, Vec<String>), String> {
+    let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let step_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}.step"));
+    solid
+        .export_step(&step_path)
+        .map_err(|e| format!("STEP-Export für Gmsh fehlgeschlagen: {e}"))?;
+
+    let expected_etype = if order == 2 { 11 } else { 4 };
+    let stages = [
+        GmshStrategy::Stage1DelaunayOccAutoFix,
+        GmshStrategy::Stage2HxtMeshAdapt,
+        GmshStrategy::Stage3FrontalRelaxed,
+    ];
+    let mut stage_failures: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for (idx, &stage) in stages.iter().enumerate() {
+        let geo_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}_s{idx}.geo"));
+        let msh_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}_s{idx}.msh"));
+        let geo_src = build_gmsh_healing_geo(&step_path, base_clmax, stage);
+        if let Err(e) = std::fs::write(&geo_path, geo_src) {
+            stage_failures.push(format!("{}: .geo write failed ({e})", stage.label()));
+            continue;
+        }
+
+        let mut cmd = Command::new(gmsh_bin);
+        cmd.arg(&geo_path).arg("-3");
+        if order == 2 {
+            cmd.arg("-order").arg("2");
+        }
+        cmd.arg("-format")
+            .arg("msh2")
+            .arg("-v")
+            .arg("1")
+            .arg("-o")
+            .arg(&msh_path);
+
+        let output = cmd.output();
+        let _ = std::fs::remove_file(&geo_path);
+
+        match output {
+            Ok(out) if out.status.success() && msh_path.exists() => {
+                match std::fs::read_to_string(&msh_path) {
+                    Ok(msh_txt) => {
+                        let _ = std::fs::remove_file(&msh_path);
+                        if msh2_has_volume_elements(&msh_txt, expected_etype) {
+                            let eff_clmax = (base_clmax * stage.clmax_scale()).max(1e-4);
+                            if idx > 0 {
+                                warnings.push(format!(
+                                    "Gmsh konforme Vernetzung erfolgreich via {} nach vorherigem Retry ({}).",
+                                    stage.label(),
+                                    stage_failures.join(" | ")
+                                ));
+                            }
+                            let _ = std::fs::remove_file(&step_path);
+                            return Ok((msh_txt, stage, eff_clmax, warnings));
+                        }
+                        let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let reason = if stderr_snippet.is_empty() {
+                            "0 Volumenelemente erzeugt".to_string()
+                        } else {
+                            format!("0 Volumenelemente ({stderr_snippet})")
+                        };
+                        stage_failures.push(format!("{}: {reason}", stage.label()));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&msh_path);
+                        stage_failures.push(format!("{}: MSH-Lesefehler ({e})", stage.label()));
+                    }
+                }
+            }
+            Ok(out) => {
+                let _ = std::fs::remove_file(&msh_path);
+                let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                stage_failures.push(format!(
+                    "{}: exit {:?} ({})",
+                    stage.label(),
+                    out.status.code(),
+                    stderr_snippet
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&msh_path);
+                let _ = std::fs::remove_file(&step_path);
+                return Err(format!("Gmsh-Aufruf fehlgeschlagen: {e}"));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&step_path);
+    Err(format!(
+        "Alle 3 Gmsh-OCC-Heilungsstufen fehlgeschlagen: {}",
+        stage_failures.join(" | ")
+    ))
+}
+
+/// Computes aspect-ratio-aware Voxel Hex8 grid counts `[nx, ny, nz]`.
+/// On slender/thin parts (such as connecting rods or beams), enforces at least 5 voxels
+/// across the thinnest bounding-box axis while scaling proportionally up to safe per-axis (`<= 42`)
+/// and total-cell (`<= 12_000`) caps so PCG solving stays fast (< 3 s) and monotonic with `grid_resolution`.
+pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [usize; 3] {
+    const MIN_THIN_CELLS: usize = 5;
+    const MAX_AXIS_CELLS: usize = 42;
+    const MAX_TOTAL_CELLS: usize = 12_000;
+
+    let safe_span = [
+        span[0].abs().max(1e-3),
+        span[1].abs().max(1e-3),
+        span[2].abs().max(1e-3),
+    ];
+    let max_span = safe_span[0].max(safe_span[1]).max(safe_span[2]);
+    let min_span = safe_span[0].min(safe_span[1]).min(safe_span[2]);
+    let res = grid_resolution.clamp(4, 18);
+    let res_f = res as f64;
+    let is_slender = (max_span / min_span) > 1.25;
+
+    let axis_cap = (12 + 2 * res).min(MAX_AXIS_CELLS);
+    let axis_floor = if is_slender { MIN_THIN_CELLS } else { 3 };
+
+    let h_iso = max_span / res_f;
+    let h_target = if is_slender {
+        let thin_target = (MIN_THIN_CELLS as f64) + 0.25 * (res_f - 4.0);
+        h_iso.min(min_span / thin_target).max(max_span / axis_cap as f64)
+    } else {
+        h_iso
+    };
+
+    let mut dims = [0usize; 3];
+    for k in 0..3 {
+        dims[k] = ((safe_span[k] / h_target).round() as usize).clamp(axis_floor, axis_cap);
+    }
+
+    while dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_TOTAL_CELLS {
+        let mut best_axis = None;
+        let mut best_val = axis_floor;
+        for k in 0..3 {
+            if dims[k] > best_val {
+                best_val = dims[k];
+                best_axis = Some(k);
+            }
+        }
+        match best_axis {
+            Some(k) => dims[k] -= 1,
+            None => break,
+        }
+    }
+    dims
+}
+
 fn run_conformal_tet4_gmsh(
     gmsh_bin: &PathBuf,
     solid: &BrepSolid,
@@ -693,47 +1108,13 @@ fn run_conformal_tet4_gmsh(
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
     let sy_mpa = config.material.yield_strength_mpa();
-    let mut warnings = Vec::new();
 
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
-    let clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
+    let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
-    let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let step_path = std::env::temp_dir().join(format!("hainbuch_fem_{pid}_{seq}.step"));
-    let msh_path = std::env::temp_dir().join(format!("hainbuch_fem_{pid}_{seq}.msh"));
-
-    solid
-        .export_step(&step_path)
-        .map_err(|e| format!("STEP-Export für Gmsh fehlgeschlagen: {e}"))?;
-
-    let status = Command::new(gmsh_bin)
-        .arg(&step_path)
-        .arg("-3")
-        .arg("-format")
-        .arg("msh2")
-        .arg("-clmax")
-        .arg(format!("{clmax:.6}"))
-        .arg("-v")
-        .arg("1")
-        .arg("-o")
-        .arg(&msh_path)
-        .output()
-        .map_err(|e| format!("Gmsh-Aufruf fehlgeschlagen: {e}"))?;
-
-    let _ = std::fs::remove_file(&step_path);
-    if !status.status.success() || !msh_path.exists() {
-        let _ = std::fs::remove_file(&msh_path);
-        return Err(format!(
-            "Gmsh-Vernetzung fehlgeschlagen (exit {:?}): {}",
-            status.status.code(),
-            String::from_utf8_lossy(&status.stderr)
-        ));
-    }
-
-    let msh_txt = std::fs::read_to_string(&msh_path).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&msh_path);
+    let (msh_txt, strategy_used, clmax, mut warnings) =
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "fem4")?;
 
     // Parse MSH2 $Nodes and $Elements (type 4 = 4-node tetrahedron)
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
@@ -864,7 +1245,16 @@ fn run_conformal_tet4_gmsh(
             warnings,
         ));
     }
-    if fixed_node_count < 3 {
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        let msg = if fixed_node_count < 3 {
+            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3 für statische Bestimmtheit).")
+        } else {
+            "Abbruch: Kollineare Lagerknoten — Rotation um die Lagerachse nicht gesperrt (Starrkörpermodus).".to_string()
+        };
         return Ok(fail_fem(
             FemStatus::InvalidInsufficientSupports,
             "Conformal Tet4 (Gmsh)",
@@ -873,7 +1263,7 @@ fn run_conformal_tet4_gmsh(
             sy_mpa,
             mesh.positions.len(),
             t0,
-            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3 für statische Bestimmtheit)."),
+            msg,
             warnings,
         ));
     }
@@ -938,14 +1328,25 @@ fn run_conformal_tet4_gmsh(
     let is_load_node: Vec<bool> = (0..num_nodes)
         .map(|nid| anchored_node[nid] && !fixed_dof[3 * nid] && raw_load_mask[nid])
         .collect();
-    let (mut load_weight, mut total_weight) =
-        compute_tet4_exterior_load_weights(&tets, &node_coords, &is_load_node);
+    let (mut load_weight, mut total_weight) = compute_tet4_exterior_load_weights_with_border(
+        &tets,
+        &node_coords,
+        &raw_load_mask,
+        &anchored_node,
+        &fixed_dof,
+    );
     if total_weight <= 1e-12 {
         for (nid, &ok) in is_load_node.iter().enumerate() {
             if ok {
                 load_weight[nid] = 1.0;
                 total_weight += 1.0;
             }
+        }
+        if total_weight > 1e-12 {
+            warnings.push(
+                "Hinweis: Keine zusammenhängenden Tet4-Außenflächendreiecke auf der Lastfläche — gleichmäßige Knotenlast (Fallback) verwendet."
+                    .into(),
+            );
         }
     }
     if total_weight <= 1e-12 {
@@ -1052,7 +1453,7 @@ fn run_conformal_tet4_gmsh(
     }
 
     let mut ap = vec![0.0_f64; ndof];
-    let max_iters = 2500;
+    let max_iters = ndof.clamp(3000, 12000);
     let mut iters = 0usize;
     let mut converged = false;
     for it in 1..=max_iters {
@@ -1065,7 +1466,7 @@ fn run_conformal_tet4_gmsh(
             ap[i] = sum;
         }
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if pap.abs() < 1e-24 {
+        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
             break;
         }
         let alpha = rz_old / pap;
@@ -1075,6 +1476,9 @@ fn run_conformal_tet4_gmsh(
             r[i] -= alpha * ap[i];
             r_norm2 += r[i] * r[i];
         }
+        if !r_norm2.is_finite() {
+            break;
+        }
         if r_norm2.sqrt() / rhs_norm < 1e-6 {
             converged = true;
             break;
@@ -1083,6 +1487,9 @@ fn run_conformal_tet4_gmsh(
         for i in 0..ndof {
             z[i] = r[i] * inv_diag[i];
             rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() {
+            break;
         }
         let beta = rz_new / rz_old;
         for i in 0..ndof {
@@ -1185,12 +1592,8 @@ fn run_conformal_tet4_gmsh(
             }
         })
         .collect();
-    let max_vm = node_vm
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(max_elem_vm * 0.0);
-    let max_vm = if max_vm > 1e-9 { max_vm } else { max_elem_vm };
+    let max_node_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
+    let max_vm = if max_node_vm > 1e-9 { max_node_vm } else { max_elem_vm };
 
     let mut max_disp = 0.0_f64;
     for nid in 0..num_nodes {
@@ -1218,7 +1621,10 @@ fn run_conformal_tet4_gmsh(
 
     Ok(FemResult {
         status: FemStatus::Valid,
-        mesher_used: format!("Conformal Tet4 (Gmsh, clmax={clmax:.1} mm)"),
+        mesher_used: format!(
+            "Conformal Tet4 (Gmsh {}, clmax={clmax:.1} mm)",
+            strategy_used.label()
+        ),
         num_elements: valid_tets,
         num_nodes,
         num_dofs: ndof,
@@ -1274,6 +1680,7 @@ fn tet10_stiffness_and_gp(
 
     let mut ke = [[0.0_f64; 30]; 30];
     let mut gp_out = [([[0.0_f64; 30]; 6], 0.0_f64); 4];
+    let mut first_det_sign = 0.0_f64;
 
     for (g_idx, &l) in gp_l.iter().enumerate() {
         let mut dn_nat = [[0.0_f64; 3]; 10];
@@ -1303,6 +1710,12 @@ fn tet10_stiffness_and_gp(
             - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
             + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]);
         if !det.is_finite() || det.abs() < 1e-14 {
+            return None;
+        }
+        if g_idx == 0 {
+            first_det_sign = det.signum();
+        } else if det * first_det_sign <= 0.0 {
+            // Locally inverted quadratic element: Jacobian changes sign across Gauss points
             return None;
         }
         let inv_det = 1.0 / det;
@@ -1384,50 +1797,14 @@ fn run_conformal_tet10_gmsh(
     let e_mpa = config.material.youngs_modulus_mpa();
     let nu = config.material.poissons_ratio();
     let sy_mpa = config.material.yield_strength_mpa();
-    let mut warnings = Vec::new();
 
     let bmin = mass_props.bbox_min;
     let bmax = mass_props.bbox_max;
     // Slightly coarser linear edge size for Tet10 since each edge already carries a quadratic mid-node
-    let clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
+    let base_clmax = compute_gmsh_clmax(bmin, bmax, config.grid_resolution);
 
-    let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let step_path = std::env::temp_dir().join(format!("hainbuch_fem10_{pid}_{seq}.step"));
-    let msh_path = std::env::temp_dir().join(format!("hainbuch_fem10_{pid}_{seq}.msh"));
-
-    solid
-        .export_step(&step_path)
-        .map_err(|e| format!("STEP-Export fuer Gmsh Tet10 fehlgeschlagen: {e}"))?;
-
-    let status = Command::new(gmsh_bin)
-        .arg(&step_path)
-        .arg("-3")
-        .arg("-order")
-        .arg("2")
-        .arg("-format")
-        .arg("msh2")
-        .arg("-clmax")
-        .arg(format!("{clmax:.6}"))
-        .arg("-v")
-        .arg("1")
-        .arg("-o")
-        .arg(&msh_path)
-        .output()
-        .map_err(|e| format!("Gmsh Tet10 Aufruf fehlgeschlagen: {e}"))?;
-
-    let _ = std::fs::remove_file(&step_path);
-    if !status.status.success() || !msh_path.exists() {
-        let _ = std::fs::remove_file(&msh_path);
-        return Err(format!(
-            "Gmsh Tet10 Vernetzung fehlgeschlagen (exit {:?}): {}",
-            status.status.code(),
-            String::from_utf8_lossy(&status.stderr)
-        ));
-    }
-
-    let msh_txt = std::fs::read_to_string(&msh_path).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&msh_path);
+    let (msh_txt, strategy_used, clmax, mut warnings) =
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "fem10")?;
 
     // Parse MSH2 $Nodes and $Elements (type 11 = 10-node second-order tetrahedron)
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
@@ -1560,7 +1937,16 @@ fn run_conformal_tet10_gmsh(
             warnings,
         ));
     }
-    if fixed_node_count < 3 {
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        let msg = if fixed_node_count < 3 {
+            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3).")
+        } else {
+            "Abbruch: Kollineare Lagerknoten — Rotation um die Lagerachse nicht gesperrt (Starrkoerpermodus).".to_string()
+        };
         return Ok(fail_fem(
             FemStatus::InvalidInsufficientSupports,
             "Conformal Tet10 (Gmsh)",
@@ -1569,7 +1955,7 @@ fn run_conformal_tet10_gmsh(
             sy_mpa,
             mesh.positions.len(),
             t0,
-            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3)."),
+            msg,
             warnings,
         ));
     }
@@ -1672,7 +2058,13 @@ fn run_conformal_tet10_gmsh(
             continue;
         }
         let [c0, c1, c2, m0, m1, m2] = tri6;
-        if is_load_node[c0] && is_load_node[c1] && is_load_node[c2] {
+        if raw_load_mask[c0]
+            && raw_load_mask[c1]
+            && raw_load_mask[c2]
+            && anchored_node[c0]
+            && anchored_node[c1]
+            && anchored_node[c2]
+        {
             let pa = node_coords[c0];
             let pb = node_coords[c1];
             let pc = node_coords[c2];
@@ -1683,15 +2075,13 @@ fn run_conformal_tet10_gmsh(
             let cz = ab[0] * ac[1] - ab[1] * ac[0];
             let tri_area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
             if tri_area > 1e-12 {
-                // Exact consistent quadratic Tri6 nodal load: A/3 on each mid-edge node, 0 on corners
-                let mids = [m0, m1, m2];
-                let free_mids: Vec<usize> = mids.into_iter().filter(|&m| !fixed_dof[3 * m]).collect();
-                if !free_mids.is_empty() {
-                    let w = tri_area / (free_mids.len() as f64);
-                    for m in free_mids {
+                // Exact consistent quadratic Tri6 nodal load: A/3 on each free mid-edge node, 0 on corners
+                let w = tri_area / 3.0;
+                for m in [m0, m1, m2] {
+                    if !fixed_dof[3 * m] && anchored_node[m] {
                         load_weight[m] += w;
+                        total_weight += w;
                     }
-                    total_weight += tri_area;
                 }
             }
         }
@@ -1702,6 +2092,12 @@ fn run_conformal_tet10_gmsh(
                 load_weight[nid] = 1.0;
                 total_weight += 1.0;
             }
+        }
+        if total_weight > 1e-12 {
+            warnings.push(
+                "Hinweis: Keine zusammenhaengenden Tet10-Aussenflaechendreiecke auf der Lastflaeche — gleichmaessige Knotenlast (Fallback) verwendet."
+                    .into(),
+            );
         }
     }
     if total_weight <= 1e-12 {
@@ -1806,7 +2202,7 @@ fn run_conformal_tet10_gmsh(
     }
 
     let mut ap = vec![0.0_f64; ndof];
-    let max_iters = 2500;
+    let max_iters = ndof.clamp(3000, 12000);
     let mut iters = 0usize;
     let mut converged = false;
     for it in 1..=max_iters {
@@ -1819,7 +2215,7 @@ fn run_conformal_tet10_gmsh(
             ap[i] = sum;
         }
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if pap.abs() < 1e-24 {
+        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
             break;
         }
         let alpha = rz_old / pap;
@@ -1829,6 +2225,9 @@ fn run_conformal_tet10_gmsh(
             r[i] -= alpha * ap[i];
             r_norm2 += r[i] * r[i];
         }
+        if !r_norm2.is_finite() {
+            break;
+        }
         if r_norm2.sqrt() / rhs_norm < 1e-6 {
             converged = true;
             break;
@@ -1837,6 +2236,9 @@ fn run_conformal_tet10_gmsh(
         for i in 0..ndof {
             z[i] = r[i] * inv_diag[i];
             rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() {
+            break;
         }
         let beta = rz_new / rz_old;
         for i in 0..ndof {
@@ -1997,7 +2399,10 @@ fn run_conformal_tet10_gmsh(
 
     Ok(FemResult {
         status: FemStatus::Valid,
-        mesher_used: format!("Conformal Tet10 (Gmsh order=2, clmax={clmax:.1} mm)"),
+        mesher_used: format!(
+            "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
+            strategy_used.label()
+        ),
         num_elements: valid_tets,
         num_nodes,
         num_dofs: ndof,
@@ -2151,11 +2556,7 @@ pub fn run_fem_analysis(
         (bmax[1] - bmin[1]).max(1e-3),
         (bmax[2] - bmin[2]).max(1e-3),
     ];
-    let max_span = span[0].max(span[1]).max(span[2]);
-    let res = config.grid_resolution.clamp(4, 18);
-    let nx = ((span[0] / max_span) * res as f64).round().clamp(3.0, res as f64) as usize;
-    let ny = ((span[1] / max_span) * res as f64).round().clamp(3.0, res as f64) as usize;
-    let nz = ((span[2] / max_span) * res as f64).round().clamp(3.0, res as f64) as usize;
+    let [nx, ny, nz] = compute_adaptive_hex8_grid(span, config.grid_resolution);
     let hx = span[0] / nx as f64;
     let hy = span[1] / ny as f64;
     let hz = span[2] / nz as f64;
@@ -2353,7 +2754,16 @@ pub fn run_fem_analysis(
             warnings,
         );
     }
-    if fixed_node_count < 3 {
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        let msg = if fixed_node_count < 3 {
+            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} < 3 Lagerknoten).")
+        } else {
+            "Abbruch: Kollineare Lagerknoten — Rotation um die Lagerachse nicht gesperrt (Starrkörpermodus).".to_string()
+        };
         return fail_fem(
             FemStatus::InvalidInsufficientSupports,
             "Voxel Hex8",
@@ -2362,12 +2772,12 @@ pub fn run_fem_analysis(
             sy_mpa,
             mesh.positions.len(),
             t0,
-            format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} < 3 Lagerknoten)."),
+            msg,
             warnings,
         );
     }
 
-    // Consistent area-weighted nodal load distribution (interior nodes get 4x, edge 2x, corner 1x)
+    // Consistent physical area-weighted nodal load distribution over ONLY exterior active voxel faces
     let load_mask = if !config.load_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.load_face_ids, face_tol)
     } else {
@@ -2376,23 +2786,41 @@ pub fn run_fem_analysis(
             .map(|&p| side_matches(config.load_side, p, amin, amax, btol))
             .collect()
     };
+    const HEX_LOCAL_FACES: [([usize; 4], [isize; 3]); 6] = [
+        ([0, 3, 7, 4], [-1, 0, 0]),
+        ([1, 2, 6, 5], [1, 0, 0]),
+        ([0, 1, 5, 4], [0, -1, 0]),
+        ([3, 2, 6, 7], [0, 1, 0]),
+        ([0, 1, 2, 3], [0, 0, -1]),
+        ([4, 5, 6, 7], [0, 0, 1]),
+    ];
+    let face_areas = [hy * hz, hy * hz, hx * hz, hx * hz, hx * hy, hx * hy];
     let mut node_load_weight = vec![0.0_f64; num_nodes];
     let mut total_weight = 0.0_f64;
-    for en in &elem_nodes {
-        let mut face_nodes = [0usize; 4];
-        let mut count = 0usize;
-        for &nid in en {
-            if !fixed_dof[3 * nid] && load_mask[nid] {
-                if count < 4 {
-                    face_nodes[count] = nid;
-                }
-                count += 1;
+    for (&[ix, iy, iz], en) in elems.iter().zip(&elem_nodes) {
+        for (fi, &(verts, [dx, dy, dz])) in HEX_LOCAL_FACES.iter().enumerate() {
+            let jx = ix as isize + dx;
+            let jy = iy as isize + dy;
+            let jz = iz as isize + dz;
+            let has_neighbor = jx >= 0
+                && (jx as usize) < nx
+                && jy >= 0
+                && (jy as usize) < ny
+                && jz >= 0
+                && (jz as usize) < nz
+                && visited[elem_grid_idx(jx as usize, jy as usize, jz as usize)];
+            if has_neighbor {
+                continue;
             }
-        }
-        if count == 4 {
-            for &nid in &face_nodes {
-                node_load_weight[nid] += 0.25;
-                total_weight += 0.25;
+            let f_nids = [en[verts[0]], en[verts[1]], en[verts[2]], en[verts[3]]];
+            if f_nids.iter().all(|&nid| load_mask[nid]) {
+                let w = face_areas[fi] * 0.25;
+                for nid in f_nids {
+                    if !fixed_dof[3 * nid] {
+                        node_load_weight[nid] += w;
+                        total_weight += w;
+                    }
+                }
             }
         }
     }
@@ -2403,6 +2831,12 @@ pub fn run_fem_analysis(
                 node_load_weight[nid] += 1.0;
                 total_weight += 1.0;
             }
+        }
+        if total_weight > 1e-9 {
+            warnings.push(
+                "Hinweis: Keine zusammenhängenden Voxel-Außenflächen auf der Lastfläche — gleichmäßige Knotenlast (Fallback) verwendet."
+                    .into(),
+            );
         }
     }
 
@@ -2498,7 +2932,7 @@ pub fn run_fem_analysis(
         );
     }
     let mut ap = vec![0.0_f64; ndof];
-    let max_iters = 2500;
+    let max_iters = ndof.clamp(3000, 12000);
     let mut iters = 0usize;
     let mut converged = false;
 
@@ -2512,7 +2946,7 @@ pub fn run_fem_analysis(
             ap[i] = sum;
         }
         let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if pap.abs() < 1e-24 {
+        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
             break;
         }
         let alpha = rz_old / pap;
@@ -2522,6 +2956,9 @@ pub fn run_fem_analysis(
             r[i] -= alpha * ap[i];
             r_norm2 += r[i] * r[i];
         }
+        if !r_norm2.is_finite() {
+            break;
+        }
         if r_norm2.sqrt() / rhs_norm < 1e-6 {
             converged = true;
             break;
@@ -2530,6 +2967,9 @@ pub fn run_fem_analysis(
         for i in 0..ndof {
             z[i] = r[i] * inv_diag[i];
             rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() {
+            break;
         }
         let beta = rz_new / rz_old;
         for i in 0..ndof {
@@ -2552,16 +2992,29 @@ pub fn run_fem_analysis(
         );
     }
 
-    // 7. Compute Von-Mises stress at each element center and average onto nodes
-    let b0 = b_matrix_hex8(0.0, 0.0, 0.0, hx, hy, hz);
-    let mut db0 = [[0.0; 24]; 6];
-    for r in 0..6 {
-        for c in 0..24 {
-            let mut s = 0.0;
-            for k in 0..6 {
-                s += dmat[r][k] * b0[k][c];
+    // 7. Compute stress tensors at all 8 Gauss points (±1/√3) and extrapolate trilinearly to corners
+    let sqrt3 = 3.0_f64.sqrt();
+    let inv_sqrt3 = 1.0 / sqrt3;
+    let mut db_gp = [[[0.0_f64; 24]; 6]; 8];
+    for (g, &[sx, sy, sz]) in HEX_CORNERS.iter().enumerate() {
+        let bg = b_matrix_hex8(sx * inv_sqrt3, sy * inv_sqrt3, sz * inv_sqrt3, hx, hy, hz);
+        for r in 0..6 {
+            for c in 0..24 {
+                let mut s = 0.0;
+                for k in 0..6 {
+                    s += dmat[r][k] * bg[k][c];
+                }
+                db_gp[g][r][c] = s;
             }
-            db0[r][c] = s;
+        }
+    }
+    let mut extrap = [[0.0_f64; 8]; 8];
+    for (a, &[cx, cy, cz]) in HEX_CORNERS.iter().enumerate() {
+        for (g, &[gx, gy, gz]) in HEX_CORNERS.iter().enumerate() {
+            extrap[a][g] = 0.125
+                * (1.0 + sqrt3 * cx * gx)
+                * (1.0 + sqrt3 * cy * gy)
+                * (1.0 + sqrt3 * cz * gz);
         }
     }
 
@@ -2575,17 +3028,23 @@ pub fn run_fem_analysis(
             ue[3 * a + 1] = u[3 * en[a] + 1];
             ue[3 * a + 2] = u[3 * en[a] + 2];
         }
-        let mut sig = [0.0_f64; 6];
-        for r in 0..6 {
-            let mut s = 0.0;
-            for c in 0..24 {
-                s += db0[r][c] * ue[c];
+        let mut gp_sig = [[0.0_f64; 6]; 8];
+        for g in 0..8 {
+            for r in 0..6 {
+                let mut s = 0.0;
+                for c in 0..24 {
+                    s += db_gp[g][r][c] * ue[c];
+                }
+                gp_sig[g][r] = s;
             }
-            sig[r] = s;
         }
-        for &nid in en {
+        for (a, &nid) in en.iter().enumerate() {
             for k in 0..6 {
-                node_sig_sum[nid][k] += sig[k];
+                let mut sk = 0.0;
+                for g in 0..8 {
+                    sk += extrap[a][g] * gp_sig[g][k];
+                }
+                node_sig_sum[nid][k] += sk;
             }
             node_sig_cnt[nid] += 1;
         }
@@ -2904,6 +3363,1337 @@ pub fn run_mesh_convergence_with_tol(
         failed_levels,
         warnings,
         mesh_converged,
+    }
+}
+
+struct ModalAssembly {
+    mesher_used: String,
+    num_elements: usize,
+    node_coords: Vec<[f64; 3]>,
+    csr_cols: Vec<Vec<(usize, f64)>>,
+    inv_diag: Vec<f64>,
+    mass_diag: Vec<f64>,
+    free_dofs: Vec<usize>,
+    search_radius: f64,
+    warnings: Vec<String>,
+}
+
+fn fail_modal(
+    status: FemStatus,
+    mesher_used: impl Into<String>,
+    t0: Instant,
+    mut warnings: Vec<String>,
+    msg: impl Into<String>,
+) -> ModalAnalysisResult {
+    warnings.push(msg.into());
+    ModalAnalysisResult {
+        status,
+        mesher_used: mesher_used.into(),
+        num_elements: 0,
+        num_nodes: 0,
+        modes: Vec::new(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        warnings,
+    }
+}
+
+/// Scale-invariant Jacobi-preconditioned Conjugate Gradient solver for `K * x = rhs`.
+fn solve_pcg_modal(
+    csr_cols: &[Vec<(usize, f64)>],
+    inv_diag: &[f64],
+    rhs: &[f64],
+    rel_tol: f64,
+    max_iters: usize,
+) -> Option<Vec<f64>> {
+    let ndof = rhs.len();
+    let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !rhs_norm.is_finite() || rhs_norm < 1e-30 {
+        return Some(vec![0.0_f64; ndof]);
+    }
+    let inv_rhs_norm = 1.0 / rhs_norm;
+    let mut r: Vec<f64> = rhs.iter().map(|&v| v * inv_rhs_norm).collect();
+    let mut u = vec![0.0_f64; ndof];
+    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
+    let mut p = z.clone();
+    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+    let mut ap = vec![0.0_f64; ndof];
+
+    for _it in 1..=max_iters {
+        for i in 0..ndof {
+            let mut sum = 0.0;
+            for &(c, v) in &csr_cols[i] {
+                sum += v * p[c];
+            }
+            ap[i] = sum;
+        }
+        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+        if !pap.is_finite() || pap <= 1e-30 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
+            break;
+        }
+        let alpha = rz_old / pap;
+        let mut r_norm2 = 0.0;
+        for i in 0..ndof {
+            u[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            r_norm2 += r[i] * r[i];
+        }
+        if !r_norm2.is_finite() {
+            return None;
+        }
+        if r_norm2.sqrt() < rel_tol {
+            for v in &mut u {
+                *v *= rhs_norm;
+            }
+            return Some(u);
+        }
+        let mut rz_new = 0.0;
+        for i in 0..ndof {
+            z[i] = r[i] * inv_diag[i];
+            rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() {
+            return None;
+        }
+        let beta = rz_new / rz_old;
+        for i in 0..ndof {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz_old = rz_new;
+    }
+
+    if u.iter().all(|v| v.is_finite()) {
+        for v in &mut u {
+            *v *= rhs_norm;
+        }
+        Some(u)
+    } else {
+        None
+    }
+}
+
+/// Cyclic Jacobi symmetric eigenvalue solver for small dense `q x q` Rayleigh-Ritz matrices.
+/// Returns `(eigenvalues_asc, eigenvectors_cols)` where `eigenvectors_cols[j]` is the j-th eigenvector.
+fn jacobi_symmetric_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let q = a.len();
+    if q == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    for i in 0..q {
+        for j in (i + 1)..q {
+            let avg = 0.5 * (a[i][j] + a[j][i]);
+            a[i][j] = avg;
+            a[j][i] = avg;
+        }
+    }
+    let mut z = vec![vec![0.0_f64; q]; q];
+    for (i, row) in z.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+
+    for _sweep in 0..60 {
+        let mut max_off = 0.0_f64;
+        let max_diag = (0..q).map(|i| a[i][i].abs()).fold(1e-30_f64, f64::max);
+        for p in 0..q {
+            for r in (p + 1)..q {
+                let apq = a[p][r];
+                if apq.abs() <= 1e-15 * max_diag {
+                    continue;
+                }
+                max_off = max_off.max(apq.abs());
+                let tau = (a[r][r] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                let app = a[p][p];
+                let arr = a[r][r];
+                a[p][p] = app - t * apq;
+                a[r][r] = arr + t * apq;
+                a[p][r] = 0.0;
+                a[r][p] = 0.0;
+
+                for k in 0..q {
+                    if k == p || k == r {
+                        continue;
+                    }
+                    let akp = a[k][p];
+                    let akr = a[k][r];
+                    a[k][p] = c * akp - s * akr;
+                    a[p][k] = a[k][p];
+                    a[k][r] = s * akp + c * akr;
+                    a[r][k] = a[k][r];
+                }
+                for row in &mut z {
+                    let zkp = row[p];
+                    let zkr = row[r];
+                    row[p] = c * zkp - s * zkr;
+                    row[r] = s * zkp + c * zkr;
+                }
+            }
+        }
+        if max_off <= 1e-13 * max_diag {
+            break;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..q).collect();
+    order.sort_by(|&i, &j| a[i][i].total_cmp(&a[j][j]));
+    let vals: Vec<f64> = order.iter().map(|&i| a[i][i]).collect();
+    let vecs: Vec<Vec<f64>> = order
+        .iter()
+        .map(|&col| (0..q).map(|row| z[row][col]).collect())
+        .collect();
+    (vals, vecs)
+}
+
+fn finalize_modal_csr(
+    ndof: usize,
+    mut rows: Vec<HashMap<usize, f64>>,
+    fixed_dof: &[bool],
+    mass_diag: &mut [f64],
+) -> (Vec<Vec<(usize, f64)>>, Vec<f64>, Vec<usize>) {
+    let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
+    let mut inv_diag = vec![1.0_f64; ndof];
+    let mut free_dofs = Vec::new();
+    for i in 0..ndof {
+        if fixed_dof[i] || rows[i].is_empty() || !mass_diag[i].is_finite() || mass_diag[i] <= 1e-24 {
+            csr_cols.push(vec![(i, 1.0)]);
+            inv_diag[i] = 1.0;
+            mass_diag[i] = 0.0;
+        } else {
+            let diag = rows[i].get(&i).copied().unwrap_or(1.0).max(1e-9);
+            inv_diag[i] = 1.0 / diag;
+            let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
+            entries.sort_unstable_by_key(|&(c, _)| c);
+            csr_cols.push(entries);
+            free_dofs.push(i);
+        }
+    }
+    (csr_cols, inv_diag, free_dofs)
+}
+
+fn assemble_modal_tet10(
+    gmsh_bin: &PathBuf,
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    rho_tonne_per_mm3: f64,
+) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
+    let e_mpa = cfg.material.youngs_modulus_mpa();
+    let nu = cfg.material.poissons_ratio();
+    let base_clmax = compute_gmsh_clmax(mass_props.bbox_min, mass_props.bbox_max, cfg.grid_resolution);
+    let (msh_txt, strategy_used, clmax, mut warnings) =
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "modal10")
+            .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
+
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut tets: Vec<[usize; 10]> = Vec::new();
+    let mut section = "";
+    let mut skip_count_line = false;
+    for line in msh_txt.lines() {
+        let t = line.trim();
+        if t == "$Nodes" {
+            section = "nodes";
+            skip_count_line = true;
+            continue;
+        } else if t == "$EndNodes" || t == "$EndElements" {
+            section = "";
+            continue;
+        } else if t == "$Elements" {
+            section = "elems";
+            skip_count_line = true;
+            continue;
+        }
+        if skip_count_line {
+            skip_count_line = false;
+            continue;
+        }
+        if section == "nodes" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 4 {
+                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
+                    parts[0].parse::<usize>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    let idx = node_coords.len();
+                    id_to_idx.insert(id, idx);
+                    node_coords.push([x, y, z]);
+                }
+            }
+        } else if section == "elems" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 13 {
+                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                {
+                    if etype == 11 && parts.len() >= 3 + ntags + 10 {
+                        let base = 3 + ntags;
+                        let mut conn = [0usize; 10];
+                        let mut ok = true;
+                        for k in 0..10 {
+                            if let Ok(raw_id) = parts[base + k].parse::<usize>() {
+                                if let Some(&idx) = id_to_idx.get(&raw_id) {
+                                    conn[k] = idx;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            tets.push(conn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if tets.is_empty() || node_coords.len() < 10 {
+        return Err((
+            FemStatus::InvalidEmptyMesh,
+            "Gmsh erzeugte kein gueltiges Tet10-Netz fuer die Modalanalyse.".into(),
+            warnings,
+        ));
+    }
+
+    let num_nodes = node_coords.len();
+    let ndof = num_nodes * 3;
+    let mut amin = [f64::INFINITY; 3];
+    let mut amax = [f64::NEG_INFINITY; 3];
+    for p in &node_coords {
+        for k in 0..3 {
+            amin[k] = amin[k].min(p[k]);
+            amax[k] = amax[k].max(p[k]);
+        }
+    }
+    let btol = [
+        ((amax[0] - amin[0]) * 0.02).max(1e-4),
+        ((amax[1] - amin[1]) * 0.02).max(1e-4),
+        ((amax[2] - amin[2]) * 0.02).max(1e-4),
+    ];
+    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
+        select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
+    } else {
+        node_coords
+            .iter()
+            .map(|&p| side_matches(cfg.fixed_side, p, amin, amax, btol))
+            .collect()
+    };
+
+    let mut fixed_dof = vec![false; ndof];
+    let mut fixed_node_count = 0usize;
+    for (nid, &is_fix) in fixed_mask.iter().enumerate() {
+        if is_fix {
+            fixed_dof[3 * nid] = true;
+            fixed_dof[3 * nid + 1] = true;
+            fixed_dof[3 * nid + 2] = true;
+            fixed_node_count += 1;
+        }
+    }
+    if fixed_node_count == 0 {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Keine Lagerknoten fuer die Modalanalyse gefunden.".into(),
+            warnings,
+        ));
+    }
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        return Err((
+            FemStatus::InvalidInsufficientSupports,
+            "Abbruch: Unzureichende oder kollineare Lagerung fuer die Modalanalyse.".into(),
+            warnings,
+        ));
+    }
+
+    // Keep only components anchored to fixed supports
+    let mut node_adj: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for tet in &tets {
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                node_adj[tet[a]].push(tet[b]);
+                node_adj[tet[b]].push(tet[a]);
+            }
+        }
+        for (e_idx, &(a, b)) in TET10_EDGE_PAIRS.iter().enumerate() {
+            let m = tet[4 + e_idx];
+            node_adj[tet[a]].push(m);
+            node_adj[m].push(tet[a]);
+            node_adj[tet[b]].push(m);
+            node_adj[m].push(tet[b]);
+        }
+    }
+    let mut anchored = vec![false; num_nodes];
+    let mut q = VecDeque::new();
+    for nid in 0..num_nodes {
+        if fixed_dof[3 * nid] {
+            anchored[nid] = true;
+            q.push_back(nid);
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        for &nb in &node_adj[cur] {
+            if !anchored[nb] {
+                anchored[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
+    let orig = tets.len();
+    tets.retain(|t| t.iter().all(|&nid| anchored[nid]));
+    if tets.len() < orig {
+        warnings.push(format!(
+            "{} unverbundene Tet10-Elemente entfernt.",
+            orig - tets.len()
+        ));
+    }
+    if tets.is_empty() {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Kein zusammenhaengendes Tet10-Netz mit Lagerkontakt.".into(),
+            warnings,
+        ));
+    }
+
+    let dmat = elasticity_matrix(e_mpa, nu);
+    let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
+    let mut mass_diag = vec![0.0_f64; ndof];
+    let mut valid_elems = 0usize;
+
+    for tet in &tets {
+        let mut pts = [[0.0_f64; 3]; 10];
+        for a in 0..10 {
+            pts[a] = node_coords[tet[a]];
+        }
+        if let Some((ke, gp_data)) = tet10_stiffness_and_gp(&pts, &dmat) {
+            valid_elems += 1;
+            let elem_vol: f64 = gp_data.iter().map(|(_, w)| *w).sum();
+            let elem_mass = rho_tonne_per_mm3 * elem_vol;
+            // Strictly positive HRZ diagonal mass lumping for quadratic Tet10:
+            // corners = 1/36 * m_e each (4/36 = 1/9), mid-edge = 4/27 * m_e each (24/27 = 8/9)
+            let m_corner = elem_mass / 36.0;
+            let m_mid = elem_mass * (4.0 / 27.0);
+            let mut dofs = [0usize; 30];
+            for a in 0..10 {
+                let nid = tet[a];
+                let m_node = if a < 4 { m_corner } else { m_mid };
+                dofs[3 * a] = 3 * nid;
+                dofs[3 * a + 1] = 3 * nid + 1;
+                dofs[3 * a + 2] = 3 * nid + 2;
+                if !fixed_dof[3 * nid] {
+                    mass_diag[3 * nid] += m_node;
+                    mass_diag[3 * nid + 1] += m_node;
+                    mass_diag[3 * nid + 2] += m_node;
+                }
+            }
+            for i in 0..30 {
+                let ri = dofs[i];
+                if fixed_dof[ri] {
+                    continue;
+                }
+                for j in 0..30 {
+                    let cj = dofs[j];
+                    if fixed_dof[cj] {
+                        continue;
+                    }
+                    let v = ke[i][j];
+                    if v.abs() > 1e-14 {
+                        *rows[ri].entry(cj).or_insert(0.0) += v;
+                    }
+                }
+            }
+        }
+    }
+
+    let (csr_cols, inv_diag, free_dofs) =
+        finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    Ok(ModalAssembly {
+        mesher_used: format!(
+            "Conformal Tet10 (Gmsh {} order=2, clmax={clmax:.1} mm)",
+            strategy_used.label()
+        ),
+        num_elements: valid_elems,
+        node_coords,
+        csr_cols,
+        inv_diag,
+        mass_diag,
+        free_dofs,
+        search_radius: clmax * 0.6,
+        warnings,
+    })
+}
+
+fn assemble_modal_tet4(
+    gmsh_bin: &PathBuf,
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    rho_tonne_per_mm3: f64,
+) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
+    let e_mpa = cfg.material.youngs_modulus_mpa();
+    let nu = cfg.material.poissons_ratio();
+    let base_clmax = compute_gmsh_clmax(mass_props.bbox_min, mass_props.bbox_max, cfg.grid_resolution);
+    let (msh_txt, strategy_used, clmax, mut warnings) =
+        run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "modal4")
+            .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
+
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut tets: Vec<[usize; 4]> = Vec::new();
+    let mut section = "";
+    let mut skip_count_line = false;
+    for line in msh_txt.lines() {
+        let t = line.trim();
+        if t == "$Nodes" {
+            section = "nodes";
+            skip_count_line = true;
+            continue;
+        } else if t == "$EndNodes" || t == "$EndElements" {
+            section = "";
+            continue;
+        } else if t == "$Elements" {
+            section = "elems";
+            skip_count_line = true;
+            continue;
+        }
+        if skip_count_line {
+            skip_count_line = false;
+            continue;
+        }
+        if section == "nodes" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 4 {
+                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
+                    parts[0].parse::<usize>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    let idx = node_coords.len();
+                    id_to_idx.insert(id, idx);
+                    node_coords.push([x, y, z]);
+                }
+            }
+        } else if section == "elems" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 7 {
+                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                {
+                    if etype == 4 && parts.len() >= 3 + ntags + 4 {
+                        let base = 3 + ntags;
+                        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                            parts[base].parse::<usize>(),
+                            parts[base + 1].parse::<usize>(),
+                            parts[base + 2].parse::<usize>(),
+                            parts[base + 3].parse::<usize>(),
+                        ) {
+                            if let (Some(&ia), Some(&ib), Some(&ic), Some(&id_)) = (
+                                id_to_idx.get(&a),
+                                id_to_idx.get(&b),
+                                id_to_idx.get(&c),
+                                id_to_idx.get(&d),
+                            ) {
+                                tets.push([ia, ib, ic, id_]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if tets.is_empty() || node_coords.len() < 4 {
+        return Err((
+            FemStatus::InvalidEmptyMesh,
+            "Gmsh erzeugte kein gueltiges Tet4-Netz fuer die Modalanalyse.".into(),
+            warnings,
+        ));
+    }
+
+    let num_nodes = node_coords.len();
+    let ndof = num_nodes * 3;
+    let mut amin = [f64::INFINITY; 3];
+    let mut amax = [f64::NEG_INFINITY; 3];
+    for p in &node_coords {
+        for k in 0..3 {
+            amin[k] = amin[k].min(p[k]);
+            amax[k] = amax[k].max(p[k]);
+        }
+    }
+    let btol = [
+        ((amax[0] - amin[0]) * 0.02).max(1e-4),
+        ((amax[1] - amin[1]) * 0.02).max(1e-4),
+        ((amax[2] - amin[2]) * 0.02).max(1e-4),
+    ];
+    let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+    let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
+        select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
+    } else {
+        node_coords
+            .iter()
+            .map(|&p| side_matches(cfg.fixed_side, p, amin, amax, btol))
+            .collect()
+    };
+
+    let mut fixed_dof = vec![false; ndof];
+    let mut fixed_node_count = 0usize;
+    for (nid, &is_fix) in fixed_mask.iter().enumerate() {
+        if is_fix {
+            fixed_dof[3 * nid] = true;
+            fixed_dof[3 * nid + 1] = true;
+            fixed_dof[3 * nid + 2] = true;
+            fixed_node_count += 1;
+        }
+    }
+    if fixed_node_count == 0 {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Keine Lagerknoten fuer die Modalanalyse gefunden.".into(),
+            warnings,
+        ));
+    }
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        return Err((
+            FemStatus::InvalidInsufficientSupports,
+            "Abbruch: Unzureichende oder kollineare Lagerung fuer die Modalanalyse.".into(),
+            warnings,
+        ));
+    }
+
+    let mut node_adj: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for tet in &tets {
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                node_adj[tet[a]].push(tet[b]);
+                node_adj[tet[b]].push(tet[a]);
+            }
+        }
+    }
+    let mut anchored = vec![false; num_nodes];
+    let mut q = VecDeque::new();
+    for nid in 0..num_nodes {
+        if fixed_dof[3 * nid] {
+            anchored[nid] = true;
+            q.push_back(nid);
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        for &nb in &node_adj[cur] {
+            if !anchored[nb] {
+                anchored[nb] = true;
+                q.push_back(nb);
+            }
+        }
+    }
+    let orig = tets.len();
+    tets.retain(|t| t.iter().all(|&nid| anchored[nid]));
+    if tets.len() < orig {
+        warnings.push(format!(
+            "{} unverbundene Tet4-Elemente entfernt.",
+            orig - tets.len()
+        ));
+    }
+    if tets.is_empty() {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Kein zusammenhaengendes Tet4-Netz mit Lagerkontakt.".into(),
+            warnings,
+        ));
+    }
+
+    let dmat = elasticity_matrix(e_mpa, nu);
+    let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
+    let mut mass_diag = vec![0.0_f64; ndof];
+    let mut valid_elems = 0usize;
+
+    for tet in &tets {
+        let pts = [
+            node_coords[tet[0]],
+            node_coords[tet[1]],
+            node_coords[tet[2]],
+            node_coords[tet[3]],
+        ];
+        if let Some((ke, _, vol)) = tet4_stiffness_and_b(&pts, &dmat) {
+            valid_elems += 1;
+            let m_node = (rho_tonne_per_mm3 * vol) * 0.25;
+            let mut dofs = [0usize; 12];
+            for a in 0..4 {
+                let nid = tet[a];
+                dofs[3 * a] = 3 * nid;
+                dofs[3 * a + 1] = 3 * nid + 1;
+                dofs[3 * a + 2] = 3 * nid + 2;
+                if !fixed_dof[3 * nid] {
+                    mass_diag[3 * nid] += m_node;
+                    mass_diag[3 * nid + 1] += m_node;
+                    mass_diag[3 * nid + 2] += m_node;
+                }
+            }
+            for i in 0..12 {
+                let ri = dofs[i];
+                if fixed_dof[ri] {
+                    continue;
+                }
+                for j in 0..12 {
+                    let cj = dofs[j];
+                    if fixed_dof[cj] {
+                        continue;
+                    }
+                    let v = ke[i][j];
+                    if v.abs() > 1e-14 {
+                        *rows[ri].entry(cj).or_insert(0.0) += v;
+                    }
+                }
+            }
+        }
+    }
+
+    let (csr_cols, inv_diag, free_dofs) =
+        finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    Ok(ModalAssembly {
+        mesher_used: format!(
+            "Conformal Tet4 (Gmsh {}, clmax={clmax:.1} mm)",
+            strategy_used.label()
+        ),
+        num_elements: valid_elems,
+        node_coords,
+        csr_cols,
+        inv_diag,
+        mass_diag,
+        free_dofs,
+        search_radius: clmax * 0.75,
+        warnings,
+    })
+}
+
+fn assemble_modal_hex8(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    rho_tonne_per_mm3: f64,
+    mut warnings: Vec<String>,
+) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
+    let e_mpa = cfg.material.youngs_modulus_mpa();
+    let nu = cfg.material.poissons_ratio();
+    let bmin = mass_props.bbox_min;
+    let bmax = mass_props.bbox_max;
+    let span = [
+        (bmax[0] - bmin[0]).max(1e-3),
+        (bmax[1] - bmin[1]).max(1e-3),
+        (bmax[2] - bmin[2]).max(1e-3),
+    ];
+    let [nx, ny, nz] = compute_adaptive_hex8_grid(span, cfg.grid_resolution);
+    let hx = span[0] / nx as f64;
+    let hy = span[1] / ny as f64;
+    let hz = span[2] / nz as f64;
+
+    let mut centers = Vec::with_capacity(nx * ny * nz);
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                centers.push([
+                    bmin[0] + (ix as f64 + 0.5) * hx,
+                    bmin[1] + (iy as f64 + 0.5) * hy,
+                    bmin[2] + (iz as f64 + 0.5) * hz,
+                ]);
+            }
+        }
+    }
+    let inside = solid.classify_points_in_solid(&centers);
+    let mut raw_elems: Vec<[usize; 3]> = Vec::new();
+    let mut idx = 0;
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                if inside[idx] {
+                    raw_elems.push([ix, iy, iz]);
+                }
+                idx += 1;
+            }
+        }
+    }
+    if raw_elems.is_empty() {
+        return Err((
+            FemStatus::InvalidEmptyMesh,
+            "Abbruch: Keine gueltigen Voxel-Elemente fuer die Modalanalyse erkannt.".into(),
+            warnings,
+        ));
+    }
+
+    let elem_grid_idx = |ix: usize, iy: usize, iz: usize| (ix * ny + iy) * nz + iz;
+    let mut elem_present = vec![false; nx * ny * nz];
+    for &[ix, iy, iz] in &raw_elems {
+        elem_present[elem_grid_idx(ix, iy, iz)] = true;
+    }
+
+    let mut amin = [f64::INFINITY; 3];
+    let mut amax = [f64::NEG_INFINITY; 3];
+    for &[ix, iy, iz] in &raw_elems {
+        for o in HEX_OFFSETS {
+            let p = [
+                bmin[0] + (ix + o[0]) as f64 * hx,
+                bmin[1] + (iy + o[1]) as f64 * hy,
+                bmin[2] + (iz + o[2]) as f64 * hz,
+            ];
+            for k in 0..3 {
+                amin[k] = amin[k].min(p[k]);
+                amax[k] = amax[k].max(p[k]);
+            }
+        }
+    }
+    let btol = [hx * 0.55, hy * 0.55, hz * 0.55];
+    let face_tol = (hx.max(hy).max(hz) * 0.65).max(0.5);
+
+    // Seed BFS from elements touching the fixed boundary
+    let mut visited = vec![false; nx * ny * nz];
+    let mut queue = VecDeque::new();
+    let mut raw_node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut raw_node_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    if !cfg.fixed_face_ids.is_empty() {
+        for &[ix, iy, iz] in &raw_elems {
+            for o in HEX_OFFSETS {
+                let key = (ix + o[0], iy + o[1], iz + o[2]);
+                raw_node_map.entry(key).or_insert_with(|| {
+                    let id = raw_node_coords.len();
+                    raw_node_coords.push([
+                        bmin[0] + key.0 as f64 * hx,
+                        bmin[1] + key.1 as f64 * hy,
+                        bmin[2] + key.2 as f64 * hz,
+                    ]);
+                    id
+                });
+            }
+        }
+        let raw_fix = select_nodes_on_brep_faces(&raw_node_coords, mesh, &cfg.fixed_face_ids, face_tol);
+        for &[ix, iy, iz] in &raw_elems {
+            let touches = HEX_OFFSETS
+                .iter()
+                .any(|o| raw_fix[raw_node_map[&(ix + o[0], iy + o[1], iz + o[2])]]);
+            if touches {
+                let g = elem_grid_idx(ix, iy, iz);
+                if !visited[g] {
+                    visited[g] = true;
+                    queue.push_back([ix, iy, iz]);
+                }
+            }
+        }
+    } else {
+        for &[ix, iy, iz] in &raw_elems {
+            let touches = HEX_OFFSETS.iter().any(|o| {
+                let p = [
+                    bmin[0] + (ix + o[0]) as f64 * hx,
+                    bmin[1] + (iy + o[1]) as f64 * hy,
+                    bmin[2] + (iz + o[2]) as f64 * hz,
+                ];
+                side_matches(cfg.fixed_side, p, amin, amax, btol)
+            });
+            if touches {
+                let g = elem_grid_idx(ix, iy, iz);
+                if !visited[g] {
+                    visited[g] = true;
+                    queue.push_back([ix, iy, iz]);
+                }
+            }
+        }
+    }
+
+    let mut elems: Vec<[usize; 3]> = Vec::new();
+    while let Some([ix, iy, iz]) = queue.pop_front() {
+        elems.push([ix, iy, iz]);
+        for (dx, dy, dz) in [
+            (-1isize, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let jx = ix as isize + dx;
+            let jy = iy as isize + dy;
+            let jz = iz as isize + dz;
+            if jx >= 0 && (jx as usize) < nx && jy >= 0 && (jy as usize) < ny && jz >= 0 && (jz as usize) < nz {
+                let g = elem_grid_idx(jx as usize, jy as usize, jz as usize);
+                if elem_present[g] && !visited[g] {
+                    visited[g] = true;
+                    queue.push_back([jx as usize, jy as usize, jz as usize]);
+                }
+            }
+        }
+    }
+    if elems.len() < raw_elems.len() {
+        warnings.push(format!(
+            "{} unverbundene Voxel-Elemente entfernt.",
+            raw_elems.len() - elems.len()
+        ));
+    }
+    if elems.is_empty() {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Keine Lagerknoten im Voxel-Netz gefunden.".into(),
+            warnings,
+        ));
+    }
+
+    let mut node_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    let mut node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut elem_nodes: Vec<[usize; 8]> = Vec::with_capacity(elems.len());
+    for &[ix, iy, iz] in &elems {
+        let mut en = [0usize; 8];
+        for (a, o) in HEX_OFFSETS.iter().enumerate() {
+            let key = (ix + o[0], iy + o[1], iz + o[2]);
+            let nid = *node_map.entry(key).or_insert_with(|| {
+                let id = node_coords.len();
+                node_coords.push([
+                    bmin[0] + key.0 as f64 * hx,
+                    bmin[1] + key.1 as f64 * hy,
+                    bmin[2] + key.2 as f64 * hz,
+                ]);
+                id
+            });
+            en[a] = nid;
+        }
+        elem_nodes.push(en);
+    }
+
+    let num_nodes = node_coords.len();
+    let ndof = num_nodes * 3;
+    let fixed_mask = if !cfg.fixed_face_ids.is_empty() {
+        select_nodes_on_brep_faces(&node_coords, mesh, &cfg.fixed_face_ids, face_tol)
+    } else {
+        node_coords
+            .iter()
+            .map(|&p| side_matches(cfg.fixed_side, p, amin, amax, btol))
+            .collect()
+    };
+    let mut fixed_dof = vec![false; ndof];
+    let mut fixed_node_count = 0usize;
+    for (nid, &is_fix) in fixed_mask.iter().enumerate() {
+        if is_fix {
+            fixed_dof[3 * nid] = true;
+            fixed_dof[3 * nid + 1] = true;
+            fixed_dof[3 * nid + 2] = true;
+            fixed_node_count += 1;
+        }
+    }
+    if fixed_node_count == 0 {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Keine Lagerknoten fuer die Modalanalyse gefunden.".into(),
+            warnings,
+        ));
+    }
+    let bbox_diag = ((amax[0] - amin[0]).powi(2)
+        + (amax[1] - amin[1]).powi(2)
+        + (amax[2] - amin[2]).powi(2))
+    .sqrt();
+    if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
+        return Err((
+            FemStatus::InvalidInsufficientSupports,
+            "Abbruch: Unzureichende oder kollineare Lagerung fuer die Modalanalyse.".into(),
+            warnings,
+        ));
+    }
+
+    let dmat = elasticity_matrix(e_mpa, nu);
+    let ke = hex8_stiffness(hx, hy, hz, &dmat);
+    let m_node = (rho_tonne_per_mm3 * hx * hy * hz) * 0.125;
+
+    let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
+    let mut mass_diag = vec![0.0_f64; ndof];
+    for en in &elem_nodes {
+        let mut dofs = [0usize; 24];
+        for a in 0..8 {
+            let nid = en[a];
+            dofs[3 * a] = 3 * nid;
+            dofs[3 * a + 1] = 3 * nid + 1;
+            dofs[3 * a + 2] = 3 * nid + 2;
+            if !fixed_dof[3 * nid] {
+                mass_diag[3 * nid] += m_node;
+                mass_diag[3 * nid + 1] += m_node;
+                mass_diag[3 * nid + 2] += m_node;
+            }
+        }
+        for i in 0..24 {
+            let ri = dofs[i];
+            if fixed_dof[ri] {
+                continue;
+            }
+            for j in 0..24 {
+                let cj = dofs[j];
+                if fixed_dof[cj] {
+                    continue;
+                }
+                let v = ke[i][j];
+                if v.abs() > 1e-14 {
+                    *rows[ri].entry(cj).or_insert(0.0) += v;
+                }
+            }
+        }
+    }
+
+    let (csr_cols, inv_diag, free_dofs) =
+        finalize_modal_csr(ndof, rows, &fixed_dof, &mut mass_diag);
+    Ok(ModalAssembly {
+        mesher_used: format!("Voxel Hex8 ({nx}x{ny}x{nz})"),
+        num_elements: elems.len(),
+        node_coords,
+        csr_cols,
+        inv_diag,
+        mass_diag,
+        free_dofs,
+        search_radius: hx.max(hy).max(hz) * 1.2,
+        warnings,
+    })
+}
+
+/// Runs a 3D linear elastic modal / natural frequency analysis (`K * u = omega^2 * M * u`)
+/// using consistent mm-N-s-tonne units (`rho_tonne_per_mm3 = density_kg_m3 * 1e-12`) and
+/// Shift-Invert Subspace Iteration with PCG solves and Rayleigh-Ritz Jacobi projection.
+pub fn run_modal_analysis(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    cfg: &FemConfig,
+    num_modes: usize,
+) -> ModalAnalysisResult {
+    let t0 = Instant::now();
+    let k_req = num_modes.clamp(1, 6);
+    let density_kg_m3 = cfg.material.density_g_cm3() * 1000.0;
+    let rho_tonne_per_mm3 = density_kg_m3 * 1e-12;
+    let mut warnings = Vec::new();
+
+    if !rho_tonne_per_mm3.is_finite() || rho_tonne_per_mm3 <= 0.0 {
+        return fail_modal(
+            FemStatus::InvalidEmptyMesh,
+            "Pre-Check",
+            t0,
+            warnings,
+            "Ungueltige Werkstoffdichte fuer die Modalanalyse.",
+        );
+    }
+
+    let asm_res: Result<ModalAssembly, (FemStatus, String, Vec<String>)> = match cfg.mesher {
+        FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
+            Some(bin) => assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3),
+            None => Err((
+                FemStatus::MeshingFailed,
+                "Gmsh nicht gefunden — Tet10-Modalanalyse nicht verfuegbar.".into(),
+                warnings,
+            )),
+        },
+        FemMesherKind::ConformalTet4Gmsh => match find_gmsh_binary() {
+            Some(bin) => assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3),
+            None => Err((
+                FemStatus::MeshingFailed,
+                "Gmsh nicht gefunden — Tet4-Modalanalyse nicht verfuegbar.".into(),
+                warnings,
+            )),
+        },
+        FemMesherKind::AutoConformalTet4 => {
+            if let Some(bin) = find_gmsh_binary() {
+                match assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3) {
+                    Ok(a) => Ok(a),
+                    Err((_, e, mut w)) => {
+                        w.push(format!("Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."));
+                        assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, w)
+                    }
+                }
+            } else {
+                warnings.push("Hinweis: Gmsh nicht installiert — Modalanalyse nutzt Voxel-Hex8.".into());
+                assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, warnings)
+            }
+        }
+        FemMesherKind::VoxelHex8 => {
+            assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, warnings)
+        }
+    };
+
+    let asm = match asm_res {
+        Ok(a) => a,
+        Err((status, msg, w)) => return fail_modal(status, cfg.mesher.label(), t0, w, msg),
+    };
+
+    let num_nodes = asm.node_coords.len();
+    let ndof = num_nodes * 3;
+    let n_free = asm.free_dofs.len();
+    if n_free == 0 {
+        return fail_modal(
+            FemStatus::InvalidInsufficientSupports,
+            asm.mesher_used,
+            t0,
+            asm.warnings,
+            "Abbruch: Keine freien Freiheitsgrade fuer die Modalanalyse vorhanden.",
+        );
+    }
+
+    let k = k_req.min(n_free);
+    let q = (k + 4).min(2 * k).min(n_free);
+    let mut warnings = asm.warnings;
+
+    let m_dot = |a: &[f64], b: &[f64]| -> f64 {
+        let mut s = 0.0;
+        for &i in &asm.free_dofs {
+            s += a[i] * asm.mass_diag[i] * b[i];
+        }
+        s
+    };
+
+    // Two-pass Modified Gram-Schmidt in the M-inner product (`V^T M V = I`)
+    let m_orthonormalize = |vecs: &mut Vec<Vec<f64>>| {
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(vecs.len());
+        for mut v in vecs.drain(..) {
+            for _pass in 0..2 {
+                for b in &basis {
+                    let proj = m_dot(&v, b);
+                    if proj.is_finite() && proj != 0.0 {
+                        for &i in &asm.free_dofs {
+                            v[i] -= proj * b[i];
+                        }
+                    }
+                }
+            }
+            let nrm = m_dot(&v, &v).sqrt();
+            if nrm.is_finite() && nrm > 1e-24 {
+                let inv = 1.0 / nrm;
+                for &i in &asm.free_dofs {
+                    v[i] *= inv;
+                }
+                basis.push(v);
+            }
+        }
+        *vecs = basis;
+    };
+
+    // Deterministic, rich initial subspace spanning translation/bending/torsion modes across all 3 axes
+    let bmin = mass_props.bbox_min;
+    let bmax = mass_props.bbox_max;
+    let mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+    let inv_span = [
+        1.0 / (bmax[0] - bmin[0]).abs().max(1.0),
+        1.0 / (bmax[1] - bmin[1]).abs().max(1.0),
+        1.0 / (bmax[2] - bmin[2]).abs().max(1.0),
+    ];
+
+    let mut subspace: Vec<Vec<f64>> = Vec::with_capacity(q);
+    for j in 0..q {
+        let mut v = vec![0.0_f64; ndof];
+        for &dof in &asm.free_dofs {
+            let nid = dof / 3;
+            let comp = dof % 3;
+            let p = asm.node_coords[nid];
+            let sx = (p[0] - mid[0]) * inv_span[0];
+            let sy = (p[1] - mid[1]) * inv_span[1];
+            let sz = (p[2] - mid[2]) * inv_span[2];
+            // Deterministic hash perturbation prevents accidental symmetry orthogonality
+            let h = ((dof as u64).wrapping_mul(6364136223846793005).wrapping_add((j as u64 + 1) * 1442695040888963407) >> 33) as f64
+                / ((1u64 << 31) as f64)
+                - 0.5;
+            let smooth = match j % 9 {
+                0 => if comp == 1 { 1.0 + sx } else { 0.05 * h },
+                1 => if comp == 2 { 1.0 + sx } else { 0.05 * h },
+                2 => if comp == 0 { 1.0 + sy + sz } else { 0.05 * h },
+                3 => if comp == 1 { sx * sx + 0.3 * sz } else if comp == 2 { -sy } else { 0.05 * h },
+                4 => if comp == 2 { sx * sx - 0.3 * sy } else if comp == 1 { sz } else { 0.05 * h },
+                5 => if comp == 0 { sx + sy * sz } else { 0.1 * h },
+                6 => if comp == 1 { (3.0 * sx).sin() } else { 0.05 * h },
+                7 => if comp == 2 { (3.0 * sx).cos() } else { 0.05 * h },
+                _ => (sx + 2.0 * sy - sz) + 0.25 * h,
+            };
+            v[dof] = smooth + 1e-2 * h;
+        }
+        subspace.push(v);
+    }
+    m_orthonormalize(&mut subspace);
+    if subspace.len() < k {
+        return fail_modal(
+            FemStatus::NotConverged,
+            asm.mesher_used,
+            t0,
+            warnings,
+            "Konnte keinen ausreichend grossen M-orthogonalen Startunterraum konstruieren.",
+        );
+    }
+
+    let max_pcg_iters = ndof.clamp(4000, 15000);
+    let max_subspace_iters = 24usize;
+    let mut prev_lambdas = vec![f64::INFINITY; k];
+    let mut final_lambdas: Vec<f64> = Vec::new();
+    let mut converged = false;
+
+    for iter in 0..max_subspace_iters {
+        let cur_q = subspace.len();
+        let mut y_vecs: Vec<Vec<f64>> = Vec::with_capacity(cur_q);
+
+        // Shift-invert step: solve K * y_j = M * v_j via PCG
+        for v in &subspace {
+            let mut rhs = vec![0.0_f64; ndof];
+            for &i in &asm.free_dofs {
+                rhs[i] = asm.mass_diag[i] * v[i];
+            }
+            let Some(y) = solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters) else {
+                return fail_modal(
+                    FemStatus::NotConverged,
+                    asm.mesher_used,
+                    t0,
+                    warnings,
+                    "PCG-Loesung waehrend der Modalanalyse (K y = M v) fehlgeschlagen.",
+                );
+            };
+            y_vecs.push(y);
+        }
+
+        // M-orthonormalize Y -> Q so Q^T M Q = I
+        m_orthonormalize(&mut y_vecs);
+        let rq = y_vecs.len();
+        if rq < k {
+            return fail_modal(
+                FemStatus::NotConverged,
+                asm.mesher_used,
+                t0,
+                warnings,
+                "Unterraum-Rangverlust waehrend der Modalanalyse.",
+            );
+        }
+
+        // Rayleigh-Ritz projection: K_proj[a][b] = q_a^T (K * q_b)
+        let mut kq_vecs: Vec<Vec<f64>> = Vec::with_capacity(rq);
+        for qv in &y_vecs {
+            let mut kq = vec![0.0_f64; ndof];
+            for &i in &asm.free_dofs {
+                let mut sum = 0.0;
+                for &(c, val) in &asm.csr_cols[i] {
+                    sum += val * qv[c];
+                }
+                kq[i] = sum;
+            }
+            kq_vecs.push(kq);
+        }
+
+        let mut k_proj = vec![vec![0.0_f64; rq]; rq];
+        for a in 0..rq {
+            for b in a..rq {
+                let mut s = 0.0;
+                for &i in &asm.free_dofs {
+                    s += y_vecs[a][i] * kq_vecs[b][i];
+                }
+                k_proj[a][b] = s;
+                k_proj[b][a] = s;
+            }
+        }
+
+        let (lambdas, z_cols) = jacobi_symmetric_eigen(k_proj);
+
+        // Rotate Ritz vectors back into full DOF space: v_j = sum_a Z[a][j] * q_a
+        let mut next_subspace: Vec<Vec<f64>> = Vec::with_capacity(rq);
+        for col in &z_cols {
+            let mut v = vec![0.0_f64; ndof];
+            for (a, &coef) in col.iter().enumerate() {
+                if coef.abs() < 1e-16 {
+                    continue;
+                }
+                for &i in &asm.free_dofs {
+                    v[i] += coef * y_vecs[a][i];
+                }
+            }
+            next_subspace.push(v);
+        }
+        subspace = next_subspace;
+
+        // Check relative eigenvalue convergence on the lowest `k` modes
+        let mut max_rel_change = 0.0_f64;
+        for j in 0..k {
+            let lam = lambdas[j].max(0.0);
+            let prev = prev_lambdas[j];
+            if prev.is_finite() {
+                let rel = (lam - prev).abs() / lam.max(1e-12);
+                max_rel_change = max_rel_change.max(rel);
+            } else {
+                max_rel_change = f64::INFINITY;
+            }
+            prev_lambdas[j] = lam;
+        }
+        final_lambdas = lambdas;
+        if iter >= 2 && max_rel_change < 1e-4 {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        warnings.push(
+            "Hinweis: Subspace-Iteration erreichte maximale Schrittzahl (Eigenfrequenzen naeherungsweise konvergiert)."
+                .into(),
+        );
+    }
+
+    let mut modes = Vec::with_capacity(k);
+    for j in 0..k {
+        let lam = final_lambdas[j].max(0.0);
+        let omega_rad_s = lam.sqrt();
+        let frequency_hz = omega_rad_s / std::f64::consts::TAU;
+        let u_mode = &subspace[j];
+
+        let mut node_amp = vec![0.0_f64; num_nodes];
+        let mut max_amp = 0.0_f64;
+        for nid in 0..num_nodes {
+            let a = (u_mode[3 * nid].powi(2)
+                + u_mode[3 * nid + 1].powi(2)
+                + u_mode[3 * nid + 2].powi(2))
+            .sqrt();
+            node_amp[nid] = a;
+            if a > max_amp {
+                max_amp = a;
+            }
+        }
+        if max_amp > 1e-15 {
+            let inv = 1.0 / max_amp;
+            for a in &mut node_amp {
+                *a *= inv;
+            }
+        }
+        let (vertex_amplitudes, _, _) =
+            map_nodes_to_render_mesh(&asm.node_coords, &node_amp, u_mode, mesh, asm.search_radius);
+
+        modes.push(ModalMode {
+            mode_index: j + 1,
+            frequency_hz,
+            omega_rad_s,
+            vertex_amplitudes,
+        });
+    }
+
+    ModalAnalysisResult {
+        status: FemStatus::Valid,
+        mesher_used: asm.mesher_used,
+        num_elements: asm.num_elements,
+        num_nodes,
+        modes,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        warnings,
     }
 }
 
@@ -3590,5 +5380,266 @@ mod tests {
             "unexpected Tet10 cantilever root Von-Mises stress: {:.1} MPa",
             res.max_von_mises_mpa
         );
+    }
+
+    #[test]
+    fn gmsh_healing_geo_contains_all_occ_autofix_and_stage_options() {
+        let p = std::path::Path::new("/tmp/sample_conrod.step");
+        let s1 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage1DelaunayOccAutoFix);
+        for req in [
+            "SetFactory(\"OpenCASCADE\");",
+            "Geometry.OCCFixDegenerated = 1;",
+            "Geometry.OCCFixSmallEdges = 1;",
+            "Geometry.OCCFixSmallFaces = 1;",
+            "Geometry.OCCSewFaces = 1;",
+            "Geometry.OCCAutoFix = 1;",
+            "Geometry.OCCMakeSolids = 1;",
+            "Mesh.MeshSizeFromCurvature = 10;",
+            "Mesh.Algorithm = 6;",
+            "Mesh.Algorithm3D = 1;",
+            "Merge \"/tmp/sample_conrod.step\";",
+        ] {
+            assert!(s1.contains(req), "Stage 1 geo missing `{req}`:\n{s1}");
+        }
+        // OCC healing options must precede Merge so Gmsh applies them during STEP import!
+        assert!(
+            s1.find("Geometry.OCCAutoFix = 1;").unwrap() < s1.find("Merge ").unwrap(),
+            "OCCAutoFix must appear before Merge"
+        );
+
+        let s2 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage2HxtMeshAdapt);
+        for req in [
+            "Mesh.Algorithm3D = 10;",
+            "Mesh.Algorithm = 1;",
+            "Geometry.Tolerance = 1e-4;",
+            "Mesh.ToleranceEdgeLength = 0.05;",
+            "Mesh.MeshSizeMax = 15.000000;",
+        ] {
+            assert!(s2.contains(req), "Stage 2 geo missing `{req}`:\n{s2}");
+        }
+
+        let s3 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage3FrontalRelaxed);
+        for req in [
+            "Mesh.Algorithm3D = 4;",
+            "Mesh.Algorithm = 1;",
+            "Geometry.Tolerance = 1e-3;",
+            "Mesh.Optimize = 1;",
+        ] {
+            assert!(s3.contains(req), "Stage 3 geo missing `{req}`:\n{s3}");
+        }
+    }
+
+    #[test]
+    fn adaptive_hex8_grid_enforces_thin_axis_resolution_and_monotonic_refinement() {
+        // W16 Titanium Connecting Rod bounding envelope: 14 x 189 x 84 mm
+        let conrod_span = [14.0, 189.0, 84.0];
+        let g6 = compute_adaptive_hex8_grid(conrod_span, 6);
+        let g10 = compute_adaptive_hex8_grid(conrod_span, 10);
+        let g14 = compute_adaptive_hex8_grid(conrod_span, 14);
+        let g18 = compute_adaptive_hex8_grid(conrod_span, 18);
+
+        for (res, g) in [(6, g6), (10, g10), (14, g14), (18, g18)] {
+            assert!(
+                g[0] >= 5,
+                "res={res}: thin axis (14 mm) must have >= 5 voxels, got {:?}",
+                g
+            );
+            assert!(
+                g[0] <= 42 && g[1] <= 42 && g[2] <= 42,
+                "res={res}: axis cell cap (42) exceeded: {:?}",
+                g
+            );
+            let total = g[0] * g[1] * g[2];
+            assert!(
+                total <= 12_000,
+                "res={res}: total bbox cells ({total}) exceeded cap: {:?}",
+                g
+            );
+        }
+        // Strictly monotonic cell refinement across grid resolutions
+        let c6 = g6[0] * g6[1] * g6[2];
+        let c10 = g10[0] * g10[1] * g10[2];
+        let c14 = g14[0] * g14[1] * g14[2];
+        let c18 = g18[0] * g18[1] * g18[2];
+        assert!(
+            c6 < c10 && c10 < c14 && c14 <= c18,
+            "expected monotonic Hex8 refinement on thin conrod: {c6}, {c10}, {c14}, {c18}"
+        );
+
+        // Verify slender 14 x 189 x 84 mm thin beam actually solves & converges under VoxelHex8
+        let thin_beam = BrepSolid::make_box(conrod_span, [0.0, 0.0, 0.0]).unwrap();
+        let mesh = thin_beam.tessellate(1.0, 0.3);
+        let mp = thin_beam.mass_properties();
+        let cfg = FemConfig {
+            grid_resolution: 10,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -98_000.0, 0.0],
+            material: MaterialKind::TitaniumTi6Al4V,
+            mesher: FemMesherKind::VoxelHex8,
+            ..Default::default()
+        };
+        let res = run_fem_analysis(&thin_beam, &mesh, &mp, &cfg);
+        assert_eq!(res.status, FemStatus::Valid, "thin beam Hex8 failed: {:?}", res.errors);
+        assert!(res.converged);
+        assert!(
+            res.equilibrium_error_rel < 1e-4,
+            "thin beam equilibrium error too high: {}",
+            res.equilibrium_error_rel
+        );
+        // Nominal axial stress = 98,000 / (14 * 84) = 83.33 MPa; analytical shortening = 98000*189/(114000*1176) = 0.1381 mm
+        assert!(
+            res.max_displacement_mm > 0.10 && res.max_displacement_mm < 0.18,
+            "unexpected thin beam displacement: {:.4} mm",
+            res.max_displacement_mm
+        );
+    }
+
+    #[test]
+    fn wave1_fem_collinearity_check_tet10_inversion_and_hex8_8gp_bending_stress() {
+        // 1. Collinear fixed nodes must be rejected while non-collinear triangle passes
+        let collinear_pts = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
+        let all_fixed = vec![true; collinear_pts.len() * 3];
+        assert!(
+            !fixed_nodes_are_non_collinear(&collinear_pts, &all_fixed, 20.0),
+            "collinear supports must be flagged to prevent rigid-body rotation"
+        );
+        let tri_pts = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 2.0, 0.0]];
+        let tri_fixed = vec![true; tri_pts.len() * 3];
+        assert!(fixed_nodes_are_non_collinear(&tri_pts, &tri_fixed, 20.0));
+
+        // 2. Tet10 Jacobian sign consistency: pulling a mid-edge node past the opposite face
+        // causes local Jacobian sign flip across Gauss points and must return None
+        let dmat = elasticity_matrix(210_000.0, 0.3);
+        let mut pts = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [5.0, 0.0, 0.0], // 4: (0,1)
+            [5.0, 5.0, 0.0], // 5: (1,2)
+            [0.0, 5.0, 0.0], // 6: (0,2)
+            [0.0, 0.0, 5.0], // 7: (0,3)
+            [0.0, 5.0, 5.0], // 8: (2,3)
+            [5.0, 0.0, 5.0], // 9: (1,3)
+        ];
+        assert!(
+            tet10_stiffness_and_gp(&pts, &dmat).is_some(),
+            "valid regular Tet10 must assemble cleanly"
+        );
+        // Severely distort mid-edge node 4 beyond vertex 0 along -X so Jacobian flips sign locally
+        pts[4] = [-8.0, 0.0, 0.0];
+        assert!(
+            tet10_stiffness_and_gp(&pts, &dmat).is_none(),
+            "locally inverted Tet10 must be rejected when Gauss-point Jacobians disagree in sign"
+        );
+
+        // 3. Single-element-thick pure bending test: 8-GP trilinear extrapolation recovers
+        // non-zero outer-fiber bending stress (whereas center-point B(0,0,0) reported ~0 MPa!)
+        let sqrt3 = 3.0_f64.sqrt();
+        let inv_sqrt3 = 1.0 / sqrt3;
+        let hx = 10.0;
+        let hy = 10.0;
+        let hz = 10.0;
+        let kappa = 1e-4; // pure bending u_x = kappa * x * y -> eps_xx = kappa * y (0 at y=0, ±kappa*5 at corners!)
+        let mut ue = [0.0_f64; 24];
+        for (a, &[sx, sy, _sz]) in HEX_CORNERS.iter().enumerate() {
+            let x = sx * hx * 0.5;
+            let y = sy * hy * 0.5;
+            ue[3 * a] = kappa * x * y;
+        }
+        // Center point (0,0,0) sees ZERO bending strain
+        let b0 = b_matrix_hex8(0.0, 0.0, 0.0, hx, hy, hz);
+        let eps_center: f64 = (0..24).map(|c| b0[0][c] * ue[c]).sum();
+        assert!(eps_center.abs() < 1e-12, "center eps_xx must be 0 in pure bending");
+
+        // 8-GP evaluation + trilinear extrapolation recovers exact outer-fiber strain ±kappa*(hy/2)
+        let mut gp_eps = [0.0_f64; 8];
+        for (g, &[sx, sy, sz]) in HEX_CORNERS.iter().enumerate() {
+            let bg = b_matrix_hex8(sx * inv_sqrt3, sy * inv_sqrt3, sz * inv_sqrt3, hx, hy, hz);
+            gp_eps[g] = (0..24).map(|c| bg[0][c] * ue[c]).sum();
+        }
+        let mut corner_eps_top = 0.0_f64;
+        let [cx, cy, cz] = HEX_CORNERS[2]; // (+1, +1, -1) top fiber y = +hy/2
+        for (g, &[gx, gy, gz]) in HEX_CORNERS.iter().enumerate() {
+            let w = 0.125
+                * (1.0 + sqrt3 * cx * gx)
+                * (1.0 + sqrt3 * cy * gy)
+                * (1.0 + sqrt3 * cz * gz);
+            corner_eps_top += w * gp_eps[g];
+        }
+        let expected_top_eps = kappa * (hy * 0.5);
+        assert!(
+            (corner_eps_top - expected_top_eps).abs() < 1e-12,
+            "8-GP trilinear extrapolation must recover exact bending fiber strain {expected_top_eps}, got {corner_eps_top}"
+        );
+    }
+
+    #[test]
+    fn modal_analysis_cantilever_first_mode_matches_euler_bernoulli() {
+        // Uniform steel cantilever beam: L = 200 mm (X), h = 10 mm (Y), b = 20 mm (Z), fixed at LeftX.
+        // Analytical Euler-Bernoulli 1st bending frequency (softest Y bending, I = b * h^3 / 12):
+        //   omega_1 = (1.87510407)^2 * sqrt(E * I / (rho * A * L^4))
+        //   f_1 = omega_1 / (2 * PI) ≈ 208.88 Hz
+        let l_mm = 200.0_f64;
+        let h_mm = 10.0_f64;
+        let b_mm = 20.0_f64;
+        let beam = BrepSolid::make_box([l_mm, h_mm, b_mm], [0.0, 0.0, 0.0]).expect("beam box");
+        let mesh = beam.tessellate(0.5, 0.3);
+        let mp = beam.mass_properties();
+
+        let mat = MaterialKind::AlloySteel42CrMo4;
+        let e_mpa = mat.youngs_modulus_mpa();
+        let rho_tonne_mm3 = mat.density_g_cm3() * 1000.0 * 1e-12;
+        let area = b_mm * h_mm;
+        let inertia = b_mm * h_mm.powi(3) / 12.0;
+        let beta1_l = 1.87510407_f64;
+        let omega1_eb = (beta1_l * beta1_l) * (e_mpa * inertia / (rho_tonne_mm3 * area * l_mm.powi(4))).sqrt();
+        let f1_eb = omega1_eb / std::f64::consts::TAU;
+
+        let mesher = if find_gmsh_binary().is_some() {
+            FemMesherKind::ConformalTet10Gmsh
+        } else {
+            FemMesherKind::VoxelHex8
+        };
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            fixed_face_ids: Vec::new(),
+            load_face_ids: Vec::new(),
+            force_n: [0.0, 0.0, 0.0], // Modal analysis requires no external load!
+            material: mat,
+            mesher,
+        };
+
+        let res = run_modal_analysis(&beam, &mesh, &mp, &cfg, 3);
+        assert_eq!(res.status, FemStatus::Valid, "modal failed: {:?}", res.warnings);
+        assert_eq!(res.modes.len(), 3);
+        assert!(res.num_elements > 0 && res.num_nodes > 0);
+
+        let f1 = res.modes[0].frequency_hz;
+        let f2 = res.modes[1].frequency_hz;
+        let f3 = res.modes[2].frequency_hz;
+        assert!(
+            f1 > 0.0 && f1 <= f2 && f2 <= f3,
+            "modes must be strictly positive and ordered: f1={f1:.2}, f2={f2:.2}, f3={f3:.2}"
+        );
+
+        let rel_err = (f1 - f1_eb).abs() / f1_eb;
+        assert!(
+            rel_err < 0.15,
+            "Cantilever f1={f1:.2} Hz diverged from Euler-Bernoulli f1_eb={f1_eb:.2} Hz (rel_err={:.1}%, mesher={})",
+            rel_err * 100.0,
+            res.mesher_used
+        );
+
+        for (idx, m) in res.modes.iter().enumerate() {
+            assert_eq!(m.mode_index, idx + 1);
+            assert!((m.omega_rad_s - m.frequency_hz * std::f64::consts::TAU).abs() < 1e-6);
+            assert_eq!(m.vertex_amplitudes.len(), mesh.positions.len());
+            let max_v = m.vertex_amplitudes.iter().copied().fold(0.0_f32, f32::max);
+            assert!(max_v > 0.5 && max_v <= 1.001, "normalized amplitude out of range: {max_v}");
+        }
     }
 }

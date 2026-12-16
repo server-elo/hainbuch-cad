@@ -6,6 +6,7 @@
 //! monotonic sequence numbers (`seq`) and `source_pid` so edits propagate in <150 ms without
 //! echo loops, port conflicts, or partial reads across macOS, Windows, and Linux.
 
+use crate::assembly::AssemblyDocument;
 use crate::PartDocument;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ pub struct LiveSyncEnvelope {
     #[serde(default)]
     pub fit_camera: bool,
     pub doc: PartDocument,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<AssemblyDocument>,
 }
 
 /// Platform-standard directory for Hainbuch CAD runtime files (matches `autosave_dir`).
@@ -88,8 +91,8 @@ pub fn read_from(path: &Path) -> Option<LiveSyncEnvelope> {
     serde_json::from_str::<LiveSyncEnvelope>(&raw).ok()
 }
 
-/// Atomically publishes `doc` to `path` with a strictly increasing sequence number
-/// `max(on_disk_seq, min_seq) + 1` using temp-file + atomic rename.
+/// Atomically publishes `doc` (with `assembly: None`) to `path` with a strictly increasing
+/// sequence number `max(on_disk_seq, min_seq) + 1` using temp-file + atomic rename.
 pub fn publish_to(
     path: &Path,
     source: LiveSyncSource,
@@ -98,40 +101,117 @@ pub fn publish_to(
     doc: &PartDocument,
     min_seq: u64,
 ) -> Result<u64, String> {
+    publish_envelope_to(path, source, event, fit_camera, doc, None, min_seq)
+}
+
+/// Atomically publishes an `AssemblyDocument` alongside `doc` to `path` with a strictly
+/// increasing sequence number `max(on_disk_seq, min_sequence) + 1` using temp-file + atomic rename.
+pub fn publish_assembly_to(
+    path: &Path,
+    source: LiveSyncSource,
+    event: impl Into<String>,
+    reset_camera: bool,
+    doc: &PartDocument,
+    assembly: &AssemblyDocument,
+    min_sequence: u64,
+) -> Result<u64, String> {
+    publish_envelope_to(
+        path,
+        source,
+        event,
+        reset_camera,
+        doc,
+        Some(assembly),
+        min_sequence,
+    )
+}
+
+fn acquire_sync_lock(path: &Path) -> Option<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("live_sync.json");
+    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    for _ in 0..25 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Some(lock_path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reclaim stale lock older than 5 seconds (crashed writer)
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if let Ok(mtime) = meta.modified() {
+                        if mtime
+                            .elapsed()
+                            .map(|d| d.as_secs() >= 5)
+                            .unwrap_or(false)
+                        {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn publish_envelope_to(
+    path: &Path,
+    source: LiveSyncSource,
+    event: impl Into<String>,
+    fit_camera: bool,
+    doc: &PartDocument,
+    assembly: Option<&AssemblyDocument>,
+    min_seq: u64,
+) -> Result<u64, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
 
-    let existing_seq = read_from(path).map(|e| e.seq).unwrap_or(0);
-    let next_seq = existing_seq.max(min_seq).saturating_add(1);
-    let pid = std::process::id();
+    let lock_path = acquire_sync_lock(path);
+    let result = (|| {
+        let existing_seq = read_from(path).map(|e| e.seq).unwrap_or(0);
+        let next_seq = existing_seq.max(min_seq).saturating_add(1);
+        let pid = std::process::id();
 
-    let env = LiveSyncEnvelope {
-        schema_version: LIVE_SYNC_SCHEMA_VERSION,
-        seq: next_seq,
-        timestamp_ms: now_unix_ms(),
-        source,
-        source_pid: pid,
-        event: event.into(),
-        fit_camera,
-        doc: doc.clone(),
-    };
+        let env = LiveSyncEnvelope {
+            schema_version: LIVE_SYNC_SCHEMA_VERSION,
+            seq: next_seq,
+            timestamp_ms: now_unix_ms(),
+            source,
+            source_pid: pid,
+            event: event.into(),
+            fit_camera,
+            doc: doc.clone(),
+            assembly: assembly.cloned(),
+        };
 
-    let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("live_sync.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{next_seq}.tmp"));
+        let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("live_sync.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{next_seq}.tmp"));
 
-    std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.to_string());
+        std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        Ok(next_seq)
+    })();
+    if let Some(lp) = lock_path {
+        let _ = std::fs::remove_file(lp);
     }
-    Ok(next_seq)
+    result
 }
 
 #[cfg(test)]
@@ -170,6 +250,86 @@ mod tests {
         assert!(!env2.fit_camera);
         assert_eq!(env2.doc.name, doc2.name);
         assert_eq!(env2.doc.features.len(), doc2.features.len());
+        assert!(env1.assembly.is_none());
+        assert!(env2.assembly.is_none());
+
+        // Verify no leftover temp files
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["live_sync.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_sync_assembly_roundtrip_and_backward_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_live_sync_asm_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let path = dir.join("live_sync.json");
+
+        let doc = PartDocument::empty("CarrierPart");
+        let mut asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        asm.exploded_factor = 0.45;
+        if let Some(first) = asm.components.first_mut() {
+            first.color = [0.16, 0.24, 0.42];
+        }
+
+        // 1. Publish assembly envelope atomically
+        let seq1 = publish_assembly_to(
+            &path,
+            LiveSyncSource::Mcp,
+            "cad_assembly_run:sample_chuck",
+            true,
+            &doc,
+            &asm,
+            0,
+        )
+        .expect("publish assembly");
+        assert_eq!(seq1, 1);
+
+        let env1 = read_from(&path).expect("read assembly envelope");
+        assert_eq!(env1.seq, 1);
+        assert!(env1.fit_camera);
+        let roundtrip = env1.assembly.expect("expected assembly payload");
+        assert_eq!(roundtrip.name, asm.name);
+        assert_eq!(roundtrip.components.len(), asm.components.len());
+        assert_eq!(roundtrip.mates.len(), asm.mates.len());
+        assert!((roundtrip.exploded_factor - 0.45).abs() < 1e-9);
+        assert_eq!(roundtrip.components[0].color, [0.16, 0.24, 0.42]);
+
+        // 2. Switching back to part-only publish omits `assembly` cleanly
+        let seq2 = publish_to(&path, LiveSyncSource::Mcp, "cad_new_part", true, &doc, seq1)
+            .expect("publish part");
+        assert_eq!(seq2, 2);
+        let raw_part_json = std::fs::read_to_string(&path).expect("read raw json");
+        assert!(
+            !raw_part_json.contains("\"assembly\""),
+            "assembly field should be skipped when None for backward compatibility"
+        );
+        let env2 = read_from(&path).expect("read part envelope");
+        assert!(env2.assembly.is_none());
+
+        // 3. Legacy JSON without `assembly` key deserializes with assembly: None
+        let legacy_val = serde_json::json!({
+            "schema_version": 1,
+            "seq": 7,
+            "timestamp_ms": 123456,
+            "source": "mcp",
+            "source_pid": 999,
+            "event": "legacy_event",
+            "fit_camera": false,
+            "doc": doc
+        });
+        let legacy_env: LiveSyncEnvelope =
+            serde_json::from_value(legacy_val).expect("legacy envelope deserializes");
+        assert_eq!(legacy_env.seq, 7);
+        assert!(legacy_env.assembly.is_none());
 
         // Verify no leftover temp files
         let entries: Vec<_> = std::fs::read_dir(&dir)

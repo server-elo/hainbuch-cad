@@ -8,14 +8,57 @@
 use crate::commands::{SketchEditorState, SketchTool, SnapKind};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use hainbuch_core::{FeatureId, FeatureKind, PartDocument};
-use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity, SolveStatus};
+use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
+use hainbuch_kernel::{BrepSolid, PlaneFrame, ProjectedCurve2D, RenderMesh};
+use hainbuch_sketch::{
+    EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity, SolveStatus,
+};
 
+/// Projects 3D B-Rep face boundary or selected edges onto `frame` and imports them into `sk`
+/// via `Sketch2D::add_projected_entities` (SOLIDWORKS "Elemente uebernehmen" / Convert Entities).
+pub fn convert_entities_into_sketch(
+    sk: &mut Sketch2D,
+    solid: &BrepSolid,
+    frame: PlaneFrame,
+    face_id: Option<u32>,
+    selected_edges: &[u32],
+) -> usize {
+    let projected: Vec<ProjectedCurve2D> = if !selected_edges.is_empty() {
+        solid.project_edges_to_plane_2d(selected_edges, frame)
+    } else if let Some(fid) = face_id {
+        solid.project_face_boundary_2d(fid, frame)
+    } else {
+        Vec::new()
+    };
+    if projected.is_empty() {
+        return 0;
+    }
+    let inputs: Vec<ProjectedInput2D> = projected
+        .into_iter()
+        .map(|c| match c {
+            ProjectedCurve2D::Line { start, end } => ProjectedInput2D::Line { start, end },
+            ProjectedCurve2D::Circle { cx, cy, radius } => {
+                ProjectedInput2D::Circle { cx, cy, radius }
+            }
+            ProjectedCurve2D::Arc3Pt { start, mid, end } => {
+                ProjectedInput2D::Arc3Pt { start, mid, end }
+            }
+        })
+        .collect();
+    sk.add_projected_entities(&inputs, false, true).len()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn ui_sketch_canvas(
     state: &mut SketchEditorState,
     ui: &mut egui::Ui,
     doc: &mut PartDocument,
     selected_feature: Option<FeatureId>,
+    solid: Option<&BrepSolid>,
+    resolved_planes: &[ResolvedRefPlane],
+    mesh: &RenderMesh,
+    selected_faces: &[u32],
+    selected_edges: &[u32],
 ) -> bool {
     let mut changed = false;
     // STRICT SKETCH PROTECTION: ONLY edit the explicitly activated sketch ID!
@@ -40,17 +83,29 @@ pub fn ui_sketch_canvas(
         return false;
     };
 
-    let plane_badge = match &doc.feature(fid).unwrap().kind {
+    let (plane_badge, convert_frame, convert_face_id) = match &doc.feature(fid).unwrap().kind {
         FeatureKind::Sketch {
             plane,
             plane_feature_id: Some(pid),
             ..
-        } => doc
-            .feature(*pid)
-            .map(|rp| format!("Ref-Ebene #{pid}: {}", rp.name))
-            .unwrap_or_else(|| format!("Ref-Ebene #{pid} ({})", plane.base.short_label())),
+        } => {
+            let lbl = doc
+                .feature(*pid)
+                .map(|rp| format!("Ref-Ebene #{pid}: {}", rp.name))
+                .unwrap_or_else(|| format!("Ref-Ebene #{pid} ({})", plane.base.short_label()));
+            let frame = resolved_planes
+                .iter()
+                .find(|p| p.feature_id == Some(*pid))
+                .map(|p| p.frame)
+                .unwrap_or_else(|| plane.to_frame());
+            let target_face = selected_faces
+                .first()
+                .copied()
+                .or_else(|| mesh.faces.iter().find(|f| f.is_planar).map(|f| f.id));
+            (lbl, frame, target_face)
+        }
         FeatureKind::Sketch { plane, .. } => {
-            if plane.offset_mm.abs() > 1e-3 || plane.angle_deg.abs() > 1e-3 {
+            let lbl = if plane.offset_mm.abs() > 1e-3 || plane.angle_deg.abs() > 1e-3 {
                 format!(
                     "{} ({:+.1} mm, {:.1}°)",
                     plane.base.label(),
@@ -59,10 +114,29 @@ pub fn ui_sketch_canvas(
                 )
             } else {
                 plane.base.label().to_string()
-            }
+            };
+            let target_face = selected_faces
+                .first()
+                .copied()
+                .or_else(|| mesh.faces.iter().find(|f| f.is_planar).map(|f| f.id));
+            (lbl, plane.to_frame(), target_face)
         }
-        FeatureKind::SketchOnFace { face_id, .. } => format!("B-Rep Flaeche #{face_id}"),
-        _ => String::new(),
+        FeatureKind::SketchOnFace {
+            face_id,
+            fallback_plane,
+            ..
+        } => {
+            let frame = solid
+                .and_then(|s| s.planar_face_frame(*face_id))
+                .unwrap_or_else(|| fallback_plane.to_frame());
+            let target_face = if *face_id > 0 {
+                Some(*face_id)
+            } else {
+                selected_faces.first().copied()
+            };
+            (format!("B-Rep Flaeche #{face_id}"), frame, target_face)
+        }
+        _ => (String::new(), PlaneFrame::top(), None),
     };
 
     let Some(node) = doc.feature_mut(fid) else {
@@ -288,6 +362,31 @@ pub fn ui_sketch_canvas(
             sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
             changed = true;
         }
+        if let Some(s) = solid {
+            let can_convert = !selected_edges.is_empty() || convert_face_id.is_some();
+            if ui
+                .add_enabled(
+                    can_convert,
+                    egui::Button::new(
+                        RichText::new("3D-Kanten uebernehmen")
+                            .strong()
+                            .color(CAD_BLUE),
+                    )
+                    .small(),
+                )
+                .on_hover_text(
+                    "Projiziert 3D-Flaechenkontur oder gewaehlte 3D-Kanten exakt in die aktive Skizze (Convert Entities)",
+                )
+                .clicked()
+            {
+                if convert_entities_into_sketch(sk, s, convert_frame, convert_face_id, selected_edges)
+                    > 0
+                {
+                    sk.solve();
+                    changed = true;
+                }
+            }
+        }
         if ui
             .add_enabled(!sel.is_empty(), egui::Button::new("Entfernen").small())
             .clicked()
@@ -298,6 +397,72 @@ pub fn ui_sketch_canvas(
             state.selected_entities.clear();
         }
     });
+
+    // SketchXpert Auto-Repair Banner whenever sketch is OverDefined or Inconsistent
+    if matches!(
+        report.status,
+        SolveStatus::OverDefined | SolveStatus::Inconsistent
+    ) {
+        let is_conflict = report.status == SolveStatus::Inconsistent;
+        let bg = if is_conflict {
+            Color32::from_rgb(254, 242, 242)
+        } else {
+            Color32::from_rgb(255, 251, 235)
+        };
+        let accent = if is_conflict { HAINBUCH_RED } else { CAD_AMBER };
+        let suggestions = sk.suggest_repairs(3);
+        let mut apply_auto = false;
+        let mut apply_cids: Option<Vec<u32>> = None;
+
+        egui::Frame::group(ui.style())
+            .fill(bg)
+            .stroke(Stroke::new(1.0_f32, accent))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let hdr = if is_conflict {
+                        "SketchXpert: Widerspruechliche Bedingungen erkannt!"
+                    } else {
+                        "SketchXpert: Ueberbestimmte (redundante) Skizze erkannt!"
+                    };
+                    ui.label(RichText::new(hdr).strong().color(accent));
+                    if ui
+                        .button(
+                            RichText::new("[Automatisch reparieren]")
+                                .strong()
+                                .color(CAD_GREEN),
+                        )
+                        .clicked()
+                    {
+                        apply_auto = true;
+                    }
+                });
+                for (idx, s) in suggestions.iter().enumerate() {
+                    let clean_reason = s.reason_de.replace('\u{2192}', "->");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}. {}", idx + 1, clean_reason))
+                                .small()
+                                .color(CAD_NAVY),
+                        );
+                        if ui.small_button("Anwenden").clicked() {
+                            apply_cids = Some(s.remove_constraint_ids.clone());
+                        }
+                    });
+                }
+            });
+
+        if apply_auto {
+            if sk.auto_repair().is_some() {
+                changed = true;
+            }
+        } else if let Some(cids) = apply_cids {
+            for cid in cids {
+                sk.remove_constraint(cid);
+            }
+            sk.solve();
+            changed = true;
+        }
+    }
 
     // Smart Dimension inline edit prompt bar (when user clicked an entity with SmartDimension)
     if state.dim_prompt.is_some() {
@@ -615,19 +780,55 @@ pub fn ui_sketch_canvas(
         }
     }
 
-    // Draw Constraint Badges (H, V, Dimensions) right on the canvas
+    // Draw Constraint Relation Badges for ALL constraint variants (H, V, =, ||, _|_, T, O, SYM, FIX, COI, R, D, <)
+    let line_mid_mm = |lid: EntityId| -> Option<[f64; 2]> {
+        let (s, e) = sk.line_endpoints(lid)?;
+        let pa = sk.point_coords(s)?;
+        let pb = sk.point_coords(e)?;
+        Some([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])])
+    };
+    let circle_center_rad = |cid: EntityId| -> Option<([f64; 2], f64)> {
+        sk.entities.iter().find_map(|e| match *e {
+            SketchEntity::Circle {
+                id, center, radius, ..
+            } if id == cid => Some((sk.point_coords(center)?, radius)),
+            _ => None,
+        })
+    };
+
     for c in &sk.constraints {
+        let cid = c.id();
+        let is_bad = live_rep.conflicting_constraints.contains(&cid)
+            || live_rep.redundant_constraints.contains(&cid);
+        let badge_col = |default_col: Color32| -> Color32 {
+            if is_bad {
+                HAINBUCH_RED
+            } else {
+                default_col
+            }
+        };
+
         match *c {
+            SketchConstraint::Fixed { point, .. } => {
+                if let Some(p) = sk.point_coords(point) {
+                    draw_rel_badge(&painter, to_scr(p[0], p[1]) + Vec2::new(14.0, -10.0), "FIX", badge_col(CAD_NAVY));
+                }
+            }
+            SketchConstraint::Coincident { a, .. } => {
+                if let Some(pa) = sk.point_coords(a) {
+                    draw_rel_badge(&painter, to_scr(pa[0], pa[1]) + Vec2::new(-14.0, -10.0), "COI", badge_col(CAD_GREEN));
+                }
+            }
             SketchConstraint::Horizontal { a, b, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(0.0, -10.0), "H", CAD_GREEN);
+                    draw_rel_badge(&painter, mid + Vec2::new(0.0, -10.0), "H", badge_col(CAD_GREEN));
                 }
             }
             SketchConstraint::Vertical { a, b, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(11.0, 0.0), "V", CAD_GREEN);
+                    draw_rel_badge(&painter, mid + Vec2::new(11.0, 0.0), "V", badge_col(CAD_GREEN));
                 }
             }
             SketchConstraint::Distance { a, b, value, .. }
@@ -635,32 +836,91 @@ pub fn ui_sketch_canvas(
             | SketchConstraint::VerticalDistance { a, b, value, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
+                    draw_rel_badge(&painter, mid + Vec2::new(-24.0, -14.0), "D", badge_col(CAD_BLUE));
                     painter.text(
-                        mid + Vec2::new(0.0, -14.0),
+                        mid + Vec2::new(6.0, -14.0),
                         egui::Align2::CENTER_CENTER,
                         format!("{value:.1} mm"),
                         FontId::proportional(11.0),
-                        CAD_NAVY,
+                        badge_col(CAD_NAVY),
                     );
                 }
             }
             SketchConstraint::Radius { circle, value, .. } => {
-                if let Some(SketchEntity::Circle { center, .. }) =
-                    sk.entities.iter().find(|e| e.id() == circle)
-                {
-                    if let Some(c) = sk.point_coords(*center) {
-                        let p = to_scr(c[0] + value * 0.72, c[1] + value * 0.72);
-                        painter.text(
-                            p + Vec2::new(12.0, -8.0),
-                            egui::Align2::LEFT_CENTER,
-                            format!("Ø {:.1}", value * 2.0),
-                            FontId::proportional(11.0),
-                            CAD_NAVY,
-                        );
+                if let Some((center, _)) = circle_center_rad(circle) {
+                    let p = to_scr(center[0] + value * 0.72, center[1] + value * 0.72);
+                    draw_rel_badge(&painter, p + Vec2::new(0.0, -8.0), "R", badge_col(CAD_BLUE));
+                    painter.text(
+                        p + Vec2::new(14.0, -8.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("Ø {:.1}", value * 2.0),
+                        FontId::proportional(11.0),
+                        badge_col(CAD_NAVY),
+                    );
+                }
+            }
+            SketchConstraint::Parallel { line_a, line_b, .. } => {
+                for lid in [line_a, line_b] {
+                    if let Some(m) = line_mid_mm(lid) {
+                        draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(0.0, 12.0), "||", badge_col(CAD_BLUE));
                     }
                 }
             }
-            _ => {}
+            SketchConstraint::Perpendicular { line_a, .. } => {
+                if let Some(m) = line_mid_mm(line_a) {
+                    draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(16.0, 12.0), "_|_", badge_col(CAD_BLUE));
+                }
+            }
+            SketchConstraint::EqualLength { line_a, line_b, .. } => {
+                for lid in [line_a, line_b] {
+                    if let Some(m) = line_mid_mm(lid) {
+                        draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(-14.0, 12.0), "=", badge_col(CAD_AMBER));
+                    }
+                }
+            }
+            SketchConstraint::EqualRadius { circle_a, circle_b, .. } => {
+                for cid_e in [circle_a, circle_b] {
+                    if let Some((c_xy, r)) = circle_center_rad(cid_e) {
+                        draw_rel_badge(&painter, to_scr(c_xy[0] - r * 0.7, c_xy[1] + r * 0.7), "=", badge_col(CAD_AMBER));
+                    }
+                }
+            }
+            SketchConstraint::Concentric { circle_a, .. } => {
+                if let Some((c_xy, _)) = circle_center_rad(circle_a) {
+                    draw_rel_badge(&painter, to_scr(c_xy[0], c_xy[1]) + Vec2::new(12.0, 10.0), "O", badge_col(CAD_BLUE));
+                }
+            }
+            SketchConstraint::TangentLineCircle { line, circle, .. } => {
+                if let Some(m) = line_mid_mm(line) {
+                    draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(0.0, -12.0), "T", badge_col(CAD_GREEN));
+                } else if let Some((c_xy, r)) = circle_center_rad(circle) {
+                    draw_rel_badge(&painter, to_scr(c_xy[0], c_xy[1] + r), "T", badge_col(CAD_GREEN));
+                }
+            }
+            SketchConstraint::Symmetric { a, b, .. } => {
+                if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
+                    let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
+                    draw_rel_badge(&painter, mid + Vec2::new(0.0, 12.0), "SYM", badge_col(CAD_BLUE));
+                }
+            }
+            SketchConstraint::Angle {
+                line_a,
+                line_b,
+                angle_deg,
+                ..
+            } => {
+                if let (Some(ma), Some(mb)) = (line_mid_mm(line_a), line_mid_mm(line_b)) {
+                    let mid = to_scr(0.5 * (ma[0] + mb[0]), 0.5 * (ma[1] + mb[1]));
+                    draw_rel_badge(&painter, mid + Vec2::new(-16.0, 0.0), "<", badge_col(CAD_AMBER));
+                    painter.text(
+                        mid + Vec2::new(10.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{angle_deg:.1}°"),
+                        FontId::proportional(11.0),
+                        badge_col(CAD_NAVY),
+                    );
+                }
+            }
         }
     }
 
@@ -800,8 +1060,9 @@ fn resolve_point_pair(sk: &Sketch2D, sel: &[EntityId]) -> Option<(EntityId, Enti
 }
 
 fn draw_rel_badge(painter: &egui::Painter, center: Pos2, txt: &str, col: Color32) {
-    let r = Rect::from_center_size(center, Vec2::new(18.0, 13.0));
-    painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+    let w = ((txt.len() as f32) * 6.5 + 8.0).max(18.0);
+    let r = Rect::from_center_size(center, Vec2::new(w, 13.5));
+    painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
     painter.rect_stroke(r, 2.0_f32, Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
     painter.text(
         center,
@@ -810,6 +1071,33 @@ fn draw_rel_badge(painter: &egui::Painter, center: Pos2, txt: &str, col: Color32
         FontId::proportional(9.5),
         col,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_entities_projects_box_top_face_into_closed_sketch_loop() {
+        let bx = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let mesh = bx.tessellate(0.25, 0.25);
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top planar face");
+        let frame = bx.planar_face_frame(top_face.id).expect("planar frame");
+
+        let mut sk = Sketch2D::new();
+        let added = convert_entities_into_sketch(&mut sk, &bx, frame, Some(top_face.id), &[]);
+        assert_eq!(added, 4, "projected box top face should produce 4 lines");
+        let profiles = sk.extract_profiles();
+        assert_eq!(
+            profiles.len(),
+            1,
+            "converted 3D face boundary must immediately form 1 closed loop"
+        );
+    }
 }
 
 fn draw_dashed_line(

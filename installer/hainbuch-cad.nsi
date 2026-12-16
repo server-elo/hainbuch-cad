@@ -1,6 +1,6 @@
 !include "MUI2.nsh"
 
-Name "Hainbuch CAD 4.1"
+Name "Hainbuch CAD 4.2"
 OutFile "..\dist\Hainbuch-CAD-Setup.exe"
 InstallDir "$PROGRAMFILES64\Hainbuch CAD"
 InstallDirRegKey HKLM "Software\Hainbuch CAD" "InstallDir"
@@ -30,10 +30,10 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
   File /r "..\dist\HainbuchCAD\*.*"
 
   WriteRegStr HKLM "Software\Hainbuch CAD" "InstallDir" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayName" "Hainbuch CAD 4.1"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayName" "Hainbuch CAD 4.2"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayIcon" "$INSTDIR\HainbuchCAD.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "Publisher" "Hainbuch"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "4.1.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "4.2.0"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

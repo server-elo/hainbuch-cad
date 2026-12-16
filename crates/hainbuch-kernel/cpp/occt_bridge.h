@@ -18,6 +18,8 @@ struct CollisionResult;
 struct HlrProjectionResult;
 struct FaceFrameResult;
 struct FaceMeasureFfiResult;
+struct ProjectedCurveFfi;
+struct GeometryAuditFfiResult;
 
 struct ShapeHandle {
     TopoDS_Shape shape;
@@ -234,7 +236,49 @@ TessellationResult tessellate_shape(
 
 MassPropsResult compute_mass_props(const ShapeHandle& shape);
 
+rust::Vec<ProjectedCurveFfi> project_face_boundary_2d(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz);
+
+rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz);
+
+GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape);
+
+struct AssemblyStepPartEntry {
+    TopoDS_Shape shape;
+    std::string name;
+    float r;
+    float g;
+    float b;
+    float a;
+};
+
+struct AssemblyStepBuilder {
+    std::string assembly_name;
+    std::vector<AssemblyStepPartEntry> parts;
+};
+
 void export_step_file(const ShapeHandle& shape, rust::Str path);
+std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name);
+void add_assembly_step_part(
+    AssemblyStepBuilder& builder,
+    const ShapeHandle& shape,
+    rust::Str name,
+    float r,
+    float g,
+    float b,
+    float a);
+void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path);
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path);
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection);
 void export_iges_file(const ShapeHandle& shape, rust::Str path);

@@ -22,9 +22,46 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: u64 = 8192;
 const MAX_HEADERS: usize = 100;
 const MAX_ACTIVE_CONNS: usize = 64;
+const MAX_ACTIVE_FEM: usize = 2;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_FEM: AtomicUsize = AtomicUsize::new(0);
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct FemGuard;
+
+impl FemGuard {
+    fn try_enter() -> Option<Self> {
+        let prev = ACTIVE_FEM.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_ACTIVE_FEM {
+            ACTIVE_FEM.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for FemGuard {
+    fn drop(&mut self) {
+        ACTIVE_FEM.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_allowed_local_origin(origin: &str, port: u16) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    trimmed.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
+        || trimmed.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
+        || trimmed.eq_ignore_ascii_case(&format!("http://[::1]:{port}"))
+}
+
+fn sanitize_fem_config(cfg: &mut FemConfig) -> Result<(), &'static str> {
+    cfg.grid_resolution = cfg.grid_resolution.clamp(4, 24);
+    if !cfg.force_n.iter().all(|v| v.is_finite()) {
+        return Err("force_n enthaelt ungueltige nicht-endliche Werte (NaN/Inf)");
+    }
+    Ok(())
+}
 
 struct ConnGuard;
 
@@ -76,6 +113,8 @@ struct ServerState {
     section_mesh: Option<RenderMesh>,
     request_seq: u64,
     doc_revision: u64,
+    asm_seq: u64,
+    asm_revision: u64,
     assembly: AssemblyDocument,
     last_assembly: Option<AssemblyBuildOutput>,
     last_drawing: Option<DrawingOutput>,
@@ -190,17 +229,16 @@ struct ApiState<'a> {
 }
 
 fn compute_section_mesh(solid: Option<&BrepSolid>, sec: SectionConfig) -> Option<RenderMesh> {
-    if !sec.enabled {
+    if !sec.enabled || !sec.offset_mm.is_finite() {
         return None;
     }
     let base = solid?;
-    let origin = match sec.axis {
-        'X' | 'x' => [sec.offset_mm, -500.0, -500.0],
-        'Y' | 'y' => [-500.0, sec.offset_mm, -500.0],
-        _ => [-500.0, -500.0, sec.offset_mm],
+    let normal = match sec.axis {
+        'X' | 'x' => [1.0, 0.0, 0.0],
+        'Y' | 'y' => [0.0, 1.0, 0.0],
+        _ => [0.0, 0.0, 1.0],
     };
-    let cutter = BrepSolid::make_box([1000.0, 1000.0, 1000.0], origin).ok()?;
-    let sliced = base.cut(&cutter).ok()?;
+    let sliced = base.section_half_space(normal, sec.offset_mm).ok()?;
     Some(sliced.tessellate(0.18, 0.25))
 }
 
@@ -345,13 +383,13 @@ fn serialize_state(st: &ServerState) -> Vec<u8> {
     serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-fn json_error(stream: &mut TcpStream, status: &str, code: &str, msg: &str) {
+fn json_error(stream: &mut TcpStream, cors_origin: &str, status: &str, code: &str, msg: &str) {
     let payload = serde_json::json!({
         "error": msg,
         "code": code,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    send_response(stream, status, "application/json", "", &bytes);
+    send_response(stream, cors_origin, status, "application/json", "", &bytes);
 }
 
 fn reserve_build_slot(state: &Mutex<ServerState>, take_cache: bool) -> (u64, SectionConfig, RebuildCache) {
@@ -368,6 +406,7 @@ fn reserve_build_slot(state: &Mutex<ServerState>, take_cache: bool) -> (u64, Sec
 #[allow(clippy::too_many_arguments)]
 fn apply_build(
     stream: &mut TcpStream,
+    cors_origin: &str,
     state: &Mutex<ServerState>,
     seq: u64,
     doc: PartDocument,
@@ -388,6 +427,9 @@ fn apply_build(
             guard.last_build = rebuilt;
             guard.cache = cache;
             guard.section_mesh = sec_mesh;
+            // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
+            guard.last_drawing = None;
+            guard.last_cam = None;
         } else if guard.cache.is_empty() {
             guard.cache = cache;
         }
@@ -398,7 +440,7 @@ fn apply_build(
     } else {
         ""
     };
-    send_response(stream, "200 OK", "application/json", extra, &json);
+    send_response(stream, cors_origin, "200 OK", "application/json", extra, &json);
 }
 
 fn preset_collet() -> PartDocument {
@@ -508,7 +550,7 @@ fn preset_manifold() -> PartDocument {
     doc
 }
 
-fn handle_export(stream: &mut TcpStream, state: &Mutex<ServerState>, kind: &str) {
+fn handle_export(stream: &mut TcpStream, cors_origin: &str, state: &Mutex<ServerState>, kind: &str) {
     let (solid_copy, safe_name) = {
         let guard = lock_state(state);
         let safe_name: String = guard
@@ -534,11 +576,11 @@ fn handle_export(stream: &mut TcpStream, state: &Mutex<ServerState>, kind: &str)
     let solid = match solid_copy {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
-            json_error(stream, "500 Internal Server Error", "export_copy_failed", &e.to_string());
+            json_error(stream, cors_origin, "500 Internal Server Error", "export_copy_failed", &e.to_string());
             return;
         }
         None => {
-            json_error(stream, "400 Bad Request", "no_solid", "Kein Volumenkörper für Export vorhanden");
+            json_error(stream, cors_origin, "400 Bad Request", "no_solid", "Kein Volumenkörper für Export vorhanden");
             return;
         }
     };
@@ -549,7 +591,7 @@ fn handle_export(stream: &mut TcpStream, state: &Mutex<ServerState>, kind: &str)
         "iges" => ("igs", "application/iges"),
         "brep" => ("brep", "application/octet-stream"),
         _ => {
-            json_error(stream, "404 Not Found", "unknown_export", "Unbekanntes Exportformat");
+            json_error(stream, cors_origin, "404 Not Found", "unknown_export", "Unbekanntes Exportformat");
             return;
         }
     };
@@ -568,30 +610,49 @@ fn handle_export(stream: &mut TcpStream, state: &Mutex<ServerState>, kind: &str)
 
     match res {
         Ok(()) => {
-            let bytes = std::fs::read(&tmp).unwrap_or_default();
+            let read_res = std::fs::read(&tmp);
             let _ = std::fs::remove_file(&tmp);
-            let disp = format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
-            send_response(stream, "200 OK", mime, &disp, &bytes);
+            match read_res {
+                Ok(bytes) => {
+                    let disp = format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
+                    send_response(stream, cors_origin, "200 OK", mime, &disp, &bytes);
+                }
+                Err(e) => {
+                    json_error(
+                        stream,
+                        cors_origin,
+                        "500 Internal Server Error",
+                        "export_read_failed",
+                        &format!("Exportdatei konnte nicht gelesen werden: {e}"),
+                    );
+                }
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            json_error(stream, "500 Internal Server Error", "export_failed", &e.to_string());
+            json_error(stream, cors_origin, "500 Internal Server Error", "export_failed", &e.to_string());
         }
     }
 }
 
 fn send_response(
     stream: &mut TcpStream,
+    cors_origin: &str,
     status: &str,
     content_type: &str,
     extra_headers: &str,
     body: &[u8],
 ) {
+    let cors_header = if cors_origin.is_empty() {
+        String::new()
+    } else {
+        format!("Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\n")
+    };
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         {cors_header}\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\
          {extra_headers}\r\n",
@@ -615,9 +676,15 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> Res
     Ok(n)
 }
 
-fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_guard: ConnGuard) {
+fn handle_client(
+    mut stream: TcpStream,
+    state: Arc<Mutex<ServerState>>,
+    port: u16,
+    _conn_guard: ConnGuard,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let default_origin = format!("http://127.0.0.1:{port}");
 
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -629,7 +696,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         Ok(0) => return,
         Ok(_) => {}
         Err("line_too_long") => {
-            json_error(&mut stream, "431 Request Header Fields Too Large", "line_too_long", "Anfragezeile zu lang");
+            json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "line_too_long", "Anfragezeile zu lang");
             return;
         }
         Err(_) => return,
@@ -641,6 +708,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
     let path = raw_path.split('?').next().unwrap_or("/");
 
     let mut content_length: usize = 0;
+    let mut saw_content_length = false;
+    let mut is_chunked = false;
+    let mut req_origin: Option<String> = None;
     let mut header_count: usize = 0;
     loop {
         let mut line = String::new();
@@ -648,7 +718,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             Ok(0) => break,
             Ok(_) => {}
             Err("line_too_long") => {
-                json_error(&mut stream, "431 Request Header Fields Too Large", "header_too_long", "HTTP-Headerzeile zu lang");
+                json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "header_too_long", "HTTP-Headerzeile zu lang");
                 return;
             }
             Err(_) => return,
@@ -659,25 +729,67 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         }
         header_count += 1;
         if header_count > MAX_HEADERS {
-            json_error(&mut stream, "431 Request Header Fields Too Large", "too_many_headers", "Zu viele HTTP-Header");
+            json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "too_many_headers", "Zu viele HTTP-Header");
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
+                if saw_content_length {
+                    json_error(&mut stream, &default_origin, "400 Bad Request", "duplicate_content_length", "Doppelter Content-Length-Header");
+                    return;
+                }
+                saw_content_length = true;
                 match v.trim().parse::<usize>() {
                     Ok(len) => content_length = len,
                     Err(_) => {
-                        json_error(&mut stream, "400 Bad Request", "invalid_content_length", "Ungültige Content-Length");
+                        json_error(&mut stream, &default_origin, "400 Bad Request", "invalid_content_length", "Ungültige Content-Length");
                         return;
                     }
                 }
+            } else if k.eq_ignore_ascii_case("Transfer-Encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("Origin") {
+                req_origin = Some(v.trim().to_string());
             }
         }
+    }
+
+    // Enforce strict localhost-only CORS: reject cross-origin POST / preflight from non-local origins
+    let cors_origin = match req_origin.as_deref() {
+        Some(orig) if is_allowed_local_origin(orig, port) => orig.to_string(),
+        Some(_) => {
+            if method == "POST" || method == "OPTIONS" {
+                json_error(
+                    &mut stream,
+                    "",
+                    "403 Forbidden",
+                    "forbidden_origin",
+                    "Cross-Origin-Anfragen sind nur von localhost erlaubt",
+                );
+                return;
+            }
+            String::new()
+        }
+        None => default_origin.clone(),
+    };
+
+    if is_chunked {
+        json_error(
+            &mut stream,
+            &cors_origin,
+            "411 Length Required",
+            "chunked_unsupported",
+            "Transfer-Encoding: chunked wird nicht unterstuetzt",
+        );
+        return;
     }
 
     if content_length > MAX_BODY_BYTES {
         json_error(
             &mut stream,
+            &cors_origin,
             "413 Payload Too Large",
             "payload_too_large",
             "Anfragekörper überschreitet das 4-MiB-Limit",
@@ -689,6 +801,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         json_error(
             &mut stream,
+            &cors_origin,
             "400 Bad Request",
             "incomplete_body",
             "Anfragekörper konnte nicht vollständig gelesen werden",
@@ -696,10 +809,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         return;
     }
 
+    let co = cors_origin.as_str();
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
             send_response(
                 &mut stream,
+                co,
                 "200 OK",
                 "text/html; charset=utf-8",
                 "",
@@ -709,6 +824,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
         ("GET", "/api/health") => {
             send_response(
                 &mut stream,
+                co,
                 "200 OK",
                 "application/json",
                 "",
@@ -720,17 +836,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 let guard = lock_state(&state);
                 serialize_state(&guard)
             };
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("POST", "/api/sketch/solve") => match serde_json::from_slice::<Sketch2D>(&body) {
             Ok(mut sk) => {
                 let report = sk.solve();
                 let resp = SketchSolveResponse { sketch: sk, report };
                 let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-                send_response(&mut stream, "200 OK", "application/json", "", &json);
+                send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, "400 Bad Request", "invalid_sketch", &e.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "invalid_sketch", &e.to_string());
             }
         },
         ("POST", "/api/sketch/op") => match serde_json::from_slice::<SketchOpRequest>(&body) {
@@ -763,10 +879,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                     report,
                 };
                 let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-                send_response(&mut stream, "200 OK", "application/json", "", &json);
+                send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, "400 Bad Request", "invalid_sketch_op", &e.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "invalid_sketch_op", &e.to_string());
             }
         },
         ("POST", "/api/section") => match serde_json::from_slice::<SectionConfig>(&body) {
@@ -793,10 +909,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                     }
                     serialize_state(&guard)
                 };
-                send_response(&mut stream, "200 OK", "application/json", "", &json);
+                send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, "400 Bad Request", "invalid_section", &e.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "invalid_section", &e.to_string());
             }
         },
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
@@ -804,13 +920,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 let (seq, sec, mut cache) = reserve_build_slot(&state, true);
                 let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-                apply_build(&mut stream, &state, seq, new_doc, rebuilt, cache, sec_mesh, None);
+                apply_build(&mut stream, co, &state, seq, new_doc, rebuilt, cache, sec_mesh, None);
             }
             Err(err @ CoreError::UnsupportedVersion { .. }) => {
-                json_error(&mut stream, "400 Bad Request", "unsupported_version", &err.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "unsupported_version", &err.to_string());
             }
             Err(e) => {
-                json_error(&mut stream, "400 Bad Request", "invalid_document", &e.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "invalid_document", &e.to_string());
             }
         },
         ("POST", "/api/preset/empty") => {
@@ -818,70 +934,93 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             sec.enabled = false;
             let doc = PartDocument::empty("Neues_Bauteil");
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, None, Some(sec));
+            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, None, Some(sec));
         }
         ("POST", "/api/preset/flange") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = PartDocument::sample_hainbuch_flange();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/collet") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_collet();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/manifold") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_manifold();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
         ("POST", "/api/preset/bracket") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = sample_hainbuch_bracket();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
         }
-        ("GET", "/api/export/step") => handle_export(&mut stream, &state, "step"),
-        ("GET", "/api/export/stl") => handle_export(&mut stream, &state, "stl"),
-        ("GET", "/api/export/iges") => handle_export(&mut stream, &state, "iges"),
-        ("GET", "/api/export/brep") => handle_export(&mut stream, &state, "brep"),
+        ("GET", "/api/export/step") => handle_export(&mut stream, co, &state, "step"),
+        ("GET", "/api/export/stl") => handle_export(&mut stream, co, &state, "stl"),
+        ("GET", "/api/export/iges") => handle_export(&mut stream, co, &state, "iges"),
+        ("GET", "/api/export/brep") => handle_export(&mut stream, co, &state, "brep"),
         // ===== Phase 4: Assembly (Baugruppen .hcasm) =====
         ("GET", "/api/assembly") => {
             let json = ensure_assembly_built(&state);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("POST", "/api/assembly") => match serde_json::from_slice::<AssemblyDocument>(&body) {
             Ok(asm) => {
+                let seq = {
+                    let mut guard = lock_state(&state);
+                    guard.asm_seq += 1;
+                    guard.asm_seq
+                };
                 let built = asm.solve_and_build(0.24);
-                let json = serialize_assembly(&asm, &built);
-                let mut guard = lock_state(&state);
-                guard.assembly = asm;
-                guard.last_assembly = Some(built);
-                send_response(&mut stream, "200 OK", "application/json", "", &json);
+                let json = {
+                    let mut guard = lock_state(&state);
+                    if seq > guard.asm_revision {
+                        guard.asm_revision = seq;
+                        guard.assembly = asm;
+                        guard.last_assembly = Some(built);
+                    }
+                    let out = guard.last_assembly.as_ref().unwrap();
+                    serialize_assembly(&guard.assembly, out)
+                };
+                send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, "400 Bad Request", "invalid_assembly", &e.to_string());
+                json_error(&mut stream, co, "400 Bad Request", "invalid_assembly", &e.to_string());
             }
         },
         ("POST", "/api/assembly/preset/chuck") => {
+            let seq = {
+                let mut guard = lock_state(&state);
+                guard.asm_seq += 1;
+                guard.asm_seq
+            };
             let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
             let built = asm.solve_and_build(0.24);
-            let json = serialize_assembly(&asm, &built);
-            let mut guard = lock_state(&state);
-            guard.assembly = asm;
-            guard.last_assembly = Some(built);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let json = {
+                let mut guard = lock_state(&state);
+                if seq > guard.asm_revision {
+                    guard.asm_revision = seq;
+                    guard.assembly = asm;
+                    guard.last_assembly = Some(built);
+                }
+                let out = guard.last_assembly.as_ref().unwrap();
+                serialize_assembly(&guard.assembly, out)
+            };
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("POST", "/api/assembly/add-current-part") => {
-            let mut asm = {
-                let guard = lock_state(&state);
+            let (seq, mut asm) = {
+                let mut guard = lock_state(&state);
+                guard.asm_seq += 1;
                 let mut a = guard.assembly.clone();
                 let part = guard.doc.clone();
                 let offset_x = (a.components.len() as f64) * 35.0;
@@ -889,44 +1028,93 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 let pn = format!("HB-PART-{}", a.components.len() + 1);
                 let col = part.material.base_color();
                 a.add_part_component(nm, pn, part, [offset_x, 0.0, 0.0], [0.0, 0.0, 0.0], false, col);
-                a
+                (guard.asm_seq, a)
             };
             asm.exploded_factor = asm.exploded_factor.clamp(0.0, 2.5);
             let built = asm.solve_and_build(0.24);
-            let json = serialize_assembly(&asm, &built);
-            let mut guard = lock_state(&state);
-            guard.assembly = asm;
-            guard.last_assembly = Some(built);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            let json = {
+                let mut guard = lock_state(&state);
+                if seq > guard.asm_revision {
+                    guard.asm_revision = seq;
+                    guard.assembly = asm;
+                    guard.last_assembly = Some(built);
+                }
+                let out = guard.last_assembly.as_ref().unwrap();
+                serialize_assembly(&guard.assembly, out)
+            };
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("GET", "/api/assembly/export/step") => {
             let _ = ensure_assembly_built(&state);
-            let (name, solid_opt) = {
+            let (name, copied_parts, fallback_solid) = {
                 let guard = lock_state(&state);
-                let s = guard
-                    .last_assembly
-                    .as_ref()
-                    .and_then(|a| a.compound_solid.as_ref())
-                    .and_then(|c| c.deep_copy().ok());
-                (guard.assembly.name.clone(), s)
+                let mut parts: Vec<(String, [f32; 4], hainbuch_kernel::BrepSolid)> = Vec::new();
+                if let Some(ref asm_out) = guard.last_assembly {
+                    for p in &asm_out.component_parts {
+                        if let Ok(sc) = p.solid.deep_copy() {
+                            let label = if !p.name.trim().is_empty() {
+                                p.name.clone()
+                            } else {
+                                p.part_number.clone()
+                            };
+                            parts.push((label, [p.color[0], p.color[1], p.color[2], 1.0], sc));
+                        }
+                    }
+                }
+                let s = if parts.is_empty() {
+                    guard
+                        .last_assembly
+                        .as_ref()
+                        .and_then(|a| a.compound_solid.as_ref())
+                        .and_then(|c| c.deep_copy().ok())
+                } else {
+                    None
+                };
+                (guard.assembly.name.clone(), parts, s)
             };
-            let Some(solid) = solid_opt else {
-                json_error(&mut stream, "400 Bad Request", "empty_assembly", "Keine Baugruppen-Geometrie vorhanden");
+            if copied_parts.is_empty() && fallback_solid.is_none() {
+                json_error(&mut stream, co, "400 Bad Request", "empty_assembly", "Keine Baugruppen-Geometrie vorhanden");
                 return;
-            };
+            }
             let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp = std::env::temp_dir().join(format!("{safe}_asm_{}_{seq}.step", std::process::id()));
-            match solid.export_step(&tmp) {
+            let export_res = if !copied_parts.is_empty() {
+                let step_parts: Vec<hainbuch_kernel::AssemblyStepPart<'_>> = copied_parts
+                    .iter()
+                    .map(|(pname, rgba, solid)| hainbuch_kernel::AssemblyStepPart {
+                        solid,
+                        name: pname.clone(),
+                        rgba: *rgba,
+                    })
+                    .collect();
+                hainbuch_kernel::BrepSolid::export_assembly_step(&tmp, &name, &step_parts)
+            } else {
+                fallback_solid.as_ref().unwrap().export_step(&tmp)
+            };
+            match export_res {
                 Ok(()) => {
-                    let bytes = std::fs::read(&tmp).unwrap_or_default();
+                    let read_res = std::fs::read(&tmp);
                     let _ = std::fs::remove_file(&tmp);
-                    let disp = format!("Content-Disposition: attachment; filename=\"{safe}.step\"\r\n");
-                    send_response(&mut stream, "200 OK", "application/step", &disp, &bytes);
+                    match read_res {
+                        Ok(bytes) => {
+                            let disp = format!("Content-Disposition: attachment; filename=\"{safe}.step\"\r\n");
+                            send_response(&mut stream, co, "200 OK", "application/step", &disp, &bytes);
+                        }
+                        Err(e) => {
+                            json_error(
+                                &mut stream,
+                                co,
+                                "500 Internal Server Error",
+                                "export_read_failed",
+                                &format!("Assembly-STEP konnte nicht gelesen werden: {e}"),
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
-                    json_error(&mut stream, "500 Internal Server Error", "export_failed", &e.to_string());
+                    json_error(&mut stream, co, "500 Internal Server Error", "export_failed", &e.to_string());
                 }
             }
         }
@@ -939,7 +1127,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             };
             let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             let disp = format!("Content-Disposition: attachment; filename=\"{safe}_BOM.csv\"\r\n");
-            send_response(&mut stream, "200 OK", "text/csv; charset=utf-8", &disp, csv.as_bytes());
+            send_response(&mut stream, co, "200 OK", "text/csv; charset=utf-8", &disp, csv.as_bytes());
         }
         ("GET", "/api/assembly/export/hcasm") => {
             let (name, bytes) = {
@@ -948,7 +1136,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             };
             let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             let disp = format!("Content-Disposition: attachment; filename=\"{safe}.hcasm\"\r\n");
-            send_response(&mut stream, "200 OK", "application/json", &disp, &bytes);
+            send_response(&mut stream, co, "200 OK", "application/json", &disp, &bytes);
         }
         // ===== Phase 5a: 2D Technical Drawings (.hcdrw / SVG / PDF / DXF) =====
         ("POST", "/api/drawing/generate") => {
@@ -958,7 +1146,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 match serde_json::from_slice::<DrawingDocument>(&body) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        json_error(&mut stream, "400 Bad Request", "invalid_drawing", &e.to_string());
+                        json_error(&mut stream, co, "400 Bad Request", "invalid_drawing", &e.to_string());
                         return;
                     }
                 }
@@ -966,9 +1154,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             match ensure_drawing_built(&state, cfg_opt) {
                 Ok(drw) => {
                     let json = serde_json::to_vec(&drw).unwrap_or_else(|_| b"{}".to_vec());
-                    send_response(&mut stream, "200 OK", "application/json", "", &json);
+                    send_response(&mut stream, co, "200 OK", "application/json", "", &json);
                 }
-                Err(msg) => json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg),
+                Err(msg) => json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg),
             }
         }
         ("GET", "/api/drawing/export/svg") => {
@@ -980,11 +1168,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
                 },
             };
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.svg\"\r\n";
-            send_response(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", disp, drw.svg.as_bytes());
+            send_response(&mut stream, co, "200 OK", "image/svg+xml; charset=utf-8", disp, drw.svg.as_bytes());
         }
         ("GET", "/api/drawing/export/pdf") => {
             let drw_res = {
@@ -995,12 +1183,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
                 },
             };
             let pdf = export_drawing_pdf(&drw);
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.pdf\"\r\n";
-            send_response(&mut stream, "200 OK", "application/pdf", disp, &pdf);
+            send_response(&mut stream, co, "200 OK", "application/pdf", disp, &pdf);
         }
         ("GET", "/api/drawing/export/dxf") => {
             let drw_res = {
@@ -1011,12 +1199,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
                 },
             };
             let dxf = export_drawing_dxf(&drw);
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.dxf\"\r\n";
-            send_response(&mut stream, "200 OK", "application/dxf", disp, dxf.as_bytes());
+            send_response(&mut stream, co, "200 OK", "application/dxf", disp, dxf.as_bytes());
         }
         ("GET", "/api/drawing/export/hcdrw") => {
             let drw_res = {
@@ -1027,26 +1215,40 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
                 },
             };
             let bytes = serde_json::to_vec_pretty(&drw.config).unwrap_or_default();
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.hcdrw\"\r\n";
-            send_response(&mut stream, "200 OK", "application/json", disp, &bytes);
+            send_response(&mut stream, co, "200 OK", "application/json", disp, &bytes);
         }
         // ===== Phase 5b: 3D FEM Structural Simulation =====
         ("POST", "/api/fem/run") => {
-            let cfg: FemConfig = if body.is_empty() {
+            let Some(_fem_guard) = FemGuard::try_enter() else {
+                json_error(
+                    &mut stream,
+                    co,
+                    "429 Too Many Requests",
+                    "fem_busy",
+                    "Zu viele gleichzeitige FEM-Berechnungen aktiv",
+                );
+                return;
+            };
+            let mut cfg: FemConfig = if body.is_empty() {
                 FemConfig::default()
             } else {
                 match serde_json::from_slice(&body) {
                     Ok(c) => c,
                     Err(e) => {
-                        json_error(&mut stream, "400 Bad Request", "invalid_fem_config", &e.to_string());
+                        json_error(&mut stream, co, "400 Bad Request", "invalid_fem_config", &e.to_string());
                         return;
                     }
                 }
             };
+            if let Err(msg) = sanitize_fem_config(&mut cfg) {
+                json_error(&mut stream, co, "400 Bad Request", "invalid_fem_config", msg);
+                return;
+            }
             let (solid_opt, mesh, mp) = {
                 let guard = lock_state(&state);
                 (
@@ -1056,12 +1258,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 )
             };
             let Some(solid) = solid_opt else {
-                json_error(&mut stream, "400 Bad Request", "empty_solid", "Kein 3D-Bauteil für FEM-Analyse vorhanden");
+                json_error(&mut stream, co, "400 Bad Request", "empty_solid", "Kein 3D-Bauteil für FEM-Analyse vorhanden");
                 return;
             };
             let res = run_fem_analysis(&solid, &mesh, &mp, &cfg);
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         // ===== Phase 5c: CAM & CNC G-Code =====
         ("POST", "/api/cam/generate") => {
@@ -1071,7 +1273,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 match serde_json::from_slice(&body) {
                     Ok(c) => c,
                     Err(e) => {
-                        json_error(&mut stream, "400 Bad Request", "invalid_cam_config", &e.to_string());
+                        json_error(&mut stream, co, "400 Bad Request", "invalid_cam_config", &e.to_string());
                         return;
                     }
                 }
@@ -1084,7 +1286,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
             let mut guard = lock_state(&state);
             guard.last_cam = Some(res);
-            send_response(&mut stream, "200 OK", "application/json", "", &json);
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("GET", "/api/cam/export/gcode") => {
             let cam_opt = {
@@ -1105,11 +1307,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
                 }
             };
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n";
-            send_response(&mut stream, "200 OK", "text/plain; charset=utf-8", disp, cam.gcode.as_bytes());
+            send_response(&mut stream, co, "200 OK", "text/plain; charset=utf-8", disp, cam.gcode.as_bytes());
         }
         ("OPTIONS", _) => {
             send_response(
                 &mut stream,
+                co,
                 "204 No Content",
                 "text/plain",
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
@@ -1117,7 +1320,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<Mutex<ServerState>>, _conn_gu
             );
         }
         _ => {
-            json_error(&mut stream, "404 Not Found", "not_found", "Endpunkt nicht gefunden");
+            json_error(&mut stream, co, "404 Not Found", "not_found", "Endpunkt nicht gefunden");
         }
     }
 }
@@ -1147,6 +1350,8 @@ fn main() {
         section_mesh: None,
         request_seq: 0,
         doc_revision: 0,
+        asm_seq: 0,
+        asm_revision: 0,
         assembly: AssemblyDocument::sample_hainbuch_chuck_assembly(),
         last_assembly: None,
         last_drawing: None,
@@ -1158,6 +1363,7 @@ fn main() {
         let Some(guard) = ConnGuard::try_enter() else {
             json_error(
                 &mut conn,
+                "",
                 "503 Service Unavailable",
                 "server_busy",
                 "Zu viele gleichzeitige Verbindungen",
@@ -1165,6 +1371,40 @@ fn main() {
             continue;
         };
         let st = Arc::clone(&state);
-        thread::spawn(move || handle_client(conn, st, guard));
+        thread::spawn(move || handle_client(conn, st, port, guard));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_allows_only_exact_localhost_origins_for_port() {
+        assert!(is_allowed_local_origin("http://127.0.0.1:8095", 8095));
+        assert!(is_allowed_local_origin("http://localhost:8095/", 8095));
+        assert!(is_allowed_local_origin("http://[::1]:8095", 8095));
+        assert!(!is_allowed_local_origin("https://evil.example", 8095));
+        assert!(!is_allowed_local_origin("http://127.0.0.1:9999", 8095));
+        assert!(!is_allowed_local_origin("http://localhost.evil.com:8095", 8095));
+    }
+
+    #[test]
+    fn fem_config_sanitization_clamps_resolution_and_rejects_nan_force() {
+        let mut cfg = FemConfig::default();
+        cfg.grid_resolution = 500;
+        cfg.force_n = [0.0, -5000.0, 0.0];
+        assert!(sanitize_fem_config(&mut cfg).is_ok());
+        assert_eq!(cfg.grid_resolution, 24);
+
+        cfg.grid_resolution = 1;
+        assert!(sanitize_fem_config(&mut cfg).is_ok());
+        assert_eq!(cfg.grid_resolution, 4);
+
+        cfg.force_n = [f64::NAN, 0.0, 0.0];
+        assert!(sanitize_fem_config(&mut cfg).is_err());
+
+        cfg.force_n = [0.0, f64::INFINITY, 0.0];
+        assert!(sanitize_fem_config(&mut cfg).is_err());
     }
 }
