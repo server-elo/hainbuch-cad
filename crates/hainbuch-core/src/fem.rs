@@ -824,22 +824,31 @@ pub fn compute_gmsh_clmax(bmin: [f64; 3], bmax: [f64; 3], grid_resolution: usize
 }
 
 /// Gmsh conformal 3D tetrahedral meshing strategies attempted in order before falling back to Voxel Hex8.
+/// All stages are strictly Netgen-free (Delaunay / HXT 3D only) so Debian/Ubuntu apt `gmsh` builds
+/// work identically to macOS Homebrew and Windows releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GmshStrategy {
-    /// Stage 1: Frontal-Delaunay 2D + Delaunay 3D with OpenCASCADE geometry auto-healing.
+    /// Stage 1: Frontal-Delaunay 2D + Delaunay 3D with non-destructive OCC auto-healing
+    /// (`OCCSewFaces = 0` so multi-volume compounds preserve all distinct solids).
     Stage1DelaunayOccAutoFix,
-    /// Stage 2: MeshAdapt 2D + HXT 3D with relaxed OCC tolerance & edge-length tolerance.
+    /// Stage 2: MeshAdapt 2D + HXT 3D with OCC face sewing (`OCCSewFaces = 1`) and relaxed
+    /// geometry/edge tolerances to heal unsewn or dirty third-party STEP shells.
     Stage2HxtMeshAdapt,
-    /// Stage 3: MeshAdapt 2D + Frontal 3D with coarse tolerance & mesh optimization.
-    Stage3FrontalRelaxed,
+    /// Stage 3: Netgen-free MeshAdapt 2D + Delaunay 3D recovery with finer sizing (`0.6x`),
+    /// `MeshSizeFactor = 0.65`, curvature refinement, and optimization (`OCCSewFaces = 0`).
+    Stage3DelaunayFine,
+    /// Stage 4: Ultra-fine Netgen-free MeshAdapt 2D + Delaunay 3D recovery (`0.35x`, native STEP
+    /// solids untouched) for thin-walled parts and disconnected multi-body compounds across wide gaps.
+    Stage4FineDelaunayRecovery,
 }
 
 impl GmshStrategy {
     pub fn label(self) -> &'static str {
         match self {
             GmshStrategy::Stage1DelaunayOccAutoFix => "Stage 1 Delaunay+OCC",
-            GmshStrategy::Stage2HxtMeshAdapt => "Stage 2 HXT+MeshAdapt",
-            GmshStrategy::Stage3FrontalRelaxed => "Stage 3 Frontal+Opt",
+            GmshStrategy::Stage2HxtMeshAdapt => "Stage 2 HXT+MeshAdapt+Sew",
+            GmshStrategy::Stage3DelaunayFine => "Stage 3 MeshAdapt+Delaunay Fine",
+            GmshStrategy::Stage4FineDelaunayRecovery => "Stage 4 Ultra-Fine Delaunay",
         }
     }
 
@@ -847,44 +856,82 @@ impl GmshStrategy {
         match self {
             GmshStrategy::Stage1DelaunayOccAutoFix => 1.0,
             GmshStrategy::Stage2HxtMeshAdapt => 1.25,
-            GmshStrategy::Stage3FrontalRelaxed => 1.25,
+            GmshStrategy::Stage3DelaunayFine => 0.6,
+            GmshStrategy::Stage4FineDelaunayRecovery => 0.35,
         }
     }
 }
 
 /// Builds a Gmsh `.geo` script enabling OpenCASCADE geometry healing (`OCCFixDegenerated`,
-/// `OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCSewFaces`, `OCCAutoFix`, `OCCMakeSolids`) and
-/// curvature-adaptive sizing before merging the STEP solid, with automatic closed-shell volume recovery.
+/// `OCCFixSmallEdges`, `OCCFixSmallFaces`, `OCCAutoFix`, `OCCMakeSolids`, plus `OCCSewFaces`
+/// selectively in Stage 2) and curvature-adaptive sizing before merging the STEP solid, with
+/// automatic closed-shell volume recovery.
+///
+/// Never emits Netgen-dependent `Mesh.Algorithm3D = 4` (Frontal 3D), which fails on Debian/Ubuntu
+/// system `gmsh` packages.
 pub fn build_gmsh_healing_geo(
     step_path: &std::path::Path,
     base_clmax: f64,
     strategy: GmshStrategy,
 ) -> String {
     let eff_clmax = (base_clmax * strategy.clmax_scale()).max(1e-4);
-    let min_size = (eff_clmax * 0.25).max(1e-4);
+    let min_ratio = match strategy {
+        GmshStrategy::Stage1DelaunayOccAutoFix | GmshStrategy::Stage2HxtMeshAdapt => 0.25,
+        GmshStrategy::Stage3DelaunayFine => 0.125,
+        GmshStrategy::Stage4FineDelaunayRecovery => 0.10,
+    };
+    let min_size = (eff_clmax * min_ratio).max(1e-4);
     let escaped_step = step_path.to_string_lossy().replace('\\', "/");
-    let strategy_opts = match strategy {
-        GmshStrategy::Stage1DelaunayOccAutoFix => format!(
-            "Mesh.Algorithm = 6;\n\
-             Mesh.Algorithm3D = 1;\n\
-             Mesh.MeshSizeMin = {min_size:.6};\n\
-             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+    let (occ_sew_faces, occ_make_solids, curvature_pts, strategy_opts) = match strategy {
+        GmshStrategy::Stage1DelaunayOccAutoFix => (
+            0,
+            1,
+            10,
+            format!(
+                "Mesh.Algorithm = 6;\n\
+                 Mesh.Algorithm3D = 1;\n\
+                 Mesh.MeshSizeMin = {min_size:.6};\n\
+                 Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+            ),
         ),
-        GmshStrategy::Stage2HxtMeshAdapt => format!(
-            "Geometry.Tolerance = 1e-4;\n\
-             Mesh.ToleranceEdgeLength = 0.05;\n\
-             Mesh.Algorithm = 1;\n\
-             Mesh.Algorithm3D = 10;\n\
-             Mesh.MeshSizeMin = {min_size:.6};\n\
-             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+        GmshStrategy::Stage2HxtMeshAdapt => (
+            1,
+            1,
+            10,
+            format!(
+                "Geometry.Tolerance = 1e-4;\n\
+                 Mesh.ToleranceEdgeLength = 0.05;\n\
+                 Mesh.Algorithm = 1;\n\
+                 Mesh.Algorithm3D = 10;\n\
+                 Mesh.MeshSizeMin = {min_size:.6};\n\
+                 Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+            ),
         ),
-        GmshStrategy::Stage3FrontalRelaxed => format!(
-            "Geometry.Tolerance = 1e-3;\n\
-             Mesh.Optimize = 1;\n\
-             Mesh.Algorithm = 1;\n\
-             Mesh.Algorithm3D = 4;\n\
-             Mesh.MeshSizeMin = {min_size:.6};\n\
-             Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+        GmshStrategy::Stage3DelaunayFine => (
+            0,
+            1,
+            12,
+            format!(
+                "Geometry.Tolerance = 1e-4;\n\
+                 Mesh.MeshSizeFactor = 0.65;\n\
+                 Mesh.Optimize = 1;\n\
+                 Mesh.Algorithm = 1;\n\
+                 Mesh.Algorithm3D = 1;\n\
+                 Mesh.MeshSizeMin = {min_size:.6};\n\
+                 Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+            ),
+        ),
+        GmshStrategy::Stage4FineDelaunayRecovery => (
+            0,
+            0,
+            15,
+            format!(
+                "Mesh.Optimize = 1;\n\
+                 Mesh.Algorithm = 1;\n\
+                 Mesh.Algorithm3D = 1;\n\
+                 Mesh.MeshSizeMin = {min_size:.6};\n\
+                 Mesh.MeshSizeMax = {eff_clmax:.6};\n"
+            ),
         ),
     };
     format!(
@@ -892,10 +939,10 @@ pub fn build_gmsh_healing_geo(
          Geometry.OCCFixDegenerated = 1;\n\
          Geometry.OCCFixSmallEdges = 1;\n\
          Geometry.OCCFixSmallFaces = 1;\n\
-         Geometry.OCCSewFaces = 1;\n\
+         Geometry.OCCSewFaces = {occ_sew_faces};\n\
          Geometry.OCCAutoFix = 1;\n\
-         Geometry.OCCMakeSolids = 1;\n\
-         Mesh.MeshSizeFromCurvature = 10;\n\
+         Geometry.OCCMakeSolids = {occ_make_solids};\n\
+         Mesh.MeshSizeFromCurvature = {curvature_pts};\n\
          {strategy_opts}\
          Merge \"{escaped_step}\";\n\
          v() = Volume{{:}};\n\
@@ -939,7 +986,8 @@ fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
     false
 }
 
-/// Executes Gmsh with a 3-stage OCC-healing conformal retry pipeline (`Stage1 -> Stage2 -> Stage3`).
+/// Executes Gmsh with a 4-stage Netgen-free OCC-healing conformal retry pipeline
+/// (`Stage1 -> Stage2 -> Stage3 -> Stage4`).
 /// Returns `(msh2_text, winning_strategy, effective_clmax, diagnostic_warnings)`.
 fn run_gmsh_with_retry(
     gmsh_bin: &PathBuf,
@@ -959,7 +1007,8 @@ fn run_gmsh_with_retry(
     let stages = [
         GmshStrategy::Stage1DelaunayOccAutoFix,
         GmshStrategy::Stage2HxtMeshAdapt,
-        GmshStrategy::Stage3FrontalRelaxed,
+        GmshStrategy::Stage3DelaunayFine,
+        GmshStrategy::Stage4FineDelaunayRecovery,
     ];
     let mut stage_failures: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1039,7 +1088,8 @@ fn run_gmsh_with_retry(
 
     let _ = std::fs::remove_file(&step_path);
     Err(format!(
-        "Alle 3 Gmsh-OCC-Heilungsstufen fehlgeschlagen: {}",
+        "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen: {}",
+        stages.len(),
         stage_failures.join(" | ")
     ))
 }
@@ -5391,7 +5441,7 @@ mod tests {
             "Geometry.OCCFixDegenerated = 1;",
             "Geometry.OCCFixSmallEdges = 1;",
             "Geometry.OCCFixSmallFaces = 1;",
-            "Geometry.OCCSewFaces = 1;",
+            "Geometry.OCCSewFaces = 0;",
             "Geometry.OCCAutoFix = 1;",
             "Geometry.OCCMakeSolids = 1;",
             "Mesh.MeshSizeFromCurvature = 10;",
@@ -5409,6 +5459,7 @@ mod tests {
 
         let s2 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage2HxtMeshAdapt);
         for req in [
+            "Geometry.OCCSewFaces = 1;",
             "Mesh.Algorithm3D = 10;",
             "Mesh.Algorithm = 1;",
             "Geometry.Tolerance = 1e-4;",
@@ -5418,15 +5469,41 @@ mod tests {
             assert!(s2.contains(req), "Stage 2 geo missing `{req}`:\n{s2}");
         }
 
-        let s3 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage3FrontalRelaxed);
+        let s3 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage3DelaunayFine);
         for req in [
-            "Mesh.Algorithm3D = 4;",
+            "Geometry.OCCSewFaces = 0;",
+            "Mesh.Algorithm3D = 1;",
             "Mesh.Algorithm = 1;",
-            "Geometry.Tolerance = 1e-3;",
+            "Geometry.Tolerance = 1e-4;",
+            "Mesh.MeshSizeFactor = 0.65;",
+            "Mesh.MeshSizeFromCurvature = 12;",
             "Mesh.Optimize = 1;",
+            "Mesh.MeshSizeMax = 7.200000;",
         ] {
             assert!(s3.contains(req), "Stage 3 geo missing `{req}`:\n{s3}");
         }
+        // Must NEVER use Netgen-dependent Frontal 3D (Algorithm3D = 4), which fails on Ubuntu apt gmsh!
+        assert!(
+            !s3.contains("Mesh.Algorithm3D = 4;"),
+            "Stage 3 must be Netgen-free (no Mesh.Algorithm3D = 4):\n{s3}"
+        );
+
+        let s4 = build_gmsh_healing_geo(p, 12.0, GmshStrategy::Stage4FineDelaunayRecovery);
+        for req in [
+            "Geometry.OCCSewFaces = 0;",
+            "Geometry.OCCMakeSolids = 0;",
+            "Mesh.Algorithm3D = 1;",
+            "Mesh.Algorithm = 1;",
+            "Mesh.MeshSizeFromCurvature = 15;",
+            "Mesh.Optimize = 1;",
+            "Mesh.MeshSizeMax = 4.200000;",
+        ] {
+            assert!(s4.contains(req), "Stage 4 geo missing `{req}`:\n{s4}");
+        }
+        assert!(
+            !s4.contains("Mesh.Algorithm3D = 4;"),
+            "Stage 4 must be Netgen-free (no Mesh.Algorithm3D = 4):\n{s4}"
+        );
     }
 
     #[test]
