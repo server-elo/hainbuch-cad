@@ -185,6 +185,24 @@ pub fn draw_feature_manager(
             });
             ui.separator();
 
+            action = draw_feature_manager_contents(ui, ctrl, state, body_selected, selected_faces);
+        });
+
+    action
+}
+
+/// Renders the inner body of the hierarchical SOLIDWORKS FeatureManager tree inside any `egui::Ui`
+/// (reused by both the standalone left panel and the unified 4-tab Manager).
+pub fn draw_feature_manager_contents(
+    ui: &mut egui::Ui,
+    ctrl: &mut DocumentController,
+    state: &mut FeatureManagerState,
+    body_selected: bool,
+    selected_faces: &[u32],
+) -> FeatureTreeAction {
+    let mut action = FeatureTreeAction::None;
+    state.hovered_plane = None;
+
             // Bauteil Root Node (inline rename on double-click or button)
             ui.horizontal(|ui| {
                 ui.label(RichText::new("[Teil]").strong().small().color(HAINBUCH_RED));
@@ -489,8 +507,10 @@ pub fn draw_feature_manager(
 
             // Track row rects for interactive drag-and-drop & rollback bar dragging
             let mut feature_row_rects: Vec<(usize, FeatureId, Rect)> = Vec::new();
-            let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-            let pointer_released = ctx.input(|i| i.pointer.any_released());
+            let pointer_pos = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+            let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
 
             egui::ScrollArea::vertical()
                 .id_salt("feature_tree_scroll_v4")
@@ -968,7 +988,7 @@ pub fn draw_feature_manager(
 
                     // --- Interactive Draggable Rollback Bar Tracking & Commit ---
                     if state.dragging_rollback {
-                        ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                         if let Some(ptr) = pointer_pos {
                             // Map pointer Y to rollback limit in 0..=feat_count
                             let mut target_lim = feat_count;
@@ -1100,7 +1120,6 @@ pub fn draw_feature_manager(
             if need_rebuild {
                 ctrl.rebuild();
             }
-        });
 
     action
 }

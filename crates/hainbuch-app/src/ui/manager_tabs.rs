@@ -1,0 +1,1318 @@
+//! Unified SOLIDWORKS-Style Left 4-Tab Manager Panel:
+//! - Tab 1 (`Baum`): FeatureManager Design Tree (delegates to `draw_feature_manager_contents`)
+//! - Tab 2 (`Eigensch.`): PropertyManager (delegates to `draw_property_manager_contents`)
+//! - Tab 3 (`Konfig.`): ConfigurationManager (activate, create, duplicate, delete, CSV import/export)
+//! - Tab 4 (`DimXpert`): DimXpert / ISO Toleranz-Manager (ISO 2768-mK, threads, Datums A/B/C, GD&T)
+
+#![allow(dead_code)]
+
+use crate::commands::PendingFeatureCmd;
+use crate::document::DocumentController;
+use crate::ui::feature_manager::{
+    draw_feature_manager_contents, FeatureManagerState, FeatureTreeAction,
+};
+use crate::ui::property_manager::{draw_property_manager_contents, PropertyAction};
+use crate::ui::theme::{
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
+    SW_SURFACE_WHITE, SW_TAB_ACTIVE_BG,
+};
+use crate::ui::{LeftManagerTab, PanelVisibility};
+use crate::viewport::{SectionViewManager, SelectionEngine};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use hainbuch_core::drawing::GdtSymbol;
+use hainbuch_core::threads::ThreadDetectionSource;
+use hainbuch_core::PartConfiguration;
+
+/// All supported GD&T symbols in deterministic display order.
+pub const ALL_GDT_SYMBOLS: [GdtSymbol; 6] = [
+    GdtSymbol::Flatness,
+    GdtSymbol::Parallelism,
+    GdtSymbol::Perpendicularity,
+    GdtSymbol::Concentricity,
+    GdtSymbol::Runout,
+    GdtSymbol::Position,
+];
+
+/// Inline UI state for the ConfigurationManager tab.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigManagerState {
+    pub new_config_name: String,
+}
+
+/// Actions emitted by the ConfigurationManager tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigManagerAction {
+    None,
+    Activated(String),
+    Created(String),
+    Duplicated(String),
+    Deleted(String),
+    ExportCsv,
+    ImportCsv,
+    Toast(String),
+}
+
+/// Single GD&T Form-/Lagetoleranz annotation attached to a part or face in DimXpert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DimXpertEntry {
+    pub id: u32,
+    pub symbol: GdtSymbol,
+    pub tolerance_mm: f64,
+    pub datum_ref: String,
+    pub face_id: Option<u32>,
+    pub label: String,
+}
+
+/// ISO datum feature tag (Bezug A, B, C...) attached to a face in DimXpert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimXpertDatum {
+    pub label: String,
+    pub face_id: Option<u32>,
+}
+
+/// Persistent state for the DimXpert / Toleranz-Manager tab.
+#[derive(Debug, Clone)]
+pub struct DimXpertState {
+    pub new_symbol: GdtSymbol,
+    pub new_tol_mm: f64,
+    pub new_datum_ref: String,
+    pub new_datum_label: String,
+    pub annotations: Vec<DimXpertEntry>,
+    pub datums: Vec<DimXpertDatum>,
+}
+
+impl Default for DimXpertState {
+    fn default() -> Self {
+        Self {
+            new_symbol: GdtSymbol::Flatness,
+            new_tol_mm: 0.05,
+            new_datum_ref: "A".to_string(),
+            new_datum_label: "A".to_string(),
+            annotations: Vec::new(),
+            datums: Vec::new(),
+        }
+    }
+}
+
+impl DimXpertState {
+    /// Formats a strictly ASCII GD&T tolerance frame label, e.g. `[PERP | 0.02 | A]`.
+    pub fn format_callout(symbol: GdtSymbol, tolerance_mm: f64, datum_ref: &str) -> String {
+        let code = symbol.ascii_code();
+        let datum = datum_ref.trim().to_ascii_uppercase();
+        if datum.is_empty() || matches!(symbol, GdtSymbol::Flatness) {
+            format!("[{code} | {tolerance_mm:.3}]")
+        } else {
+            format!("[{code} | {tolerance_mm:.3} | {datum}]")
+        }
+    }
+
+    /// Adds or updates a datum reference tag (e.g. `A`, `B`, `C`) and advances `new_datum_label`.
+    pub fn add_datum(&mut self, label: impl Into<String>, face_id: Option<u32>) -> bool {
+        let normalized = label.into().trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self.datums.iter_mut().find(|d| d.label == normalized) {
+            existing.face_id = face_id;
+        } else {
+            self.datums.push(DimXpertDatum {
+                label: normalized.clone(),
+                face_id,
+            });
+        }
+        // Advance suggested next datum letter (A -> B -> C -> D...)
+        if normalized.len() == 1 {
+            let b = normalized.as_bytes()[0];
+            if (b'A'..b'Z').contains(&b) {
+                self.new_datum_label = ((b + 1) as char).to_string();
+            }
+        }
+        true
+    }
+
+    /// Removes a datum by label. Returns `true` if a datum was removed.
+    pub fn remove_datum(&mut self, label: &str) -> bool {
+        let prev = self.datums.len();
+        self.datums
+            .retain(|d| !d.label.eq_ignore_ascii_case(label.trim()));
+        self.datums.len() != prev
+    }
+
+    /// Adds a new GD&T tolerance annotation and returns its assigned unique ID.
+    pub fn add_annotation(
+        &mut self,
+        symbol: GdtSymbol,
+        tolerance_mm: f64,
+        datum_ref: impl Into<String>,
+        face_id: Option<u32>,
+    ) -> u32 {
+        let id = self.annotations.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        let tol = tolerance_mm.clamp(0.001, 50.0);
+        let datum = if matches!(symbol, GdtSymbol::Flatness) {
+            String::new()
+        } else {
+            datum_ref.into().trim().to_ascii_uppercase()
+        };
+        let label = Self::format_callout(symbol, tol, &datum);
+        self.annotations.push(DimXpertEntry {
+            id,
+            symbol,
+            tolerance_mm: tol,
+            datum_ref: datum,
+            face_id,
+            label,
+        });
+        id
+    }
+
+    /// Removes a GD&T annotation by ID. Returns `true` if an annotation was removed.
+    pub fn remove_annotation(&mut self, id: u32) -> bool {
+        let prev = self.annotations.len();
+        self.annotations.retain(|a| a.id != id);
+        self.annotations.len() != prev
+    }
+
+    /// Returns all GD&T annotations bound to `face_id`.
+    pub fn annotations_for_face(&self, face_id: u32) -> Vec<&DimXpertEntry> {
+        self.annotations
+            .iter()
+            .filter(|a| a.face_id == Some(face_id))
+            .collect()
+    }
+}
+
+/// Actions emitted by the DimXpert tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DimXpertAction {
+    None,
+    FocusFace(u32),
+    Toast(String),
+}
+
+/// Aggregated output returned by `draw_left_manager_panel`.
+pub struct LeftManagerOutput {
+    pub tree_action: FeatureTreeAction,
+    pub prop_action: PropertyAction,
+    pub config_action: ConfigManagerAction,
+    pub dimxpert_action: DimXpertAction,
+}
+
+impl Default for LeftManagerOutput {
+    fn default() -> Self {
+        Self {
+            tree_action: FeatureTreeAction::None,
+            prop_action: PropertyAction::None,
+            config_action: ConfigManagerAction::None,
+            dimxpert_action: DimXpertAction::None,
+        }
+    }
+}
+
+/// Returns the compact German tab label for the 4-tab top strip (strictly ASCII/Latin-1).
+pub fn left_tab_label(tab: LeftManagerTab) -> &'static str {
+    match tab {
+        LeftManagerTab::FeatureManager => "Baum",
+        LeftManagerTab::PropertyManager => "Eigensch.",
+        LeftManagerTab::ConfigurationManager => "Konfig.",
+        LeftManagerTab::DimXpertManager => "DimXpert",
+    }
+}
+
+/// Returns the single-letter rail code shown when the left Manager panel is collapsed.
+pub fn left_tab_rail_code(tab: LeftManagerTab) -> &'static str {
+    match tab {
+        LeftManagerTab::FeatureManager => "B",
+        LeftManagerTab::PropertyManager => "E",
+        LeftManagerTab::ConfigurationManager => "K",
+        LeftManagerTab::DimXpertManager => "D",
+    }
+}
+
+/// Resolves the active left tab, automatically prioritizing `PropertyManager` while a
+/// pending feature creation command is active.
+pub fn effective_left_tab(
+    requested: LeftManagerTab,
+    pending_cmd_active: bool,
+) -> LeftManagerTab {
+    if pending_cmd_active {
+        LeftManagerTab::PropertyManager
+    } else {
+        requested
+    }
+}
+
+/// Generates a unique duplicate name for a configuration.
+pub fn next_duplicate_config_name(base: &str, existing: &[PartConfiguration]) -> String {
+    let candidate = format!("{base} (Kopie)");
+    if !existing.iter().any(|c| c.name == candidate) {
+        return candidate;
+    }
+    for n in 2..=999 {
+        let numbered = format!("{base} (Kopie {n})");
+        if !existing.iter().any(|c| c.name == numbered) {
+            return numbered;
+        }
+    }
+    format!("{base}_copy")
+}
+
+/// Renders the unified SOLIDWORKS-style left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_left_manager_panel(
+    ctx: &egui::Context,
+    ctrl: &mut DocumentController,
+    panels: &mut PanelVisibility,
+    tree_state: &mut FeatureManagerState,
+    pending_cmd: &mut Option<PendingFeatureCmd>,
+    selection: &SelectionEngine,
+    section: &mut SectionViewManager,
+    config_state: &mut ConfigManagerState,
+    dimxpert: &mut DimXpertState,
+) -> LeftManagerOutput {
+    let mut out = LeftManagerOutput::default();
+    tree_state.hovered_plane = None;
+
+    let has_pending = pending_cmd.is_some();
+    let has_tx_badge = has_pending || ctrl.in_transaction();
+
+    // Auto-focus PropertyManager tab when a pending feature creation command starts
+    if has_pending {
+        panels.active_left_tab = LeftManagerTab::PropertyManager;
+        panels.show_feature_manager = true;
+    }
+
+    // Collapsed slim left rail with `>>` expand toggle & quick-open tab buttons
+    if !panels.show_feature_manager {
+        let rail_frame = Frame::NONE
+            .fill(SW_PANEL_BG)
+            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+            .inner_margin(Margin::symmetric(2, 6));
+        egui::SidePanel::left("sw_left_manager_collapsed")
+            .resizable(false)
+            .exact_width(28.0)
+            .frame(rail_frame)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .small_button(">>")
+                        .on_hover_text("Manager-Leiste einblenden")
+                        .clicked()
+                    {
+                        panels.show_feature_manager = true;
+                    }
+                    ui.add_space(6.0);
+                    for tab in [
+                        LeftManagerTab::FeatureManager,
+                        LeftManagerTab::PropertyManager,
+                        LeftManagerTab::ConfigurationManager,
+                        LeftManagerTab::DimXpertManager,
+                    ] {
+                        let is_active = panels.active_left_tab == tab;
+                        let col = if is_active { HAINBUCH_RED } else { CAD_NAVY };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(left_tab_rail_code(tab))
+                                        .strong()
+                                        .small()
+                                        .color(col),
+                                )
+                                .min_size(egui::vec2(22.0, 22.0)),
+                            )
+                            .on_hover_text(format!("{} oeffnen", left_tab_label(tab)))
+                            .clicked()
+                        {
+                            panels.select_left_tab(tab);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+        return out;
+    }
+
+    let panel_frame = Frame::NONE
+        .fill(SW_PANEL_BG)
+        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .inner_margin(Margin::symmetric(8, 6));
+
+    egui::SidePanel::left("sw_left_manager_unified")
+        .resizable(true)
+        .default_width(286.0)
+        .min_width(245.0)
+        .max_width(440.0)
+        .frame(panel_frame)
+        .show(ctx, |ui| {
+            // 4-tab SOLIDWORKS top strip + collapse `<<` button
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for tab in [
+                    LeftManagerTab::FeatureManager,
+                    LeftManagerTab::PropertyManager,
+                    LeftManagerTab::ConfigurationManager,
+                    LeftManagerTab::DimXpertManager,
+                ] {
+                    let is_active = panels.active_left_tab == tab;
+                    let show_badge =
+                        tab == LeftManagerTab::PropertyManager && has_tx_badge;
+                    let lbl_str = if show_badge {
+                        format!("{}*", left_tab_label(tab))
+                    } else {
+                        left_tab_label(tab).to_string()
+                    };
+                    let txt = if is_active {
+                        RichText::new(lbl_str)
+                            .strong()
+                            .size(11.0)
+                            .color(HAINBUCH_RED)
+                    } else if show_badge {
+                        RichText::new(lbl_str)
+                            .strong()
+                            .size(11.0)
+                            .color(CAD_AMBER)
+                    } else {
+                        RichText::new(lbl_str).size(11.0).color(CAD_NAVY)
+                    };
+
+                    let btn = egui::Button::new(txt)
+                        .fill(if is_active {
+                            SW_TAB_ACTIVE_BG
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if is_active {
+                            Stroke::new(1.0_f32, SW_BORDER)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(3));
+                    let resp = ui.add(btn).on_hover_text(match tab {
+                        LeftManagerTab::FeatureManager => "FeatureManager-Konstruktionsbaum",
+                        LeftManagerTab::PropertyManager => {
+                            if has_pending {
+                                "PropertyManager (aktiver Befehl)"
+                            } else if ctrl.in_transaction() {
+                                "PropertyManager (aktive Transaktion)"
+                            } else {
+                                "PropertyManager (Feature-Eigenschaften)"
+                            }
+                        }
+                        LeftManagerTab::ConfigurationManager => {
+                            "ConfigurationManager (Varianten & Design Table)"
+                        }
+                        LeftManagerTab::DimXpertManager => {
+                            "DimXpert (ISO-Toleranzen, Bezuege & Gewinde)"
+                        }
+                    });
+                    if is_active {
+                        let r = resp.rect;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
+                                egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
+                            ],
+                            Stroke::new(2.0_f32, HAINBUCH_RED),
+                        );
+                    }
+                    if show_badge {
+                        let r = resp.rect;
+                        let dot_col = if has_pending { HAINBUCH_RED } else { CAD_AMBER };
+                        ui.painter()
+                            .circle_filled(egui::pos2(r.right() - 4.0, r.top() + 4.0), 2.5, dot_col);
+                    }
+                    if resp.clicked() {
+                        panels.active_left_tab = tab;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("<<")
+                        .on_hover_text("Linke Manager-Leiste einklappen")
+                        .clicked()
+                    {
+                        panels.show_feature_manager = false;
+                    }
+                });
+            });
+            ui.separator();
+
+            // Active tab contents
+            match effective_left_tab(panels.active_left_tab, has_pending) {
+                LeftManagerTab::FeatureManager => {
+                    out.tree_action = draw_feature_manager_contents(
+                        ui,
+                        ctrl,
+                        tree_state,
+                        selection.body_selected,
+                        &selection.selected_faces,
+                    );
+                }
+                LeftManagerTab::PropertyManager => {
+                    out.prop_action = draw_property_manager_contents(
+                        ui,
+                        ctrl,
+                        pending_cmd,
+                        tree_state.selected_feature,
+                        selection,
+                        section,
+                    );
+                }
+                LeftManagerTab::ConfigurationManager => {
+                    out.config_action = draw_configuration_manager_contents(ui, ctrl, config_state);
+                }
+                LeftManagerTab::DimXpertManager => {
+                    out.dimxpert_action =
+                        draw_dimxpert_manager_contents(ui, ctrl, selection, dimxpert);
+                }
+            }
+        });
+
+    out
+}
+
+/// Tab 3: Dedicated SOLIDWORKS ConfigurationManager.
+pub fn draw_configuration_manager_contents(
+    ui: &mut egui::Ui,
+    ctrl: &mut DocumentController,
+    state: &mut ConfigManagerState,
+) -> ConfigManagerAction {
+    let mut action = ConfigManagerAction::None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("ConfigurationManager")
+                .size(13.5)
+                .strong()
+                .color(CAD_NAVY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("({})", ctrl.doc.configurations.len()))
+                    .small()
+                    .color(CAD_MUTED),
+            );
+        });
+    });
+    ui.label(
+        RichText::new(format!(
+            "Bauteil: {} | Aktiv: {}",
+            ctrl.doc.name,
+            ctrl.doc
+                .active_configuration
+                .as_deref()
+                .unwrap_or("Standard")
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    ui.add_space(4.0);
+
+    // Inline "Neue Konfiguration erstellen"
+    ui.label(
+        RichText::new("Neue Konfiguration erstellen:")
+            .small()
+            .strong()
+            .color(CAD_NAVY),
+    );
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.new_config_name)
+                .desired_width(155.0)
+                .hint_text("z.B. Variante_DN110"),
+        );
+        let enter_pressed =
+            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui.button("Erstellen").clicked() || enter_pressed {
+            let trimmed = state.new_config_name.trim().to_string();
+            let cfg_name = if trimmed.is_empty() {
+                format!("Konfig {}", ctrl.doc.configurations.len() + 1)
+            } else {
+                trimmed
+            };
+            ctrl.push_undo_labeled("Konfiguration erstellen");
+            ctrl.doc.save_configuration(cfg_name.clone());
+            ctrl.dirty = true;
+            state.new_config_name.clear();
+            action = ConfigManagerAction::Created(cfg_name);
+        }
+    });
+
+    ui.add_space(4.0);
+    // CSV Design Table buttons
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("CSV-Tabelle exportieren")
+            .on_hover_text("Konfigurationstabelle (Design Table) als CSV speichern")
+            .clicked()
+        {
+            action = ConfigManagerAction::ExportCsv;
+        }
+        if ui
+            .small_button("CSV-Tabelle importieren")
+            .on_hover_text("Konfigurationen & Parameter aus CSV laden")
+            .clicked()
+        {
+            action = ConfigManagerAction::ImportCsv;
+        }
+    });
+    ui.separator();
+
+    // Deferred operations on configurations list
+    let mut activate_name: Option<String> = None;
+    let mut duplicate_name: Option<String> = None;
+    let mut delete_name: Option<String> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("sw_config_manager_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if ctrl.doc.configurations.is_empty() {
+                Frame::group(ui.style())
+                    .fill(SW_SURFACE_WHITE)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Keine benannten Konfigurationen gespeichert.")
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Speichere den aktuellen Stand als 'Standard', um Varianten mit eigenen Parametern und unterdrueckten Features zu verwalten.",
+                            )
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        if ui
+                            .small_button("+ 'Standard' speichern")
+                            .clicked()
+                        {
+                            ctrl.push_undo_labeled("Konfiguration Standard speichern");
+                            ctrl.doc.save_configuration("Standard");
+                            ctrl.dirty = true;
+                            action = ConfigManagerAction::Created("Standard".to_string());
+                        }
+                    });
+            } else {
+                for cfg in &ctrl.doc.configurations {
+                    let is_active =
+                        ctrl.doc.active_configuration.as_deref() == Some(cfg.name.as_str());
+                    let card_bg = if is_active {
+                        Color32::from_rgb(253, 241, 241)
+                    } else {
+                        SW_SURFACE_WHITE
+                    };
+                    let card_stroke = if is_active {
+                        Stroke::new(1.2_f32, HAINBUCH_RED)
+                    } else {
+                        Stroke::new(1.0_f32, SW_BORDER)
+                    };
+                    Frame::NONE
+                        .fill(card_bg)
+                        .stroke(card_stroke)
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let name_txt = if is_active {
+                                    RichText::new(format!("[Aktiv] {}", cfg.name))
+                                        .strong()
+                                        .color(HAINBUCH_RED)
+                                } else {
+                                    RichText::new(&cfg.name).strong().color(CAD_NAVY)
+                                };
+                                if ui
+                                    .selectable_label(is_active, name_txt)
+                                    .on_hover_text("Klicken zum Aktivieren dieser Konfiguration")
+                                    .clicked()
+                                    && !is_active
+                                {
+                                    activate_name = Some(cfg.name.clone());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                            .on_hover_text("Konfiguration loeschen")
+                                            .clicked()
+                                        {
+                                            delete_name = Some(cfg.name.clone());
+                                        }
+                                        if ui
+                                            .small_button("Dupl.")
+                                            .on_hover_text("Konfiguration duplizieren")
+                                            .clicked()
+                                        {
+                                            duplicate_name = Some(cfg.name.clone());
+                                        }
+                                        if !is_active
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Aktiv").color(CAD_BLUE),
+                                                )
+                                                .on_hover_text("Konfiguration aktivieren")
+                                                .clicked()
+                                        {
+                                            activate_name = Some(cfg.name.clone());
+                                        }
+                                    },
+                                );
+                            });
+
+                            let mat_str = cfg
+                                .material_override
+                                .map(|m| m.name())
+                                .unwrap_or("Standard-Werkstoff");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Param.: {} | Unterdr.: {} | {}",
+                                    cfg.parameter_overrides.len(),
+                                    cfg.suppressed_features.len(),
+                                    mat_str
+                                ))
+                                .small()
+                                .color(CAD_MUTED),
+                            );
+                        });
+                    ui.add_space(3.0);
+                }
+            }
+
+            // Active parameter overrides summary
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(
+                RichText::new("Aktive Parameter-Ueberschreibungen:")
+                    .small()
+                    .strong()
+                    .color(CAD_NAVY),
+            );
+            let active_cfg = ctrl
+                .doc
+                .active_configuration
+                .as_deref()
+                .and_then(|n| ctrl.doc.configurations.iter().find(|c| c.name == n));
+            if let Some(cfg) = active_cfg {
+                if cfg.parameter_overrides.is_empty() {
+                    ui.label(
+                        RichText::new("(Keine Parameter-Ueberschreibungen in dieser Konfiguration)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                } else {
+                    let mut pairs: Vec<(&String, &String)> =
+                        cfg.parameter_overrides.iter().collect();
+                    pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    for (k, v) in pairs {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{k} =")).small().strong().color(CAD_BLUE));
+                            ui.label(RichText::new(v).small().color(CAD_NAVY));
+                        });
+                    }
+                }
+                if !cfg.suppressed_features.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Unterdrueckte Features: {:?}",
+                            cfg.suppressed_features
+                        ))
+                        .small()
+                        .color(CAD_AMBER),
+                    );
+                }
+            } else if ctrl.doc.parameters.is_empty() {
+                ui.label(
+                    RichText::new("(Keine globalen Parameter definiert)")
+                        .small()
+                        .color(CAD_MUTED),
+                );
+            } else {
+                for p in &ctrl.doc.parameters {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} =", p.name))
+                                .small()
+                                .strong()
+                                .color(CAD_BLUE),
+                        );
+                        ui.label(RichText::new(&p.expr).small().color(CAD_NAVY));
+                    });
+                }
+            }
+        });
+
+    // Apply deferred configuration mutations with full Undo support
+    if let Some(cname) = activate_name {
+        ctrl.push_undo_labeled("Konfiguration aktivieren");
+        if ctrl.doc.activate_configuration(&cname) {
+            ctrl.rebuild();
+            action = ConfigManagerAction::Activated(cname);
+        }
+    } else if let Some(src_name) = duplicate_name {
+        if let Some(src_cfg) = ctrl
+            .doc
+            .configurations
+            .iter()
+            .find(|c| c.name == src_name)
+            .cloned()
+        {
+            let copy_name = next_duplicate_config_name(&src_name, &ctrl.doc.configurations);
+            ctrl.push_undo_labeled("Konfiguration duplizieren");
+            let mut cloned = src_cfg;
+            cloned.name = copy_name.clone();
+            ctrl.doc.configurations.push(cloned);
+            ctrl.dirty = true;
+            action = ConfigManagerAction::Duplicated(copy_name);
+        }
+    } else if let Some(del_name) = delete_name {
+        ctrl.push_undo_labeled("Konfiguration loeschen");
+        if ctrl.doc.delete_configuration(&del_name) {
+            ctrl.dirty = true;
+            action = ConfigManagerAction::Deleted(del_name);
+        }
+    }
+
+    action
+}
+
+/// Tab 4: Dedicated SOLIDWORKS DimXpert / ISO Toleranz-Manager.
+pub fn draw_dimxpert_manager_contents(
+    ui: &mut egui::Ui,
+    ctrl: &DocumentController,
+    selection: &SelectionEngine,
+    state: &mut DimXpertState,
+) -> DimXpertAction {
+    let mut action = DimXpertAction::None;
+    let selected_face = {
+        let pf = selection.primary_face();
+        if pf != 0 {
+            Some(pf)
+        } else {
+            None
+        }
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("DimXpertManager")
+                .size(13.5)
+                .strong()
+                .color(CAD_NAVY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("ISO 2768-mK")
+                    .small()
+                    .strong()
+                    .color(CAD_BLUE),
+            );
+        });
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("sw_dimxpert_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 1. ISO 2768-mK General Tolerance Info Card
+            Frame::NONE
+                .fill(SW_SURFACE_WHITE)
+                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Allgemeintoleranz (ISO 2768-mK)")
+                            .small()
+                            .strong()
+                            .color(CAD_NAVY),
+                    );
+                    ui.label(
+                        RichText::new("Laengenmasse: Klasse m (+/-0,1 mm bis 6 mm; +/-0,2 mm bis 30 mm)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                    ui.label(
+                        RichText::new("Form & Lage: Klasse K | Oberflaeche: Ra 3,2 µm")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                });
+
+            ui.add_space(6.0);
+
+            // 2. Live Auto-Detected ISO Threads
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "[G] Erkannte ISO-Gewinde ({})",
+                    ctrl.detected_threads.len()
+                ))
+                .strong()
+                .color(CAD_NAVY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                if ctrl.detected_threads.is_empty() {
+                    ui.label(
+                        RichText::new("(Keine ISO-Gewinde im aktuellen Modell erkannt)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                } else {
+                    for t in &ctrl.detected_threads {
+                        let io_tag = if t.is_internal { "Innen" } else { "Aussen" };
+                        let src_tag = match t.source {
+                            ThreadDetectionSource::ExplicitFeature => "Feature",
+                            ThreadDetectionSource::IsoCoreDrillMatch => "Kernloch",
+                            ThreadDetectionSource::IsoExternalNominalMatch => "Aussen-ISO",
+                            ThreadDetectionSource::Modeled3DHelix => "3D-Helix",
+                        };
+                        let is_sel =
+                            t.face_id != 0 && selection.selected_faces.contains(&t.face_id);
+                        let lbl = format!(
+                            "{} x {:.2} ({io_tag}, {src_tag}) [F#{}]",
+                            t.designation, t.pitch_mm, t.face_id
+                        );
+                        let tip = format!(
+                            "Nenn-Ø {:.2} mm | Kern-Ø {:.2} mm | Tiefe {:.1} mm\nKlicken zum Hervorheben im 3D-Viewport",
+                            t.nominal_dia_mm, t.core_dia_mm, t.length_mm
+                        );
+                        let resp = ui
+                            .selectable_label(
+                                is_sel,
+                                RichText::new(lbl).small().color(if t.is_internal {
+                                    CAD_BLUE
+                                } else {
+                                    CAD_AMBER
+                                }),
+                            )
+                            .on_hover_text(tip);
+                        if resp.clicked() && t.face_id != 0 {
+                            action = DimXpertAction::FocusFace(t.face_id);
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Interactive Datum A / B / C Tagging
+            egui::CollapsingHeader::new(
+                RichText::new(format!("[B] Bezuege / Datums ({})", state.datums.len()))
+                    .strong()
+                    .color(CAD_NAVY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                let face_status = match selected_face {
+                    Some(fid) => format!("Aktive Auswahl: Flaeche #{fid}"),
+                    None => "Keine 3D-Flaeche gewaehlt (globaler Bezug)".to_string(),
+                };
+                ui.label(
+                    RichText::new(face_status)
+                        .small()
+                        .color(if selected_face.is_some() {
+                            CAD_GREEN
+                        } else {
+                            CAD_MUTED
+                        }),
+                );
+                ui.horizontal(|ui| {
+                    for preset in ["A", "B", "C"] {
+                        if ui
+                            .small_button(preset)
+                            .on_hover_text(format!("Bezug {preset} auf gewaehlte Flaeche setzen"))
+                            .clicked()
+                        {
+                            state.add_datum(preset, selected_face);
+                            action = DimXpertAction::Toast(match selected_face {
+                                Some(fid) => format!("Bezug [{preset}] an Flaeche #{fid} gesetzt"),
+                                None => format!("Bezug [{preset}] erstellt"),
+                            });
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_datum_label)
+                            .desired_width(34.0)
+                            .hint_text("A"),
+                    );
+                    if ui.small_button("+ Bezug").clicked() {
+                        let lbl = state.new_datum_label.trim().to_ascii_uppercase();
+                        if state.add_datum(lbl.clone(), selected_face) {
+                            action = DimXpertAction::Toast(format!("Bezug [{lbl}] hinzugefuegt"));
+                        }
+                    }
+                });
+
+                let mut remove_datum_lbl: Option<String> = None;
+                for d in &state.datums {
+                    ui.horizontal(|ui| {
+                        let face_txt = match d.face_id {
+                            Some(fid) => format!("Flaeche #{fid}"),
+                            None => "Allgemein".to_string(),
+                        };
+                        let is_sel = d
+                            .face_id
+                            .map(|fid| selection.selected_faces.contains(&fid))
+                            .unwrap_or(false);
+                        let resp = ui.selectable_label(
+                            is_sel,
+                            RichText::new(format!("[Bezug {}] - {face_txt}", d.label))
+                                .small()
+                                .strong()
+                                .color(CAD_NAVY),
+                        );
+                        if resp.clicked() {
+                            if let Some(fid) = d.face_id {
+                                action = DimXpertAction::FocusFace(fid);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                .on_hover_text("Bezug entfernen")
+                                .clicked()
+                            {
+                                remove_datum_lbl = Some(d.label.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(lbl) = remove_datum_lbl {
+                    state.remove_datum(&lbl);
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 4. Form- & Lagetoleranzen (GD&T using ASCII `GdtSymbol::ascii_code()`)
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "[T] Form-/Lagetoleranzen ({})",
+                    state.annotations.len()
+                ))
+                .strong()
+                .color(CAD_NAVY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                // Symbol dropdown (strictly ASCII code + Latin-1 German name)
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Typ:").small());
+                    egui::ComboBox::from_id_salt("dimxpert_gdt_symbol_cb")
+                        .selected_text(format!(
+                            "{} ({})",
+                            state.new_symbol.ascii_code(),
+                            state.new_symbol.label_de()
+                        ))
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for sym in ALL_GDT_SYMBOLS {
+                                ui.selectable_value(
+                                    &mut state.new_symbol,
+                                    sym,
+                                    format!("{} - {}", sym.ascii_code(), sym.label_de()),
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tol.:").small());
+                    ui.add(
+                        egui::DragValue::new(&mut state.new_tol_mm)
+                            .speed(0.005)
+                            .range(0.001..=5.0)
+                            .fixed_decimals(3)
+                            .suffix(" mm"),
+                    );
+                    if !matches!(state.new_symbol, GdtSymbol::Flatness) {
+                        ui.label(RichText::new("Bezug:").small());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.new_datum_ref)
+                                .desired_width(42.0)
+                                .hint_text("A"),
+                        );
+                    }
+                });
+
+                let preview = DimXpertState::format_callout(
+                    state.new_symbol,
+                    state.new_tol_mm,
+                    &state.new_datum_ref,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Vorschau: {preview}"))
+                            .small()
+                            .color(CAD_BLUE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new("+ Anheften").strong().color(CAD_GREEN))
+                            .on_hover_text(
+                                "Toleranz an die gewaehlte 3D-Flaeche (oder Bauteil) anheften",
+                            )
+                            .clicked()
+                        {
+                            let id = state.add_annotation(
+                                state.new_symbol,
+                                state.new_tol_mm,
+                                state.new_datum_ref.clone(),
+                                selected_face,
+                            );
+                            action = DimXpertAction::Toast(format!(
+                                "Toleranz #{id} {preview} hinzugefuegt"
+                            ));
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                if state.annotations.is_empty() {
+                    ui.label(
+                        RichText::new("(Noch keine GD&T-Toleranzen angeheftet)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                } else {
+                    let mut remove_id: Option<u32> = None;
+                    for entry in &state.annotations {
+                        Frame::NONE
+                            .fill(SW_SURFACE_WHITE)
+                            .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(5, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let face_tag = match entry.face_id {
+                                        Some(fid) => format!("F#{fid}"),
+                                        None => "Teil".to_string(),
+                                    };
+                                    let is_sel = entry
+                                        .face_id
+                                        .map(|fid| selection.selected_faces.contains(&fid))
+                                        .unwrap_or(false);
+                                    let resp = ui
+                                        .selectable_label(
+                                            is_sel,
+                                            RichText::new(format!("{} ({face_tag})", entry.label))
+                                                .small()
+                                                .strong()
+                                                .color(CAD_NAVY),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} | Toleranz {:.3} mm{}",
+                                            entry.symbol.label_de(),
+                                            entry.tolerance_mm,
+                                            if entry.datum_ref.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" | Bezug {}", entry.datum_ref)
+                                            }
+                                        ));
+                                    if resp.clicked() {
+                                        if let Some(fid) = entry.face_id {
+                                            action = DimXpertAction::FocusFace(fid);
+                                        }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(RichText::new("X").color(HAINBUCH_RED))
+                                                .on_hover_text("Toleranz entfernen")
+                                                .clicked()
+                                            {
+                                                remove_id = Some(entry.id);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(2.0);
+                    }
+                    if let Some(id) = remove_id {
+                        state.remove_annotation(id);
+                    }
+                }
+            });
+        });
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimxpert_state_crud_for_datums_and_gdt_annotations() {
+        let mut st = DimXpertState::default();
+        assert_eq!(st.new_symbol, GdtSymbol::Flatness);
+        assert!(st.annotations.is_empty());
+        assert!(st.datums.is_empty());
+
+        // Add datums A and B; auto-advances label A -> B -> C
+        assert!(st.add_datum("a", Some(12)));
+        assert_eq!(st.datums.len(), 1);
+        assert_eq!(st.datums[0].label, "A");
+        assert_eq!(st.datums[0].face_id, Some(12));
+        assert_eq!(st.new_datum_label, "B");
+
+        // Updating existing datum A replaces face_id without duplicating
+        assert!(st.add_datum("A", Some(15)));
+        assert_eq!(st.datums.len(), 1);
+        assert_eq!(st.datums[0].face_id, Some(15));
+
+        assert!(st.add_datum("B", Some(20)));
+        assert_eq!(st.datums.len(), 2);
+        assert_eq!(st.new_datum_label, "C");
+
+        // Empty datum is rejected
+        assert!(!st.add_datum("   ", None));
+
+        // Add GD&T annotations with strictly ASCII callout labels
+        let id1 = st.add_annotation(GdtSymbol::Flatness, 0.02, "A", Some(15));
+        let id2 = st.add_annotation(GdtSymbol::Perpendicularity, 0.05, "a", Some(20));
+        let id3 = st.add_annotation(GdtSymbol::Position, 0.10, "A|B", Some(20));
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(id3, 3);
+        assert_eq!(st.annotations[0].label, "[FLAT | 0.020]");
+        assert_eq!(st.annotations[1].label, "[PERP | 0.050 | A]");
+        assert_eq!(st.annotations[2].label, "[POS | 0.100 | A|B]");
+
+        // Face query
+        assert_eq!(st.annotations_for_face(20).len(), 2);
+        assert_eq!(st.annotations_for_face(99).len(), 0);
+
+        // Delete annotation & datum
+        assert!(st.remove_annotation(id2));
+        assert!(!st.remove_annotation(999));
+        assert_eq!(st.annotations.len(), 2);
+
+        assert!(st.remove_datum("A"));
+        assert!(!st.remove_datum("Z"));
+        assert_eq!(st.datums.len(), 1);
+    }
+
+    #[test]
+    fn left_manager_tab_routing_and_ascii_labels() {
+        // Pending command overrides active tab to PropertyManager
+        assert_eq!(
+            effective_left_tab(LeftManagerTab::FeatureManager, true),
+            LeftManagerTab::PropertyManager
+        );
+        assert_eq!(
+            effective_left_tab(LeftManagerTab::DimXpertManager, true),
+            LeftManagerTab::PropertyManager
+        );
+        assert_eq!(
+            effective_left_tab(LeftManagerTab::ConfigurationManager, false),
+            LeftManagerTab::ConfigurationManager
+        );
+
+        // All tab labels, rail codes, and GD&T callouts must be strictly ASCII + Latin-1
+        for tab in [
+            LeftManagerTab::FeatureManager,
+            LeftManagerTab::PropertyManager,
+            LeftManagerTab::ConfigurationManager,
+            LeftManagerTab::DimXpertManager,
+        ] {
+            let lbl = left_tab_label(tab);
+            assert!(lbl.chars().all(|c| (c as u32) <= 0xFF));
+            let code = left_tab_rail_code(tab);
+            assert!(code.chars().all(|c| (c as u32) <= 0xFF));
+        }
+
+        for sym in ALL_GDT_SYMBOLS {
+            let callout = DimXpertState::format_callout(sym, 0.05, "A");
+            assert!(
+                callout.is_ascii(),
+                "GD&T callout must be pure ASCII: {callout}"
+            );
+            assert!(
+                sym.label_de().chars().all(|c| (c as u32) <= 0xFF),
+                "GD&T German label must be Latin-1: {}",
+                sym.label_de()
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_config_name_avoids_collisions() {
+        let mut existing = vec![PartConfiguration {
+            name: "Standard".to_string(),
+            suppressed_features: vec![],
+            parameter_overrides: Default::default(),
+            material_override: None,
+        }];
+        let first = next_duplicate_config_name("Standard", &existing);
+        assert_eq!(first, "Standard (Kopie)");
+        existing.push(PartConfiguration {
+            name: first,
+            suppressed_features: vec![],
+            parameter_overrides: Default::default(),
+            material_override: None,
+        });
+        let second = next_duplicate_config_name("Standard", &existing);
+        assert_eq!(second, "Standard (Kopie 2)");
+    }
+
+    #[test]
+    fn draw_left_manager_panel_renders_all_four_tabs_and_collapsed_rail_without_panic() {
+        let ctx = egui::Context::default();
+        let mut ctrl = DocumentController::new(hainbuch_core::PartDocument::sample_hainbuch_flange());
+        let mut panels = PanelVisibility::default();
+        let mut tree_state = FeatureManagerState::default();
+        let mut pending_cmd: Option<PendingFeatureCmd> = None;
+        let selection = SelectionEngine::default();
+        let mut section = SectionViewManager::default();
+        let mut cfg_state = ConfigManagerState::default();
+        let mut dimxpert = DimXpertState::default();
+        dimxpert.add_datum("A", Some(1));
+        dimxpert.add_annotation(GdtSymbol::Perpendicularity, 0.02, "A", Some(1));
+
+        for tab in [
+            LeftManagerTab::FeatureManager,
+            LeftManagerTab::PropertyManager,
+            LeftManagerTab::ConfigurationManager,
+            LeftManagerTab::DimXpertManager,
+        ] {
+            panels.select_left_tab(tab);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let out = draw_left_manager_panel(
+                    ctx,
+                    &mut ctrl,
+                    &mut panels,
+                    &mut tree_state,
+                    &mut pending_cmd,
+                    &selection,
+                    &mut section,
+                    &mut cfg_state,
+                    &mut dimxpert,
+                );
+                assert!(matches!(out.config_action, ConfigManagerAction::None));
+                assert!(matches!(out.dimxpert_action, DimXpertAction::None));
+            });
+        }
+
+        // Collapsed rail render
+        panels.show_feature_manager = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = draw_left_manager_panel(
+                ctx,
+                &mut ctrl,
+                &mut panels,
+                &mut tree_state,
+                &mut pending_cmd,
+                &selection,
+                &mut section,
+                &mut cfg_state,
+                &mut dimxpert,
+            );
+        });
+    }
+}

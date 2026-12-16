@@ -533,14 +533,17 @@ pub fn draw_dialogs(
             .show(ctx, |ui| {
                 ui.label(RichText::new("3D-Navigation (SOLIDWORKS & Trackpad)").strong().color(CAD_NAVY));
                 ui.label("- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)");
-                ui.label("- Shift + Mittlere / Linke oder Rechte Maustaste ziehen: Verschieben (Pan)");
+                ui.label("- Shift + Mittlere / Linke Maustaste ziehen: Verschieben (Pan)");
+                ui.label("- Rechtsklick-Ziehen: Mausgesten-Rad (4-/8-Wege Schnellbefehle)");
                 ui.label("- Mausrad / 2-Finger-Scrollen / Trackpad-Pinch: Zoomen");
-                ui.label("- Alt + Linksklick ziehen (oder 'Rahmen'): Fenster-/Kreuzungsauswahl");
+                ui.label("- Alt + Linksklick ziehen: Fenster-/Kreuzungsauswahl");
+                ui.label("- Instant3D Lineal & Triade: Standard 1 mm | Shift = 5 mm | Alt = 0.1 mm");
                 ui.separator();
                 ui.label(RichText::new("Tastenkuerzel").strong().color(CAD_NAVY));
                 ui.label("- 1 .. 6: Standardansichten (Vorne, Hinten, Oben, Unten, Rechts, Links)");
                 ui.label("- 7: Isometrische Ansicht   |   Leertaste: Ausrichtungs-Dialog");
-                ui.label("- F: Auf Modell einpassen   |   O: Perspektive / Orthografisch");
+                ui.label("- F: Auf Modell einpassen   |   Alt+Links: Vorherige Ansicht");
+                ui.label("- O: Perspektive / Ortho    |   X: Schnittansicht ein/aus");
                 ui.label("- P: Drehpunkt auf Auswahl  |   E: Nur Ebenen auswaehlen");
                 ui.label("- Ctrl+Z / Ctrl+Y: Rueckgaengig / Wiederholen");
                 ui.label("- Ctrl+S: Speichern         |   Ctrl+B: Neu aufbauen");
@@ -558,7 +561,7 @@ pub fn draw_dialogs(
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 4.2")
+                    RichText::new("HAINBUCH CAD v4.3.0")
                         .strong()
                         .size(16.0)
                         .color(HAINBUCH_RED),

@@ -49,6 +49,8 @@ struct CameraTransition {
     duration_s: f32,
 }
 
+pub const MAX_VIEW_HISTORY: usize = 24;
+
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
     pub target: Vec3,
@@ -59,6 +61,7 @@ pub struct OrbitCamera {
     pub fov_y_rad: f32,
     pub projection: ProjectionMode,
     transition: Option<CameraTransition>,
+    view_history: Vec<SavedCameraView>,
 }
 
 impl Default for OrbitCamera {
@@ -72,6 +75,7 @@ impl Default for OrbitCamera {
             fov_y_rad: 38.0_f32.to_radians(),
             projection: ProjectionMode::Perspective,
             transition: None,
+            view_history: Vec::new(),
         }
     }
 }
@@ -234,25 +238,67 @@ impl OrbitCamera {
         self.transition.is_some()
     }
 
-    pub fn transition_to_standard_view(&mut self, view: StandardView) {
-        let mut goal = self.clone();
-        goal.set_standard_view(view);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    /// Returns `true` if there is at least one previous camera view to step back to.
+    #[allow(dead_code)]
+    pub fn can_go_back(&self) -> bool {
+        !self.view_history.is_empty()
     }
 
-    pub fn transition_to_direction(&mut self, dir: Vec3) {
-        let mut goal = self.clone();
-        goal.look_from_direction(dir);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    /// Snapshots the current camera view onto the bounded view history stack (max 24 entries).
+    /// Deduplicates when the current pose is essentially identical to the most recent entry.
+    pub fn push_view_history(&mut self) {
+        if !self.target.is_finite()
+            || !self.yaw.is_finite()
+            || !self.pitch.is_finite()
+            || !self.distance.is_finite()
+        {
+            return;
+        }
+        let snap = self.save_view("History");
+        if let Some(last) = self.view_history.last() {
+            if Self::views_essentially_equal(last, &snap) {
+                return;
+            }
+        }
+        if self.view_history.len() >= MAX_VIEW_HISTORY {
+            let overflow = self.view_history.len() + 1 - MAX_VIEW_HISTORY;
+            self.view_history.drain(0..overflow);
+        }
+        self.view_history.push(snap);
     }
 
-    pub fn transition_to_frame(&mut self, frame: &PlaneFrame) {
-        let mut goal = self.clone();
-        goal.align_normal_to_frame(frame);
-        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.26);
+    /// Smoothly transitions back to the most recent view in history without re-pushing.
+    /// Returns `true` if a previous view existed and was restored.
+    #[allow(dead_code)]
+    pub fn pop_previous_view(&mut self) -> bool {
+        let Some(prev) = self.view_history.pop() else {
+            return false;
+        };
+        self.transition_to_saved_view_internal(&prev, false);
+        true
     }
 
-    pub fn transition_to_saved_view(&mut self, sv: &SavedCameraView) {
+    fn views_essentially_equal(a: &SavedCameraView, b: &SavedCameraView) -> bool {
+        let ta = Vec3::from_array(a.target);
+        let tb = Vec3::from_array(b.target);
+        let tau = std::f32::consts::TAU;
+        let mut dyaw = (a.yaw - b.yaw) % tau;
+        if dyaw > std::f32::consts::PI {
+            dyaw -= tau;
+        } else if dyaw < -std::f32::consts::PI {
+            dyaw += tau;
+        }
+        (ta - tb).length() < 1e-2
+            && dyaw.abs() < 1e-3
+            && (a.pitch - b.pitch).abs() < 1e-3
+            && (a.distance - b.distance).abs() < 1e-2
+            && a.orthographic == b.orthographic
+    }
+
+    fn transition_to_saved_view_internal(&mut self, sv: &SavedCameraView, record_history: bool) {
+        if record_history {
+            self.push_view_history();
+        }
         self.projection = if sv.orthographic {
             ProjectionMode::Orthographic
         } else {
@@ -265,6 +311,75 @@ impl OrbitCamera {
             sv.distance,
             0.28,
         );
+    }
+
+    fn set_standard_view_raw(&mut self, view: StandardView) {
+        match view {
+            StandardView::Isometric => {
+                self.yaw = std::f32::consts::FRAC_PI_4;
+                self.pitch = 0.615_479_7; // atan(1/sqrt(2)) true isometric
+            }
+            StandardView::Front => {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
+            StandardView::Back => {
+                self.yaw = std::f32::consts::PI;
+                self.pitch = 0.0;
+            }
+            StandardView::Top => {
+                self.yaw = 0.0;
+                self.pitch = 1.53;
+            }
+            StandardView::Bottom => {
+                self.yaw = 0.0;
+                self.pitch = -1.53;
+            }
+            StandardView::Right => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+            StandardView::Left => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.0;
+            }
+        }
+    }
+
+    pub fn transition_to_standard_view(&mut self, view: StandardView) {
+        self.push_view_history();
+        let mut goal = self.clone();
+        goal.set_standard_view_raw(view);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    }
+
+    pub fn transition_to_direction(&mut self, dir: Vec3) {
+        if !dir.is_finite() || dir.normalize_or_zero().length_squared() < 0.5 {
+            return;
+        }
+        self.push_view_history();
+        let mut goal = self.clone();
+        goal.look_from_direction(dir);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.24);
+    }
+
+    pub fn transition_to_frame(&mut self, frame: &PlaneFrame) {
+        let normal = Vec3::new(
+            frame.normal[0] as f32,
+            frame.normal[1] as f32,
+            frame.normal[2] as f32,
+        );
+        if !normal.is_finite() || normal.normalize_or_zero().length_squared() < 0.5 {
+            return;
+        }
+        self.push_view_history();
+        let mut goal = self.clone();
+        goal.align_normal_to_frame_raw(frame);
+        self.start_transition_to(goal.target, goal.yaw, goal.pitch, goal.distance, 0.26);
+    }
+
+    pub fn transition_to_saved_view(&mut self, sv: &SavedCameraView) {
+        self.transition_to_saved_view_internal(sv, true);
     }
 
     /// Sets the camera orbit pivot directly to a 3D point (e.g. selected face/edge/plane centroid).
@@ -296,6 +411,19 @@ impl OrbitCamera {
     /// For near-horizontal planes whose normal points along `+Y` or `-Y`, derives `yaw` from the
     /// frame's local `+U` axis so screen-right aligns with `+U` and screen-up aligns with `+V`.
     pub fn align_normal_to_frame(&mut self, frame: &PlaneFrame) {
+        let normal = Vec3::new(
+            frame.normal[0] as f32,
+            frame.normal[1] as f32,
+            frame.normal[2] as f32,
+        );
+        if !normal.is_finite() || normal.normalize_or_zero().length_squared() < 0.5 {
+            return;
+        }
+        self.push_view_history();
+        self.align_normal_to_frame_raw(frame);
+    }
+
+    fn align_normal_to_frame_raw(&mut self, frame: &PlaneFrame) {
         let origin = Vec3::new(
             frame.origin[0] as f32,
             frame.origin[1] as f32,
@@ -359,37 +487,10 @@ impl OrbitCamera {
         };
     }
 
+    #[allow(dead_code)]
     pub fn set_standard_view(&mut self, view: StandardView) {
-        match view {
-            StandardView::Isometric => {
-                self.yaw = std::f32::consts::FRAC_PI_4;
-                self.pitch = 0.615_479_7; // atan(1/sqrt(2)) true isometric
-            }
-            StandardView::Front => {
-                self.yaw = 0.0;
-                self.pitch = 0.0;
-            }
-            StandardView::Back => {
-                self.yaw = std::f32::consts::PI;
-                self.pitch = 0.0;
-            }
-            StandardView::Top => {
-                self.yaw = 0.0;
-                self.pitch = 1.53;
-            }
-            StandardView::Bottom => {
-                self.yaw = 0.0;
-                self.pitch = -1.53;
-            }
-            StandardView::Right => {
-                self.yaw = std::f32::consts::FRAC_PI_2;
-                self.pitch = 0.0;
-            }
-            StandardView::Left => {
-                self.yaw = -std::f32::consts::FRAC_PI_2;
-                self.pitch = 0.0;
-            }
-        }
+        self.push_view_history();
+        self.set_standard_view_raw(view);
     }
 
     pub fn fit_bbox(&mut self, min: [f64; 3], max: [f64; 3]) {
@@ -397,6 +498,7 @@ impl OrbitCamera {
         let hi = Vec3::new(max[0] as f32, max[1] as f32, max[2] as f32);
         let diag = (hi - lo).length();
         if diag.is_finite() && diag > 1e-3 {
+            self.push_view_history();
             self.target = (lo + hi) * 0.5;
             self.max_distance = (diag * 20.0).max(50_000.0);
             self.distance = (diag * 1.45).clamp(20.0, self.max_distance);
@@ -636,5 +738,116 @@ mod tests {
             "zoom-out must scale past 5000 mm, got {}",
             cam.distance
         );
+    }
+
+    #[test]
+    fn view_history_push_dedup_cap_and_pop_restores_previous_pose() {
+        let mut cam = OrbitCamera::default();
+        assert!(!cam.can_go_back());
+        assert!(!cam.pop_previous_view());
+
+        // Push initial view and verify deduplication
+        cam.target = Vec3::new(10.0, 20.0, 30.0);
+        cam.yaw = 0.45;
+        cam.pitch = 0.35;
+        cam.distance = 180.0;
+        cam.push_view_history();
+        cam.push_view_history();
+        assert_eq!(cam.view_history.len(), 1);
+        assert!(cam.can_go_back());
+
+        // Transition to Front (pushes current pose if changed; here it's identical so stays 1)
+        cam.transition_to_standard_view(StandardView::Front);
+        // Complete transition
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert!(cam.yaw.abs() < 1e-4 && cam.pitch.abs() < 1e-4);
+
+        // Transition to Top -> pushes Front onto history (now 2 entries)
+        cam.transition_to_standard_view(StandardView::Top);
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert_eq!(cam.view_history.len(), 2);
+
+        // Pop back to Front (must NOT re-push Top into history)
+        assert!(cam.pop_previous_view());
+        assert_eq!(cam.view_history.len(), 1);
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert!(cam.yaw.abs() < 1e-4 && cam.pitch.abs() < 1e-4);
+
+        // Pop back to initial custom pose
+        assert!(cam.pop_previous_view());
+        assert!(!cam.can_go_back());
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert!((cam.target - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-3);
+        assert!((cam.yaw - 0.45).abs() < 1e-3);
+        assert!((cam.pitch - 0.35).abs() < 1e-3);
+        assert!((cam.distance - 180.0).abs() < 1e-2);
+
+        // Verify cap at MAX_VIEW_HISTORY (24)
+        for i in 0..40 {
+            cam.distance = 100.0 + (i as f32) * 15.0;
+            cam.yaw = (i as f32) * 0.1;
+            cam.push_view_history();
+        }
+        assert_eq!(cam.view_history.len(), MAX_VIEW_HISTORY);
+        // Oldest entries (0..16) were dropped; top of stack is i = 39
+        assert!((cam.view_history.last().unwrap().distance - (100.0 + 39.0 * 15.0)).abs() < 1e-3);
+        assert!((cam.view_history.first().unwrap().distance - (100.0 + 16.0 * 15.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn view_history_auto_records_fit_direction_frame_and_saved_view() {
+        let mut cam = OrbitCamera::default();
+        let initial_target = cam.target;
+        let initial_dist = cam.distance;
+
+        cam.fit_bbox([-50.0, -50.0, -50.0], [50.0, 50.0, 50.0]);
+        assert_eq!(cam.view_history.len(), 1);
+
+        cam.transition_to_direction(Vec3::new(1.0, 0.2, 0.5));
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert_eq!(cam.view_history.len(), 2);
+
+        cam.transition_to_frame(&PlaneFrame::right());
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert_eq!(cam.view_history.len(), 3);
+
+        let saved = SavedCameraView {
+            name: "Custom".into(),
+            target: [5.0, 6.0, 7.0],
+            yaw: 1.1,
+            pitch: 0.2,
+            distance: 310.0,
+            orthographic: true,
+        };
+        cam.transition_to_saved_view(&saved);
+        for _ in 0..10 {
+            cam.tick(0.05);
+        }
+        assert_eq!(cam.view_history.len(), 4);
+        assert_eq!(cam.projection, ProjectionMode::Orthographic);
+
+        // Pop all 4 back to original state
+        for _ in 0..4 {
+            assert!(cam.pop_previous_view());
+            for _ in 0..10 {
+                cam.tick(0.05);
+            }
+        }
+        assert!(!cam.can_go_back());
+        assert!((cam.target - initial_target).length() < 1e-2);
+        assert!((cam.distance - initial_dist).abs() < 1e-1);
+        assert_eq!(cam.projection, ProjectionMode::Perspective);
     }
 }

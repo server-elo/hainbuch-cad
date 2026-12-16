@@ -1,8 +1,10 @@
 pub mod dialogs;
 pub mod feature_manager;
+pub mod manager_tabs;
 pub mod property_manager;
 pub mod ribbon;
 pub mod status_bar;
+pub mod task_pane;
 pub mod theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,11 +35,34 @@ pub enum ViewportTool {
     Measure,
 }
 
-/// Visibility state for collapsible SOLIDWORKS left/right side panels.
+/// Tabs in the unified SOLIDWORKS-style left Manager panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftManagerTab {
+    FeatureManager,
+    PropertyManager,
+    ConfigurationManager,
+    DimXpertManager,
+}
+
+/// Tabs in the collapsible SOLIDWORKS-style right-edge Task Pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPaneTab {
+    DesignLibrary,
+    FileExplorer,
+    Appearances,
+}
+
+/// Visibility state for collapsible SOLIDWORKS left/right side panels,
+/// unified 4-tab Manager, Task Pane, and radial Mouse Gestures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelVisibility {
     pub show_feature_manager: bool,
     pub show_property_manager: bool,
+    pub active_left_tab: LeftManagerTab,
+    pub unified_left_tabs: bool,
+    pub show_task_pane: bool,
+    pub active_task_tab: TaskPaneTab,
+    pub mouse_gestures_enabled: bool,
 }
 
 impl Default for PanelVisibility {
@@ -45,6 +70,11 @@ impl Default for PanelVisibility {
         Self {
             show_feature_manager: true,
             show_property_manager: true,
+            active_left_tab: LeftManagerTab::FeatureManager,
+            unified_left_tabs: true,
+            show_task_pane: false,
+            active_task_tab: TaskPaneTab::DesignLibrary,
+            mouse_gestures_enabled: true,
         }
     }
 }
@@ -62,6 +92,27 @@ impl PanelVisibility {
         self.show_feature_manager = true;
         self.show_property_manager = true;
     }
+
+    /// Activates the given left Manager tab and ensures the left Manager panel is open.
+    pub fn select_left_tab(&mut self, tab: LeftManagerTab) {
+        self.active_left_tab = tab;
+        self.show_feature_manager = true;
+    }
+
+    /// Opens the Task Pane to `tab`, or collapses it if `tab` is already active and open.
+    pub fn toggle_task_pane(&mut self, tab: TaskPaneTab) {
+        if self.show_task_pane && self.active_task_tab == tab {
+            self.show_task_pane = false;
+        } else {
+            self.active_task_tab = tab;
+            self.show_task_pane = true;
+        }
+    }
+
+    /// Switches between unified SOLIDWORKS 4-tab left Manager and classic split left/right panels.
+    pub fn toggle_unified_left_tabs(&mut self) {
+        self.unified_left_tabs = !self.unified_left_tabs;
+    }
 }
 
 #[cfg(test)]
@@ -73,6 +124,11 @@ mod tests {
         let mut vis = PanelVisibility::default();
         assert!(vis.show_feature_manager);
         assert!(vis.show_property_manager);
+        assert_eq!(vis.active_left_tab, LeftManagerTab::FeatureManager);
+        assert!(vis.unified_left_tabs);
+        assert!(!vis.show_task_pane);
+        assert_eq!(vis.active_task_tab, TaskPaneTab::DesignLibrary);
+        assert!(vis.mouse_gestures_enabled);
 
         vis.toggle_feature_manager();
         assert!(!vis.show_feature_manager);
@@ -85,5 +141,57 @@ mod tests {
         vis.show_all();
         assert!(vis.show_feature_manager);
         assert!(vis.show_property_manager);
+    }
+
+    #[test]
+    fn left_manager_tab_switching_opens_panel_and_tracks_active_tab() {
+        let mut vis = PanelVisibility::default();
+        vis.show_feature_manager = false;
+
+        vis.select_left_tab(LeftManagerTab::PropertyManager);
+        assert!(vis.show_feature_manager);
+        assert_eq!(vis.active_left_tab, LeftManagerTab::PropertyManager);
+
+        vis.select_left_tab(LeftManagerTab::ConfigurationManager);
+        assert_eq!(vis.active_left_tab, LeftManagerTab::ConfigurationManager);
+
+        vis.select_left_tab(LeftManagerTab::DimXpertManager);
+        assert_eq!(vis.active_left_tab, LeftManagerTab::DimXpertManager);
+    }
+
+    #[test]
+    fn task_pane_toggle_same_tab_closes_and_other_tab_switches() {
+        let mut vis = PanelVisibility::default();
+        assert!(!vis.show_task_pane);
+
+        // First click opens DesignLibrary
+        vis.toggle_task_pane(TaskPaneTab::DesignLibrary);
+        assert!(vis.show_task_pane);
+        assert_eq!(vis.active_task_tab, TaskPaneTab::DesignLibrary);
+
+        // Clicking another tab keeps it open and switches tab
+        vis.toggle_task_pane(TaskPaneTab::Appearances);
+        assert!(vis.show_task_pane);
+        assert_eq!(vis.active_task_tab, TaskPaneTab::Appearances);
+
+        // Clicking the active tab again collapses the Task Pane
+        vis.toggle_task_pane(TaskPaneTab::Appearances);
+        assert!(!vis.show_task_pane);
+        assert_eq!(vis.active_task_tab, TaskPaneTab::Appearances);
+
+        // Clicking FileExplorer re-opens directly on FileExplorer
+        vis.toggle_task_pane(TaskPaneTab::FileExplorer);
+        assert!(vis.show_task_pane);
+        assert_eq!(vis.active_task_tab, TaskPaneTab::FileExplorer);
+    }
+
+    #[test]
+    fn unified_left_tabs_toggle_flips_mode() {
+        let mut vis = PanelVisibility::default();
+        assert!(vis.unified_left_tabs);
+        vis.toggle_unified_left_tabs();
+        assert!(!vis.unified_left_tabs);
+        vis.toggle_unified_left_tabs();
+        assert!(vis.unified_left_tabs);
     }
 }

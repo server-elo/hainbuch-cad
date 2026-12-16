@@ -80,6 +80,51 @@ pub fn draw_property_manager_panel(
         .max_width(400.0)
         .frame(panel_frame)
         .show(ctx, |ui| {
+            if pending_cmd.is_none() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PropertyManager")
+                            .size(14.0)
+                            .strong()
+                            .color(CAD_NAVY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(">>")
+                            .on_hover_text("PropertyManager einklappen")
+                            .clicked()
+                        {
+                            *panel_visible = false;
+                        }
+                    });
+                });
+                ui.separator();
+            }
+            action = draw_property_manager_contents(
+                ui,
+                ctrl,
+                pending_cmd,
+                selected_feature,
+                selection,
+                section,
+            );
+        });
+
+    action
+}
+
+/// Renders the inner body of the SOLIDWORKS PropertyManager inside any `egui::Ui`
+/// (reused by both the standalone right panel and Tab 2 of the unified left 4-tab Manager).
+pub fn draw_property_manager_contents(
+    ui: &mut egui::Ui,
+    ctrl: &mut DocumentController,
+    pending_cmd: &mut Option<PendingFeatureCmd>,
+    selected_feature: Option<FeatureId>,
+    selection: &SelectionEngine,
+    section: &mut SectionViewManager,
+) -> PropertyAction {
+    let mut action = PropertyAction::None;
+
             // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY - OK / Cancel!)
             if let Some(cmd) = pending_cmd.as_mut() {
                 // Keep edge/face selection live-synced from 3D viewport
@@ -214,7 +259,7 @@ pub fn draw_property_manager_panel(
                         }
                     });
 
-                return;
+                return action;
             }
 
             // 2. Section View Inspector (collapsible when active)
@@ -230,24 +275,6 @@ pub fn draw_property_manager_panel(
             }
 
             // 3. Existing Feature Inspector (Transactional Editing -> 1 Undo step!)
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("PropertyManager")
-                        .size(14.0)
-                        .strong()
-                        .color(CAD_NAVY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button(">>")
-                        .on_hover_text("PropertyManager einklappen")
-                        .clicked()
-                    {
-                        *panel_visible = false;
-                    }
-                });
-            });
-            ui.separator();
             if let Some(fid) = selected_feature {
                 let sketches: Vec<(FeatureId, String)> = ctrl
                     .doc
@@ -417,7 +444,6 @@ pub fn draw_property_manager_panel(
                     .color(CAD_MUTED),
                 );
             }
-        });
 
     action
 }
