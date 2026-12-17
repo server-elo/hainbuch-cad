@@ -317,6 +317,9 @@ void add_assembly_step_part(
     float a);
 void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path);
 std::unique_ptr<ShapeHandle> import_step_file(rust::Str path);
+std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path);
+std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path);
+std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path);
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection);
 void export_iges_file(const ShapeHandle& shape, rust::Str path);
 void export_brep_file(const ShapeHandle& shape, rust::Str path);

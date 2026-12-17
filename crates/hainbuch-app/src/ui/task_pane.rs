@@ -125,8 +125,8 @@ impl Default for TaskPaneState {
 }
 
 /// Supported CAD file extensions shown in the Task Pane File Explorer.
-pub const CAD_FILE_EXTENSIONS: [&str; 7] = [
-    "hcpart", "hcad", "hcproj", "step", "stp", "iges", "igs",
+pub const CAD_FILE_EXTENSIONS: [&str; 10] = [
+    "hcpart", "hcad", "hcproj", "step", "stp", "iges", "igs", "brep", "brp", "stl",
 ];
 
 /// Returns `true` when `ext` (case-insensitive, without leading dot) is a supported CAD file type.
@@ -263,7 +263,7 @@ pub fn draw_task_pane(
                     ),
                     (
                         TaskPaneTab::FileExplorer,
-                        "Datei-Explorer (.hcad / .hcproj / .step / .iges)",
+                        "Datei-Explorer (.hcad / .hcproj / .step / .iges / .brep / .stl)",
                     ),
                     (
                         TaskPaneTab::Appearances,
@@ -496,7 +496,7 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
             .on_hover_text(full_path);
     });
     ui.label(
-        RichText::new("Filter: .hcpart .hcad .hcproj .step .stp .iges")
+        RichText::new("Filter: .hcpart .hcad .hcproj .step .iges .brep .stl")
             .small()
             .color(CAD_MUTED),
     );
@@ -533,12 +533,14 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                 } else {
                     let is_step_like = matches!(
                         entry.extension.as_str(),
-                        "step" | "stp" | "iges" | "igs"
+                        "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl"
                     );
                     let badge = match entry.extension.as_str() {
                         "hcproj" => "[PROJ]",
                         "step" | "stp" => "[STEP]",
                         "iges" | "igs" => "[IGES]",
+                        "brep" | "brp" => "[BREP]",
+                        "stl" => "[STL]",
                         _ => "[CAD]",
                     };
                     let col = if is_step_like { CAD_BLUE } else { HAINBUCH_RED };
@@ -734,6 +736,9 @@ mod tests {
         assert!(is_supported_cad_extension("STEP"));
         assert!(is_supported_cad_extension("stp"));
         assert!(is_supported_cad_extension("iges"));
+        assert!(is_supported_cad_extension("brep"));
+        assert!(is_supported_cad_extension("BRP"));
+        assert!(is_supported_cad_extension("stl"));
         assert!(!is_supported_cad_extension("txt"));
         assert!(!is_supported_cad_extension("rs"));
     }

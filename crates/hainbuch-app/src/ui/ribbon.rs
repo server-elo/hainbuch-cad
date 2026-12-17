@@ -186,6 +186,9 @@ pub enum RibbonAction {
     ExportStep,
     ExportStl,
     ExportIges,
+    ExportBrep,
+    ExportObj,
+    ExportGltf,
     RestoreAutosave,
     QuitApp,
     ClearSelection,
@@ -256,7 +259,7 @@ pub fn draw_command_ribbon(
         .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 4.4")
+                    RichText::new(format!("HAINBUCH CAD {}", env!("CARGO_PKG_VERSION")))
                         .strong()
                         .size(12.5)
                         .color(HAINBUCH_RED),
@@ -304,30 +307,51 @@ pub fn draw_command_ribbon(
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Import .STEP...").clicked() {
+                    if ui.button("CAD importieren (STEP/IGES/BREP/STL)...").clicked() {
                         action = RibbonAction::ImportStep;
                         ui.close_menu();
                     }
                     ui.menu_button("Exportieren", |ui| {
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("Export .STEP (AP214)..."))
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STEP AP214 (.step)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportStep;
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("Export .STL (Mesh)..."))
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("IGES (.igs)..."))
+                            .clicked()
+                        {
+                            action = RibbonAction::ExportIges;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STL Mesh (.stl)..."))
                             .clicked()
                         {
                             action = RibbonAction::ExportStl;
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("Export .IGES..."))
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("BREP (.brep)..."))
                             .clicked()
                         {
-                            action = RibbonAction::ExportIges;
+                            action = RibbonAction::ExportBrep;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("OBJ Mesh (.obj)..."))
+                            .clicked()
+                        {
+                            action = RibbonAction::ExportObj;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("glTF 2.0 (.gltf)..."))
+                            .clicked()
+                        {
+                            action = RibbonAction::ExportGltf;
                             ui.close_menu();
                         }
                     });

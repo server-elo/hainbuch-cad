@@ -5,6 +5,34 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install OpenCASCADE & GTK3 (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libgtk-3-dev
+
+      - name: Check Workspace & Tests
+        run: cargo check --workspace --tests
+
+      - name: Run Clippy across Workspace
+        run: cargo clippy --workspace --all-targets
+
   build:
     strategy:
       fail-fast: false
@@ -14,6 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Install OpenCASCADE & Gmsh (macOS)
         if: runner.os == 'macOS'
@@ -44,7 +75,7 @@ jobs:
           echo "OCCT_ROOT=$occtRoot" >> $env:GITHUB_ENV
           echo "$occtRoot\bin" >> $env:GITHUB_PATH
 
-      - name: Run Workspace Tests (with mandatory Gmsh Tet4 verification)
+      - name: Run Workspace Tests (with mandatory Gmsh Tet4/Tet10 verification)
         env:
           HAINBUCH_REQUIRE_GMSH: "1"
         run: cargo test --workspace

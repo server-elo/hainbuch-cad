@@ -20,6 +20,7 @@
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -59,6 +60,7 @@
 #include <Geom2d_TrimmedCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_CylindricalSurface.hxx>
+#include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
 #include <Interface_Static.hxx>
 #include <Message.hxx>
@@ -79,6 +81,7 @@
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
+#include <StlAPI_Reader.hxx>
 #include <StlAPI_Writer.hxx>
 #include <TopAbs_Orientation.hxx>
 #include <TopExp.hxx>
@@ -2915,6 +2918,191 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path) {
         return finalize_solid(s, "ImportStep");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STEP import error: ") + occt_err_msg(ex));
+    }
+}
+
+static TopoDS_Shape promote_shells_to_solids(const TopoDS_Shape& input, double sew_tol) {
+    if (input.IsNull()) {
+        return input;
+    }
+    int existing_solids = 0;
+    for (TopExp_Explorer exp(input, TopAbs_SOLID); exp.More(); exp.Next()) {
+        existing_solids++;
+    }
+    if (existing_solids > 0) {
+        return input;
+    }
+
+    TopoDS_Shape working = input;
+    int shell_count = 0;
+    for (TopExp_Explorer exp(working, TopAbs_SHELL); exp.More(); exp.Next()) {
+        shell_count++;
+    }
+    if (shell_count == 0) {
+        BRepBuilderAPI_Sewing sewer(sew_tol);
+        sewer.Add(working);
+        sewer.Perform();
+        TopoDS_Shape sewed = sewer.SewedShape();
+        if (!sewed.IsNull()) {
+            working = sewed;
+        }
+    }
+
+    std::vector<TopoDS_Solid> solids;
+    for (TopExp_Explorer exp(working, TopAbs_SHELL); exp.More(); exp.Next()) {
+        const TopoDS_Shell& shell = TopoDS::Shell(exp.Current());
+        BRepBuilderAPI_MakeSolid mk(shell);
+        if (mk.IsDone() && !mk.Solid().IsNull()) {
+            TopoDS_Solid solid = mk.Solid();
+            Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(solid);
+            fix->Perform();
+            TopoDS_Shape fixed = fix->Shape();
+            if (!fixed.IsNull() && fixed.ShapeType() == TopAbs_SOLID) {
+                solid = TopoDS::Solid(fixed);
+            }
+            GProp_GProps props;
+            BRepGProp::VolumeProperties(solid, props);
+            if (std::isfinite(props.Mass()) && props.Mass() < -1e-6) {
+                solid.Reverse();
+            }
+            solids.push_back(solid);
+        }
+    }
+
+    if (solids.empty()) {
+        return working;
+    }
+    if (solids.size() == 1) {
+        return solids[0];
+    }
+    BRep_Builder builder;
+    TopoDS_Compound comp;
+    builder.MakeCompound(comp);
+    for (const auto& s : solids) {
+        builder.Add(comp, s);
+    }
+    return comp;
+}
+
+std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    try {
+        std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+        silence_occt_stdout();
+        IGESControl_Reader reader;
+        std::string p = to_std_string(path);
+        IFSelect_ReturnStatus st = reader.ReadFile(p.c_str());
+        if (st != IFSelect_RetDone) {
+            throw std::runtime_error("E_IO|OCCT IGES read failed: " + p);
+        }
+        reader.TransferRoots();
+        TopoDS_Shape s = reader.OneShape();
+        if (s.IsNull()) {
+            throw std::runtime_error("E_NULL_SHAPE|Imported IGES file contained no valid geometry");
+        }
+        Handle(ShapeFix_Shape) healer = new ShapeFix_Shape(s);
+        healer->Perform();
+        if (!healer->Shape().IsNull()) {
+            s = healer->Shape();
+        }
+        s = promote_shells_to_solids(s, 1e-4);
+        return finalize_solid(s, "ImportIges");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_IO|OCCT IGES import error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    try {
+        std::string p = to_std_string(path);
+        BRep_Builder builder;
+        TopoDS_Shape s;
+        if (!BRepTools::Read(s, p.c_str(), builder) || s.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT BREP read failed: " + p);
+        }
+        s = promote_shells_to_solids(s, 1e-4);
+        return finalize_solid(s, "ImportBrep");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_IO|OCCT BREP import error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    try {
+        std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+        silence_occt_stdout();
+        std::string p = to_std_string(path);
+        StlAPI_Reader reader;
+        TopoDS_Shape raw;
+        if (!reader.Read(raw, p.c_str()) || raw.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        }
+
+        BRepBuilderAPI_Sewing sewer(1e-4);
+        sewer.Add(raw);
+        sewer.Perform();
+        TopoDS_Shape sewed = sewer.SewedShape();
+        if (sewed.IsNull() || sewer.NbFreeEdges() > 0) {
+            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+        }
+
+        std::vector<TopoDS_Solid> solids;
+        for (TopExp_Explorer exp(sewed, TopAbs_SHELL); exp.More(); exp.Next()) {
+            const TopoDS_Shell& shell = TopoDS::Shell(exp.Current());
+            if (!BRep_Tool::IsClosed(shell)) {
+                throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+            }
+            BRepBuilderAPI_MakeSolid mk(shell);
+            if (!mk.IsDone() || mk.Solid().IsNull()) {
+                continue;
+            }
+            TopoDS_Shape solid_shape = mk.Solid();
+            Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(solid_shape);
+            fix->Perform();
+            if (!fix->Shape().IsNull()) {
+                solid_shape = fix->Shape();
+            }
+            for (TopExp_Explorer sexp(solid_shape, TopAbs_SOLID); sexp.More(); sexp.Next()) {
+                TopoDS_Solid sol = TopoDS::Solid(sexp.Current());
+                GProp_GProps props;
+                BRepGProp::VolumeProperties(sol, props);
+                if (std::isfinite(props.Mass()) && props.Mass() < -1e-6) {
+                    sol.Reverse();
+                }
+                solids.push_back(sol);
+            }
+        }
+        if (solids.empty()) {
+            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+        }
+
+        TopoDS_Shape result;
+        if (solids.size() == 1) {
+            result = solids[0];
+        } else {
+            BRep_Builder builder;
+            TopoDS_Compound comp;
+            builder.MakeCompound(comp);
+            for (const auto& sol : solids) {
+                builder.Add(comp, sol);
+            }
+            result = comp;
+        }
+
+        GProp_GProps vprops;
+        BRepGProp::VolumeProperties(result, vprops);
+        if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
+            result.Reverse();
+            BRepGProp::VolumeProperties(result, vprops);
+        }
+        if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
+            throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
+        }
+        return std::make_unique<ShapeHandle>(result);
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_IO|OCCT STL import error: ") + occt_err_msg(ex));
     }
 }
 

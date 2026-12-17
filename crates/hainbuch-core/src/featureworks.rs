@@ -598,7 +598,7 @@ pub fn recognize_brep_features(
         "Fehler erkannt"
     };
     let summary_de = format!(
-        "FeatureWorks: {} Bohrung(en), {} Gewinde, {} Verrundung(en), {} Fase(n), {} Tasche(n)/Nut(en) | Geometrie: {}",
+        "Feature-Erkennung: {} Bohrung(en), {} Gewinde, {} Verrundung(en), {} Fase(n), {} Tasche(n)/Nut(en) | Geometrie: {}",
         holes.len(),
         threads.len(),
         fillets.len(),
@@ -714,7 +714,7 @@ mod tests {
             !report.pockets.is_empty(),
             "expected recognized keyway pocket/slot on sample flange"
         );
-        assert!(report.summary_de.contains("FeatureWorks:"));
+        assert!(report.summary_de.contains("Feature-Erkennung:"));
     }
 
     #[test]

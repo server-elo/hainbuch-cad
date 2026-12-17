@@ -1,4 +1,4 @@
-name: Build Windows Installer (.exe)
+name: Cross-Platform Release Build
 
 on:
   workflow_dispatch:
@@ -31,7 +31,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Build Hainbuch CAD native Windows executable
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Hainbuch CAD native Windows binaries
         shell: pwsh
         run: |
           $occtRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library"
@@ -39,7 +42,7 @@ jobs:
           $env:OCCT_ROOT = $occtRoot
           cargo build --release -p hainbuch-app -p hainbuch-agent --target x86_64-pc-windows-msvc
 
-      - name: Collect HainbuchCAD.exe, Gmsh and required OCCT DLLs
+      - name: Collect binaries, licenses, Gmsh, OCCT & official VC++ Redist DLLs
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -52,6 +55,9 @@ jobs:
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-mcp.exe" "$outDir\hainbuch-mcp.exe"
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-cli.exe" "$outDir\hainbuch-cli.exe"
           Copy-Item "assets\HainbuchCAD.ico" "$outDir\HainbuchCAD.ico"
+          Copy-Item "LICENSE-MIT" "$outDir\LICENSE-MIT"
+          Copy-Item "LICENSE-APACHE" "$outDir\LICENSE-APACHE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$outDir\THIRD_PARTY_NOTICES.md"
 
           # Bundle Gmsh binary next to HainbuchCAD.exe for conformal Tet4/Tet10 FEM meshing
           $gmshCand = @(
@@ -63,15 +69,14 @@ jobs:
             Copy-Item $gmshCand "$outDir\gmsh.exe"
             Write-Host "Bundled Gmsh from $gmshCand"
           } else {
-            Write-Warning "gmsh.exe not found in conda environment — Voxel-Hex8 fallback will be used"
+            Write-Warning "gmsh.exe not found in conda environment -- built-in Hex8 fallback will be used"
           }
 
-          # Recursively collect all DLLs from conda occt-env\Library\bin referenced by HainbuchCAD.exe & gmsh.exe
+          # Recursively collect all DLLs from conda occt-env\Library\bin referenced by executables
           python -c @"
           import os, shutil, subprocess
           occt_bin = r'$occtBin'
           out_dir = r'$outDir'
-          # Find dumpbin
           vswhere = r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
           vs = subprocess.check_output([vswhere, '-latest', '-property', 'installationPath'], text=True).strip()
           dumpbin = None
@@ -105,25 +110,50 @@ jobs:
           print(f'Copied {len(seen)} OCCT/Gmsh/runtime DLLs')
           "@
 
-          # Also include VC++ runtime DLLs if present alongside conda bin
-          foreach ($pat in @("vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll")) {
-            Get-ChildItem "$env:SystemRoot\System32\$pat" -ErrorAction SilentlyContinue | Copy-Item -Destination $outDir -Force
+          # Copy official Visual Studio Redistributable CRT DLLs strictly from VC\Redist\MSVC
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = (& $vswhere -latest -property installationPath).Trim()
+          $crtDir = Get-ChildItem -Path (Join-Path $vs "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+              Get-ChildItem -Path (Join-Path $_.FullName "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+            } |
+            Select-Object -First 1
+          if (-not $crtDir) {
+            throw "Official Visual Studio Redistributable CRT directory not found under $vs\VC\Redist\MSVC"
           }
+          Write-Host "Copying VC++ Redist CRT DLLs from $($crtDir.FullName)"
+          Copy-Item -Path (Join-Path $crtDir.FullName "*.dll") -Destination $outDir -Force
 
           Compress-Archive -Path "$outDir\*" -DestinationPath "dist\Hainbuch-CAD-Portable-Win64.zip" -Force
 
       - name: Build Windows Setup Installer (NSIS)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             choco install nsis -y --no-progress
           }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
-          & $makensis installer\hainbuch-cad.nsi
+
+          $ver = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v?(.+)$') {
+            $ver = $Matches[1]
+          }
+          if (-not $ver) {
+            $cargoToml = Get-Content "Cargo.toml" -Raw
+            if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "4.5.0"
+            }
+          }
+          Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
+          & $makensis "/DPRODUCT_VERSION=$ver" installer\hainbuch-cad.nsi
           Get-ChildItem dist\
 
-      - name: Upload workflow artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hainbuch-cad-windows-x64
@@ -131,21 +161,357 @@ jobs:
             dist/Hainbuch-CAD-Setup.exe
             dist/Hainbuch-CAD-Portable-Win64.zip
 
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenCASCADE & Gmsh via Homebrew
+        run: brew install opencascade gmsh
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Hainbuch CAD macOS binaries
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent
+
+      - name: Assemble portable Hainbuch CAD.app with bundled OCCT dylibs & DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VER=""
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v?(.+)$ ]]; then
+            VER="${BASH_REMATCH[1]}"
+          fi
+          if [[ -z "$VER" ]]; then
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.5.0")')
+          fi
+          echo "Packaging macOS app bundle version $VER"
+
+          APP_DIR="dist/Hainbuch CAD.app"
+          rm -rf "$APP_DIR" dist/Hainbuch-CAD-macOS-arm64.dmg
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
+
+          cp target/release/hainbuch-cad "$APP_DIR/Contents/MacOS/HainbuchCAD"
+          cp target/release/hainbuch-mcp "$APP_DIR/Contents/MacOS/hainbuch-mcp"
+          cp target/release/hainbuch-cli "$APP_DIR/Contents/MacOS/hainbuch-cli"
+          chmod +x "$APP_DIR/Contents/MacOS/HainbuchCAD" "$APP_DIR/Contents/MacOS/hainbuch-mcp" "$APP_DIR/Contents/MacOS/hainbuch-cli"
+
+          cp assets/HainbuchCAD.icns "$APP_DIR/Contents/Resources/HainbuchCAD.icns"
+          cp LICENSE-MIT "$APP_DIR/Contents/Resources/LICENSE-MIT"
+          cp LICENSE-APACHE "$APP_DIR/Contents/Resources/LICENSE-APACHE"
+          cp THIRD_PARTY_NOTICES.md "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>HainbuchCAD</string>
+            <key>CFBundleIconFile</key>
+            <string>HainbuchCAD.icns</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.hainbuch.cad</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Hainbuch CAD</string>
+            <key>CFBundleDisplayName</key>
+            <string>Hainbuch CAD</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Hainbuch CAD Part</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>hcad</string>
+                  <string>hcasm</string>
+                  <string>hcdrw</string>
+                  <string>hcproj</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          python3 - <<'PY'
+          import os, glob, shutil, subprocess
+
+          app_dir = os.path.abspath("dist/Hainbuch CAD.app")
+          macos_dir = os.path.join(app_dir, "Contents", "MacOS")
+          fw_dir = os.path.join(app_dir, "Contents", "Frameworks")
+
+          brew_prefix = subprocess.check_output(["brew", "--prefix"], text=True).strip()
+          search_dirs = [
+              os.path.join(brew_prefix, "lib"),
+              "/opt/homebrew/lib",
+              "/usr/local/lib",
+          ] + glob.glob(os.path.join(brew_prefix, "opt", "*", "lib"))
+
+          def is_system_lib(dep: str) -> bool:
+              return dep.startswith("/usr/lib/") or dep.startswith("/System/Library/")
+
+          def resolve_dep(dep: str, origin_dir: str) -> str | None:
+              if os.path.isabs(dep) and os.path.exists(dep):
+                  return dep
+              if dep.startswith("@loader_path/"):
+                  cand = os.path.normpath(os.path.join(origin_dir, dep[len("@loader_path/"):]))
+                  if os.path.exists(cand):
+                      return cand
+              name = os.path.basename(dep)
+              for d in [origin_dir] + search_dirs:
+                  cand = os.path.join(d, name)
+                  if os.path.exists(cand):
+                      return cand
+              return None
+
+          def list_deps(binary_path: str) -> list[str]:
+              out = subprocess.check_output(["otool", "-L", binary_path], text=True)
+              deps = []
+              for line in out.splitlines()[1:]:
+                  tok = line.strip().split(" ", 1)[0]
+                  if tok:
+                      deps.append(tok)
+              return deps
+
+          # Queue entries: (target_path_in_bundle, original_source_dir)
+          queue = [
+              (os.path.join(macos_dir, "HainbuchCAD"), macos_dir),
+              (os.path.join(macos_dir, "hainbuch-mcp"), macos_dir),
+              (os.path.join(macos_dir, "hainbuch-cli"), macos_dir),
+          ]
+          processed = set()
+          bundled = {}
+
+          while queue:
+              cur_path, orig_dir = queue.pop(0)
+              if cur_path in processed:
+                  continue
+              processed.add(cur_path)
+
+              os.chmod(cur_path, 0o755)
+              cur_name = os.path.basename(cur_path)
+
+              for dep in list_deps(cur_path):
+                  if is_system_lib(dep):
+                      continue
+                  if dep.startswith("@executable_path/../Frameworks/"):
+                      continue
+                  # Skip dylib self-id entry
+                  if cur_path.startswith(fw_dir) and os.path.basename(dep) == cur_name:
+                      continue
+
+                  src = resolve_dep(dep, orig_dir)
+                  if not src:
+                      print(f"Warning: could not resolve dependency {dep} for {cur_path}")
+                      continue
+
+                  real_src = os.path.realpath(src)
+                  dep_base = os.path.basename(dep)
+                  dst = os.path.join(fw_dir, dep_base)
+
+                  if dep_base not in bundled:
+                      shutil.copy2(real_src, dst)
+                      os.chmod(dst, 0o755)
+                      subprocess.check_call([
+                          "install_name_tool",
+                          "-id",
+                          f"@executable_path/../Frameworks/{dep_base}",
+                          dst,
+                      ])
+                      bundled[dep_base] = real_src
+                      queue.append((dst, os.path.dirname(real_src)))
+
+                  subprocess.check_call([
+                      "install_name_tool",
+                      "-change",
+                      dep,
+                      f"@executable_path/../Frameworks/{dep_base}",
+                      cur_path,
+                  ])
+
+          print(f"Bundled and relocated {len(bundled)} Homebrew/OCCT dylibs into Contents/Frameworks/")
+
+          for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
+              subprocess.check_call(["codesign", "--force", "--sign", "-", dylib])
+          for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli"]:
+              subprocess.check_call(["codesign", "--force", "--sign", "-", os.path.join(macos_dir, exe)])
+          subprocess.check_call(["codesign", "--force", "--deep", "--sign", "-", app_dir])
+          PY
+
+          hdiutil create \
+            -volname "Hainbuch CAD" \
+            -srcfolder "$APP_DIR" \
+            -ov \
+            -format UDZO \
+            dist/Hainbuch-CAD-macOS-arm64.dmg
+
+          ls -lh dist/Hainbuch-CAD-macOS-arm64.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hainbuch-cad-macos-arm64
+          path: dist/Hainbuch-CAD-macOS-arm64.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenCASCADE, GTK3 & Gmsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libocct-data-exchange-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libgtk-3-dev \
+            gmsh
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Hainbuch CAD Linux binaries
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent
+
+      - name: Stage Linux archive (tar.gz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/hainbuch-cad-linux-x86_64"
+          rm -rf "$STAGE" dist/Hainbuch-CAD-Linux-x86_64.tar.gz
+          mkdir -p "$STAGE"
+
+          cp target/release/hainbuch-cad "$STAGE/hainbuch-cad"
+          cp target/release/hainbuch-mcp "$STAGE/hainbuch-mcp"
+          cp target/release/hainbuch-cli "$STAGE/hainbuch-cli"
+          chmod +x "$STAGE/hainbuch-cad" "$STAGE/hainbuch-mcp" "$STAGE/hainbuch-cli"
+
+          if [[ -f assets/HainbuchCAD.png ]]; then
+            cp assets/HainbuchCAD.png "$STAGE/HainbuchCAD.png"
+            ICON_NAME="HainbuchCAD.png"
+          else
+            cp assets/HainbuchCAD.ico "$STAGE/HainbuchCAD.ico"
+            ICON_NAME="HainbuchCAD.ico"
+          fi
+
+          cp LICENSE-MIT "$STAGE/LICENSE-MIT"
+          cp LICENSE-APACHE "$STAGE/LICENSE-APACHE"
+          cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
+
+          cat > "$STAGE/hainbuch-cad.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Hainbuch CAD
+          Comment=Cross-Platform Parametric 3D Mechanical CAD
+          Exec=hainbuch-cad %f
+          Icon=${ICON_NAME}
+          Terminal=false
+          Categories=Graphics;Engineering;3DGraphics;
+          MimeType=application/x-hainbuch-cad;
+          EOF
+
+          tar -C dist -czf dist/Hainbuch-CAD-Linux-x86_64.tar.gz hainbuch-cad-linux-x86_64
+          ls -lh dist/Hainbuch-CAD-Linux-x86_64.tar.gz
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hainbuch-cad-linux-x86_64
+          path: dist/Hainbuch-CAD-Linux-x86_64.tar.gz
+
+  release:
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          tag = os.environ["TAG_NAME"]
+          text = open("CHANGELOG.md", encoding="utf-8").read() if os.path.exists("CHANGELOG.md") else ""
+          pattern = re.compile(
+              rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(text)
+          if m:
+              body = f"## Hainbuch CAD {tag}\n\n{m.group(1).strip()}\n"
+          else:
+              body = (
+                  f"## Hainbuch CAD {tag}\n\n"
+                  "Cross-platform release artifacts for Windows (Setup + Portable), "
+                  "macOS (arm64 DMG), Linux (x86_64 tar.gz), and SHA256SUMS.txt.\n"
+              )
+
+          body += (
+              "\n---\n\n"
+              "### Release Assets\n"
+              "- **Windows x64:** `Hainbuch-CAD-Setup.exe` & `Hainbuch-CAD-Portable-Win64.zip`\n"
+              "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
+              "- **Linux x86_64:** `Hainbuch-CAD-Linux-x86_64.tar.gz`\n"
+              "- **Checksums:** `SHA256SUMS.txt`\n"
+          )
+
+          with open("release_notes.md", "w", encoding="utf-8") as fh:
+              fh.write(body)
+          print(body)
+          PY
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Hainbuch CAD ${{ github.ref_name }} (Windows Installer)
-          body: |
-            ## Hainbuch CAD ${{ github.ref_name }} — Windows 64-Bit (Native OpenCASCADE + Rust)
-            - **Hainbuch-CAD-Setup.exe** — Vollständiger Windows-Installer (Programmordner, Desktop- & Startmenü-Verknüpfung, Deinstallationsprogramm)
-            - **Hainbuch-CAD-Portable-Win64.zip** — Portable Version ohne Installation (`HainbuchCAD.exe` + alle OpenCASCADE-DLLs)
-            - **Neu in v4.2.0 (Deep SOLIDWORKS Workflow, Kernel-Selbstheilung, FeatureWorks, Modalanalyse, Kinematik & 25 MCP-Tools):**
-              - **4-stufige OCCT-Boolean-Selbstheilung, 3D->2D-Projektion & Geometrieprüfung (`hainbuch-kernel`):** Automatische Fehlertoleranz-Heilung (`1e-5` -> `1e-4` -> `5e-4` -> `ShapeFix_Shape`) + Sliver-Schutz (`< 1e-5 mm³`), exakte analytische 3D-Kantenübernahme (`project_face_boundary_2d` / `project_edges_to_plane_2d`) sowie vollständige B-Rep-Geometrieprüfung (`validate_geometry_report`).
-              - **SketchXpert Auto-Repair & 3D-Convert-Entities (`hainbuch-sketch`):** Automatische Reparaturvorschläge & 1-Klick-Heilung (`suggest_repairs` / `auto_repair`) für überdefinierte/widersprüchliche Skizzen sowie geschlossene 3D-Referenz-Übernahme (`add_projected_entities`).
-              - **Leistungsbewertung, CSV-Konfigurationstabellen, Norm-Bibliothek & FeatureWorks (`hainbuch-core`):** Per-Feature-Rebuild-Profiler (`FeatureTiming`), CSV-Design-Tables (`export_configurations_csv` / `import_configurations_csv`), 7 fertige DIN/ISO-Normbausteine (`library.rs`), STEP/B-Rep-FeatureWorks (`recognize_brep_features`), FEM-Modalanalyse (`run_modal_analysis` Eigenfrequenzen in Hz), Baugruppen-Mate-Diagnose + Baugruppen-Bohrungen + Kinematik-Bewegungsstudie (`run_motion_study`) sowie Explosionsansichten & Schriftfeld-Vorlagen in SVG/PDF/DXF.
-              - **Deep SOLIDWORKS Desktop-UI 4.2 (`HainbuchCAD.exe`):** Dynamische 3D-Kontextmenüs (Planfläche, Zylinder, Kante, Ebene), 2D-Skizzierer mit „3D-Kanten übernehmen“, allen 12 Constraint-Icons & SketchXpert-Banner, Leistungsbewertung, Geometrieprüfung & FeatureWorks, CSV-Tabellen, Norm-Bibliothek, visuellem Undo-Verlauf, Modalanalyse und Bewegungsstudie.
-              - **KI-Agenten-Plattform 4.2 (`hainbuch-mcp.exe` + `hainbuch-cli.exe`):** Ausbau auf **25 MCP-Tools** (neu: `cad_featureworks`, `cad_design_table`, `cad_modal_analysis`, `cad_motion_study`; erweitert: `cad_get_state`, `cad_edit_sketch` mit `auto_repair`/`convert_face_id`, `cad_add_feature` mit `library_item`) sowie neue CLI-Befehle `featureworks` und `modal` (`AGENTS.md`, `docs/AI_AGENT_GUIDE.md`).
-          files: |
-            dist/Hainbuch-CAD-Setup.exe
-            dist/Hainbuch-CAD-Portable-Win64.zip
+          name: Hainbuch CAD ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: release-assets/*

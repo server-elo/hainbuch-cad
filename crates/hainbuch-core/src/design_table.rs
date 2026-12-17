@@ -1,4 +1,4 @@
-//! CSV Configuration Design Tables (SOLIDWORKS-style Konfigurationstabellen).
+//! CSV Configuration Design Tables (Hainbuch CAD Konfigurationstabellen).
 //!
 //! Exports and imports parametric part configurations with per-configuration global parameter
 //! overrides, `$MATERIAL` overrides, and `$SUPPRESS:<FeatureName>` suppression columns.

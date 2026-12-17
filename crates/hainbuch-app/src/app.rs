@@ -126,15 +126,18 @@ impl HainbuchCadApp {
                 {
                     let toast = if let Some(ref asm) = env.assembly {
                         format!(
-                            "Hainbuch CAD 4.4 bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
+                            "Hainbuch CAD {} bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
+                            env!("CARGO_PKG_VERSION"),
                             asm.name,
                             asm.components.len(),
                             env.event
                         )
                     } else {
                         format!(
-                            "Hainbuch CAD 4.4 bereit - MCP Live-Sync geladen: {} [{}]",
-                            env.doc.name, env.event
+                            "Hainbuch CAD {} bereit - MCP Live-Sync geladen: {} [{}]",
+                            env!("CARGO_PKG_VERSION"),
+                            env.doc.name,
+                            env.event
                         )
                     };
                     (env.doc, env.assembly, env.seq, toast, true)
@@ -143,8 +146,10 @@ impl HainbuchCadApp {
                         PartDocument::sample_hainbuch_flange(),
                         None,
                         env.seq,
-                        "Hainbuch CAD 4.4 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
-                            .to_string(),
+                        format!(
+                            "Hainbuch CAD {} bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)",
+                            env!("CARGO_PKG_VERSION")
+                        ),
                         false,
                     )
                 }
@@ -153,8 +158,10 @@ impl HainbuchCadApp {
                     PartDocument::sample_hainbuch_flange(),
                     None,
                     0,
-                    "Hainbuch CAD 4.4 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
-                        .to_string(),
+                    format!(
+                        "Hainbuch CAD {} bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
                     false,
                 )
             };
@@ -1317,23 +1324,16 @@ impl HainbuchCadApp {
             }
             RibbonAction::ImportStep => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("STEP CAD", &["step", "stp", "STEP", "STP"])
+                    .add_filter(
+                        "CAD-Dateien (STEP/IGES/BREP/STL)",
+                        &[
+                            "step", "stp", "iges", "igs", "brep", "brp", "stl", "STEP", "STP",
+                            "IGES", "IGS", "BREP", "BRP", "STL",
+                        ],
+                    )
                     .pick_file()
                 {
-                    self.ctrl.push_undo_atomic();
-                    let fname = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Import.step".into());
-                    let id = self
-                        .ctrl
-                        .doc
-                        .push_feature(fname, FeatureKind::ImportedStep { path: p });
-                    self.tree_state.selected_feature = Some(id);
-                    self.ctrl.rebuild();
-                    self.camera
-                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast = "STEP-Modell importiert (Tipp: als .hcproj speichern fuer portable Einbettung)".into();
+                    self.import_step_path(p);
                 }
             }
             RibbonAction::ExportStep => {
@@ -1375,6 +1375,48 @@ impl HainbuchCadApp {
                     match solid.export_iges(&p) {
                         Ok(()) => self.status_toast = format!("IGES exportiert: {}", p.display()),
                         Err(e) => self.status_toast = format!("IGES-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ExportBrep => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.brep", self.ctrl.doc.name))
+                        .add_filter("OpenCASCADE BREP", &["brep", "brp"])
+                        .save_file(),
+                ) {
+                    match solid.export_brep(&p) {
+                        Ok(()) => self.status_toast = format!("BREP exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("BREP-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ExportObj => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.obj", self.ctrl.doc.name))
+                        .add_filter("Wavefront OBJ Mesh", &["obj"])
+                        .save_file(),
+                ) {
+                    match solid.export_obj(&p) {
+                        Ok(()) => self.status_toast = format!("OBJ exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("OBJ-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ExportGltf => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.gltf", self.ctrl.doc.name))
+                        .add_filter("glTF 2.0", &["gltf"])
+                        .save_file(),
+                ) {
+                    match solid.export_gltf(&p) {
+                        Ok(()) => self.status_toast = format!("glTF 2.0 exportiert: {}", p.display()),
+                        Err(e) => self.status_toast = format!("glTF-Export fehlgeschlagen: {e}"),
                     }
                 }
             }

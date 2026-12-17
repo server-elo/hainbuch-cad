@@ -1,0 +1,319 @@
+{
+  "schema_version": 2,
+  "name": "Hainbuch Spannflansch DN110",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze1 (Grundflansch Ø110)",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 55.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Austragen1 (Flansch 18 mm)",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 1,
+          "depth_mm": 18.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze2 (Spannnabe Ø64)",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 18.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 32.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Austragen2 (Spannnabe)",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 3,
+          "depth_mm": 28.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Skizze3 (Mitnehmernut)",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 36.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Rectangle": {
+                  "id": 1,
+                  "cx": 0.0,
+                  "cy": 29.0,
+                  "width": 12.0,
+                  "height": 18.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 2,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Schnitt1 (Mitnehmernut)",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 5,
+          "depth_mm": 14.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Skizze4 (Zentralbohrung Ø34)",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 17.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Schnitt2 (Durchgangsbohrung)",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 7,
+          "depth_mm": 60.0,
+          "through_all": true,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Lochkreis1 (6× M10, TK Ø88)",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 88.0,
+          "hole_dia_mm": 10.5,
+          "count": 6,
+          "start_angle_deg": 0.0,
+          "depth_mm": 24.0,
+          "through_all": true
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "Verrundung1 (R1,0 mm)",
+      "suppressed": false,
+      "kind": {
+        "Fillet": {
+          "edge_ids": [],
+          "edge_signatures": [],
+          "radius_mm": 1.0
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [
+    {
+      "name": "Flansch_D",
+      "expr": "110",
+      "unit": "mm",
+      "comment": "Aussendurchmesser Grundflansch"
+    },
+    {
+      "name": "Flansch_H",
+      "expr": "18",
+      "unit": "mm",
+      "comment": "Flanschhoehe"
+    },
+    {
+      "name": "Nabe_H",
+      "expr": "28",
+      "unit": "mm",
+      "comment": "Spannnabenhoehe"
+    },
+    {
+      "name": "Lochkreis_D",
+      "expr": "Flansch_D * 0.8",
+      "unit": "mm",
+      "comment": "Lochkreisdurchmesser 6x M10"
+    },
+    {
+      "name": "Verrundung_R",
+      "expr": "1.0",
+      "unit": "mm",
+      "comment": "Kantenverrundung"
+    }
+  ],
+  "parameter_bindings": [
+    {
+      "feature_id": 1,
+      "field": "circle_radius:2",
+      "expr": "Flansch_D * 0.5"
+    },
+    {
+      "feature_id": 2,
+      "field": "depth_mm",
+      "expr": "Flansch_H"
+    },
+    {
+      "feature_id": 3,
+      "field": "offset_mm",
+      "expr": "Flansch_H"
+    },
+    {
+      "feature_id": 4,
+      "field": "depth_mm",
+      "expr": "Nabe_H"
+    },
+    {
+      "feature_id": 5,
+      "field": "offset_mm",
+      "expr": "Flansch_H + Nabe_H - 10"
+    },
+    {
+      "feature_id": 9,
+      "field": "bolt_circle_dia_mm",
+      "expr": "Lochkreis_D"
+    },
+    {
+      "feature_id": 10,
+      "field": "radius_mm",
+      "expr": "Verrundung_R"
+    }
+  ],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "next_id": 11
+}

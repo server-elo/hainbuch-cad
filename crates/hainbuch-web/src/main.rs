@@ -17,7 +17,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const THREE_MODULE_JS: &str = include_str!("../web/vendor/three/three.module.js");
+const ORBIT_CONTROLS_JS: &str =
+    include_str!("../web/vendor/three/addons/controls/OrbitControls.js");
+const ROOM_ENVIRONMENT_JS: &str =
+    include_str!("../web/vendor/three/addons/environments/RoomEnvironment.js");
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: u64 = 8192;
 const MAX_HEADERS: usize = 100;
@@ -212,6 +218,7 @@ struct SketchSolveResponse {
 
 #[derive(Serialize)]
 struct ApiState<'a> {
+    version: &'static str,
     revision: u64,
     doc: &'a PartDocument,
     section: SectionConfig,
@@ -356,6 +363,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
 fn serialize_state(st: &ServerState) -> Vec<u8> {
     let active_mesh = st.section_mesh.as_ref().unwrap_or(&st.last_build.mesh);
     let payload = ApiState {
+        version: VERSION,
         revision: st.doc_revision,
         doc: &st.doc,
         section: st.section,
@@ -658,9 +666,23 @@ fn send_response(
          {extra_headers}\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(body);
+    let _ = stream.write_all(&out);
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Drain any already-buffered unread request bytes before close to avoid spurious TCP RST on early rejections
+    if stream.set_nonblocking(true).is_ok() {
+        let mut drain = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 65_536 {
+            match stream.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    }
 }
 
 fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> Result<usize, &'static str> {
@@ -821,20 +843,68 @@ fn handle_client(
                 INDEX_HTML.as_bytes(),
             );
         }
-        ("GET", "/api/health") => {
+        ("GET", "/vendor/three/three.module.js") => {
             send_response(
                 &mut stream,
                 co,
                 "200 OK",
-                "application/json",
+                "application/javascript; charset=utf-8",
                 "",
-                br#"{"status":"ok","engine":"Hainbuch CAD + OpenCASCADE 7.9"}"#,
+                THREE_MODULE_JS.as_bytes(),
             );
+        }
+        ("GET", "/vendor/three/addons/controls/OrbitControls.js") => {
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                "",
+                ORBIT_CONTROLS_JS.as_bytes(),
+            );
+        }
+        ("GET", "/vendor/three/addons/environments/RoomEnvironment.js") => {
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                "",
+                ROOM_ENVIRONMENT_JS.as_bytes(),
+            );
+        }
+        ("GET", "/api/health") => {
+            let payload = serde_json::json!({
+                "status": "ok",
+                "version": VERSION,
+                "engine": "Hainbuch CAD + OpenCASCADE 7.9",
+                "offline": true,
+            });
+            let json = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("GET", "/api/state") => {
             let json = {
                 let guard = lock_state(&state);
                 serialize_state(&guard)
+            };
+            send_response(&mut stream, co, "200 OK", "application/json", "", &json);
+        }
+        ("GET", "/api/mesh") => {
+            let json = {
+                let guard = lock_state(&state);
+                let active_mesh = guard.section_mesh.as_ref().unwrap_or(&guard.last_build.mesh);
+                let payload = ApiMesh {
+                    positions: &active_mesh.positions,
+                    normals: &active_mesh.normals,
+                    vert_face_ids: &active_mesh.vert_face_ids,
+                    indices: &active_mesh.indices,
+                    edge_positions: &active_mesh.edge_positions,
+                    edge_segment_ids: &active_mesh.edge_segment_ids,
+                    faces: &active_mesh.faces,
+                    edges: &active_mesh.edges,
+                };
+                serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
             };
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
@@ -1325,24 +1395,11 @@ fn handle_client(
     }
 }
 
-fn main() {
-    let port: u16 = std::env::var("HAINBUCH_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8095);
-    let addr = format!("127.0.0.1:{port}");
-
+fn build_initial_state() -> ServerState {
     let doc = PartDocument::sample_hainbuch_flange();
     let mut cache = RebuildCache::default();
     let last_build = doc.rebuild_incremental(&mut cache, 0.18);
-    println!(
-        "Hainbuch CAD Web Server ready on http://{addr} (initial rebuild {:.1} ms, {} faces, {:.3} kg)",
-        last_build.elapsed_ms,
-        last_build.mass_props.num_faces,
-        last_build.mass_grams / 1000.0
-    );
-
-    let state = Arc::new(Mutex::new(ServerState {
+    ServerState {
         doc,
         last_build,
         cache,
@@ -1356,7 +1413,25 @@ fn main() {
         last_assembly: None,
         last_drawing: None,
         last_cam: None,
-    }));
+    }
+}
+
+fn main() {
+    let port: u16 = std::env::var("HAINBUCH_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8095);
+    let addr = format!("127.0.0.1:{port}");
+
+    let initial = build_initial_state();
+    println!(
+        "Hainbuch CAD v{VERSION} Web Server ready on http://{addr} (initial rebuild {:.1} ms, {} faces, {:.3} kg)",
+        initial.last_build.elapsed_ms,
+        initial.last_build.mass_props.num_faces,
+        initial.last_build.mass_grams / 1000.0
+    );
+
+    let state = Arc::new(Mutex::new(initial));
     let listener = TcpListener::bind(&addr).expect("bind web server port");
 
     for mut conn in listener.incoming().flatten() {
@@ -1378,6 +1453,91 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    struct TestHttpResponse {
+        status_line: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn shared_test_state() -> Arc<Mutex<ServerState>> {
+        static STATE: OnceLock<Arc<Mutex<ServerState>>> = OnceLock::new();
+        Arc::clone(STATE.get_or_init(|| Arc::new(Mutex::new(build_initial_state()))))
+    }
+
+    fn send_http(
+        state: &Arc<Mutex<ServerState>>,
+        method: &str,
+        path: &str,
+        extra_headers: impl FnOnce(u16) -> String,
+        body: &[u8],
+    ) -> TestHttpResponse {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+        let port = listener.local_addr().expect("local_addr").port();
+        let st = Arc::clone(state);
+
+        let handle = thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept test connection");
+            let guard = ConnGuard::try_enter().expect("test connection guard");
+            handle_client(conn, st, port, guard);
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
+        let extra = extra_headers(port);
+        let req_head = if body.is_empty() {
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\n")
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n{extra}\r\n",
+                body.len()
+            )
+        };
+        let mut req_bytes = Vec::with_capacity(req_head.len() + body.len());
+        req_bytes.extend_from_slice(req_head.as_bytes());
+        req_bytes.extend_from_slice(body);
+        client.write_all(&req_bytes).expect("write request");
+        client.flush().expect("flush request");
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {
+                    break;
+                }
+                Err(e) => panic!("read response: {e:?}"),
+            }
+        }
+        handle.join().expect("server thread finished cleanly");
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response must contain header/body separator");
+        let head_str = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let resp_body = raw[split + 4..].to_vec();
+        TestHttpResponse {
+            status_line,
+            headers,
+            body: resp_body,
+        }
+    }
+
+    fn http_get(path: &str) -> TestHttpResponse {
+        let st = shared_test_state();
+        send_http(&st, "GET", path, |_| String::new(), b"")
+    }
 
     #[test]
     fn cors_allows_only_exact_localhost_origins_for_port() {
@@ -1391,9 +1551,11 @@ mod tests {
 
     #[test]
     fn fem_config_sanitization_clamps_resolution_and_rejects_nan_force() {
-        let mut cfg = FemConfig::default();
-        cfg.grid_resolution = 500;
-        cfg.force_n = [0.0, -5000.0, 0.0];
+        let mut cfg = FemConfig {
+            grid_resolution: 500,
+            force_n: [0.0, -5000.0, 0.0],
+            ..Default::default()
+        };
         assert!(sanitize_fem_config(&mut cfg).is_ok());
         assert_eq!(cfg.grid_resolution, 24);
 
@@ -1406,5 +1568,230 @@ mod tests {
 
         cfg.force_n = [0.0, f64::INFINITY, 0.0];
         assert!(sanitize_fem_config(&mut cfg).is_err());
+    }
+
+    #[test]
+    fn http_get_root_serves_offline_hainbuch_html() {
+        let resp = http_get("/");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert!(
+            resp.headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("text/html")),
+            "expected text/html content-type, got {:?}",
+            resp.headers.get("content-type")
+        );
+        let html = String::from_utf8(resp.body).expect("valid utf-8 html");
+        assert!(html.contains("Hainbuch CAD"), "missing Hainbuch CAD branding");
+        assert!(
+            html.contains("/vendor/three/three.module.js"),
+            "missing local vendored three.module.js importmap"
+        );
+        assert!(
+            html.contains("/vendor/three/addons/"),
+            "missing local vendored three addons importmap"
+        );
+        let lower = html.to_ascii_lowercase();
+        for forbidden in ["unpkg.com", "jsdelivr", "cdnjs", "solidworks", "autocad"] {
+            assert!(
+                !lower.contains(forbidden),
+                "index.html must not contain forbidden external/third-party reference: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_get_vendor_three_module_js_returns_javascript() {
+        let resp = http_get("/vendor/three/three.module.js");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert!(
+            resp.headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("application/javascript")),
+            "expected application/javascript, got {:?}",
+            resp.headers.get("content-type")
+        );
+        let js = String::from_utf8(resp.body).expect("valid utf-8 js");
+        assert!(js.len() > 100_000, "three.module.js unexpectedly small");
+        assert!(js.contains("REVISION = '168'"), "expected Three.js r168");
+        assert!(js.contains("WebGLRenderer"), "expected WebGLRenderer export");
+    }
+
+    #[test]
+    fn http_get_vendor_orbit_controls_js_returns_javascript() {
+        let resp = http_get("/vendor/three/addons/controls/OrbitControls.js");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert!(
+            resp.headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("application/javascript")),
+            "expected application/javascript, got {:?}",
+            resp.headers.get("content-type")
+        );
+        let js = String::from_utf8(resp.body).expect("valid utf-8 js");
+        assert!(js.contains("class OrbitControls"), "expected OrbitControls class");
+    }
+
+    #[test]
+    fn http_get_vendor_room_environment_js_returns_javascript() {
+        let resp = http_get("/vendor/three/addons/environments/RoomEnvironment.js");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert!(
+            resp.headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("application/javascript")),
+            "expected application/javascript, got {:?}",
+            resp.headers.get("content-type")
+        );
+        let js = String::from_utf8(resp.body).expect("valid utf-8 js");
+        assert!(js.contains("class RoomEnvironment"), "expected RoomEnvironment class");
+    }
+
+    #[test]
+    fn http_get_api_health_reports_dynamic_cargo_version() {
+        let resp = http_get("/api/health");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["offline"], true);
+        assert!(
+            v["engine"].as_str().is_some_and(|e| e.contains("Hainbuch CAD")),
+            "expected Hainbuch CAD in engine field"
+        );
+    }
+
+    #[test]
+    fn http_get_api_state_returns_part_name_and_features() {
+        let resp = http_get("/api/state");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        let name = v["doc"]["name"].as_str().expect("doc.name string");
+        assert!(!name.is_empty(), "part name should be non-empty");
+        let features = v["doc"]["features"].as_array().expect("doc.features array");
+        assert!(!features.is_empty(), "default part should have features");
+        assert!(
+            v["mesh"]["positions"].as_array().is_some_and(|a| !a.is_empty()),
+            "state mesh should include vertices"
+        );
+    }
+
+    #[test]
+    fn http_get_api_mesh_returns_non_empty_tessellation() {
+        let resp = http_get("/api/mesh");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid json");
+        assert!(
+            v["positions"].as_array().is_some_and(|a| !a.is_empty()),
+            "mesh positions must be non-empty"
+        );
+        assert!(
+            v["normals"].as_array().is_some_and(|a| !a.is_empty()),
+            "mesh normals must be non-empty"
+        );
+        assert!(
+            v["indices"].as_array().is_some_and(|a| !a.is_empty()),
+            "mesh indices must be non-empty"
+        );
+        assert!(
+            v["faces"].as_array().is_some_and(|a| !a.is_empty()),
+            "mesh faces must be non-empty"
+        );
+    }
+
+    #[test]
+    fn http_get_api_export_step_returns_valid_step_payload() {
+        let resp = http_get("/api/export/step");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/step")
+        );
+        assert!(
+            resp.headers
+                .get("content-disposition")
+                .is_some_and(|d| d.contains(".step")),
+            "expected .step attachment header"
+        );
+        let text = String::from_utf8_lossy(&resp.body);
+        assert!(text.contains("ISO-10303-21;"), "missing STEP header");
+        assert!(text.contains("END-ISO-10303-21;"), "missing STEP footer");
+    }
+
+    #[test]
+    fn http_get_api_export_stl_returns_non_empty_stl_payload() {
+        let resp = http_get("/api/export/stl");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("model/stl")
+        );
+        assert!(
+            resp.headers
+                .get("content-disposition")
+                .is_some_and(|d| d.contains(".stl")),
+            "expected .stl attachment header"
+        );
+        assert!(
+            resp.body.len() > 84,
+            "STL export payload unexpectedly small: {} bytes",
+            resp.body.len()
+        );
+    }
+
+    #[test]
+    fn http_unknown_api_route_returns_404_json() {
+        let resp = http_get("/api/does-not-exist");
+        assert_eq!(resp.status_line, "HTTP/1.1 404 Not Found");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid error json");
+        assert_eq!(v["code"], "not_found");
+    }
+
+    #[test]
+    fn http_enforces_cors_on_post_and_options() {
+        let st = shared_test_state();
+        let denied = send_http(
+            &st,
+            "POST",
+            "/api/section",
+            |_| "Origin: https://evil.example\r\n".to_string(),
+            br#"{"enabled":false,"axis":"Z","offset_mm":0.0}"#,
+        );
+        assert_eq!(denied.status_line, "HTTP/1.1 403 Forbidden");
+        let v: serde_json::Value = serde_json::from_slice(&denied.body).expect("valid error json");
+        assert_eq!(v["code"], "forbidden_origin");
+
+        let preflight = send_http(
+            &st,
+            "OPTIONS",
+            "/api/state",
+            |port| format!("Origin: http://127.0.0.1:{port}\r\n"),
+            b"",
+        );
+        assert_eq!(preflight.status_line, "HTTP/1.1 204 No Content");
+        assert!(
+            preflight
+                .headers
+                .get("access-control-allow-origin")
+                .is_some_and(|o| o.starts_with("http://127.0.0.1:")),
+            "expected matching localhost CORS header"
+        );
     }
 }

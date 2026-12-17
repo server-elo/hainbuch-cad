@@ -5,9 +5,9 @@
 //!   hainbuch-cli inspect <file.hcad|.hcproj>
 //!   hainbuch-cli topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
-//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>
+//!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
-//!   hainbuch-cli featureworks <file.hcad|.hcproj|.step>
+//!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
 //!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]
@@ -61,9 +61,9 @@ fn print_usage() {
            inspect <file.hcad|.hcproj>\n  \
            topology <file.hcad|.hcproj> [--faces|--edges] [--planar] [--cylindrical]\n  \
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
-           export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>\n  \
+           export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
-           featureworks <file.hcad|.hcproj|.step>\n  \
+           featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
            modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]\n  \
@@ -199,7 +199,7 @@ fn main() -> ExitCode {
         }
         "featureworks" => {
             let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step>");
+                eprintln!("Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>");
                 return ExitCode::FAILURE;
             };
             match open_session(path) {
@@ -258,7 +258,7 @@ fn main() -> ExitCode {
         }
         "export" => {
             let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.stl|.iges|.brep>");
+                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>");
                 return ExitCode::FAILURE;
             };
             match open_session(path) {

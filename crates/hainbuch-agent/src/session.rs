@@ -1,4 +1,4 @@
-//! Stateful transactional CAD session providing 25 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 26 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{
@@ -502,10 +502,13 @@ impl AgentSession {
             }));
         }
 
-        if ext == "step" || ext == "stp" {
+        if matches!(
+            ext.as_str(),
+            "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl"
+        ) {
             if !path.is_file() {
                 return ToolResult::err(
-                    format!("STEP file not found: {}", path.display()),
+                    format!("CAD file not found: {}", path.display()),
                     json!({ "path": path_str }),
                 );
             }
@@ -513,10 +516,10 @@ impl AgentSession {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("ImportedSTEP");
+                .unwrap_or("ImportedCAD");
             let mut imported_doc = PartDocument::empty(stem);
             imported_doc.push_feature(
-                format!("STEP_Import_{stem}"),
+                format!("CAD_Import_{stem}"),
                 FeatureKind::ImportedStep { path: path.clone() },
             );
             let prev_doc = std::mem::replace(&mut self.doc, imported_doc);
@@ -528,7 +531,7 @@ impl AgentSession {
                 self.cache = prev_cache;
                 self.rebuild();
                 return ToolResult::err(
-                    format!("Failed to import STEP '{}': no valid solid produced", path.display()),
+                    format!("Failed to import CAD file '{}': no valid solid produced", path.display()),
                     json!({ "diagnostics": diags }),
                 );
             }
@@ -3792,10 +3795,12 @@ impl AgentSession {
                 solid.export_stl(&p, defl)
             }
             "iges" | "igs" => solid.export_iges(&p),
-            "brep" => solid.export_brep(&p),
+            "brep" | "brp" => solid.export_brep(&p),
+            "obj" => solid.export_obj(&p),
+            "gltf" => solid.export_gltf(&p),
             other => {
                 return ToolResult::err(
-                    format!("Unsupported export format '{other}' (step|stl|iges|brep)"),
+                    format!("Unsupported export format '{other}' (step|iges|stl|brep|obj|gltf)"),
                     json!({}),
                 );
             }
@@ -4037,7 +4042,7 @@ impl AgentSession {
     fn tool_featureworks(&self) -> ToolResult {
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err(
-                "No valid 3D solid available for FeatureWorks recognition",
+                "No valid 3D solid available for Feature-Erkennung",
                 json!({}),
             );
         };

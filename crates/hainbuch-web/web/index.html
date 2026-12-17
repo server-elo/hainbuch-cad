@@ -19,8 +19,8 @@
       --text: #151921;
       --text-2: #4b5563;
       --text-3: #7b8494;
-      --sw-blue: #155ec2;
-      --sw-black: #111827;
+      --sketch-blue: #155ec2;
+      --sketch-black: #111827;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     }
@@ -75,7 +75,7 @@
     .top-btn.accent { background: var(--red); border-color: var(--red); color: #fff; }
     .top-btn.accent:hover { background: var(--red-hover); border-color: var(--red-hover); }
 
-    /* ===== 2. CommandManager Ribbon ===== */
+    /* ===== 2. Befehlsleiste (Ribbon) ===== */
     #ribbon {
       background: var(--surface); border-bottom: 1px solid var(--border);
       display: flex; align-items: stretch; padding: 5px 10px; gap: 8px;
@@ -149,9 +149,9 @@
       border: 1px solid var(--border); background: #fff; flex-shrink: 0;
     }
     .solve-dot { width: 7px; height: 7px; border-radius: 50%; }
-    .solve-under { color: var(--sw-blue); border-color: #bfd5f5; background: #f2f7fe; }
-    .solve-under .solve-dot { background: var(--sw-blue); }
-    .solve-full { color: var(--sw-black); border-color: #cbd2dc; background: #f3f4f6; }
+    .solve-under { color: var(--sketch-blue); border-color: #bfd5f5; background: #f2f7fe; }
+    .solve-under .solve-dot { background: var(--sketch-blue); }
+    .solve-full { color: var(--sketch-black); border-color: #cbd2dc; background: #f3f4f6; }
     .solve-full .solve-dot { background: #16a34a; }
     .solve-over { color: var(--red); border-color: #f1b0ba; background: var(--red-tint); }
     .solve-over .solve-dot { background: var(--red); }
@@ -171,7 +171,7 @@
     }
     #sketch2d.drawing { pointer-events: auto; cursor: crosshair; }
 
-    /* ===== 4. FeatureManager & PropertyManager Sidebar ===== */
+    /* ===== 4. Modellbaum & Eigenschaften Sidebar ===== */
     #sidebar {
       width: 300px; max-width: 86vw; background: var(--surface);
       border-right: 1px solid var(--border); display: flex; flex-direction: column;
@@ -513,8 +513,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://unpkg.com/three@0.168.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.168.0/examples/jsm/"
+        "three": "/vendor/three/three.module.js",
+        "three/addons/": "/vendor/three/addons/"
       }
     }
   </script>
@@ -567,7 +567,7 @@
     </div>
   </header>
 
-  <!-- 2. Tabbed CommandManager Ribbon (dynamically shows active tab or Sketch Mode tools) -->
+  <!-- 2. Tabbed Befehlsleiste Ribbon (dynamically shows active tab or Sketch Mode tools) -->
   <div id="ribbon">
     <!-- TAB: FEATURES -->
     <div class="tool-group ribbon-pane" data-pane="features">
@@ -985,7 +985,7 @@
           <rect x="3.5" y="12.5" width="17" height="7" rx="1.5" fill="#155ec2"/>
           <text class="ic-badge" x="12" y="18.3">DXF</text>
         </svg>
-        <span>AutoCAD DXF</span>
+        <span>DXF (2D CAD)</span>
       </a>
       <a class="tool-btn" href="/api/drawing/export/svg" style="text-decoration:none">
         <svg viewBox="0 0 24 24">
@@ -1222,7 +1222,7 @@
   <div id="main">
     <aside id="sidebar">
       <div class="sec-hdr">
-        <span>FeatureManager</span>
+        <span>Modellbaum</span>
         <div style="display:flex;align-items:center;gap:6px">
           <button class="mini-btn" id="btn-group-folder" title="Ausgewählte Features in Ordner gruppieren">+ Ordner</button>
           <span class="tnum" id="rb-label" style="color:var(--red)"></span>
@@ -1263,7 +1263,7 @@
       <div id="tree"></div>
       <div id="diag"></div>
 
-      <div class="sec-hdr"><span>PropertyManager</span></div>
+      <div class="sec-hdr"><span>Eigenschaften</span></div>
       <div id="props">
         <div id="props-body" style="font-size:12px;color:var(--text-3);line-height:1.45">
           Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum zur parametrischen Bearbeitung.

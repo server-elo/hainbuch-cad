@@ -614,7 +614,7 @@ pub fn draw_dialogs(
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD v4.4.0")
+                    RichText::new(format!("HAINBUCH CAD v{}", env!("CARGO_PKG_VERSION")))
                         .strong()
                         .size(16.0)
                         .color(HAINBUCH_RED),
@@ -623,7 +623,7 @@ pub fn draw_dialogs(
                 ui.separator();
                 ui.label(RichText::new("Kernel: OpenCASCADE Technology (OCCT) + wgpu 3D").small().color(CAD_MUTED));
                 ui.label(RichText::new("Einheiten: MMGS (Millimeter, Gramm, Sekunde)").small().color(CAD_MUTED));
-                ui.label(RichText::new("Dateiformate: .hcad, .hcproj (SHA-256), STEP, STL, IGES").small().color(CAD_MUTED));
+                ui.label(RichText::new("Dateiformate: .hcad, .hcproj (SHA-256), STEP, IGES, BREP, STL, OBJ, glTF 2.0").small().color(CAD_MUTED));
             });
         *show_about_modal = open;
     }

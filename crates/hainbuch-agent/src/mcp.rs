@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 25 full-lifecycle typed CAD/DFM/FeatureWorks/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 26 full-lifecycle typed CAD/DFM/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -31,12 +31,12 @@ const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
    or render with `cad_render_views(annotate_ids: true)` to see exact face IDs directly on the 3D PNG.
 4. Use `dry_run: true` to test risky features (`fillet`, `shell`, `draft`, sketch edits) before committing.
    By default `auto_rollback_on_error: true` guarantees a failed feature never corrupts the solid.
-   Use `cad_edit_sketch(auto_repair: true)` for SketchXpert repair and `convert_face_id` for Convert Entities.
+   Use `cad_edit_sketch(auto_repair: true)` for Skizzen-Diagnose repair and `convert_face_id` for Convert Entities.
    Use `cad_add_feature(type: "library_item", item_id: "...")` for DIN/ISO norm features.
 5. Verify dimensions, geometry & dynamics with `cad_measure`, `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
 6. Manage variant families via `cad_design_table` (CSV export/import/activate), build & verify multi-part assemblies via `cad_assembly_run`, and sweep collisions with `cad_motion_study`.
 7. Annotate engineering drawings via `cad_drawing_annotate`, export SVG/PDF/DXF via `cad_generate_drawing`,
-   and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.stl`/`.iges`).
+   and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.iges`/`.stl`/`.brep`/`.obj`/`.gltf`).
 "#;
 
 pub struct McpServer {
@@ -429,7 +429,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 25 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 26 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -540,7 +540,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_edit_sketch",
-            "description": "Edit an existing Sketch or SketchOnFace feature in-place (add_entities, add_constraints, remove_entity_ids, set_circle_radius, set_rect_dims, auto_infer_relations, SketchXpert auto_repair, and 3D Convert Entities convert_face_id) with transactional dry-run and auto-rollback support.",
+            "description": "Edit an existing Sketch or SketchOnFace feature in-place (add_entities, add_constraints, remove_entity_ids, set_circle_radius, set_rect_dims, auto_infer_relations, Skizzen-Diagnose auto_repair, and 3D Convert Entities convert_face_id) with transactional dry-run and auto-rollback support.",
             "inputSchema": {
                 "type": "object",
                 "required": ["feature_id"],
@@ -556,7 +556,7 @@ pub fn tool_definitions() -> Value {
                         "description": "Object or array of { entity_id?, width?, height?, cx?, cy? } to resize existing rectangles"
                     },
                     "auto_infer_relations": { "type": "boolean", "default": false },
-                    "auto_repair": { "type": "boolean", "default": false, "description": "Run SketchXpert auto_repair() to resolve OverDefined/Inconsistent constraints" },
+                    "auto_repair": { "type": "boolean", "default": false, "description": "Run Skizzen-Diagnose auto_repair() to resolve OverDefined/Inconsistent constraints" },
                     "convert_face_id": { "type": "integer", "description": "Convert Entities: project all boundary edges of this 1-based 3D face ID into the sketch" },
                     "convert_construction": { "type": "boolean", "default": false },
                     "convert_fix_points": { "type": "boolean", "default": false },
@@ -805,12 +805,12 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_export",
-            "description": "Export the active 3D B-Rep solid to STEP (ISO 10303), STL mesh, IGES, or native OpenCASCADE BREP along with its SHA-256 geometry fingerprint.",
+            "description": "Export the active 3D B-Rep solid to STEP (ISO 10303), IGES, STL mesh, native OpenCASCADE BREP, Wavefront OBJ, or self-contained glTF 2.0 along with its SHA-256 geometry fingerprint.",
             "inputSchema": {
                 "type": "object",
                 "required": ["output_path"],
                 "properties": {
-                    "format": { "type": "string", "enum": ["step", "stl", "iges", "brep"] },
+                    "format": { "type": "string", "enum": ["step", "iges", "stl", "brep", "obj", "gltf"] },
                     "output_path": { "type": "string" },
                     "deflection": { "type": "number", "default": 0.1 }
                 }
@@ -818,7 +818,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_featureworks",
-            "description": "Run automatic STEP / B-Rep FeatureWorks recognition and full OpenCASCADE geometry quality audit (validate_geometry_report) on the active solid, returning recognized holes, threads, fillets, chamfers, pockets/slots, geometry audit metrics, and German engineering summary.",
+            "description": "Run automatic STEP / B-Rep Feature-Erkennung and full OpenCASCADE geometry quality audit (validate_geometry_report) on the active solid, returning recognized holes, threads, fillets, chamfers, pockets/slots, geometry audit metrics, and German engineering summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1156,7 +1156,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 25 unique tools in tools/list
+        // 1. Verify all 26 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2198,7 +2198,7 @@ mod tests {
     fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
         let mut srv = McpServer::default();
 
-        // 0. Confirm tools/list exposes all 25 tools including the 4 new v4.2 tools
+        // 0. Confirm tools/list exposes all 26 tools including the v4.2+ tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2373,7 +2373,7 @@ DN140_Big,140,24,Aluminum6061
             "expected outer circle + 6 bolt holes projected: {conv_res}"
         );
 
-        // 5. SketchXpert auto_repair via cad_edit_sketch(auto_repair=true)
+        // 5. Skizzen-Diagnose auto_repair via cad_edit_sketch(auto_repair=true)
         let (r, sk_over) = call_json(
             &mut srv,
             15,
@@ -2687,5 +2687,71 @@ DN140_Big,140,24,Aluminum6061
         assert_eq!(heal["ok"], true);
         assert_eq!(heal["heal_report"]["is_valid_after"], true);
         assert!((heal["volume_mm3"].as_f64().unwrap() - 40_000.0).abs() < 25.0);
+    }
+
+    #[test]
+    fn mcp_v45_export_obj_gltf_and_brep_formats() {
+        let mut srv = McpServer::default();
+        let (r, _) = call_json(
+            &mut srv,
+            1,
+            "cad_new_part",
+            json!({ "name": "ExportTestV45", "template": "sample_flange" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let obj_path = std::env::temp_dir().join("hainbuch_mcp_v45_test.obj");
+        let gltf_path = std::env::temp_dir().join("hainbuch_mcp_v45_test.gltf");
+        let brep_path = std::env::temp_dir().join("hainbuch_mcp_v45_test.brep");
+
+        let (r, obj_res) = call_json(
+            &mut srv,
+            2,
+            "cad_export",
+            json!({ "format": "obj", "output_path": obj_path.to_string_lossy() }),
+        );
+        assert_eq!(r["result"]["isError"], false, "obj export failed: {obj_res}");
+        assert_eq!(obj_res["ok"], true);
+        assert!(obj_res["bytes_written"].as_u64().unwrap() > 100);
+        let obj_text = std::fs::read_to_string(&obj_path).expect("read obj");
+        assert!(obj_text.starts_with("# Hainbuch CAD OBJ Export"));
+
+        let (r, gltf_res) = call_json(
+            &mut srv,
+            3,
+            "cad_export",
+            json!({ "format": "gltf", "output_path": gltf_path.to_string_lossy() }),
+        );
+        assert_eq!(r["result"]["isError"], false, "gltf export failed: {gltf_res}");
+        assert_eq!(gltf_res["ok"], true);
+        assert!(gltf_res["bytes_written"].as_u64().unwrap() > 200);
+        let gltf_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&gltf_path).expect("read gltf"))
+                .expect("valid glTF JSON");
+        assert_eq!(gltf_val["asset"]["version"], "2.0");
+
+        let (r, brep_res) = call_json(
+            &mut srv,
+            4,
+            "cad_export",
+            json!({ "format": "brep", "output_path": brep_path.to_string_lossy() }),
+        );
+        assert_eq!(r["result"]["isError"], false, "brep export failed: {brep_res}");
+        assert_eq!(brep_res["ok"], true);
+        assert!(brep_res["bytes_written"].as_u64().unwrap() > 100);
+
+        // Re-open exported BREP via cad_open to confirm multi-format import works via MCP too
+        let (r, open_res) = call_json(
+            &mut srv,
+            5,
+            "cad_open",
+            json!({ "path": brep_path.to_string_lossy() }),
+        );
+        assert_eq!(r["result"]["isError"], false, "brep open failed: {open_res}");
+        assert!(open_res["mass_properties"]["volume_mm3"].as_f64().unwrap() > 10_000.0);
+
+        let _ = std::fs::remove_file(&obj_path);
+        let _ = std::fs::remove_file(&gltf_path);
+        let _ = std::fs::remove_file(&brep_path);
     }
 }

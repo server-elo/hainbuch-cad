@@ -448,7 +448,7 @@ impl DependencyGraph {
     }
 
     /// Computes all downstream features that must be cascade-suppressed when suppressing `id`
-    /// (SOLIDWORKS-style parent->child suppression cascade).
+    /// (parametric parent->child suppression cascade).
     ///
     /// Preserves the original topological DAG (toggling `suppressed = true` in-place rather than
     /// removing nodes) so intermediate solid suppressions never re-parent downstream topological

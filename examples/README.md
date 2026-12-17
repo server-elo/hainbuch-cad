@@ -1,0 +1,35 @@
+# Hainbuch CAD Examples
+
+This directory contains ready-to-open parametric `.hcad` part documents (`schema_version = 2`) for exploring Hainbuch CAD across the Desktop GUI, Web CAD, CLI, and MCP server.
+
+## Included Parts
+
+| File | Material | Description |
+| --- | --- | --- |
+| [`spannflansch_dn110.hcad`](spannflansch_dn110.hcad) | `42CrMo4` (Alloy Steel, 7.85 g/cm³) | Parametric clamping flange DN110 featuring base flange, stepped hub, central bore, bolt-circle mounting holes (`M12x1.5` core bores), and parametric sketches. |
+| [`haltewinkel_m8.hcad`](haltewinkel_m8.hcad) | `6061` (Aluminum 6061-T6, 2.70 g/cm³) | 80 × 55 × 50 mm L-shaped mounting bracket (`235.3 g`) with a 12 mm base plate, 55 mm vertical flange, two 90°-countersunk Ø8.4 mm clearance holes, and an M8 threaded cross-hole. |
+
+## Quick Usage
+
+### Open in Desktop App
+Double-click any `.hcad` file (after installing Hainbuch CAD on Windows/macOS) or open it from **Datei -> Öffnen...** inside `HainbuchCAD`.
+
+### Inspect, Render, Analyze & Export via `hainbuch-cli`
+```bash
+# Inspect full parametric feature tree, mass properties & recognized threads (JSON)
+hainbuch-cli inspect examples/spannflansch_dn110.hcad
+hainbuch-cli inspect examples/haltewinkel_m8.hcad
+
+# Render 4-view quad preview with Face-ID badges (zero GPU required)
+hainbuch-cli render examples/haltewinkel_m8.hcad /tmp/haltewinkel_quad.png --preset quad --annotate-ids
+
+# Run automated DFM manufacturability audit
+hainbuch-cli dfm examples/spannflansch_dn110.hcad
+
+# Export to STEP, IGES, STL, BREP, OBJ, or glTF 2.0
+hainbuch-cli export examples/haltewinkel_m8.hcad /tmp/haltewinkel.step
+hainbuch-cli export examples/haltewinkel_m8.hcad /tmp/haltewinkel.gltf
+
+# Generate ISO 2D technical drawing (SVG, PDF, or DXF)
+hainbuch-cli drawing examples/haltewinkel_m8.hcad /tmp/haltewinkel.pdf --sheet A4
+```

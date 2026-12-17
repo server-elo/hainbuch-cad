@@ -1,6 +1,10 @@
 !include "MUI2.nsh"
 
-Name "Hainbuch CAD 4.4"
+!ifndef PRODUCT_VERSION
+  !define PRODUCT_VERSION "4.5.0"
+!endif
+
+Name "Hainbuch CAD ${PRODUCT_VERSION}"
 OutFile "..\dist\Hainbuch-CAD-Setup.exe"
 InstallDir "$PROGRAMFILES64\Hainbuch CAD"
 InstallDirRegKey HKLM "Software\Hainbuch CAD" "InstallDir"
@@ -14,6 +18,7 @@ Unicode True
 !define MUI_FINISHPAGE_RUN_TEXT "Hainbuch CAD jetzt starten"
 
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "..\LICENSE-MIT"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -28,14 +33,30 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "..\dist\HainbuchCAD\*.*"
+  File "..\LICENSE-MIT"
+  File "..\LICENSE-APACHE"
+  File "..\THIRD_PARTY_NOTICES.md"
 
   WriteRegStr HKLM "Software\Hainbuch CAD" "InstallDir" "$INSTDIR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayName" "Hainbuch CAD 4.4"
+  WriteRegStr HKLM "Software\Hainbuch CAD" "CompanyName" "Hainbuch CAD"
+  WriteRegStr HKLM "Software\Hainbuch CAD" "Version" "${PRODUCT_VERSION}"
+
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayName" "Hainbuch CAD ${PRODUCT_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayIcon" "$INSTDIR\HainbuchCAD.exe"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "Publisher" "Hainbuch"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "4.4.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "Publisher" "Hainbuch CAD"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Windows file associations (.hcad, .hcasm, .hcdrw, .hcproj)
+  WriteRegStr HKLM "Software\Classes\.hcad" "" "HainbuchCAD.Document"
+  WriteRegStr HKLM "Software\Classes\.hcasm" "" "HainbuchCAD.Document"
+  WriteRegStr HKLM "Software\Classes\.hcdrw" "" "HainbuchCAD.Document"
+  WriteRegStr HKLM "Software\Classes\.hcproj" "" "HainbuchCAD.Document"
+  WriteRegStr HKLM "Software\Classes\HainbuchCAD.Document" "" "Hainbuch CAD Document"
+  WriteRegStr HKLM "Software\Classes\HainbuchCAD.Document\DefaultIcon" "" "$INSTDIR\HainbuchCAD.ico,0"
+  WriteRegStr HKLM "Software\Classes\HainbuchCAD.Document\shell\open\command" "" '"$INSTDIR\HainbuchCAD.exe" "%1"'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 
   CreateDirectory "$SMPROGRAMS\Hainbuch CAD"
   CreateShortcut "$SMPROGRAMS\Hainbuch CAD\Hainbuch CAD.lnk" "$INSTDIR\HainbuchCAD.exe" "" "$INSTDIR\HainbuchCAD.ico" 0
@@ -47,6 +68,14 @@ Section "Uninstall"
   Delete "$DESKTOP\Hainbuch CAD.lnk"
   RMDir /r "$SMPROGRAMS\Hainbuch CAD"
   RMDir /r "$INSTDIR"
+
+  DeleteRegKey HKLM "Software\Classes\.hcad"
+  DeleteRegKey HKLM "Software\Classes\.hcasm"
+  DeleteRegKey HKLM "Software\Classes\.hcdrw"
+  DeleteRegKey HKLM "Software\Classes\.hcproj"
+  DeleteRegKey HKLM "Software\Classes\HainbuchCAD.Document"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD"
   DeleteRegKey HKLM "Software\Hainbuch CAD"
 SectionEnd

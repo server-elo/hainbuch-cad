@@ -919,7 +919,7 @@ impl FeatureKind {
             FeatureKind::RefPoint { .. } => "Bezugspunkt",
             FeatureKind::Rib { .. } => "Rippe",
             FeatureKind::MultiSketchLoft { .. } => "Mehrfach-Ausformung",
-            FeatureKind::ImportedStep { .. } => "STEP-Import",
+            FeatureKind::ImportedStep { .. } => "CAD-Import",
             FeatureKind::BooleanCombine { .. } => "Boolesche Kombination",
             FeatureKind::RevolveCut { .. } => "Rotationsschnitt",
             FeatureKind::SweepProfile { .. } => "Profilaustragung",
@@ -931,6 +931,29 @@ impl FeatureKind {
             FeatureKind::SplitFace { .. } => "Flaeche teilen",
             FeatureKind::DeepHeal => "Geometrie heilen",
         }
+    }
+}
+
+/// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
+/// BREP (`.brep`/`.brp`), or watertight STL (`.stl`) by automatic file-extension dispatch.
+pub fn import_cad_file(path: &Path) -> Result<BrepSolid, KernelError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "step" | "stp" => BrepSolid::import_step(path),
+        "iges" | "igs" => BrepSolid::import_iges(path),
+        "brep" | "brp" => BrepSolid::import_brep(path),
+        "stl" => BrepSolid::import_stl(path),
+        "" => BrepSolid::import_step(path),
+        other => Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: format!(
+                "Nicht unterstuetztes CAD-Importformat '.{other}' (unterstuetzt: .step, .stp, .iges, .igs, .brep, .brp, .stl)"
+            ),
+        }),
     }
 }
 
@@ -3899,7 +3922,7 @@ impl EvalState {
                     ));
                 }
             }
-            FeatureKind::ImportedStep { path } => match BrepSolid::import_step(path) {
+            FeatureKind::ImportedStep { path } => match import_cad_file(path) {
                 Ok(imported) => {
                     let next_solid = match self.take_solid() {
                         None => Some(imported),
@@ -3921,7 +3944,7 @@ impl EvalState {
                 fallback_plane: _,
                 sketch,
             } => {
-                // SOLIDWORKS-style broken-reference policy: NEVER silently fall back to an arbitrary plane.
+                // Strict broken-reference policy: NEVER silently fall back to an arbitrary plane.
                 // Mark this sketch as failed so downstream features skip while the last valid solid stays intact.
                 if self.current_solid.is_none() {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -8515,5 +8538,51 @@ mod tests {
         let res_tie = resolve_faces(&tie_mesh, &[11], &[FaceSignature::from(&face_a)]);
         assert!(res_tie.ids.is_empty());
         assert_eq!(res_tie.ambiguous, vec![0]);
+    }
+
+    #[test]
+    fn imported_cad_dispatches_iges_brep_and_stl_with_fingerprint_cache() {
+        let bx = BrepSolid::make_box([30.0, 20.0, 15.0], [0.0, 0.0, 0.0]).expect("box");
+        let expected_vol = bx.mass_properties().volume_mm3;
+
+        let iges_path = std::env::temp_dir().join("hainbuch_core_v45_import.iges");
+        let brep_path = std::env::temp_dir().join("hainbuch_core_v45_import.brep");
+        let stl_path = std::env::temp_dir().join("hainbuch_core_v45_import.stl");
+        bx.export_iges(&iges_path).expect("export iges");
+        bx.export_brep(&brep_path).expect("export brep");
+        bx.export_stl(&stl_path, 0.1).expect("export stl");
+
+        for (label, path) in [
+            ("IGES", &iges_path),
+            ("BREP", &brep_path),
+            ("STL", &stl_path),
+        ] {
+            let mut doc = PartDocument::empty(format!("Import_{label}"));
+            doc.push_feature(
+                format!("Import_{label}"),
+                FeatureKind::ImportedStep {
+                    path: path.clone(),
+                },
+            );
+            let mut cache = RebuildCache::default();
+            let out1 = doc.rebuild_incremental(&mut cache, 0.25);
+            assert!(
+                !out1.has_errors(),
+                "{label} import produced diagnostics: {:?}",
+                out1.diagnostics
+            );
+            let vol = out1.mass_props.volume_mm3;
+            assert!(
+                (vol - expected_vol).abs() / expected_vol < 1e-3,
+                "{label} volume mismatch: expected={expected_vol}, got={vol}"
+            );
+            // Second cached rebuild should be a 100% cache hit via SHA-256 file fingerprint
+            let out2 = doc.rebuild_incremental(&mut cache, 0.25);
+            assert!(out2.feature_timings.iter().all(|t| t.from_cache));
+        }
+
+        let _ = std::fs::remove_file(&iges_path);
+        let _ = std::fs::remove_file(&brep_path);
+        let _ = std::fs::remove_file(&stl_path);
     }
 }

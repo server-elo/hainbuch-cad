@@ -812,7 +812,7 @@ pub fn draw_dimxpert_manager_contents(
     ui.separator();
 
     egui::ScrollArea::vertical()
-        .id_salt("sw_dimxpert_scroll")
+        .id_salt("hainbuch_toleranz_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // 1. ISO 2768-mK General Tolerance Info Card
@@ -1000,7 +1000,7 @@ pub fn draw_dimxpert_manager_contents(
                 // Symbol dropdown (strictly ASCII code + Latin-1 German name)
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Typ:").small());
-                    egui::ComboBox::from_id_salt("dimxpert_gdt_symbol_cb")
+                    egui::ComboBox::from_id_salt("toleranz_gdt_symbol_cb")
                         .selected_text(format!(
                             "{} ({})",
                             state.new_symbol.ascii_code(),

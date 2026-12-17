@@ -625,6 +625,9 @@ mod ffi {
             path: &str,
         ) -> Result<()>;
         fn import_step_file(path: &str) -> Result<UniquePtr<ShapeHandle>>;
+        fn import_iges_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
+        fn import_brep_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
+        fn import_stl_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
         fn export_stl_file(shape: &ShapeHandle, path: &str, deflection: f64) -> Result<()>;
         fn export_iges_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
@@ -702,7 +705,7 @@ pub struct PlaneFrame {
 }
 
 impl PlaneFrame {
-    /// SolidWorks Front Plane (XY, normal +Z).
+    /// Front Plane (XY, normal +Z).
     pub fn front() -> Self {
         Self {
             origin: [0.0, 0.0, 0.0],
@@ -722,7 +725,7 @@ impl PlaneFrame {
         }
     }
 
-    /// SolidWorks Top Plane (XZ, normal +Y).
+    /// Top Plane (XZ, normal +Y).
     pub fn top() -> Self {
         Self {
             origin: [0.0, 0.0, 0.0],
@@ -742,7 +745,7 @@ impl PlaneFrame {
         }
     }
 
-    /// SolidWorks Right Plane (YZ, normal +X).
+    /// Right Plane (YZ, normal +X).
     pub fn right() -> Self {
         Self {
             origin: [0.0, 0.0, 0.0],
@@ -1305,7 +1308,7 @@ impl BrepSolid {
     }
 
     /// Direct editing: splits the target face along its intersection with `plane` while keeping
-    /// a single watertight solid (SOLIDWORKS Split Line semantics).
+    /// a single watertight solid (Hainbuch CAD Split Face semantics).
     pub fn split_face(&self, face_id: u32, plane: &PlaneFrame) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::split_face_shape(
@@ -1674,7 +1677,7 @@ impl BrepSolid {
     }
 
     /// Exports a flat 1-level named + colored AP214 XDE assembly STEP file via OCCT
-    /// `STEPCAFControl_Writer` so SolidWorks / Fusion / FreeCAD import exact part names and RGB colors
+    /// `STEPCAFControl_Writer` so downstream CAD tools import exact part names and RGB colors
     /// with zero nested virtual sub-assemblies.
     pub fn export_assembly_step(
         path: &Path,
@@ -1711,6 +1714,27 @@ impl BrepSolid {
         })
     }
 
+    pub fn import_iges(path: &Path) -> Result<Self, KernelError> {
+        let s = path.to_string_lossy();
+        Ok(Self {
+            inner: ffi::import_iges_shape(&s)?,
+        })
+    }
+
+    pub fn import_brep(path: &Path) -> Result<Self, KernelError> {
+        let s = path.to_string_lossy();
+        Ok(Self {
+            inner: ffi::import_brep_shape(&s)?,
+        })
+    }
+
+    pub fn import_stl(path: &Path) -> Result<Self, KernelError> {
+        let s = path.to_string_lossy();
+        Ok(Self {
+            inner: ffi::import_stl_shape(&s)?,
+        })
+    }
+
     pub fn export_stl(&self, path: &Path, deflection: f64) -> Result<(), KernelError> {
         let s = path.to_string_lossy();
         ffi::export_stl_file(&self.inner, &s, deflection)?;
@@ -1727,6 +1751,169 @@ impl BrepSolid {
         let s = path.to_string_lossy();
         ffi::export_brep_file(&self.inner, &s)?;
         Ok(())
+    }
+
+    /// Exports a tessellated Wavefront `.obj` mesh (`v`, `vn`, `f i//i j//j k//k`).
+    pub fn export_obj(&self, path: &Path) -> Result<(), KernelError> {
+        use std::fmt::Write as _;
+        let mesh = self.tessellate(0.05, 0.25);
+        if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+            return Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "Cannot export empty tessellated mesh to OBJ".to_string(),
+            });
+        }
+        let mut out = String::with_capacity(mesh.positions.len() * 48 + mesh.indices.len() * 12);
+        out.push_str("# Hainbuch CAD OBJ Export\n");
+        out.push_str("o HainbuchPart\n");
+        for p in &mesh.positions {
+            let _ = writeln!(out, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+        }
+        let n_count = mesh.positions.len();
+        for i in 0..n_count {
+            let n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let _ = writeln!(out, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2]);
+        }
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = tri[0] as usize + 1;
+            let b = tri[1] as usize + 1;
+            let c = tri[2] as usize + 1;
+            if a <= n_count && b <= n_count && c <= n_count {
+                let _ = writeln!(out, "f {a}//{a} {b}//{b} {c}//{c}");
+            }
+        }
+        std::fs::write(path, out).map_err(|e| KernelError {
+            code: KernelErrorCode::Io,
+            message: format!("OBJ export failed ({}): {e}", path.display()),
+        })
+    }
+
+    /// Exports a self-contained glTF 2.0 `.gltf` asset with a base64-encoded binary data URI
+    /// containing packed little-endian `u32` indices, `f32` `POSITION` (with exact bounds),
+    /// `f32` `NORMAL`, and a default metallic-roughness PBR material.
+    pub fn export_gltf(&self, path: &Path) -> Result<(), KernelError> {
+        let mesh = self.tessellate(0.05, 0.25);
+        if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+            return Err(KernelError {
+                code: KernelErrorCode::NullShape,
+                message: "Cannot export empty tessellated mesh to glTF".to_string(),
+            });
+        }
+
+        let vert_count = mesh.positions.len();
+        let idx_count = (mesh.indices.len() / 3) * 3;
+        let idx_bytes_len = idx_count * 4;
+        let pos_bytes_len = vert_count * 12;
+        let norm_bytes_len = vert_count * 12;
+        let total_bytes = idx_bytes_len + pos_bytes_len + norm_bytes_len;
+
+        let mut bin = Vec::with_capacity(total_bytes);
+        let mut max_idx: u32 = 0;
+        let mut min_idx: u32 = u32::MAX;
+        for &idx in &mesh.indices[..idx_count] {
+            min_idx = min_idx.min(idx);
+            max_idx = max_idx.max(idx);
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        let mut pmin = [f32::INFINITY; 3];
+        let mut pmax = [f32::NEG_INFINITY; 3];
+        for p in &mesh.positions {
+            let x = if p[0].is_finite() { p[0] } else { 0.0 };
+            let y = if p[1].is_finite() { p[1] } else { 0.0 };
+            let z = if p[2].is_finite() { p[2] } else { 0.0 };
+            pmin[0] = pmin[0].min(x);
+            pmin[1] = pmin[1].min(y);
+            pmin[2] = pmin[2].min(z);
+            pmax[0] = pmax[0].max(x);
+            pmax[1] = pmax[1].max(y);
+            pmax[2] = pmax[2].max(z);
+            bin.extend_from_slice(&x.to_le_bytes());
+            bin.extend_from_slice(&y.to_le_bytes());
+            bin.extend_from_slice(&z.to_le_bytes());
+        }
+
+        for i in 0..vert_count {
+            let raw = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let len_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+            let n = if len_sq.is_finite() && len_sq > 1e-12 {
+                let inv = len_sq.sqrt().recip();
+                [raw[0] * inv, raw[1] * inv, raw[2] * inv]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            bin.extend_from_slice(&n[0].to_le_bytes());
+            bin.extend_from_slice(&n[1].to_le_bytes());
+            bin.extend_from_slice(&n[2].to_le_bytes());
+        }
+
+        let b64 = base64_encode(&bin);
+        let pos_offset = idx_bytes_len;
+        let norm_offset = idx_bytes_len + pos_bytes_len;
+
+        let json = format!(
+            concat!(
+                "{{\n",
+                "  \"asset\": {{ \"version\": \"2.0\", \"generator\": \"Hainbuch CAD\" }},\n",
+                "  \"scene\": 0,\n",
+                "  \"scenes\": [{{ \"name\": \"HainbuchScene\", \"nodes\": [0] }}],\n",
+                "  \"nodes\": [{{ \"name\": \"HainbuchPart\", \"mesh\": 0 }}],\n",
+                "  \"materials\": [{{\n",
+                "    \"name\": \"HainbuchSteel\",\n",
+                "    \"pbrMetallicRoughness\": {{\n",
+                "      \"baseColorFactor\": [0.76, 0.78, 0.81, 1.0],\n",
+                "      \"metallicFactor\": 0.65,\n",
+                "      \"roughnessFactor\": 0.35\n",
+                "    }}\n",
+                "  }}],\n",
+                "  \"meshes\": [{{\n",
+                "    \"name\": \"HainbuchPartMesh\",\n",
+                "    \"primitives\": [{{\n",
+                "      \"attributes\": {{ \"POSITION\": 1, \"NORMAL\": 2 }},\n",
+                "      \"indices\": 0,\n",
+                "      \"material\": 0,\n",
+                "      \"mode\": 4\n",
+                "    }}]\n",
+                "  }}],\n",
+                "  \"buffers\": [{{\n",
+                "    \"uri\": \"data:application/octet-stream;base64,{b64}\",\n",
+                "    \"byteLength\": {total_bytes}\n",
+                "  }}],\n",
+                "  \"bufferViews\": [\n",
+                "    {{ \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": {idx_bytes_len}, \"target\": 34963 }},\n",
+                "    {{ \"buffer\": 0, \"byteOffset\": {pos_offset}, \"byteLength\": {pos_bytes_len}, \"target\": 34962 }},\n",
+                "    {{ \"buffer\": 0, \"byteOffset\": {norm_offset}, \"byteLength\": {norm_bytes_len}, \"target\": 34962 }}\n",
+                "  ],\n",
+                "  \"accessors\": [\n",
+                "    {{ \"bufferView\": 0, \"componentType\": 5125, \"count\": {idx_count}, \"type\": \"SCALAR\", \"min\": [{min_idx}], \"max\": [{max_idx}] }},\n",
+                "    {{ \"bufferView\": 1, \"componentType\": 5126, \"count\": {vert_count}, \"type\": \"VEC3\", \"min\": [{pmin0:.6}, {pmin1:.6}, {pmin2:.6}], \"max\": [{pmax0:.6}, {pmax1:.6}, {pmax2:.6}] }},\n",
+                "    {{ \"bufferView\": 2, \"componentType\": 5126, \"count\": {vert_count}, \"type\": \"VEC3\" }}\n",
+                "  ]\n",
+                "}}\n"
+            ),
+            b64 = b64,
+            total_bytes = total_bytes,
+            idx_bytes_len = idx_bytes_len,
+            pos_offset = pos_offset,
+            pos_bytes_len = pos_bytes_len,
+            norm_offset = norm_offset,
+            norm_bytes_len = norm_bytes_len,
+            idx_count = idx_count,
+            min_idx = min_idx,
+            max_idx = max_idx,
+            vert_count = vert_count,
+            pmin0 = pmin[0],
+            pmin1 = pmin[1],
+            pmin2 = pmin[2],
+            pmax0 = pmax[0],
+            pmax1 = pmax[1],
+            pmax2 = pmax[2],
+        );
+
+        std::fs::write(path, json).map_err(|e| KernelError {
+            code: KernelErrorCode::Io,
+            message: format!("glTF export failed ({}): {e}", path.display()),
+        })
     }
 
     pub fn deep_copy(&self) -> Result<Self, KernelError> {
@@ -2025,7 +2212,31 @@ pub enum ProjectedCurve2D {
     Arc3Pt { start: [f64; 2], mid: [f64; 2], end: [f64; 2] },
 }
 
-/// Detailed B-Rep geometry quality audit report (SOLIDWORKS "Geometriepruefung").
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Detailed B-Rep geometry quality audit report (Hainbuch CAD "Geometriepruefung").
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeometryAuditReport {
     pub is_valid: bool,
@@ -3787,5 +3998,108 @@ mod tests {
             f_neg_x.adjacency_hash, f_pos_y.adjacency_hash,
             "-X (30x20) and +Y (40x30) faces must have distinct adjacency hashes"
         );
+    }
+
+    #[test]
+    fn iges_export_and_import_roundtrip_preserves_volume() {
+        let bx = BrepSolid::make_box([40.0, 25.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let bore = BrepSolid::make_cylinder(6.0, 40.0, [20.0, -5.0, 15.0], [0.0, 1.0, 0.0])
+            .expect("bore");
+        let part = bx.cut(&bore).expect("cut bore");
+        let v_orig = part.mass_properties().volume_mm3;
+
+        let tmp = std::env::temp_dir().join("hainbuch_v45_iges_roundtrip.igs");
+        part.export_iges(&tmp).expect("export iges");
+        let reimported = BrepSolid::import_iges(&tmp).expect("import iges");
+        let _ = std::fs::remove_file(&tmp);
+
+        let v_back = reimported.mass_properties().volume_mm3;
+        assert!(
+            (v_orig - v_back).abs() / v_orig < 1e-3,
+            "IGES roundtrip volume mismatch: orig={v_orig}, back={v_back}"
+        );
+    }
+
+    #[test]
+    fn brep_export_and_import_roundtrip_preserves_volume() {
+        let flange =
+            BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 35.0, 18.0, false).expect("flange");
+        let bore =
+            BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 12.0, 30.0, true).expect("bore");
+        let part = flange.cut(&bore).expect("cut");
+        let v_orig = part.mass_properties().volume_mm3;
+
+        let tmp = std::env::temp_dir().join("hainbuch_v45_brep_roundtrip.brep");
+        part.export_brep(&tmp).expect("export brep");
+        let reimported = BrepSolid::import_brep(&tmp).expect("import brep");
+        let _ = std::fs::remove_file(&tmp);
+
+        let v_back = reimported.mass_properties().volume_mm3;
+        assert!(
+            (v_orig - v_back).abs() / v_orig < 1e-6,
+            "BREP roundtrip volume mismatch: orig={v_orig}, back={v_back}"
+        );
+    }
+
+    #[test]
+    fn stl_export_and_import_roundtrip_recovers_watertight_solid() {
+        let bx = BrepSolid::make_box([30.0, 20.0, 15.0], [0.0, 0.0, 0.0]).expect("box");
+        let v_orig = bx.mass_properties().volume_mm3;
+
+        let tmp = std::env::temp_dir().join("hainbuch_v45_stl_roundtrip.stl");
+        bx.export_stl(&tmp, 0.1).expect("export stl");
+        let reimported = BrepSolid::import_stl(&tmp).expect("import watertight stl");
+        let _ = std::fs::remove_file(&tmp);
+
+        let v_back = reimported.mass_properties().volume_mm3;
+        assert!(
+            (v_orig - v_back).abs() / v_orig < 1e-3,
+            "STL roundtrip volume mismatch: orig={v_orig}, back={v_back}"
+        );
+
+        // Verify open (single-triangle) non-watertight STL is rejected with E_INVALID_INPUT
+        let open_stl = std::env::temp_dir().join("hainbuch_v45_open_mesh.stl");
+        std::fs::write(
+            &open_stl,
+            "solid open\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 10 0 0\n      vertex 0 10 0\n    endloop\n  endfacet\nendsolid open\n",
+        )
+        .expect("write open stl");
+        let err = BrepSolid::import_stl(&open_stl)
+            .err()
+            .expect("open STL must be rejected");
+        let _ = std::fs::remove_file(&open_stl);
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+        assert!(
+            err.message.contains("watertight"),
+            "expected watertight error message, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn obj_and_gltf_export_produce_valid_geometry_files() {
+        let bx = BrepSolid::make_box([25.0, 15.0, 10.0], [0.0, 0.0, 0.0]).expect("box");
+
+        let obj_path = std::env::temp_dir().join("hainbuch_v45_test.obj");
+        bx.export_obj(&obj_path).expect("export obj");
+        let obj_text = std::fs::read_to_string(&obj_path).expect("read obj");
+        let _ = std::fs::remove_file(&obj_path);
+        assert!(obj_text.starts_with("# Hainbuch CAD OBJ Export"));
+        assert!(obj_text.lines().any(|l| l.starts_with("v ")));
+        assert!(obj_text.lines().any(|l| l.starts_with("vn ")));
+        assert!(obj_text.lines().any(|l| l.starts_with("f ") && l.contains("//")));
+
+        let gltf_path = std::env::temp_dir().join("hainbuch_v45_test.gltf");
+        bx.export_gltf(&gltf_path).expect("export gltf");
+        let gltf_text = std::fs::read_to_string(&gltf_path).expect("read gltf");
+        let _ = std::fs::remove_file(&gltf_path);
+        assert!(gltf_text.contains("\"version\": \"2.0\""));
+        assert!(gltf_text.contains("\"generator\": \"Hainbuch CAD\""));
+        assert!(gltf_text.contains("data:application/octet-stream;base64,"));
+        assert!(gltf_text.contains("\"POSITION\": 1"));
+        assert!(gltf_text.contains("\"NORMAL\": 2"));
+        assert!(gltf_text.contains("\"pbrMetallicRoughness\""));
+        assert!(gltf_text.contains("\"min\": [0.000000, 0.000000, 0.000000]"));
+        assert!(gltf_text.contains("\"max\": [25.000000, 15.000000, 10.000000]"));
     }
 }

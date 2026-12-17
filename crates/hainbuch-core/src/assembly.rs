@@ -1631,7 +1631,7 @@ impl AssemblyDocument {
                                 )
                             } else {
                                 record_cache_miss();
-                                match BrepSolid::import_step(path) {
+                                match crate::import_cad_file(path) {
                                     Ok(s) => {
                                         let mp = s.mass_properties();
                                         insert_cached_part(
@@ -1660,7 +1660,7 @@ impl AssemblyDocument {
                                 }
                             }
                         } else {
-                            match BrepSolid::import_step(path) {
+                            match crate::import_cad_file(path) {
                                 Ok(s) => {
                                     let mp = s.mass_properties();
                                     (

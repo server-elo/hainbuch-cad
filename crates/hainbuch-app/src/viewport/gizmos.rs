@@ -313,7 +313,7 @@ pub fn draw_drag_gizmo(
     painter.circle_filled(handle_px, knob_r, shaft_col);
     painter.circle_stroke(handle_px, knob_r, Stroke::new(1.6_f32, Color32::WHITE));
 
-    let raw_state_id = Id::new((id_salt, "instant3d_raw_mm"));
+    let raw_state_id = Id::new((id_salt, "direct_drag_raw_mm"));
     let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
