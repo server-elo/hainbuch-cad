@@ -20,7 +20,7 @@ use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PlaneRef,
     RefPlaneDef,
 };
-use hainbuch_kernel::{PlaneFrame, RenderMesh};
+use hainbuch_kernel::{DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
 use hainbuch_sketch::SketchEntity;
 
 pub enum PropertyAction {
@@ -149,23 +149,39 @@ pub fn draw_property_manager_contents(
                 );
                 ui.add_space(4.0);
 
-                let shell_missing_faces = matches!(
-                    &cmd.kind,
-                    FeatureKind::Shell { remove_face_ids, .. } if remove_face_ids.is_empty()
-                );
+                let missing_face_tip: Option<&'static str> = match &cmd.kind {
+                    FeatureKind::Shell {
+                        remove_face_ids, ..
+                    } if remove_face_ids.is_empty() => {
+                        Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
+                    }
+                    FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
+                        Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
+                    }
+                    FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
+                        Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
+                    }
+                    FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
+                        Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
+                    }
+                    _ => None,
+                };
+                let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
+                    "[OK] Geometrie heilen"
+                } else {
+                    "[OK] Uebernehmen"
+                };
 
                 ui.horizontal(|ui| {
                     let ok_btn = ui.add_enabled(
-                        !shell_missing_faces,
-                        egui::Button::new(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN)),
+                        missing_face_tip.is_none(),
+                        egui::Button::new(RichText::new(ok_label).strong().color(CAD_GREEN)),
                     );
                     if ok_btn.clicked() {
                         action = PropertyAction::CommitPendingFeature;
                     }
-                    if shell_missing_faces {
-                        ok_btn.on_disabled_hover_text(
-                            "Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.",
-                        );
+                    if let Some(tip) = missing_face_tip {
+                        ok_btn.on_disabled_hover_text(tip);
                     }
                     if ui
                         .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
@@ -209,6 +225,7 @@ pub fn draw_property_manager_contents(
                         });
                         ui.add_space(4.0);
 
+                        let preview_heal = cmd.preview_heal_report.as_ref();
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
@@ -218,6 +235,7 @@ pub fn draw_property_manager_contents(
                             &ctrl.mesh,
                             &selection.selected_edges,
                             &selection.selected_faces,
+                            preview_heal,
                         ) {
                             cmd.preview_dirty = true;
                         }
@@ -382,6 +400,7 @@ pub fn draw_property_manager_contents(
                 }
 
                 let mesh_arc = ctrl.mesh.clone();
+                let last_heal = ctrl.last_heal_report.clone();
                 egui::ScrollArea::vertical()
                     .id_salt("existing_prop_scroll")
                     .show(ui, |ui| {
@@ -402,6 +421,7 @@ pub fn draw_property_manager_contents(
                                 &mesh_arc,
                                 &selection.selected_edges,
                                 &selection.selected_faces,
+                                last_heal.as_ref(),
                             ) {
                                 mutated = true;
                             }
@@ -578,6 +598,7 @@ fn draw_feature_kind_editor(
     mesh: &RenderMesh,
     selected_edges: &[u32],
     selected_faces: &[u32],
+    heal_report: Option<&DeepHealReport>,
 ) -> bool {
     let mut changed = false;
     match kind {
@@ -1749,8 +1770,307 @@ fn draw_feature_kind_editor(
                 changed |= draw_plane_editor(ui, plane);
             }
         }
+        FeatureKind::DeleteFace {
+            face_ids,
+            face_signatures,
+        } => {
+            ui.label(
+                RichText::new(
+                    "B-Rep Defeaturing: Entfernt ausgewaehlte Flaechen (Bohrungen, Fasen, Verrundungen, Taschen) und schliesst die umgebenden analytischen Flaechen.",
+                )
+                .small()
+                .color(CAD_MUTED),
+            );
+            ui.add_space(4.0);
+            if face_ids.is_empty() {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new(
+                        "[!] Keine Flaeche gewaehlt - bitte Flaeche(n) im 3D-Viewport anklicken",
+                    )
+                    .small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Zu loeschende Flaechen ({}): {:?}",
+                        face_ids.len(),
+                        face_ids
+                    ))
+                    .small()
+                    .strong(),
+                );
+                for &fid in face_ids.iter().take(8) {
+                    if let Some(fi) = mesh.faces.iter().find(|f| f.id == fid) {
+                        ui.label(
+                            RichText::new(format!(
+                                "  - Flaeche #{fid} ({}, {:.1} mm²)",
+                                surface_kind_label_de(fi.surface_type),
+                                fi.area_mm2
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if !selected_faces.is_empty()
+                    && ui
+                        .small_button(format!("+ {} markierte hinzufuegen", selected_faces.len()))
+                        .clicked()
+                {
+                    for &fid in selected_faces {
+                        if !face_ids.contains(&fid) {
+                            face_ids.push(fid);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        *face_signatures = face_ids
+                            .iter()
+                            .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
+                            .map(FaceSignature::from)
+                            .collect();
+                    }
+                }
+                if !selected_faces.is_empty()
+                    && ui.small_button("Auswahl ersetzen").clicked()
+                {
+                    *face_ids = selected_faces.to_vec();
+                    *face_signatures = face_ids
+                        .iter()
+                        .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
+                        .map(FaceSignature::from)
+                        .collect();
+                    changed = true;
+                }
+                if !face_ids.is_empty() && ui.small_button("Leeren").clicked() {
+                    face_ids.clear();
+                    face_signatures.clear();
+                    changed = true;
+                }
+            });
+        }
+        FeatureKind::MoveFace {
+            face_id,
+            face_signature,
+            offset_mm,
+        } => {
+            let face_meta = mesh.faces.iter().find(|f| f.id == *face_id);
+            let face_desc = if *face_id == 0 {
+                "Flaeche: (keine gewaehlt)".to_string()
+            } else if let Some(fi) = face_meta {
+                if fi.is_cylindrical {
+                    format!(
+                        "Flaeche #{face_id} (Zylinder, Ø{:.2} mm)",
+                        fi.radius_mm * 2.0
+                    )
+                } else {
+                    format!(
+                        "Flaeche #{face_id} ({})",
+                        surface_kind_label_de(fi.surface_type)
+                    )
+                }
+            } else {
+                format!("Flaeche #{face_id}")
+            };
+            ui.label(RichText::new(face_desc).small().strong());
+            if let Some(&sfid) = selected_faces.last() {
+                if sfid != *face_id {
+                    if let Some(fm) = mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == sfid && (f.is_planar || f.is_cylindrical))
+                    {
+                        if ui
+                            .small_button(format!("Flaeche #{sfid} uebernehmen"))
+                            .clicked()
+                        {
+                            *face_id = sfid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(offset_mm)
+                            .prefix("Versatz ")
+                            .suffix(" mm")
+                            .range(-500.0..=500.0)
+                            .speed(0.5),
+                    )
+                    .changed();
+                if ui
+                    .small_button("+/-")
+                    .on_hover_text("Richtung umkehren (Vorzeichen wechseln)")
+                    .clicked()
+                {
+                    *offset_mm = -*offset_mm;
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Positiv = nach aussen verschieben, negativ = nach innen. Planare Flaechen lassen sich direkt am 3D-Pfeil ziehen.",
+                )
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
+        FeatureKind::SplitFace {
+            face_id,
+            face_signature,
+            plane,
+            plane_feature_id,
+        } => {
+            let face_meta = mesh.faces.iter().find(|f| f.id == *face_id);
+            let face_desc = if *face_id == 0 {
+                "Zielflaeche: (keine gewaehlt)".to_string()
+            } else if let Some(fi) = face_meta {
+                format!(
+                    "Zielflaeche #{face_id} ({})",
+                    surface_kind_label_de(fi.surface_type)
+                )
+            } else {
+                format!("Zielflaeche #{face_id}")
+            };
+            ui.label(RichText::new(face_desc).small().strong());
+            if let Some(&sfid) = selected_faces.last() {
+                if sfid != *face_id {
+                    if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid) {
+                        if ui
+                            .small_button(format!("Flaeche #{sfid} uebernehmen"))
+                            .clicked()
+                        {
+                            *face_id = sfid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Teilungsebene:").small().strong());
+            if !ref_planes.is_empty() || plane_feature_id.is_some() {
+                let bind_label = match plane_feature_id {
+                    None => format!("Standard ({})", plane.base.short_label()),
+                    Some(pid) => ref_planes
+                        .iter()
+                        .find(|(id, _)| *id == *pid)
+                        .map(|(id, n)| format!("Ref-Ebene #{id} {n}"))
+                        .unwrap_or_else(|| format!("Ref-Ebene #{pid}")),
+                };
+                ui.horizontal(|ui| {
+                    ui.label("Bezug:");
+                    egui::ComboBox::from_id_salt(("split_ref_plane_cb", current_fid))
+                        .selected_text(bind_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    plane_feature_id,
+                                    None,
+                                    "Standard-Ebene (6 Ebenen)",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            for (pid, pname) in ref_planes {
+                                if ui
+                                    .selectable_value(
+                                        plane_feature_id,
+                                        Some(*pid),
+                                        format!("#{pid} {pname}"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            }
+            if let Some(pid) = plane_feature_id {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(format!(
+                        "Parametrisch an Ref-Ebene #{pid} gebunden"
+                    ))
+                    .small(),
+                );
+            } else {
+                changed |= draw_plane_editor(ui, plane);
+            }
+        }
+        FeatureKind::DeepHeal => {
+            ui.label(
+                RichText::new(
+                    "Mehrstufige B-Rep Geometrieheilung: ShapeFix_Shape, Wireframe-Reparatur, Kleinflaechen-Bereinigung und Domain-Vereinigung.",
+                )
+                .small()
+                .color(CAD_MUTED),
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Aktueller Koerper: {} Flaechen, {} Kanten",
+                    mesh.faces.len(),
+                    mesh.edges.len()
+                ))
+                .small()
+                .strong(),
+            );
+            if let Some(rep) = heal_report {
+                ui.add_space(4.0);
+                let col = if rep.is_valid_after {
+                    CAD_GREEN
+                } else {
+                    HAINBUCH_RED
+                };
+                ui.colored_label(
+                    col,
+                    RichText::new(format!(
+                        "Ergebnis: {} -> {} Flaechen | {} -> {} Kanten",
+                        rep.before_faces, rep.after_faces, rep.before_edges, rep.after_edges
+                    ))
+                    .small()
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Gueltig: {} -> {} | Volumen: {:.1} -> {:.1} mm³",
+                        if rep.was_valid_before { "Ja" } else { "Nein" },
+                        if rep.is_valid_after { "Ja" } else { "Nein" },
+                        rep.volume_before,
+                        rep.volume_after
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
+                if !rep.error.is_empty() {
+                    ui.colored_label(HAINBUCH_RED, RichText::new(&rep.error).small());
+                }
+            }
+        }
     }
     changed
+}
+
+fn surface_kind_label_de(kind: SurfaceKind) -> &'static str {
+    match kind {
+        SurfaceKind::Plane => "Planar",
+        SurfaceKind::Cylinder => "Zylinder",
+        SurfaceKind::Cone => "Kegel",
+        SurfaceKind::Sphere => "Kugel",
+        SurfaceKind::Torus => "Torus",
+        SurfaceKind::BSpline => "Freiform (BSpline)",
+        SurfaceKind::Other => "Flaeche",
+    }
 }
 
 fn draw_edge_selection_box(

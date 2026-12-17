@@ -25,6 +25,7 @@ pub enum DialogAction {
     DiscardAndClose,
     HighlightFace(u32),
     InsertLibraryItem(String),
+    RunDeepHeal,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,10 +240,61 @@ pub fn draw_dialogs(
                             ));
                         }
                     }
-                    if let Some(ref rep) = featureworks_report {
-                        ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
+                    if ui
+                        .add_enabled(
+                            ctrl.solid.is_some(),
+                            egui::Button::new(
+                                RichText::new("Geometrie heilen (Deep Heal)")
+                                    .strong()
+                                    .color(CAD_GREEN),
+                            ),
+                        )
+                        .on_hover_text(
+                            "Fuehrt die mehrstufige B-Rep Geometrieheilung als Feature aus und aktualisiert die Pruefung",
+                        )
+                        .clicked()
+                    {
+                        action = DialogAction::RunDeepHeal;
                     }
                 });
+                if let Some(ref rep) = featureworks_report {
+                    ui.label(RichText::new(&rep.summary_de).small().color(CAD_MUTED));
+                }
+                if let Some(ref hr) = ctrl.last_heal_report {
+                    let heal_col = if hr.is_valid_after {
+                        CAD_GREEN
+                    } else {
+                        HAINBUCH_RED
+                    };
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Letztes Deep Heal: {} -> {} Flaechen, {} -> {} Kanten",
+                                hr.before_faces,
+                                hr.after_faces,
+                                hr.before_edges,
+                                hr.after_edges
+                            ))
+                            .small()
+                            .strong()
+                            .color(heal_col),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Gueltig: {} -> {} | Volumen: {:.1} -> {:.1} mm³",
+                                if hr.was_valid_before { "Ja" } else { "Nein" },
+                                if hr.is_valid_after { "Ja" } else { "Nein" },
+                                hr.volume_before,
+                                hr.volume_after
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                        if !hr.error.is_empty() {
+                            ui.colored_label(HAINBUCH_RED, RichText::new(&hr.error).small());
+                        }
+                    });
+                }
                 ui.separator();
 
                 let audit_opt = featureworks_report
@@ -538,6 +590,7 @@ pub fn draw_dialogs(
                 ui.label("- Mausrad / 2-Finger-Scrollen / Trackpad-Pinch: Zoomen");
                 ui.label("- Alt + Linksklick ziehen: Fenster-/Kreuzungsauswahl");
                 ui.label("- Direkt-Lineal & 3D-Triade: Standard 1 mm | Shift = 5 mm | Alt = 0.1 mm");
+                ui.label("- Rechtsklick auf 3D-Flaeche: Direktbearbeitung (Verschieben / Loeschen / Teilen)");
                 ui.separator();
                 ui.label(RichText::new("Tastenkuerzel").strong().color(CAD_NAVY));
                 ui.label("- 1 .. 6: Standardansichten (Vorne, Hinten, Oben, Unten, Rechts, Links)");
@@ -561,7 +614,7 @@ pub fn draw_dialogs(
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD v4.3.0")
+                    RichText::new("HAINBUCH CAD v4.4.0")
                         .strong()
                         .size(16.0)
                         .color(HAINBUCH_RED),

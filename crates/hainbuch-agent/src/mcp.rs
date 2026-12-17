@@ -174,6 +174,7 @@ impl McpServer {
                 | "cad_edit_sketch"
                 | "cad_add_feature"
                 | "cad_edit_feature"
+                | "cad_direct_edit"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
         ) || (tool_name == "cad_design_table"
@@ -187,6 +188,8 @@ impl McpServer {
         let fit_camera = matches!(tool_name, "cad_new_part" | "cad_open");
         let event_label = if let Some(kind) = arguments.get("type").and_then(|v| v.as_str()) {
             format!("{tool_name}:{kind}")
+        } else if let Some(action) = arguments.get("action").and_then(|v| v.as_str()) {
+            format!("{tool_name}:{action}")
         } else {
             tool_name.to_string()
         };
@@ -868,6 +871,55 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "cad_direct_edit",
+            "description": "Perform parametric direct editing and B-Rep geometry healing on the active Hainbuch CAD part: delete_face (remove holes/fillets/pockets and close surrounding surfaces), move_face (offset a planar or cylindrical face), split_face (split a face along a plane while preserving a single watertight solid), or deep_heal (multi-stage B-Rep healing pipeline returning a DeepHealReport).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["delete_face", "move_face", "split_face", "deep_heal"],
+                        "description": "Direct-editing or healing operation to append to the active part."
+                    },
+                    "face_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "1-based B-Rep face IDs for delete_face."
+                    },
+                    "face_id": {
+                        "type": "integer",
+                        "description": "1-based B-Rep face ID for move_face, split_face, or single-face delete_face."
+                    },
+                    "offset_mm": {
+                        "type": "number",
+                        "description": "Offset distance in mm for move_face (positive pushes outward along material normal; negative pulls inward) or plane offset for split_face."
+                    },
+                    "plane": {
+                        "description": "Reference plane for split_face: either a standard plane name ('front'|'back'|'top'|'bottom'|'right'|'left') or an object { base, offset_mm?, angle_deg? }."
+                    },
+                    "plane_offset_mm": {
+                        "type": "number",
+                        "description": "Optional offset in mm when 'plane' is given as a plane name string."
+                    },
+                    "angle_deg": {
+                        "type": "number",
+                        "description": "Optional tilt angle in degrees around local U axis for split_face."
+                    },
+                    "plane_feature_id": {
+                        "type": "integer",
+                        "description": "Optional RefPlane feature ID for split_face."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional display name for the created feature."
+                    },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "auto_rollback_on_error": { "type": "boolean", "default": true }
+                }
+            }
+        }),
     ])
 }
 
@@ -898,7 +950,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
 
         // 2. Create new empty part
         let r = srv
@@ -1114,12 +1166,12 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         let names: std::collections::HashSet<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 25, "all 25 tool names must be unique");
+        assert_eq!(names.len(), 26, "all 26 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -2156,12 +2208,13 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
             "cad_modal_analysis",
             "cad_motion_study",
+            "cad_direct_edit",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == req_name),
@@ -2435,5 +2488,204 @@ DN140_Big,140,24,Aluminum6061
         assert_eq!(motion["any_collision"], true);
         assert_eq!(motion["frames"][0]["has_collision"], false);
         assert_eq!(motion["frames"][4]["has_collision"], true);
+    }
+
+    #[test]
+    fn mcp_v44_direct_edit_move_split_delete_and_deep_heal() {
+        let mut srv = McpServer::default();
+
+        // Verify 26 MCP tools including cad_direct_edit
+        let list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("tools/list");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 26);
+        assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
+
+        // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
+        let (r, _) = call_json(
+            &mut srv,
+            2,
+            "cad_new_part",
+            json!({ "template": "empty", "name": "DirectEditMcpPart" }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, sk) = call_json(
+            &mut srv,
+            3,
+            "cad_add_sketch",
+            json!({
+                "plane": "top",
+                "entities": [
+                    { "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 40.0, "height": 40.0 }
+                ]
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let sk_id = sk["feature_id"].as_u64().unwrap();
+
+        let (r, _) = call_json(
+            &mut srv,
+            4,
+            "cad_add_feature",
+            json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 20.0 }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let (r, _) = call_json(
+            &mut srv,
+            5,
+            "cad_add_feature",
+            json!({
+                "type": "hole_wizard",
+                "plane": "top",
+                "offset_mm": 20.0,
+                "x_mm": 10.0,
+                "y_mm": 0.0,
+                "diameter_mm": 8.0,
+                "depth_mm": 20.0,
+                "through_all": true
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        // 2. Inspect planar faces and find top face (+Y)
+        let (r, topo) = call_json(
+            &mut srv,
+            6,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let top_face_id = topo["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| {
+                f["normal"][1].as_f64().unwrap_or(0.0) > 0.9
+                    && f["centroid_mm"][1].as_f64().unwrap_or(0.0) > 19.0
+            })
+            .expect("top face")
+            ["id"]
+            .as_u64()
+            .unwrap();
+
+        // 3. cad_direct_edit: move_face (+5 mm)
+        let (r, mv) = call_json(
+            &mut srv,
+            7,
+            "cad_direct_edit",
+            json!({
+                "action": "move_face",
+                "face_id": top_face_id,
+                "offset_mm": 5.0,
+                "name": "TopMove5"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "move_face failed: {mv}");
+        assert_eq!(mv["ok"], true);
+        assert!(mv["feature_id"].as_u64().is_some());
+        let expected_moved_vol = 40.0 * 40.0 * 25.0 - std::f64::consts::PI * 16.0 * 25.0;
+        let mv_vol = mv["volume_mm3"].as_f64().unwrap();
+        assert!(
+            (mv_vol - expected_moved_vol).abs() < 25.0,
+            "move_face volume mismatch: got {mv_vol}, expected {expected_moved_vol}"
+        );
+
+        // 4. cad_direct_edit: split_face on moved top face along Right plane
+        let (r, topo2) = call_json(
+            &mut srv,
+            8,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "planar_only": true }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let moved_top_id = topo2["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| {
+                f["normal"][1].as_f64().unwrap_or(0.0) > 0.9
+                    && f["centroid_mm"][1].as_f64().unwrap_or(0.0) > 24.0
+            })
+            .expect("moved top face")
+            ["id"]
+            .as_u64()
+            .unwrap();
+
+        let (r, sp) = call_json(
+            &mut srv,
+            9,
+            "cad_direct_edit",
+            json!({
+                "action": "split_face",
+                "face_id": moved_top_id,
+                "plane": "right",
+                "name": "SplitTopRight"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "split_face failed: {sp}");
+        assert_eq!(sp["ok"], true);
+        assert_eq!(
+            sp["faces_after"].as_u64().unwrap(),
+            sp["faces_before"].as_u64().unwrap() + 1
+        );
+        assert!((sp["volume_mm3"].as_f64().unwrap() - mv_vol).abs() < 5.0);
+
+        // 5. cad_direct_edit: delete_face on internal hole cylinder face(s)
+        let (r, topo3) = call_json(
+            &mut srv,
+            10,
+            "cad_inspect_topology",
+            json!({ "kind": "faces", "cylindrical_only": true }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let hole_ids: Vec<u64> = topo3["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["is_internal"].as_bool().unwrap_or(false))
+            .map(|f| f["id"].as_u64().unwrap())
+            .collect();
+        assert!(!hole_ids.is_empty(), "hole cylinder face(s) must exist");
+
+        let (r, del) = call_json(
+            &mut srv,
+            11,
+            "cad_direct_edit",
+            json!({
+                "action": "delete_face",
+                "face_ids": hole_ids,
+                "name": "RemoveHole"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "delete_face failed: {del}");
+        assert_eq!(del["ok"], true);
+        let del_vol = del["volume_mm3"].as_f64().unwrap();
+        assert!(
+            (del_vol - 40_000.0).abs() < 25.0,
+            "delete_face must restore full 40000 mm^3 volume, got {del_vol}"
+        );
+
+        // 6. cad_direct_edit: deep_heal
+        let (r, heal) = call_json(
+            &mut srv,
+            12,
+            "cad_direct_edit",
+            json!({
+                "action": "deep_heal",
+                "name": "HealPart"
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "deep_heal failed: {heal}");
+        assert_eq!(heal["ok"], true);
+        assert_eq!(heal["heal_report"]["is_valid_after"], true);
+        assert!((heal["volume_mm3"].as_f64().unwrap() - 40_000.0).abs() < 25.0);
     }
 }

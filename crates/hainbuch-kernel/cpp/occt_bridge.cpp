@@ -5,10 +5,12 @@
 #include <sstream>
 
 #include <Bnd_Box.hxx>
+#include <BOPAlgo_Splitter.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Defeaturing.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
@@ -16,6 +18,7 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -37,12 +40,15 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <HLRAlgo_Projector.hxx>
 #include <HLRBRep_Algo.hxx>
 #include <HLRBRep_HLRToShape.hxx>
+#include <IMeshTools_Parameters.hxx>
 #include <TopoDS_Compound.hxx>
+#include <TopoDS_Shell.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <GProp_GProps.hxx>
@@ -66,7 +72,10 @@
 #include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <Poly_Triangulation.hxx>
+#include <ShapeFix_FixSmallFace.hxx>
 #include <ShapeFix_Shape.hxx>
+#include <ShapeFix_Wireframe.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
@@ -477,6 +486,72 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     }
 }
 
+static TopoDS_Shape unify_same_domain_guarded(const TopoDS_Shape& shape) {
+    if (shape.IsNull()) {
+        return shape;
+    }
+    try {
+        GProp_GProps props_old;
+        BRepGProp::VolumeProperties(shape, props_old);
+        double v_old = std::isfinite(props_old.Mass()) ? props_old.Mass() : 0.0;
+        if (v_old <= 1e-6) {
+            return shape;
+        }
+
+        ShapeUpgrade_UnifySameDomain unify(shape, Standard_True, Standard_True, Standard_False);
+        unify.SetSafeInputMode(Standard_True);
+        unify.Build();
+        const TopoDS_Shape& res = unify.Shape();
+        if (res.IsNull()) {
+            return shape;
+        }
+        BRepCheck_Analyzer analyzer(res);
+        if (!analyzer.IsValid()) {
+            return shape;
+        }
+        TopExp_Explorer solid_exp(res, TopAbs_SOLID);
+        if (!solid_exp.More()) {
+            return shape;
+        }
+        GProp_GProps props_new;
+        BRepGProp::VolumeProperties(res, props_new);
+        double v_new = std::isfinite(props_new.Mass()) ? props_new.Mass() : 0.0;
+        if (v_new > 1e-6 && std::abs(v_new - v_old) / v_old < 0.005) {
+            return res;
+        }
+        return shape;
+    } catch (const Standard_Failure&) {
+        return shape;
+    } catch (...) {
+        return shape;
+    }
+}
+
+static std::unique_ptr<ShapeHandle> finalize_boolean_result(
+    const TopoDS_Shape& raw_shape,
+    const char* op_name) {
+    std::unique_ptr<ShapeHandle> finalized = finalize_solid(raw_shape, op_name);
+    TopoDS_Shape unified = unify_same_domain_guarded(finalized->shape);
+    if (!unified.IsNull()) {
+        finalized->shape = unified;
+    }
+    GProp_GProps total_props;
+    BRepGProp::VolumeProperties(finalized->shape, total_props);
+    if (!std::isfinite(total_props.Mass()) || total_props.Mass() < 1e-5) {
+        throw std::runtime_error(
+            std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
+    }
+    for (TopExp_Explorer exp(finalized->shape, TopAbs_SOLID); exp.More(); exp.Next()) {
+        GProp_GProps sprops;
+        BRepGProp::VolumeProperties(exp.Current(), sprops);
+        if (!std::isfinite(sprops.Mass()) || std::abs(sprops.Mass()) < 1e-5) {
+            throw std::runtime_error(
+                std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis enthaelt einen degenerierten Sliver (< 1e-5 mm^3)");
+        }
+    }
+    return finalized;
+}
+
 template <typename Op>
 static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     const TopoDS_Shape& a,
@@ -488,29 +563,23 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
 
     auto try_stage = [&](const TopoDS_Shape& lhs, const TopoDS_Shape& rhs, double fuzzy)
         -> std::unique_ptr<ShapeHandle> {
-        Op op(lhs, rhs);
+        TopTools_ListOfShape args;
+        args.Append(lhs);
+        TopTools_ListOfShape tools;
+        tools.Append(rhs);
+
+        Op op;
+        op.SetArguments(args);
+        op.SetTools(tools);
+        op.SetNonDestructive(Standard_True);
+        op.SetRunParallel(Standard_True);
         op.SetFuzzyValue(fuzzy);
         op.Build();
         if (!op.IsDone() || op.HasErrors()) {
             throw std::runtime_error(
                 std::string("E_BOOLEAN_FAILED|") + op_name + " failed (fuzzy=" + std::to_string(fuzzy) + ")");
         }
-        std::unique_ptr<ShapeHandle> finalized = finalize_solid(op.Shape(), op_name);
-        GProp_GProps total_props;
-        BRepGProp::VolumeProperties(finalized->shape, total_props);
-        if (!std::isfinite(total_props.Mass()) || total_props.Mass() < 1e-5) {
-            throw std::runtime_error(
-                std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
-        }
-        for (TopExp_Explorer exp(finalized->shape, TopAbs_SOLID); exp.More(); exp.Next()) {
-            GProp_GProps sprops;
-            BRepGProp::VolumeProperties(exp.Current(), sprops);
-            if (!std::isfinite(sprops.Mass()) || std::abs(sprops.Mass()) < 1e-5) {
-                throw std::runtime_error(
-                    std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis enthaelt einen degenerierten Sliver (< 1e-5 mm^3)");
-            }
-        }
-        return finalized;
+        return finalize_boolean_result(op.Shape(), op_name);
     };
 
     std::string last_error;
@@ -556,6 +625,81 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     throw std::runtime_error(last_error);
 }
 
+template <typename Op>
+static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
+    const TopoDS_Shape& base,
+    const TopTools_ListOfShape& tool_list,
+    const char* op_name) {
+    if (base.IsNull()) {
+        throw std::runtime_error(std::string("E_NULL_SHAPE|") + op_name + ": Quellgeometrie ist leer");
+    }
+    if (tool_list.IsEmpty()) {
+        return finalize_solid(base, op_name);
+    }
+
+    auto try_batch_stage = [&](const TopoDS_Shape& lhs, const TopTools_ListOfShape& rhs, double fuzzy)
+        -> std::unique_ptr<ShapeHandle> {
+        TopTools_ListOfShape args;
+        args.Append(lhs);
+
+        Op op;
+        op.SetArguments(args);
+        op.SetTools(rhs);
+        op.SetNonDestructive(Standard_True);
+        op.SetRunParallel(Standard_True);
+        op.SetFuzzyValue(fuzzy);
+        op.Build();
+        if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull()) {
+            throw std::runtime_error(
+                std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed (fuzzy=" + std::to_string(fuzzy) + ")");
+        }
+        return finalize_boolean_result(op.Shape(), op_name);
+    };
+
+    std::string last_error;
+    const double fuzzies[3] = {1e-5, 1e-4, 5e-4};
+    for (double fuzzy : fuzzies) {
+        try {
+            return try_batch_stage(base, tool_list, fuzzy);
+        } catch (const Standard_Failure& ex) {
+            last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
+        } catch (const std::runtime_error& ex) {
+            last_error = ex.what();
+        }
+    }
+
+    // Attempt 4: heal deep copies of base and every tool, then retry with fuzzy = 5e-4
+    try {
+        auto heal_copy = [](const TopoDS_Shape& s) -> TopoDS_Shape {
+            BRepBuilderAPI_Copy cp(s, true);
+            TopoDS_Shape cur = (cp.IsDone() && !cp.Shape().IsNull()) ? cp.Shape() : s;
+            Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(cur);
+            fix->Perform();
+            return (!fix->Shape().IsNull()) ? fix->Shape() : cur;
+        };
+        TopoDS_Shape fixed_base = heal_copy(base);
+        TopTools_ListOfShape fixed_tools;
+        for (TopTools_ListOfShape::Iterator it(tool_list); it.More(); it.Next()) {
+            if (!it.Value().IsNull()) {
+                fixed_tools.Append(heal_copy(it.Value()));
+            }
+        }
+        if (fixed_tools.IsEmpty()) {
+            return finalize_solid(fixed_base, op_name);
+        }
+        return try_batch_stage(fixed_base, fixed_tools, 5e-4);
+    } catch (const Standard_Failure& ex) {
+        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + ": " + occt_err_msg(ex);
+    } catch (const std::runtime_error& ex) {
+        last_error = ex.what();
+    }
+
+    if (last_error.empty()) {
+        last_error = std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed after 4 recovery stages";
+    }
+    throw std::runtime_error(last_error);
+}
+
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     return run_boolean_with_healing<BRepAlgoAPI_Fuse>(a.shape, b.shape, "BooleanFuse");
@@ -569,6 +713,620 @@ std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
     return run_boolean_with_healing<BRepAlgoAPI_Common>(a.shape, b.shape, "BooleanCommon");
+}
+
+std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|UnifySameDomain: Quellgeometrie ist leer");
+    }
+    try {
+        TopoDS_Shape unified = unify_same_domain_guarded(shape.shape);
+        return finalize_solid(unified, "UnifySameDomain");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT UnifySameDomain error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
+    return std::make_unique<ShapeBatchBuilder>();
+}
+
+void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
+    if (!shape.shape.IsNull()) {
+        batch.shapes.Append(shape.shape);
+    }
+}
+
+std::unique_ptr<ShapeHandle> fuse_many_shapes(
+    const ShapeHandle& base,
+    const ShapeBatchBuilder& tools) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
+}
+
+std::unique_ptr<ShapeHandle> cut_many_shapes(
+    const ShapeHandle& base,
+    const ShapeBatchBuilder& tools) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
+}
+
+static bool has_any_solid(const TopoDS_Shape& s) {
+    if (s.IsNull()) return false;
+    TopExp_Explorer exp(s, TopAbs_SOLID);
+    return exp.More() == Standard_True;
+}
+
+static double shape_volume(const TopoDS_Shape& s) {
+    if (s.IsNull()) return 0.0;
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(s, props);
+    return std::isfinite(props.Mass()) ? props.Mass() : 0.0;
+}
+
+static uint32_t count_subshapes(const TopoDS_Shape& s, TopAbs_ShapeEnum kind) {
+    if (s.IsNull()) return 0;
+    TopTools_IndexedMapOfShape m;
+    TopExp::MapShapes(s, kind, m);
+    return static_cast<uint32_t>(m.Extent());
+}
+
+std::unique_ptr<ShapeHandle> deep_heal_shape(
+    const ShapeHandle& shape,
+    DeepHealFfiResult& report) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    report = DeepHealFfiResult{};
+    if (shape.shape.IsNull()) {
+        report.error = rust::String("DeepHeal: Quellgeometrie ist leer");
+        throw std::runtime_error("E_NULL_SHAPE|DeepHeal: Quellgeometrie ist leer");
+    }
+
+    try {
+        // 1. Measure baseline topology, validity, and volume
+        report.before_faces = count_subshapes(shape.shape, TopAbs_FACE);
+        report.before_edges = count_subshapes(shape.shape, TopAbs_EDGE);
+        report.was_valid_before = (BRepCheck_Analyzer(shape.shape).IsValid() == Standard_True);
+        double v_before = shape_volume(shape.shape);
+        report.volume_before = std::abs(v_before);
+        double v_ref = std::abs(v_before);
+
+        auto volume_ok = [&](const TopoDS_Shape& cand) -> bool {
+            double vc = shape_volume(cand);
+            if (!std::isfinite(vc) || vc <= 1e-6) {
+                return false;
+            }
+            if (v_ref > 1e-6 && std::abs(vc - v_ref) / v_ref >= 0.005) {
+                return false;
+            }
+            return true;
+        };
+
+        // 2. Deep copy + ShapeFix_Shape (Precision = 1e-5, MaxTolerance = 1e-2)
+        BRepBuilderAPI_Copy copier(shape.shape, Standard_True);
+        TopoDS_Shape work = (copier.IsDone() && !copier.Shape().IsNull()) ? copier.Shape() : shape.shape;
+        {
+            Handle(ShapeFix_Shape) sfs = new ShapeFix_Shape(work);
+            sfs->SetPrecision(1e-5);
+            sfs->SetMaxTolerance(1e-2);
+            sfs->Perform();
+            TopoDS_Shape res = sfs->Shape();
+            if (!res.IsNull() && has_any_solid(res) && (v_ref <= 1e-6 || volume_ok(res))) {
+                work = res;
+            }
+        }
+
+        // 3. ShapeFix_Wireframe (FixWireGaps + FixSmallEdges)
+        {
+            bool cur_valid = (BRepCheck_Analyzer(work).IsValid() == Standard_True);
+            Handle(ShapeFix_Wireframe) sfw = new ShapeFix_Wireframe(work);
+            sfw->SetPrecision(1e-5);
+            sfw->SetMaxTolerance(1e-2);
+            sfw->ModeDropSmallEdges() = Standard_True;
+            sfw->FixWireGaps();
+            sfw->FixSmallEdges();
+            TopoDS_Shape wf_res = sfw->Shape();
+            if (!wf_res.IsNull() && has_any_solid(wf_res) && volume_ok(wf_res)) {
+                bool wf_valid = (BRepCheck_Analyzer(wf_res).IsValid() == Standard_True);
+                if (wf_valid || !cur_valid) {
+                    work = wf_res;
+                }
+            }
+        }
+
+        // 4. ShapeFix_FixSmallFace (guarded: keep only if valid and volume preserved)
+        {
+            Handle(ShapeFix_FixSmallFace) sff = new ShapeFix_FixSmallFace();
+            sff->Init(work);
+            sff->SetPrecision(1e-5);
+            sff->SetMaxTolerance(1e-2);
+            sff->Perform();
+            TopoDS_Shape sf_res = sff->Shape();
+            if (!sf_res.IsNull() &&
+                has_any_solid(sf_res) &&
+                BRepCheck_Analyzer(sf_res).IsValid() &&
+                volume_ok(sf_res)) {
+                work = sf_res;
+            }
+        }
+
+        // 5. Guarded UnifySameDomain
+        work = unify_same_domain_guarded(work);
+
+        // 6. Validate final solid and populate report
+        std::unique_ptr<ShapeHandle> finalized = finalize_solid(work, "DeepHeal");
+        report.after_faces = count_subshapes(finalized->shape, TopAbs_FACE);
+        report.after_edges = count_subshapes(finalized->shape, TopAbs_EDGE);
+        report.is_valid_after = (BRepCheck_Analyzer(finalized->shape).IsValid() == Standard_True);
+        report.volume_after = std::abs(shape_volume(finalized->shape));
+        report.error = rust::String("");
+        return finalized;
+    } catch (const Standard_Failure& ex) {
+        std::string msg = std::string("OCCT DeepHeal error: ") + occt_err_msg(ex);
+        report.error = rust::String(msg);
+        throw std::runtime_error("E_OPERATION_FAILED|" + msg);
+    } catch (const std::runtime_error& ex) {
+        report.error = rust::String(ex.what());
+        throw;
+    }
+}
+
+std::unique_ptr<ShapeHandle> delete_faces_shape(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> face_ids) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|DeleteFaces: Quellgeometrie ist leer");
+    }
+    if (face_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|DeleteFaces requires at least one face ID");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        int n_faces = face_map.Extent();
+        if (n_faces == 0) {
+            throw std::runtime_error("E_INVALID_INPUT|DeleteFaces: shape has no faces");
+        }
+
+        std::vector<uint32_t> unique_ids;
+        unique_ids.reserve(face_ids.size());
+        for (uint32_t fid : face_ids) {
+            if (fid < 1 || static_cast<int>(fid) > n_faces) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|DeleteFaces: face_id " + std::to_string(fid) +
+                    " out of bounds (1..=" + std::to_string(n_faces) + ")");
+            }
+            if (std::find(unique_ids.begin(), unique_ids.end(), fid) == unique_ids.end()) {
+                unique_ids.push_back(fid);
+            }
+        }
+
+        BRepAlgoAPI_Defeaturing df;
+        df.SetShape(shape.shape);
+        for (uint32_t fid : unique_ids) {
+            df.AddFaceToRemove(face_map(static_cast<int>(fid)));
+        }
+        df.SetRunParallel(Standard_True);
+        df.SetToFillHistory(Standard_True);
+        df.Build();
+        if (!df.IsDone() || df.HasErrors() || df.Shape().IsNull()) {
+            throw std::runtime_error(
+                "E_OPERATION_FAILED|DeleteFaces (BRepAlgoAPI_Defeaturing) could not close selected face(s)");
+        }
+
+        TopoDS_Shape unified = unify_same_domain_guarded(df.Shape());
+        return finalize_solid(unified, "DeleteFaces");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT DeleteFaces error: ") + occt_err_msg(ex));
+    }
+}
+
+static TopoDS_Shape build_axial_annular_solid(
+    const gp_Pnt& axis_loc,
+    const gp_Dir& axis_dir,
+    const gp_Dir& ref_x_dir,
+    double r_inner,
+    double r_outer,
+    double z_min,
+    double z_max,
+    double u_min,
+    double u_max) {
+    gp_Vec z_vec(axis_dir);
+    gp_Vec x_vec(ref_x_dir);
+    gp_Vec y_vec = z_vec.Crossed(x_vec);
+    y_vec.Normalize();
+
+    double u_span = u_max - u_min;
+    bool full_rev = (!std::isfinite(u_span) || u_span >= 2.0 * M_PI - 1e-3);
+    double u_start = full_rev ? 0.0 : u_min;
+    double rev_angle = full_rev ? (2.0 * M_PI) : std::clamp(u_span, 1e-3, 2.0 * M_PI);
+
+    gp_Vec start_rad = x_vec * std::cos(u_start) + y_vec * std::sin(u_start);
+    start_rad.Normalize();
+
+    auto make_rz_pt = [&](double r, double z) -> gp_Pnt {
+        return gp_Pnt(
+            axis_loc.X() + r * start_rad.X() + z * z_vec.X(),
+            axis_loc.Y() + r * start_rad.Y() + z * z_vec.Y(),
+            axis_loc.Z() + r * start_rad.Z() + z * z_vec.Z());
+    };
+
+    BRepBuilderAPI_MakePolygon poly;
+    poly.Add(make_rz_pt(r_inner, z_min));
+    poly.Add(make_rz_pt(r_outer, z_min));
+    poly.Add(make_rz_pt(r_outer, z_max));
+    poly.Add(make_rz_pt(r_inner, z_max));
+    poly.Close();
+    if (!poly.IsDone()) {
+        throw std::runtime_error("E_OPERATION_FAILED|move_face annular profile polygon failed");
+    }
+    BRepBuilderAPI_MakeFace mk_face(poly.Wire(), Standard_True);
+    if (!mk_face.IsDone()) {
+        throw std::runtime_error("E_OPERATION_FAILED|move_face annular profile face failed");
+    }
+    gp_Ax1 axis(axis_loc, axis_dir);
+    BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, rev_angle, Standard_True);
+    revol.Build();
+    if (!revol.IsDone() || revol.Shape().IsNull()) {
+        throw std::runtime_error("E_OPERATION_FAILED|move_face annular revolve failed");
+    }
+    TopoDS_Shape s = revol.Shape();
+    if (shape_volume(s) < 0.0) {
+        s.Reverse();
+    }
+    return s;
+}
+
+std::unique_ptr<ShapeHandle> move_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double offset_mm) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|MoveFace: Quellgeometrie ist leer");
+    }
+    if (!std::isfinite(offset_mm) || std::abs(offset_mm) < 1e-4 || std::abs(offset_mm) > 1e5) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|MoveFace offset_mm must be finite with 1e-4 <= |offset_mm| <= 1e5");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        int n_faces = face_map.Extent();
+        if (face_id < 1 || static_cast<int>(face_id) > n_faces) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|MoveFace: face_id " + std::to_string(face_id) +
+                " out of bounds (1..=" + std::to_string(n_faces) + ")");
+        }
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<int>(face_id)));
+        BRepAdaptor_Surface surf(face, Standard_True);
+
+        if (surf.GetType() == GeomAbs_Plane) {
+            gp_Dir n = surf.Plane().Axis().Direction();
+            if (face.Orientation() == TopAbs_REVERSED) {
+                n.Reverse();
+            }
+            gp_Vec nvec(n);
+            double d = std::abs(offset_mm);
+            double eps = std::min(1e-3, d * 0.25);
+
+            // Copy face with normalized forward/preserved topology before translating
+            BRepBuilderAPI_Copy fcopy(face, Standard_True);
+            TopoDS_Face base_face = (fcopy.IsDone() && !fcopy.Shape().IsNull())
+                ? TopoDS::Face(fcopy.Shape())
+                : face;
+
+            gp_Trsf shift_trsf;
+            gp_Vec sweep_vec;
+            if (offset_mm > 0.0) {
+                // Push outward: start slightly inward (-eps) to avoid coplanar ambiguity, sweep +(d + eps)
+                shift_trsf.SetTranslation(-nvec * eps);
+                sweep_vec = nvec * (d + eps);
+            } else {
+                // Pull inward: start slightly outside (+eps), sweep -(d + eps) inward to cut cleanly
+                shift_trsf.SetTranslation(nvec * eps);
+                sweep_vec = -nvec * (d + eps);
+            }
+            BRepBuilderAPI_Transform xf(base_face, shift_trsf, Standard_True);
+            if (!xf.IsDone() || xf.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|MoveFace planar shift transform failed");
+            }
+            BRepPrimAPI_MakePrism prism(xf.Shape(), sweep_vec, Standard_True);
+            prism.Build();
+            if (!prism.IsDone() || prism.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|MoveFace planar MakePrism failed");
+            }
+            TopoDS_Shape prism_solid = prism.Shape();
+            if (shape_volume(prism_solid) < 0.0) {
+                prism_solid.Reverse();
+            }
+
+            if (offset_mm > 0.0) {
+                return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, prism_solid, "MoveFacePlanarPush");
+            } else {
+                return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, prism_solid, "MoveFacePlanarPull");
+            }
+        } else if (surf.GetType() == GeomAbs_Cylinder) {
+            gp_Cylinder cyl = surf.Cylinder();
+            double r_old = cyl.Radius();
+            gp_Pnt axis_loc = cyl.Location();
+            gp_Dir axis_dir = cyl.Axis().Direction();
+            gp_Dir x_dir = cyl.XAxis().Direction();
+            gp_Vec ax_vec(axis_dir);
+
+            double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+            BRepTools::UVBounds(face, umin, umax, vmin, vmax);
+            if (!std::isfinite(vmin) || !std::isfinite(vmax) || vmax - vmin < 1e-4) {
+                throw std::runtime_error("E_OPERATION_FAILED|MoveFace cylindrical axial bounds are degenerate");
+            }
+            double umid = 0.5 * (umin + umax);
+            double vmid = 0.5 * (vmin + vmax);
+            gp_Pnt pt_mid;
+            gp_Vec du, dv;
+            surf.D1(umid, vmid, pt_mid, du, dv);
+            gp_Vec n_surf = du.Crossed(dv);
+            if (face.Orientation() == TopAbs_REVERSED) {
+                n_surf.Reverse();
+            }
+            gp_Vec rel(axis_loc, pt_mid);
+            gp_Vec radial = rel - ax_vec * rel.Dot(ax_vec);
+            bool is_internal = (n_surf.Magnitude() > 1e-12 &&
+                                radial.Magnitude() > 1e-12 &&
+                                n_surf.Dot(radial) < 0.0);
+
+            // Positive offset_mm moves the cylindrical face outward along its material normal:
+            // - External cylinder: R_new = R + offset_mm (positive grows, negative shrinks)
+            // - Internal hole:     R_new = R - offset_mm (positive shrinks hole/adds material, negative enlarges hole)
+            double r_new = is_internal ? (r_old - offset_mm) : (r_old + offset_mm);
+            if (!std::isfinite(r_new) || r_new <= 0.05) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|MoveFace resulting cylindrical radius must be > 0.05 mm");
+            }
+
+            double z_min = vmin;
+            double z_max = vmax;
+            double height = z_max - z_min;
+            double u_span = umax - umin;
+            bool full_cyl = (!std::isfinite(u_span) || u_span >= 2.0 * M_PI - 1e-3);
+
+            if (offset_mm > 0.0) {
+                // Adding material (FUSE): exact axial span [z_min, z_max] with tiny radial overlap into existing body
+                double eps_rad = std::min(1e-2, std::min(r_old, r_new) * 0.2);
+                double r_in = is_internal ? r_new : std::max(0.01, r_old - eps_rad);
+                double r_out = is_internal ? (r_old + eps_rad) : r_new;
+                TopoDS_Shape sleeve = build_axial_annular_solid(
+                    axis_loc, axis_dir, x_dir, r_in, r_out, z_min, z_max, umin, umax);
+                return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, sleeve, "MoveFaceCylPush");
+            } else {
+                // Removing material (CUT): try exact axial span first (preserves shoulders & blind holes),
+                // then fall back to tiny axial margin if coplanar caps resist cutting.
+                auto build_cyl_cutter = [&](double z_margin) -> TopoDS_Shape {
+                    double za = z_min - z_margin;
+                    double zb = z_max + z_margin;
+                    if (is_internal && full_cyl) {
+                        gp_Pnt base_pt(
+                            axis_loc.X() + ax_vec.X() * za,
+                            axis_loc.Y() + ax_vec.Y() * za,
+                            axis_loc.Z() + ax_vec.Z() * za);
+                        gp_Ax2 ax2(base_pt, axis_dir, x_dir);
+                        BRepPrimAPI_MakeCylinder mk(ax2, r_new, zb - za);
+                        mk.Build();
+                        if (!mk.IsDone() || mk.Shape().IsNull()) {
+                            throw std::runtime_error("E_OPERATION_FAILED|MoveFace internal cutter cylinder failed");
+                        }
+                        return mk.Shape();
+                    }
+                    double over_rad = is_internal
+                        ? 0.0
+                        : std::max(0.5, (r_old - r_new) * 0.5);
+                    double eps_in = is_internal ? std::min(1e-2, r_old * 0.2) : 0.0;
+                    double r_in = is_internal ? std::max(0.01, r_old - eps_in) : r_new;
+                    double r_out = is_internal ? r_new : (r_old + over_rad);
+                    return build_axial_annular_solid(
+                        axis_loc, axis_dir, x_dir, r_in, r_out, za, zb, umin, umax);
+                };
+
+                try {
+                    TopoDS_Shape cutter_exact = build_cyl_cutter(0.0);
+                    return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_exact, "MoveFaceCylPull");
+                } catch (const std::runtime_error&) {
+                    double eps_z = std::min(1e-3, height * 0.1);
+                    TopoDS_Shape cutter_marg = build_cyl_cutter(eps_z);
+                    return run_boolean_with_healing<BRepAlgoAPI_Cut>(shape.shape, cutter_marg, "MoveFaceCylPull");
+                }
+            }
+        } else {
+            throw std::runtime_error("E_INVALID_INPUT|move_face supports planar and cylindrical faces");
+        }
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MoveFace error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> split_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|SplitFace: Quellgeometrie ist leer");
+    }
+    if (!is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz) || !is_valid_dir(nx, ny, nz)) {
+        throw std::runtime_error("E_INVALID_INPUT|SplitFace plane frame is invalid");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        int n_faces = face_map.Extent();
+        if (face_id < 1 || static_cast<int>(face_id) > n_faces) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|SplitFace: face_id " + std::to_string(face_id) +
+                " out of bounds (1..=" + std::to_string(n_faces) + ")");
+        }
+        const TopoDS_Face& target_face = TopoDS::Face(face_map(static_cast<int>(face_id)));
+
+        Bnd_Box sbox;
+        BRepBndLib::Add(shape.shape, sbox);
+        double diag = 100.0;
+        if (!sbox.IsVoid()) {
+            double xmin, ymin, zmin, xmax, ymax, zmax;
+            sbox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+            double d = std::sqrt(
+                (xmax - xmin) * (xmax - xmin) +
+                (ymax - ymin) * (ymax - ymin) +
+                (zmax - zmin) * (zmax - zmin));
+            if (std::isfinite(d) && d > 0.0) {
+                diag = d;
+            }
+        }
+        double half_extent = std::max(200.0, 3.0 * diag);
+
+        gp_Pnt origin(ox, oy, oz);
+        gp_Dir n_dir(nx, ny, nz);
+        gp_Vec n_vec(n_dir);
+        gp_Vec u_vec(ux, uy, uz);
+        u_vec = u_vec - n_vec * u_vec.Dot(n_vec);
+        if (u_vec.Magnitude() < 1e-6) {
+            gp_Vec ref_v = std::abs(n_dir.X()) < 0.85 ? gp_Vec(1.0, 0.0, 0.0) : gp_Vec(0.0, 1.0, 0.0);
+            u_vec = ref_v - n_vec * ref_v.Dot(n_vec);
+        }
+        u_vec.Normalize();
+        gp_Pln split_pln(gp_Ax3(origin, n_dir, gp_Dir(u_vec)));
+        TopoDS_Face split_face_tool = BRepBuilderAPI_MakeFace(
+            split_pln, -half_extent, half_extent, -half_extent, half_extent).Face();
+
+        // Compute the exact 1D intersection curve(s) lying on the selected target face
+        BRepAlgoAPI_Section sec(target_face, split_face_tool, Standard_False);
+        sec.ComputePCurveOn1(Standard_True);
+        sec.Approximation(Standard_True);
+        sec.Build();
+        if (!sec.IsDone() || sec.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|SplitFace section intersection failed");
+        }
+
+        BRep_Builder builder;
+        TopoDS_Compound sec_edges;
+        builder.MakeCompound(sec_edges);
+        int n_sec_edges = 0;
+        for (TopExp_Explorer exp(sec.Shape(), TopAbs_EDGE); exp.More(); exp.Next()) {
+            const TopoDS_Edge& e = TopoDS::Edge(exp.Current());
+            if (!BRep_Tool::Degenerated(e)) {
+                builder.Add(sec_edges, e);
+                ++n_sec_edges;
+            }
+        }
+        if (n_sec_edges == 0) {
+            throw std::runtime_error("E_INVALID_INPUT|SplitFace: plane does not intersect the selected face");
+        }
+
+        uint32_t before_faces = static_cast<uint32_t>(n_faces);
+        uint32_t before_solids = count_subshapes(shape.shape, TopAbs_SOLID);
+        double v_before = std::abs(shape_volume(shape.shape));
+
+        auto validate_split_result = [&](const TopoDS_Shape& cand) -> bool {
+            if (cand.IsNull()) return false;
+            if (!BRepCheck_Analyzer(cand).IsValid()) return false;
+            uint32_t af = count_subshapes(cand, TopAbs_FACE);
+            uint32_t as = count_subshapes(cand, TopAbs_SOLID);
+            double va = std::abs(shape_volume(cand));
+            return af > before_faces &&
+                   as == before_solids &&
+                   va > 1e-6 &&
+                   (v_before <= 1e-6 || std::abs(va - v_before) / v_before < 1e-3);
+        };
+
+        // Strategy 1: Split the solid directly with the 1D section edge(s) on target_face.
+        // Because the tool is 1D, BOPAlgo_Splitter keeps the 3D solid intact while splitting
+        // target_face AND inserting shared split vertices on adjacent face edges (zero T-junctions).
+        {
+            BOPAlgo_Splitter splitter;
+            splitter.AddArgument(shape.shape);
+            splitter.AddTool(sec_edges);
+            splitter.SetNonDestructive(Standard_True);
+            splitter.SetRunParallel(Standard_True);
+            splitter.SetFuzzyValue(1e-5);
+            splitter.Perform();
+            if (!splitter.HasErrors() && !splitter.Shape().IsNull()) {
+                TopoDS_Shape cand = splitter.Shape();
+                if (validate_split_result(cand)) {
+                    return finalize_solid(cand, "SplitFace");
+                }
+            }
+        }
+
+        // Strategy 2: Split the shell(s) of the solid with the 1D section edge(s) and rebuild solid(s).
+        {
+            TopoDS_Compound shells_comp;
+            builder.MakeCompound(shells_comp);
+            for (TopExp_Explorer sexp(shape.shape, TopAbs_SHELL); sexp.More(); sexp.Next()) {
+                builder.Add(shells_comp, sexp.Current());
+            }
+            BOPAlgo_Splitter shell_splitter;
+            shell_splitter.AddArgument(shells_comp);
+            shell_splitter.AddTool(sec_edges);
+            shell_splitter.SetNonDestructive(Standard_True);
+            shell_splitter.SetRunParallel(Standard_True);
+            shell_splitter.SetFuzzyValue(1e-5);
+            shell_splitter.Perform();
+            if (!shell_splitter.HasErrors() && !shell_splitter.Shape().IsNull()) {
+                TopoDS_Compound rebuilt_solids;
+                builder.MakeCompound(rebuilt_solids);
+                int built_count = 0;
+                TopoDS_Shape last_solid;
+                for (TopExp_Explorer shexp(shell_splitter.Shape(), TopAbs_SHELL); shexp.More(); shexp.Next()) {
+                    BRepBuilderAPI_MakeSolid mk_sol(TopoDS::Shell(shexp.Current()));
+                    if (mk_sol.IsDone()) {
+                        TopoDS_Shape sol = mk_sol.Solid();
+                        if (shape_volume(sol) < 0.0) {
+                            sol.Reverse();
+                        }
+                        builder.Add(rebuilt_solids, sol);
+                        last_solid = sol;
+                        ++built_count;
+                    }
+                }
+                TopoDS_Shape cand = (built_count == 1) ? last_solid : TopoDS_Shape(rebuilt_solids);
+                if (built_count > 0 && validate_split_result(cand)) {
+                    return finalize_solid(cand, "SplitFace");
+                }
+            }
+        }
+
+        // Strategy 3: Split target_face alone with split_face_tool and substitute via BRepTools_ReShape + ShapeFix_Shape.
+        {
+            BOPAlgo_Splitter face_splitter;
+            face_splitter.AddArgument(target_face);
+            face_splitter.AddTool(split_face_tool);
+            face_splitter.SetNonDestructive(Standard_True);
+            face_splitter.SetRunParallel(Standard_True);
+            face_splitter.SetFuzzyValue(1e-5);
+            face_splitter.Perform();
+            if (!face_splitter.HasErrors() && !face_splitter.Shape().IsNull()) {
+                Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape();
+                reshape->Replace(target_face, face_splitter.Shape());
+                TopoDS_Shape reshaped = reshape->Apply(shape.shape);
+                if (!reshaped.IsNull()) {
+                    Handle(ShapeFix_Shape) sfs = new ShapeFix_Shape(reshaped);
+                    sfs->SetPrecision(1e-5);
+                    sfs->Perform();
+                    TopoDS_Shape cand = (!sfs->Shape().IsNull()) ? sfs->Shape() : reshaped;
+                    if (validate_split_result(cand)) {
+                        return finalize_solid(cand, "SplitFace");
+                    }
+                }
+            }
+        }
+
+        throw std::runtime_error(
+            "E_OPERATION_FAILED|SplitFace could not produce a valid watertight split solid");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SplitFace error: ") + occt_err_msg(ex));
+    }
 }
 
 std::unique_ptr<ShapeHandle> apply_fillet(
@@ -1189,7 +1947,9 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
         if (count_x == 1 && count_z == 1) {
             return finalize_solid(shape.shape, "LinearPattern");
         }
-        TopoDS_Shape acc = shape.shape;
+        std::vector<TopoDS_Shape> instances;
+        instances.reserve(static_cast<size_t>(total_instances - 1));
+        TopTools_ListOfShape tool_list;
         uint32_t instance_idx = 1;
         for (uint32_t ix = 0; ix < count_x; ++ix) {
             for (uint32_t iz = 0; iz < count_z; ++iz) {
@@ -1198,23 +1958,58 @@ std::unique_ptr<ShapeHandle> linear_pattern_shape(
                 gp_Trsf trsf;
                 trsf.SetTranslation(gp_Vec(ix * spacing_x, 0.0, iz * spacing_z));
                 BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
-                if (!xf.IsDone()) {
+                if (!xf.IsDone() || xf.Shape().IsNull()) {
                     throw std::runtime_error(
                         "E_OPERATION_FAILED|LinearPattern transform failed at instance #" +
                         std::to_string(instance_idx));
                 }
-                BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
-                fuse.SetFuzzyValue(1e-4);
-                fuse.Build();
-                if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
-                    throw std::runtime_error(
-                        "E_BOOLEAN_FAILED|LinearPattern boolean fuse failed at instance #" +
-                        std::to_string(instance_idx));
-                }
-                acc = fuse.Shape();
+                instances.push_back(xf.Shape());
+                tool_list.Append(xf.Shape());
             }
         }
-        return finalize_solid(acc, "LinearPattern");
+
+        // Single-pass multi-body batch fuse first
+        try {
+            TopTools_ListOfShape args;
+            args.Append(shape.shape);
+            BRepAlgoAPI_Fuse batch_fuse;
+            batch_fuse.SetArguments(args);
+            batch_fuse.SetTools(tool_list);
+            batch_fuse.SetNonDestructive(Standard_True);
+            batch_fuse.SetRunParallel(Standard_True);
+            batch_fuse.SetFuzzyValue(1e-4);
+            batch_fuse.Build();
+            if (batch_fuse.IsDone() && !batch_fuse.HasErrors() && !batch_fuse.Shape().IsNull()) {
+                return finalize_boolean_result(batch_fuse.Shape(), "LinearPattern");
+            }
+        } catch (const Standard_Failure&) {
+            // Fall back to strict sequential fuse below
+        } catch (const std::runtime_error&) {
+            // Fall back to strict sequential fuse below
+        }
+
+        // Strict sequential fallback (aborts with explicit error if any instance fails)
+        TopoDS_Shape acc = shape.shape;
+        for (size_t i = 0; i < instances.size(); ++i) {
+            TopTools_ListOfShape args;
+            args.Append(acc);
+            TopTools_ListOfShape tools;
+            tools.Append(instances[i]);
+            BRepAlgoAPI_Fuse fuse;
+            fuse.SetArguments(args);
+            fuse.SetTools(tools);
+            fuse.SetNonDestructive(Standard_True);
+            fuse.SetRunParallel(Standard_True);
+            fuse.SetFuzzyValue(1e-4);
+            fuse.Build();
+            if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
+                throw std::runtime_error(
+                    "E_BOOLEAN_FAILED|LinearPattern boolean fuse failed at instance #" +
+                    std::to_string(i + 2));
+            }
+            acc = fuse.Shape();
+        }
+        return finalize_boolean_result(acc, "LinearPattern");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT LinearPattern error: ") + occt_err_msg(ex));
     }
@@ -1244,27 +2039,65 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
         }
         gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
         double step_rad = (total_angle_deg * M_PI / 180.0) / static_cast<double>(count);
-        TopoDS_Shape acc = shape.shape;
+
+        std::vector<TopoDS_Shape> instances;
+        instances.reserve(static_cast<size_t>(count - 1));
+        TopTools_ListOfShape tool_list;
         for (uint32_t i = 1; i < count; ++i) {
             gp_Trsf trsf;
             trsf.SetRotation(axis, step_rad * static_cast<double>(i));
             BRepBuilderAPI_Transform xf(shape.shape, trsf, true);
-            if (!xf.IsDone()) {
+            if (!xf.IsDone() || xf.Shape().IsNull()) {
                 throw std::runtime_error(
                     "E_OPERATION_FAILED|CircularPattern transform failed at instance #" +
                     std::to_string(i + 1));
             }
-            BRepAlgoAPI_Fuse fuse(acc, xf.Shape());
+            instances.push_back(xf.Shape());
+            tool_list.Append(xf.Shape());
+        }
+
+        // Single-pass multi-body batch fuse first
+        try {
+            TopTools_ListOfShape args;
+            args.Append(shape.shape);
+            BRepAlgoAPI_Fuse batch_fuse;
+            batch_fuse.SetArguments(args);
+            batch_fuse.SetTools(tool_list);
+            batch_fuse.SetNonDestructive(Standard_True);
+            batch_fuse.SetRunParallel(Standard_True);
+            batch_fuse.SetFuzzyValue(1e-4);
+            batch_fuse.Build();
+            if (batch_fuse.IsDone() && !batch_fuse.HasErrors() && !batch_fuse.Shape().IsNull()) {
+                return finalize_boolean_result(batch_fuse.Shape(), "CircularPattern");
+            }
+        } catch (const Standard_Failure&) {
+            // Fall back to strict sequential fuse below
+        } catch (const std::runtime_error&) {
+            // Fall back to strict sequential fuse below
+        }
+
+        // Strict sequential fallback (aborts with explicit error if any instance fails)
+        TopoDS_Shape acc = shape.shape;
+        for (size_t i = 0; i < instances.size(); ++i) {
+            TopTools_ListOfShape args;
+            args.Append(acc);
+            TopTools_ListOfShape tools;
+            tools.Append(instances[i]);
+            BRepAlgoAPI_Fuse fuse;
+            fuse.SetArguments(args);
+            fuse.SetTools(tools);
+            fuse.SetNonDestructive(Standard_True);
+            fuse.SetRunParallel(Standard_True);
             fuse.SetFuzzyValue(1e-4);
             fuse.Build();
             if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
                 throw std::runtime_error(
                     "E_BOOLEAN_FAILED|CircularPattern boolean fuse failed at instance #" +
-                    std::to_string(i + 1));
+                    std::to_string(i + 2));
             }
             acc = fuse.Shape();
         }
-        return finalize_solid(acc, "CircularPattern");
+        return finalize_boolean_result(acc, "CircularPattern");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT CircularPattern error: ") + occt_err_msg(ex));
     }
@@ -1352,8 +2185,18 @@ TessellationResult tessellate_shape(
     }
 
     try {
-        BRepMesh_IncrementalMesh mesher(shape.shape, linear_deflection, false, angular_deflection, true);
-        mesher.Perform();
+        IMeshTools_Parameters mesh_params;
+        mesh_params.Deflection = linear_deflection;
+        mesh_params.Angle = angular_deflection;
+        mesh_params.MinSize = std::max(linear_deflection * 0.1, 1e-3);
+        mesh_params.Relative = Standard_False;
+        mesh_params.InParallel = Standard_True;
+        mesh_params.InternalVerticesMode = Standard_True;
+        mesh_params.ControlSurfaceDeflection = Standard_True;
+        BRepMesh_IncrementalMesh mesher(shape.shape, mesh_params);
+        if (!mesher.IsDone()) {
+            mesher.Perform();
+        }
 
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
@@ -1572,6 +2415,70 @@ TessellationResult tessellate_shape(
         TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
         TopTools_IndexedDataMapOfShapeListOfShape edge_faces_map;
         TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces_map);
+
+        // Compute deterministic FNV-1a 64-bit adjacency_hash on each FaceMeta from sorted
+        // (adjacent_face_surface_type_u8, quantized_area_mm2) across all edge-adjacent faces.
+        {
+            const size_t num_faces = out.faces.size();
+            std::vector<std::vector<uint32_t>> adj_ids(num_faces);
+            for (int e_idx = 1; e_idx <= edge_faces_map.Extent(); ++e_idx) {
+                const TopTools_ListOfShape& fl = edge_faces_map.FindFromIndex(e_idx);
+                std::vector<uint32_t> incident;
+                for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                    int fidx = face_map.FindIndex(it.Value());
+                    if (fidx >= 1 && static_cast<size_t>(fidx) <= num_faces) {
+                        uint32_t u = static_cast<uint32_t>(fidx - 1);
+                        if (std::find(incident.begin(), incident.end(), u) == incident.end()) {
+                            incident.push_back(u);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < incident.size(); ++i) {
+                    for (size_t j = i + 1; j < incident.size(); ++j) {
+                        uint32_t a = incident[i];
+                        uint32_t b = incident[j];
+                        auto& list_a = adj_ids[a];
+                        if (std::find(list_a.begin(), list_a.end(), b) == list_a.end()) {
+                            list_a.push_back(b);
+                        }
+                        auto& list_b = adj_ids[b];
+                        if (std::find(list_b.begin(), list_b.end(), a) == list_b.end()) {
+                            list_b.push_back(a);
+                        }
+                    }
+                }
+            }
+
+            for (size_t f = 0; f < num_faces; ++f) {
+                std::vector<std::pair<uint8_t, int64_t>> sigs;
+                sigs.reserve(adj_ids[f].size());
+                for (uint32_t nb : adj_ids[f]) {
+                    const FaceMeta& nfm = out.faces[nb];
+                    double area_val = std::isfinite(nfm.area) ? std::abs(nfm.area) : 0.0;
+                    int64_t q_area = static_cast<int64_t>(std::llround(area_val * 10.0));
+                    sigs.emplace_back(nfm.surface_type, q_area);
+                }
+                std::sort(sigs.begin(), sigs.end());
+
+                uint64_t h = 14695981039346656037ULL;
+                auto mix_u8 = [&](uint8_t byte) {
+                    h ^= static_cast<uint64_t>(byte);
+                    h *= 1099511628211ULL;
+                };
+                uint32_t cnt = static_cast<uint32_t>(sigs.size());
+                for (int b = 0; b < 4; ++b) {
+                    mix_u8(static_cast<uint8_t>((cnt >> (b * 8)) & 0xFF));
+                }
+                for (const auto& kv : sigs) {
+                    mix_u8(kv.first);
+                    uint64_t qa = static_cast<uint64_t>(kv.second);
+                    for (int b = 0; b < 8; ++b) {
+                        mix_u8(static_cast<uint8_t>((qa >> (b * 8)) & 0xFF));
+                    }
+                }
+                out.faces[f].adjacency_hash = h;
+            }
+        }
         for (int e_idx = 1; e_idx <= edge_map.Extent(); ++e_idx) {
             const TopoDS_Edge& edge = TopoDS::Edge(edge_map(e_idx));
             if (BRep_Tool::Degenerated(edge)) {

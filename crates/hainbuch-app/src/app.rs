@@ -126,14 +126,14 @@ impl HainbuchCadApp {
                 {
                     let toast = if let Some(ref asm) = env.assembly {
                         format!(
-                            "Hainbuch CAD 4.3 bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
+                            "Hainbuch CAD 4.4 bereit - MCP Baugruppe geladen: {} ({} Komp.) [{}]",
                             asm.name,
                             asm.components.len(),
                             env.event
                         )
                     } else {
                         format!(
-                            "Hainbuch CAD 4.3 bereit - MCP Live-Sync geladen: {} [{}]",
+                            "Hainbuch CAD 4.4 bereit - MCP Live-Sync geladen: {} [{}]",
                             env.doc.name, env.event
                         )
                     };
@@ -143,7 +143,7 @@ impl HainbuchCadApp {
                         PartDocument::sample_hainbuch_flange(),
                         None,
                         env.seq,
-                        "Hainbuch CAD 4.3 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                        "Hainbuch CAD 4.4 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
                             .to_string(),
                         false,
                     )
@@ -153,7 +153,7 @@ impl HainbuchCadApp {
                     PartDocument::sample_hainbuch_flange(),
                     None,
                     0,
-                    "Hainbuch CAD 4.3 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
+                    "Hainbuch CAD 4.4 bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)"
                         .to_string(),
                     false,
                 )
@@ -721,13 +721,32 @@ impl HainbuchCadApp {
             return;
         }
 
-        let mut cmd = PendingFeatureCmd::start_with_mesh(
+        let needs_solid = matches!(
+            cmd_type,
+            PendingFeatureType::DeleteFace
+                | PendingFeatureType::MoveFace
+                | PendingFeatureType::SplitFace
+                | PendingFeatureType::DeepHeal
+        );
+        if needs_solid && self.ctrl.solid.is_none() {
+            self.status_toast =
+                "Benoetigt zuerst einen 3D-Volumenkoerper (Skizze -> Austragen).".into();
+            return;
+        }
+
+        let mut cmd = match PendingFeatureCmd::try_start_with_mesh(
             cmd_type,
             sk_id,
             &self.selection.selected_edges,
             &self.selection.selected_faces,
             Some(&self.ctrl.mesh),
-        );
+        ) {
+            Ok(c) => c,
+            Err(err_msg) => {
+                self.status_toast = err_msg;
+                return;
+            }
+        };
         cmd.update_preview_if_needed(
             &self.ctrl.doc,
             &self.ctrl.resolved_planes,
@@ -744,30 +763,43 @@ impl HainbuchCadApp {
 
     fn commit_pending_feature(&mut self) {
         if let Some(ref cmd) = self.pending_cmd {
-            if let FeatureKind::Shell {
-                remove_face_ids, ..
-            } = &cmd.kind
-            {
-                if remove_face_ids.is_empty() {
-                    self.status_toast =
-                        "Wandstaerke (Shell) erfordert mindestens 1 ausgewaehlte Oeffnungsflaeche im 3D-Viewport."
-                            .into();
-                    return;
-                }
+            if let Err(err_msg) = cmd.validate_before_commit() {
+                self.status_toast = err_msg;
+                return;
             }
         }
         let Some(cmd) = self.pending_cmd.take() else {
             return;
         };
-        self.ctrl.push_undo_labeled(format!("Feature: {}", cmd.name));
-        let fid = self.ctrl.doc.push_feature(cmd.name.clone(), cmd.kind);
-        self.tree_state.selected_feature = Some(fid);
-        self.ctrl.rebuild();
-        self.featureworks_report = None;
-        self.status_toast = format!(
-            "Feature '{}' (#{fid}) uebernommen ({:.1} ms)",
-            cmd.name, self.ctrl.rebuild_ms
-        );
+        let cmd_name = cmd.name.clone();
+        let is_deep_heal = matches!(cmd.kind, FeatureKind::DeepHeal);
+        match cmd.commit(&mut self.ctrl) {
+            Ok(fid) => {
+                self.tree_state.selected_feature = Some(fid);
+                self.featureworks_report = None;
+                if is_deep_heal {
+                    if let Some(ref hr) = self.ctrl.last_heal_report {
+                        self.status_toast = format!(
+                            "Geometrie geheilt: {} -> {} Flaechen, {} -> {} Kanten",
+                            hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
+                        );
+                    } else {
+                        self.status_toast = format!(
+                            "Geometrie geheilt (#{fid}, {:.1} ms)",
+                            self.ctrl.rebuild_ms
+                        );
+                    }
+                } else {
+                    self.status_toast = format!(
+                        "Feature '{cmd_name}' (#{fid}) uebernommen ({:.1} ms)",
+                        self.ctrl.rebuild_ms
+                    );
+                }
+            }
+            Err(err_msg) => {
+                self.status_toast = err_msg;
+            }
+        }
     }
 
     fn start_smart_sketch(&mut self) {
@@ -2055,6 +2087,21 @@ impl HainbuchCadApp {
                                     ui.close_menu();
                                 }
                                 ui.separator();
+                                if ui.button("Flaeche verschieben...").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::MoveFace));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flaeche loeschen & schliessen").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::DeleteFace));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flaeche teilen...").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::SplitFace));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                             } else if fm.is_cylindrical {
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -2080,6 +2127,39 @@ impl HainbuchCadApp {
                                 }
                                 if ui.button("Tangentialebene...").clicked() {
                                     ctx_tangent_plane_face = Some(fm.id);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Flaeche verschieben...").clicked() {
+                                    ctx_start_face_cmd = Some((fm.id, PendingFeatureType::MoveFace));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flaeche loeschen & schliessen").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::DeleteFace));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flaeche teilen...").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::SplitFace));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("3D-Flaeche #{}", fm.id))
+                                        .strong()
+                                        .color(CAD_NAVY),
+                                );
+                                ui.separator();
+                                if ui.button("Flaeche loeschen & schliessen").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::DeleteFace));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flaeche teilen...").clicked() {
+                                    ctx_start_face_cmd =
+                                        Some((fm.id, PendingFeatureType::SplitFace));
                                     ui.close_menu();
                                 }
                                 ui.separator();
@@ -2453,6 +2533,34 @@ impl HainbuchCadApp {
                                 },
                             )
                         }),
+                        FeatureKind::MoveFace {
+                            face_id, offset_mm, ..
+                        } => self
+                            .ctrl
+                            .mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == *face_id && f.is_planar)
+                            .map(|fm| {
+                                (
+                                    3u8,
+                                    DragGizmoSpec {
+                                        base_world: Vec3::new(
+                                            fm.centroid[0],
+                                            fm.centroid[1],
+                                            fm.centroid[2],
+                                        ),
+                                        axis_world: Vec3::new(
+                                            fm.normal[0],
+                                            fm.normal[1],
+                                            fm.normal[2],
+                                        ),
+                                        value_mm: *offset_mm,
+                                        label: format!("Versatz: {:+.1} mm", *offset_mm),
+                                        color: CAD_BLUE,
+                                    },
+                                )
+                            }),
                         _ => None,
                     }
                 } else if self.section.enabled
@@ -2527,6 +2635,14 @@ impl HainbuchCadApp {
                                 self.section.plane1.offset_mm =
                                     (self.section.plane1.offset_mm + delta_mm as f32)
                                         .clamp(-500.0, 500.0);
+                            }
+                            3 => {
+                                if let Some(ref mut cmd) = self.pending_cmd {
+                                    if let FeatureKind::MoveFace { offset_mm, .. } = &mut cmd.kind {
+                                        *offset_mm = (*offset_mm + delta_mm).clamp(-500.0, 500.0);
+                                        cmd.preview_dirty = true;
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -4121,6 +4237,35 @@ impl eframe::App for HainbuchCadApp {
             }
             DialogAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);
+            }
+            DialogAction::RunDeepHeal => {
+                if self.ctrl.solid.is_none() {
+                    self.status_toast =
+                        "Geometrie heilen benoetigt einen 3D-Volumenkoerper.".into();
+                } else {
+                    self.ctrl.push_undo_labeled("Geometrie heilen (Deep Heal)");
+                    let fid = self.ctrl.doc.add_deep_heal("Geometrie heilen");
+                    self.tree_state.selected_feature = Some(fid);
+                    self.ctrl.rebuild();
+                    self.featureworks_report = self.ctrl.solid.as_ref().map(|s| {
+                        hainbuch_core::featureworks::recognize_brep_features(
+                            s,
+                            &self.ctrl.mesh,
+                            &self.ctrl.detected_threads,
+                        )
+                    });
+                    if let Some(ref hr) = self.ctrl.last_heal_report {
+                        self.status_toast = format!(
+                            "Geometrie geheilt: {} -> {} Flaechen, {} -> {} Kanten",
+                            hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
+                        );
+                    } else {
+                        self.status_toast = format!(
+                            "Geometrie geheilt (#{fid}, {:.1} ms)",
+                            self.ctrl.rebuild_ms
+                        );
+                    }
+                }
             }
         }
 

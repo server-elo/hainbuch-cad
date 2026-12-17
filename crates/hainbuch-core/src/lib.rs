@@ -34,7 +34,7 @@ use hainbuch_kernel::{
     BrepSolid, EdgeInfo, FaceInfo, KernelError, MassProperties, PlaneFrame, RenderMesh,
 };
 pub use hainbuch_kernel::{
-    CurveKind, GeometryAuditReport, KernelErrorCode, ProjectedCurve2D, SurfaceKind,
+    CurveKind, DeepHealReport, GeometryAuditReport, KernelErrorCode, ProjectedCurve2D, SurfaceKind,
 };
 use hainbuch_sketch::{ClosedProfile2D, Sketch2D, SolveReport, SolveStatus, WireSegment2D};
 use serde::{Deserialize, Serialize};
@@ -622,6 +622,8 @@ pub struct FaceSignature {
     pub area_mm2: Option<f64>,
     #[serde(default)]
     pub is_internal: Option<bool>,
+    #[serde(default)]
+    pub adjacency_hash: u64,
 }
 
 impl From<&FaceInfo> for FaceSignature {
@@ -637,6 +639,7 @@ impl From<&FaceInfo> for FaceSignature {
             bbox_max: Some(f.bbox_max),
             area_mm2: Some(f.area_mm2),
             is_internal: Some(f.is_internal),
+            adjacency_hash: f.adjacency_hash,
         }
     }
 }
@@ -865,6 +868,70 @@ pub enum FeatureKind {
         #[serde(default)]
         is_internal: bool,
     },
+    /// Direct editing: delete selected faces and close surrounding surfaces.
+    DeleteFace {
+        face_ids: Vec<u32>,
+        #[serde(default)]
+        face_signatures: Vec<FaceSignature>,
+    },
+    /// Direct editing: offset a planar or cylindrical face along its outward normal.
+    MoveFace {
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        offset_mm: f64,
+    },
+    /// Direct editing: split a face along its intersection with a reference plane.
+    SplitFace {
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_signature: Option<FaceSignature>,
+        plane: PlaneRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_feature_id: Option<FeatureId>,
+    },
+    /// Multi-stage B-Rep geometry healing (wireframe repair, small-face cleanup, domain unification).
+    DeepHeal,
+}
+
+impl FeatureKind {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            FeatureKind::Sketch { .. } => "Skizze",
+            FeatureKind::SketchOnFace { .. } => "Skizze auf Flaeche",
+            FeatureKind::ExtrudeBoss { .. } => "Linear ausgetragen (Aufsatz)",
+            FeatureKind::ExtrudeCut { .. } => "Linear ausgetragen (Schnitt)",
+            FeatureKind::HoleWizard { .. } => "Bohrungsassistent",
+            FeatureKind::CircularHolePattern { .. } => "Kreisfoermiges Bohrungsmuster",
+            FeatureKind::Fillet { .. } => "Verrundung",
+            FeatureKind::Chamfer { .. } => "Fase",
+            FeatureKind::AsymmetricChamfer { .. } => "Asymmetrische Fase",
+            FeatureKind::Shell { .. } => "Wandstaerke",
+            FeatureKind::LoftConic { .. } => "Ausformung",
+            FeatureKind::RevolveBoss { .. } => "Rotationsaufsatz",
+            FeatureKind::MirrorBody { .. } => "Koerper spiegeln",
+            FeatureKind::SweepPipe { .. } => "Rohraustragung",
+            FeatureKind::Draft { .. } => "Formschraege",
+            FeatureKind::LinearPattern { .. } => "Lineares Muster",
+            FeatureKind::CircularBodyPattern { .. } => "Kreisfoermiges Muster",
+            FeatureKind::RefPlane { .. } => "Bezugsebene",
+            FeatureKind::RefAxis { .. } => "Bezugsachse",
+            FeatureKind::RefPoint { .. } => "Bezugspunkt",
+            FeatureKind::Rib { .. } => "Rippe",
+            FeatureKind::MultiSketchLoft { .. } => "Mehrfach-Ausformung",
+            FeatureKind::ImportedStep { .. } => "STEP-Import",
+            FeatureKind::BooleanCombine { .. } => "Boolesche Kombination",
+            FeatureKind::RevolveCut { .. } => "Rotationsschnitt",
+            FeatureKind::SweepProfile { .. } => "Profilaustragung",
+            FeatureKind::Thread { .. } => "Gewinde",
+            FeatureKind::Knurl { .. } => "Raendelung",
+            FeatureKind::Groove { .. } => "Einstich",
+            FeatureKind::DeleteFace { .. } => "Flaeche loeschen",
+            FeatureKind::MoveFace { .. } => "Flaeche verschieben",
+            FeatureKind::SplitFace { .. } => "Flaeche teilen",
+            FeatureKind::DeepHeal => "Geometrie heilen",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -927,6 +994,10 @@ impl FeatureNode {
             FeatureKind::Thread { .. } => "[TH]",
             FeatureKind::Knurl { .. } => "[KN]",
             FeatureKind::Groove { .. } => "[GR]",
+            FeatureKind::DeleteFace { .. } => "[DF]",
+            FeatureKind::MoveFace { .. } => "[MF]",
+            FeatureKind::SplitFace { .. } => "[TL]",
+            FeatureKind::DeepHeal => "[HL]",
         }
     }
 }
@@ -1069,6 +1140,7 @@ pub struct RebuildOutput {
     pub detected_knurls: Vec<DetectedKnurl>,
     pub feature_timings: Vec<FeatureTiming>,
     pub geometry_audit: Option<GeometryAuditReport>,
+    pub last_heal_report: Option<DeepHealReport>,
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
@@ -1114,6 +1186,7 @@ struct EvalState {
     cached_mesh: Option<RenderMesh>,
     explicit_threads: Vec<DetectedThread>,
     detected_knurls: Vec<DetectedKnurl>,
+    last_heal_report: Option<DeepHealReport>,
     diagnostics: Vec<FeatureDiagnostic>,
     last_evaluated_id: Option<FeatureId>,
     solid_generation: u64,
@@ -1136,6 +1209,7 @@ impl EvalState {
             cached_mesh: None,
             explicit_threads: Vec::new(),
             detected_knurls: Vec::new(),
+            last_heal_report: None,
             diagnostics: Vec::new(),
             last_evaluated_id: None,
             solid_generation: 0,
@@ -1194,6 +1268,7 @@ impl EvalState {
             cached_mesh: self.cached_mesh.clone(),
             explicit_threads: self.explicit_threads.clone(),
             detected_knurls: self.detected_knurls.clone(),
+            last_heal_report: self.last_heal_report.clone(),
             diagnostics: self.diagnostics.clone(),
             last_evaluated_id: self.last_evaluated_id,
             solid_generation: self.solid_generation,
@@ -1328,6 +1403,9 @@ impl PartDocument {
                 if let Some(p) = self.feature(pid) {
                     let is_direct_ref = match &target_kind {
                         FeatureKind::Sketch {
+                            plane_feature_id, ..
+                        }
+                        | FeatureKind::SplitFace {
                             plane_feature_id, ..
                         } => *plane_feature_id == Some(pid),
                         FeatureKind::RefPlane {
@@ -1554,6 +1632,79 @@ impl PartDocument {
             kind,
         });
         id
+    }
+
+    pub fn add_delete_face(
+        &mut self,
+        name: impl Into<String>,
+        face_ids: Vec<u32>,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signatures = match mesh {
+            Some(m) => face_ids
+                .iter()
+                .filter_map(|&fid| m.faces.iter().find(|f| f.id == fid).map(FaceSignature::from))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.push_feature(
+            name,
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            },
+        )
+    }
+
+    pub fn add_move_face(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        offset_mm: f64,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                offset_mm,
+            },
+        )
+    }
+
+    pub fn add_split_face(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        plane: PlaneRef,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                plane,
+                plane_feature_id: None,
+            },
+        )
+    }
+
+    pub fn add_deep_heal(&mut self, name: impl Into<String>) -> FeatureId {
+        self.push_feature(name, FeatureKind::DeepHeal)
     }
 
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
@@ -2025,6 +2176,7 @@ impl PartDocument {
             detected_knurls,
             feature_timings,
             geometry_audit,
+            last_heal_report: state.last_heal_report,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
@@ -2119,6 +2271,9 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::Groove { offset_mm, .. }, "offset_mm") => *offset_mm = val,
         (FeatureKind::Groove { width_mm, .. }, "width_mm") => *width_mm = val,
         (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = val,
+        (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = val,
+        (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = val,
         (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
             *bolt_circle_dia_mm = val
         }
@@ -4535,6 +4690,265 @@ impl EvalState {
                     }
                 }
             }
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                if face_ids.is_empty() && face_signatures.is_empty() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Flaeche loeschen erfordert mindestens eine ausgewaehlte Flaeche",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                } else {
+                    let target_ids = if !face_signatures.is_empty() {
+                        let res = {
+                            let mesh = self.get_or_build_resolve_mesh().unwrap();
+                            resolve_faces(mesh, face_ids, face_signatures)
+                        };
+                        if let Some(&idx) = res.ambiguous.first() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                format!("Flaechenreferenz #{idx} mehrdeutig – bitte neu auswaehlen"),
+                            ));
+                            return;
+                        }
+                        if let Some(&idx) = res.missing.first() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Flaechenreferenz #{idx} nicht mehr gefunden"),
+                            ));
+                            return;
+                        }
+                        if res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaechen nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        for (idx, diff) in res.uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!("Flaechenreferenz #{idx} unsicher (Abweichung {diff:.1})"),
+                            ));
+                        }
+                        res.ids
+                    } else {
+                        if face_ids.iter().any(|&id| id == 0) {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                "Flaechen-IDs muessen 1-basiert sein",
+                            ));
+                            return;
+                        }
+                        face_ids.clone()
+                    };
+
+                    let res = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .delete_faces(&target_ids);
+                    match res {
+                        Ok(healed) => self.set_solid(Some(healed)),
+                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                offset_mm,
+            } => {
+                if !offset_mm.is_finite()
+                    || offset_mm.abs() < 1e-4
+                    || offset_mm.abs() > 1e5
+                {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Versatz muss endlich sein und betragsmaessig zwischen 0,0001 mm und 100000 mm liegen",
+                    ));
+                } else if face_signature.is_none() && *face_id == 0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Flaeche verschieben erfordert eine gueltige Flaechenreferenz",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                } else {
+                    let target_id = if let Some(sig) = face_signature {
+                        let res = {
+                            let mesh = self.get_or_build_resolve_mesh().unwrap();
+                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
+                        };
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaeche nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        for (idx, diff) in res.uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!("Flaechenreferenz #{idx} unsicher (Abweichung {diff:.1})"),
+                            ));
+                        }
+                        res.ids[0]
+                    } else {
+                        *face_id
+                    };
+
+                    let res = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .move_face(target_id, *offset_mm);
+                    match res {
+                        Ok(moved) => self.set_solid(Some(moved)),
+                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
+            FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                plane,
+                plane_feature_id,
+            } => {
+                if face_signature.is_none() && *face_id == 0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Flaeche teilen erfordert eine gueltige Flaechenreferenz",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                } else {
+                    let frame = if let Some(pid) = plane_feature_id {
+                        if self.failed_ref_planes.contains(pid) {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte Bezugsebene #{pid} ist fehlerhaft"),
+                            ));
+                            return;
+                        } else if let Some(&rf) = self.ref_planes.get(pid) {
+                            rf
+                        } else {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte Bezugsebene #{pid} nicht gefunden"),
+                            ));
+                            return;
+                        }
+                    } else {
+                        if !plane.is_valid() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::InvalidParameter,
+                                "Teilungsebene enthaelt ungueltigen Versatz oder Winkel",
+                            ));
+                            return;
+                        }
+                        plane.to_frame()
+                    };
+
+                    let target_id = if let Some(sig) = face_signature {
+                        let res = {
+                            let mesh = self.get_or_build_resolve_mesh().unwrap();
+                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
+                        };
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaeche nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        for (idx, diff) in res.uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!("Flaechenreferenz #{idx} unsicher (Abweichung {diff:.1})"),
+                            ));
+                        }
+                        res.ids[0]
+                    } else {
+                        *face_id
+                    };
+
+                    let res = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .split_face(target_id, &frame);
+                    match res {
+                        Ok(split) => self.set_solid(Some(split)),
+                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
+            FeatureKind::DeepHeal => {
+                if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                } else {
+                    let res = self.current_solid.as_ref().unwrap().deep_heal();
+                    match res {
+                        Ok((healed, report)) => {
+                            self.last_heal_report = Some(report);
+                            self.set_solid(Some(healed));
+                        }
+                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
         }
     }
 
@@ -5213,6 +5627,10 @@ fn resolve_faces(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[FaceSignature]) -> 
             if let (Some(bmin), Some(bmax)) = (sig.bbox_min, sig.bbox_max) {
                 score += 0.1 * (vec3_l1(f.bbox_min, bmin) + vec3_l1(f.bbox_max, bmax));
             }
+            if sig.adjacency_hash != 0 && f.adjacency_hash == sig.adjacency_hash {
+                // Deterministic tie-break score bonus for exact topological neighborhood match.
+                score -= 2.0;
+            }
 
             if score < best_score {
                 if best_id != Some(f.id) {
@@ -5232,7 +5650,8 @@ fn resolve_faces(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[FaceSignature]) -> 
                 missing.push(idx);
             }
             Some(id) => {
-                if second_score < f64::MAX && (second_score - best_score) < 1e-3 + 0.01 * best_score
+                if second_score < f64::MAX
+                    && (second_score - best_score) < 1e-3 + 0.01 * best_score.max(0.0)
                 {
                     ambiguous.push(idx);
                 } else if ids.contains(&id) {
@@ -6275,6 +6694,7 @@ mod tests {
             bbox_min: None,
             bbox_max: None,
             is_internal: None,
+            adjacency_hash: 0,
         };
         let mut sk2 = Sketch2D::new();
         sk2.add_circle(0.0, 0.0, 8.0, false);
@@ -6803,6 +7223,7 @@ mod tests {
             bbox_min: None,
             bbox_max: None,
             is_internal: None,
+            adjacency_hash: 0,
         };
         let def_parallel = RefPlaneDef::ParallelToFace {
             face_id: 1, // valid numeric ID on solid, MUST NOT be used as fallback!
@@ -7635,6 +8056,7 @@ mod tests {
             surface_type: SurfaceKind::Cylinder,
             bbox_min: [-10.0, 0.0, -10.0],
             bbox_max: [10.0, 20.0, 10.0],
+            adjacency_hash: 0,
         });
         let res = resolve_faces(&fake_mesh, &[7], &[ext_cyl_sig]);
         assert!(res.ids.is_empty() && res.missing == vec![0]);
@@ -7802,5 +8224,296 @@ mod tests {
         assert!(out2.feature_timings[0].from_cache);
         assert!(!out2.feature_timings.last().unwrap().from_cache);
         assert!(out2.geometry_audit.as_ref().expect("audit").is_valid);
+    }
+
+    #[test]
+    fn direct_edit_delete_face_move_face_split_face_and_deep_heal_in_document() {
+        let mut doc = PartDocument::empty("DirectEditTest");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk_id = doc.push_feature(
+            "SkizzeBasis",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let boss_id = doc.push_feature(
+            "BasisBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let hole_id = doc.push_feature(
+            "Durchgangsbohrung",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 20.0),
+                x_mm: 10.0,
+                y_mm: 0.0,
+                diameter_mm: 8.0,
+                depth_mm: 20.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                thread_designation: None,
+                modeled_thread_3d: false,
+            },
+        );
+
+        let base_out = doc.rebuild(0.2);
+        assert!(
+            !base_out.has_errors(),
+            "base rebuild errors: {:?}",
+            base_out.diagnostics
+        );
+        let expected_hole_vol = 40.0 * 40.0 * 20.0 - std::f64::consts::PI * 16.0 * 20.0;
+        assert!(
+            (base_out.mass_props.volume_mm3 - expected_hole_vol).abs() < 20.0,
+            "base volume mismatch: got {}, expected {}",
+            base_out.mass_props.volume_mm3,
+            expected_hole_vol
+        );
+
+        // 1. MoveFace: push top planar face (+Y) by +5 mm
+        let top_face = base_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9 && f.centroid[1] > 19.0)
+            .expect("top face must exist");
+        let move_id = doc.add_move_face("FlaecheVerschieben", top_face.id, 5.0, Some(&base_out.mesh));
+        assert_eq!(
+            doc.feature(move_id).unwrap().kind.kind_label(),
+            "Flaeche verschieben"
+        );
+        let after_move = doc.rebuild(0.2);
+        assert!(
+            !after_move.has_errors(),
+            "move_face rebuild errors: {:?}",
+            after_move.diagnostics
+        );
+        let expected_moved_vol = 40.0 * 40.0 * 25.0 - std::f64::consts::PI * 16.0 * 25.0;
+        assert!(
+            after_move.mass_props.volume_mm3 > base_out.mass_props.volume_mm3 + 5000.0,
+            "MoveFace +5 mm must increase volume: before={}, after={}",
+            base_out.mass_props.volume_mm3,
+            after_move.mass_props.volume_mm3
+        );
+        assert!(
+            (after_move.mass_props.volume_mm3 - expected_moved_vol).abs() < 25.0,
+            "MoveFace volume mismatch: got {}, expected {}",
+            after_move.mass_props.volume_mm3,
+            expected_moved_vol
+        );
+
+        // 2. SplitFace: split the moved top face along Right plane (X = 0)
+        let moved_top = after_move
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9 && f.centroid[1] > 24.0)
+            .expect("moved top face must exist");
+        let faces_before_split = after_move.mass_props.num_faces;
+        let split_id = doc.add_split_face(
+            "FlaecheTeilen",
+            moved_top.id,
+            PlaneRef::new(BasePlane::Right, 0.0),
+            Some(&after_move.mesh),
+        );
+        assert_eq!(
+            doc.feature(split_id).unwrap().kind.kind_label(),
+            "Flaeche teilen"
+        );
+        let after_split = doc.rebuild(0.2);
+        assert!(
+            !after_split.has_errors(),
+            "split_face rebuild errors: {:?}",
+            after_split.diagnostics
+        );
+        assert_eq!(
+            after_split.mass_props.num_faces,
+            faces_before_split + 1,
+            "SplitFace must add exactly 1 face"
+        );
+        assert!(
+            (after_split.mass_props.volume_mm3 - after_move.mass_props.volume_mm3).abs() < 5.0,
+            "SplitFace must preserve solid volume"
+        );
+
+        // 3. DeleteFace: remove the internal through-hole cylinder face(s) -> restores full 40x40x25 block volume
+        let hole_cyl_ids: Vec<u32> = after_split
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_cylindrical && f.is_internal)
+            .map(|f| f.id)
+            .collect();
+        assert!(!hole_cyl_ids.is_empty(), "internal hole cylinder face(s) must exist");
+        let del_id = doc.add_delete_face(
+            "BohrungEntfernen",
+            hole_cyl_ids,
+            Some(&after_split.mesh),
+        );
+        assert_eq!(
+            doc.feature(del_id).unwrap().kind.kind_label(),
+            "Flaeche loeschen"
+        );
+        let after_delete = doc.rebuild(0.2);
+        assert!(
+            !after_delete.has_errors(),
+            "delete_face rebuild errors: {:?}",
+            after_delete.diagnostics
+        );
+        let expected_full_vol = 40.0 * 40.0 * 25.0;
+        assert!(
+            (after_delete.mass_props.volume_mm3 - expected_full_vol).abs() < 25.0,
+            "DeleteFace on through-hole must restore full box volume: got {}, expected {}",
+            after_delete.mass_props.volume_mm3,
+            expected_full_vol
+        );
+
+        // 4. DeepHeal: run multi-stage healing pipeline
+        let heal_id = doc.add_deep_heal("GeometrieHeilen");
+        assert_eq!(
+            doc.feature(heal_id).unwrap().kind.kind_label(),
+            "Geometrie heilen"
+        );
+        let after_heal = doc.rebuild(0.2);
+        assert!(
+            !after_heal.has_errors(),
+            "deep_heal rebuild errors: {:?}",
+            after_heal.diagnostics
+        );
+        let heal_rep = after_heal
+            .last_heal_report
+            .as_ref()
+            .expect("DeepHeal must populate last_heal_report");
+        assert!(heal_rep.is_valid_after);
+        assert!(
+            (after_heal.mass_props.volume_mm3 - expected_full_vol).abs() < 25.0,
+            "DeepHeal must preserve valid volume"
+        );
+
+        // Verify DAG parent wiring
+        let dag = doc.dependency_graph();
+        assert!(dag.parents_of(move_id).contains(&hole_id));
+        assert!(dag.parents_of(split_id).contains(&move_id));
+        assert!(dag.parents_of(del_id).contains(&split_id));
+        assert!(dag.parents_of(heal_id).contains(&del_id));
+        assert!(dag.parents_of(hole_id).contains(&boss_id));
+
+        // 5. Rollback before DeleteFace -> hole returns!
+        doc.rollback_count = Some(5); // Sketch, Boss, Hole, MoveFace, SplitFace
+        let rolled = doc.rebuild(0.2);
+        assert!(!rolled.has_errors());
+        assert!(
+            (rolled.mass_props.volume_mm3 - expected_moved_vol).abs() < 25.0,
+            "rollback before DeleteFace must restore the hole"
+        );
+        doc.rollback_count = None;
+
+        // 6. .hcad JSON serialization roundtrip
+        let json = serde_json::to_string(&doc).expect("serialize .hcad");
+        let reloaded: PartDocument = serde_json::from_str(&json).expect("deserialize .hcad");
+        let reloaded_out = reloaded.rebuild(0.2);
+        assert!(
+            !reloaded_out.has_errors(),
+            "reloaded rebuild errors: {:?}",
+            reloaded_out.diagnostics
+        );
+        assert!(
+            (reloaded_out.mass_props.volume_mm3 - expected_full_vol).abs() < 25.0,
+            "reloaded volume mismatch"
+        );
+        assert!(reloaded_out.last_heal_report.is_some());
+
+        // 7. Strict error diagnostics: invalid MoveFace offset & missing FaceSignature
+        let mut err_doc = doc.clone();
+        let bad_move = err_doc.add_move_face("ZeroMove", 1, 0.0, None);
+        let bad_del = err_doc.push_feature(
+            "MissingDel",
+            FeatureKind::DeleteFace {
+                face_ids: vec![1],
+                face_signatures: vec![FaceSignature {
+                    centroid: [5000.0, 5000.0, 5000.0],
+                    normal: [0.0, 1.0, 0.0],
+                    is_planar: true,
+                    surface_type: Some(SurfaceKind::Sphere),
+                    ..Default::default()
+                }],
+            },
+        );
+        let err_out = err_doc.rebuild(0.2);
+        assert!(err_out
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == bad_move && d.code == DiagCode::InvalidParameter));
+        assert!(err_out
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == bad_del && d.code == DiagCode::MissingReference));
+    }
+
+    #[test]
+    fn face_signature_adjacency_hash_breaks_ties_deterministically() {
+        let face_a = hainbuch_kernel::FaceInfo {
+            id: 11,
+            area_mm2: 400.0,
+            centroid: [0.0, 20.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            is_planar: true,
+            is_cylindrical: false,
+            is_internal: false,
+            radius_mm: 0.0,
+            axis_origin: [0.0, 0.0, 0.0],
+            surface_type: SurfaceKind::Plane,
+            bbox_min: [-10.0, 20.0, -10.0],
+            bbox_max: [10.0, 20.0, 10.0],
+            adjacency_hash: 0x1111_2222_3333_4444,
+        };
+        let face_b = hainbuch_kernel::FaceInfo {
+            id: 22,
+            adjacency_hash: 0x9999_8888_7777_6666,
+            ..face_a.clone()
+        };
+
+        let sig_a = FaceSignature::from(&face_a);
+        assert_eq!(sig_a.adjacency_hash, 0x1111_2222_3333_4444);
+
+        let sig_b = FaceSignature::from(&face_b);
+        assert_eq!(sig_b.adjacency_hash, 0x9999_8888_7777_6666);
+
+        let mut mesh = RenderMesh::default();
+        mesh.faces.push(face_a.clone());
+        mesh.faces.push(face_b);
+
+        // Even with identical geometry, adjacency_hash deterministically selects face_a
+        let res_a = resolve_faces(&mesh, &[999], &[sig_a]);
+        assert_eq!(res_a.ids, vec![11]);
+        assert!(res_a.ambiguous.is_empty());
+        assert!(res_a.missing.is_empty());
+
+        // And sig_b deterministically selects face_b
+        let res_b = resolve_faces(&mesh, &[999], &[sig_b]);
+        assert_eq!(res_b.ids, vec![22]);
+        assert!(res_b.ambiguous.is_empty());
+        assert!(res_b.missing.is_empty());
+
+        // When both faces share the exact same adjacency_hash too, ambiguity is still reported
+        let mut tie_mesh = RenderMesh::default();
+        tie_mesh.faces.push(face_a.clone());
+        tie_mesh.faces.push(hainbuch_kernel::FaceInfo {
+            id: 33,
+            ..face_a.clone()
+        });
+        let res_tie = resolve_faces(&tie_mesh, &[11], &[FaceSignature::from(&face_a)]);
+        assert!(res_tie.ids.is_empty());
+        assert_eq!(res_tie.ambiguous, vec![0]);
     }
 }

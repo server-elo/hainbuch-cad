@@ -2014,6 +2014,7 @@ mod tests {
                 (axis_origin[1] + hy) as f32,
                 (axis_origin[2] + hz) as f32,
             ],
+            adjacency_hash: 0,
         }
     }
 
@@ -2057,6 +2058,7 @@ mod tests {
                 (center[1] + hy) as f32,
                 (center[2] + hz) as f32,
             ],
+            adjacency_hash: 0,
         }
     }
 
@@ -2335,6 +2337,7 @@ mod tests {
             surface_type: SurfaceKind::Cone,
             bbox_min: [-6.0, 20.0, -6.0],
             bbox_max: [6.0, 21.5, 6.0],
+            adjacency_hash: 0,
         });
         // Short Ø8 mm ring, length 1.2 mm (< 1.5 * 1.25 = 1.875 mm) -> must NOT match
         mesh.faces.push(make_cyl_face(

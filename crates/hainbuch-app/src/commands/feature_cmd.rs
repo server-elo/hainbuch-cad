@@ -2,6 +2,7 @@
 //! Eliminates silent hardcoded default creation: every 3D modeling feature opens in the
 //! PropertyManager first, renders a live translucent preview, and only commits 1 Undo step on OK.
 
+use crate::document::DocumentController;
 use hainbuch_core::threads::{
     cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
 };
@@ -9,7 +10,7 @@ use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
     PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane,
 };
-use hainbuch_kernel::{BrepSolid, PlaneFrame, RenderMesh};
+use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ pub enum PendingFeatureType {
     Thread,
     Knurl,
     Groove,
+    DeleteFace,
+    MoveFace,
+    SplitFace,
+    DeepHeal,
     RefPlane,
     RefAxis,
     RefPoint,
@@ -67,6 +72,10 @@ impl PendingFeatureType {
             PendingFeatureType::Thread => "GEWINDE (ISO / DIN)",
             PendingFeatureType::Knurl => "RAENDELN (DIN 82)",
             PendingFeatureType::Groove => "EINSTICH / FREISTICH",
+            PendingFeatureType::DeleteFace => "FLAECHE LOESCHEN (DEFEATURING)",
+            PendingFeatureType::MoveFace => "FLAECHE VERSCHIEBEN",
+            PendingFeatureType::SplitFace => "FLAECHE TEILEN",
+            PendingFeatureType::DeepHeal => "GEOMETRIE HEILEN (DEEP HEAL)",
             PendingFeatureType::RefPlane => "REFERENZEBENE",
             PendingFeatureType::RefAxis => "REFERENZACHSE",
             PendingFeatureType::RefPoint => "REFERENZPUNKT",
@@ -84,6 +93,7 @@ impl PendingFeatureType {
                 | PendingFeatureType::Thread
                 | PendingFeatureType::Knurl
                 | PendingFeatureType::Groove
+                | PendingFeatureType::DeleteFace
         )
     }
 
@@ -104,6 +114,20 @@ impl PendingFeatureType {
                 | PendingFeatureType::Thread
                 | PendingFeatureType::Knurl
                 | PendingFeatureType::Groove
+                | PendingFeatureType::DeleteFace
+                | PendingFeatureType::MoveFace
+                | PendingFeatureType::SplitFace
+        )
+    }
+
+    /// Direct-editing commands that strictly require an explicit 3D face selection
+    /// before starting (zero silent fallback to face #1).
+    pub fn requires_selected_face(self) -> bool {
+        matches!(
+            self,
+            PendingFeatureType::DeleteFace
+                | PendingFeatureType::MoveFace
+                | PendingFeatureType::SplitFace
         )
     }
 }
@@ -116,6 +140,7 @@ pub struct PendingFeatureCmd {
     pub preview_dirty: bool,
     pub preview_mesh: Option<Arc<RenderMesh>>,
     pub preview_plane_frame: Option<PlaneFrame>,
+    pub preview_heal_report: Option<DeepHealReport>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
     dirty_since: Option<Instant>,
@@ -132,6 +157,39 @@ impl PendingFeatureCmd {
         selected_faces: &[u32],
     ) -> Self {
         Self::start_with_mesh(cmd_type, sketch_id, selected_edges, selected_faces, None)
+    }
+
+    /// Checked entry point that enforces strict explicit 3D face selection for
+    /// direct-editing commands (`DeleteFace`, `MoveFace`, `SplitFace`) with zero silent fallback.
+    pub fn try_start_with_mesh(
+        cmd_type: PendingFeatureType,
+        sketch_id: Option<FeatureId>,
+        selected_edges: &[u32],
+        selected_faces: &[u32],
+        mesh: Option<&RenderMesh>,
+    ) -> Result<Self, String> {
+        if cmd_type.requires_selected_face() && selected_faces.is_empty() {
+            let msg = match cmd_type {
+                PendingFeatureType::DeleteFace => {
+                    "Flaeche loeschen: Bitte zuerst mindestens eine 3D-Flaeche im Viewport auswaehlen (kein automatischer Fallback)."
+                }
+                PendingFeatureType::MoveFace => {
+                    "Flaeche verschieben: Bitte zuerst eine planare oder zylindrische 3D-Flaeche im Viewport auswaehlen (kein automatischer Fallback)."
+                }
+                PendingFeatureType::SplitFace => {
+                    "Flaeche teilen: Bitte zuerst eine 3D-Flaeche im Viewport auswaehlen (kein automatischer Fallback)."
+                }
+                _ => "Bitte zuerst eine 3D-Flaeche im Viewport auswaehlen.",
+            };
+            return Err(msg.to_string());
+        }
+        Ok(Self::start_with_mesh(
+            cmd_type,
+            sketch_id,
+            selected_edges,
+            selected_faces,
+            mesh,
+        ))
     }
 
     pub fn start_with_mesh(
@@ -445,6 +503,71 @@ impl PendingFeatureCmd {
                     },
                 )
             }
+            PendingFeatureType::DeleteFace => {
+                let face_ids = selected_faces.to_vec();
+                let face_signatures = match mesh {
+                    Some(m) => face_ids
+                        .iter()
+                        .filter_map(|&fid| {
+                            m.faces.iter().find(|f| f.id == fid).map(FaceSignature::from)
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                (
+                    "Flaeche loeschen".into(),
+                    FeatureKind::DeleteFace {
+                        face_ids,
+                        face_signatures,
+                    },
+                )
+            }
+            PendingFeatureType::MoveFace => {
+                let face_id = selected_faces.last().copied().unwrap_or(0);
+                let face_signature = mesh.and_then(|m| {
+                    m.faces
+                        .iter()
+                        .find(|f| f.id == face_id)
+                        .map(FaceSignature::from)
+                });
+                let name = if face_id != 0 {
+                    format!("Flaeche #{face_id} verschieben")
+                } else {
+                    "Flaeche verschieben".into()
+                };
+                (
+                    name,
+                    FeatureKind::MoveFace {
+                        face_id,
+                        face_signature,
+                        offset_mm: 5.0,
+                    },
+                )
+            }
+            PendingFeatureType::SplitFace => {
+                let face_id = selected_faces.last().copied().unwrap_or(0);
+                let face_info = mesh.and_then(|m| m.faces.iter().find(|f| f.id == face_id));
+                let face_signature = face_info.map(FaceSignature::from);
+                let default_base = match face_info {
+                    Some(fi) if fi.normal[0].abs() > 0.7 => BasePlane::Front,
+                    _ => BasePlane::Right,
+                };
+                let name = if face_id != 0 {
+                    format!("Flaeche #{face_id} teilen")
+                } else {
+                    "Flaeche teilen".into()
+                };
+                (
+                    name,
+                    FeatureKind::SplitFace {
+                        face_id,
+                        face_signature,
+                        plane: PlaneRef::new(default_base, 0.0),
+                        plane_feature_id: None,
+                    },
+                )
+            }
+            PendingFeatureType::DeepHeal => ("Geometrie heilen".into(), FeatureKind::DeepHeal),
             PendingFeatureType::RefPlane => (
                 "Referenzebene".into(),
                 FeatureKind::RefPlane {
@@ -482,6 +605,7 @@ impl PendingFeatureCmd {
             preview_dirty: true,
             preview_mesh: None,
             preview_plane_frame: None,
+            preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
             dirty_since: None,
@@ -515,6 +639,7 @@ impl PendingFeatureCmd {
             preview_dirty: true,
             preview_mesh: None,
             preview_plane_frame: None,
+            preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
             dirty_since: None,
@@ -711,6 +836,54 @@ impl PendingFeatureCmd {
                     }
                 }
             }
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                if !faces.is_empty() && *face_ids != faces {
+                    *face_ids = faces.to_vec();
+                    *face_signatures = faces
+                        .iter()
+                        .filter_map(|&fid| mesh.faces.iter().find(|f| f.id == fid))
+                        .map(FaceSignature::from)
+                        .collect();
+                    self.preview_dirty = true;
+                }
+            }
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh
+                            .faces
+                            .iter()
+                            .find(|f| f.id == fid && (f.is_planar || f.is_cylindrical))
+                        {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
+            FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid) {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -821,11 +994,157 @@ impl PendingFeatureCmd {
             }
         }
 
+        if let FeatureKind::DeleteFace { face_ids, .. } = &self.kind {
+            if face_ids.is_empty() {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some(
+                    "Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen auswaehlen (kein automatischer Fallback)"
+                        .into(),
+                );
+                return false;
+            }
+        }
+        if let FeatureKind::MoveFace {
+            face_id, offset_mm, ..
+        } = &self.kind
+        {
+            if *face_id == 0 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some(
+                    "Bitte eine planare oder zylindrische Flaeche im 3D-Viewport auswaehlen (kein automatischer Fallback)"
+                        .into(),
+                );
+                return false;
+            }
+            if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some("Versatz muss ungleich 0 mm sein".into());
+                return false;
+            }
+        }
+        if let FeatureKind::SplitFace { face_id, .. } = &self.kind {
+            if *face_id == 0 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some(
+                    "Bitte eine 3D-Flaeche zum Teilen auswaehlen (kein automatischer Fallback)"
+                        .into(),
+                );
+                return false;
+            }
+        }
+
         self.preview_plane_frame = None;
+        self.preview_heal_report = None;
+
+        // Fast direct-editing & DeepHeal live ghost preview directly on the active B-Rep solid
+        if let Some(s) = solid {
+            match &self.kind {
+                FeatureKind::DeleteFace { face_ids, .. } => {
+                    match s.delete_faces(face_ids) {
+                        Ok(res) => {
+                            let m = res.tessellate(0.28, 0.35);
+                            if !m.positions.is_empty() {
+                                self.preview_mesh = Some(Arc::new(m));
+                                self.preview_revision = self.preview_revision.wrapping_add(1);
+                            } else {
+                                self.preview_mesh = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.preview_error = Some(e.to_string());
+                            self.preview_mesh = None;
+                        }
+                    }
+                    return false;
+                }
+                FeatureKind::MoveFace {
+                    face_id, offset_mm, ..
+                } => {
+                    match s.move_face(*face_id, *offset_mm) {
+                        Ok(res) => {
+                            let m = res.tessellate(0.28, 0.35);
+                            if !m.positions.is_empty() {
+                                self.preview_mesh = Some(Arc::new(m));
+                                self.preview_revision = self.preview_revision.wrapping_add(1);
+                            } else {
+                                self.preview_mesh = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.preview_error = Some(e.to_string());
+                            self.preview_mesh = None;
+                        }
+                    }
+                    return false;
+                }
+                FeatureKind::SplitFace {
+                    face_id,
+                    plane,
+                    plane_feature_id,
+                    ..
+                } => {
+                    let frame = if let Some(pid) = plane_feature_id {
+                        match resolved_planes.iter().find(|p| p.feature_id == Some(*pid)) {
+                            Some(rp) => rp.frame,
+                            None => {
+                                self.preview_error =
+                                    Some(format!("Bezugsebene #{pid} nicht aufgeloest"));
+                                self.preview_mesh = None;
+                                return false;
+                            }
+                        }
+                    } else {
+                        plane.to_frame()
+                    };
+                    match s.split_face(*face_id, &frame) {
+                        Ok(res) => {
+                            let m = res.tessellate(0.28, 0.35);
+                            if !m.positions.is_empty() {
+                                self.preview_mesh = Some(Arc::new(m));
+                                self.preview_revision = self.preview_revision.wrapping_add(1);
+                            } else {
+                                self.preview_mesh = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.preview_error = Some(e.to_string());
+                            self.preview_mesh = None;
+                        }
+                    }
+                    return false;
+                }
+                FeatureKind::DeepHeal => {
+                    match s.deep_heal() {
+                        Ok((healed, report)) => {
+                            self.preview_heal_report = Some(report);
+                            let m = healed.tessellate(0.28, 0.35);
+                            if !m.positions.is_empty() {
+                                self.preview_mesh = Some(Arc::new(m));
+                                self.preview_revision = self.preview_revision.wrapping_add(1);
+                            } else {
+                                self.preview_mesh = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.preview_error = Some(e.to_string());
+                            self.preview_mesh = None;
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
         let mut scratch = doc.clone();
         scratch.rollback_count = None;
         let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
         let out = scratch.rebuild_incremental(&mut self.rebuild_cache, 0.28);
+        self.preview_heal_report = out.last_heal_report;
         if let Some(diag) = out.diagnostics.iter().find(|d| d.feature_id == fid) {
             self.preview_error = Some(diag.message.clone());
             self.preview_mesh = None;
@@ -836,6 +1155,122 @@ impl PendingFeatureCmd {
             self.preview_mesh = None;
         }
         false
+    }
+
+    /// Validates strict face / parameter prerequisites before committing to the document.
+    pub fn validate_before_commit(&self) -> Result<(), String> {
+        match &self.kind {
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } if remove_face_ids.is_empty() => Err(
+                "Wandstaerke (Shell) erfordert mindestens 1 ausgewaehlte Oeffnungsflaeche im 3D-Viewport."
+                    .into(),
+            ),
+            FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => Err(
+                "Flaeche loeschen erfordert mindestens 1 ausgewaehlte Flaeche im 3D-Viewport."
+                    .into(),
+            ),
+            FeatureKind::MoveFace {
+                face_id, offset_mm, ..
+            } => {
+                if *face_id == 0 {
+                    return Err(
+                        "Flaeche verschieben erfordert eine ausgewaehlte Flaeche im 3D-Viewport."
+                            .into(),
+                    );
+                }
+                if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 {
+                    return Err("Flaeche verschieben: Versatz darf nicht 0 mm sein.".into());
+                }
+                Ok(())
+            }
+            FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => Err(
+                "Flaeche teilen erfordert eine ausgewaehlte Flaeche im 3D-Viewport.".into(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Commits this pending command into `ctrl` with a single atomic Undo snapshot,
+    /// using the typed `PartDocument` builders for Direct Editing and Deep Heal.
+    pub fn commit(self, ctrl: &mut DocumentController) -> Result<FeatureId, String> {
+        self.validate_before_commit()?;
+
+        ctrl.push_undo_labeled(format!("Feature: {}", self.name));
+        let mesh_ref = (!ctrl.mesh.faces.is_empty()).then_some(ctrl.mesh.as_ref());
+        let fid = match self.kind {
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                let id = ctrl.doc.add_delete_face(self.name, face_ids, mesh_ref);
+                if !face_signatures.is_empty() {
+                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                        if let FeatureKind::DeleteFace {
+                            face_signatures: ref mut sigs,
+                            ..
+                        } = node.kind
+                        {
+                            if sigs.is_empty() {
+                                *sigs = face_signatures;
+                            }
+                        }
+                    }
+                }
+                id
+            }
+            FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                offset_mm,
+            } => {
+                let id = ctrl
+                    .doc
+                    .add_move_face(self.name, face_id, offset_mm, mesh_ref);
+                if let Some(sig) = face_signature {
+                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                        if let FeatureKind::MoveFace {
+                            face_signature: ref mut s,
+                            ..
+                        } = node.kind
+                        {
+                            if s.is_none() {
+                                *s = Some(sig);
+                            }
+                        }
+                    }
+                }
+                id
+            }
+            FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                plane,
+                plane_feature_id,
+            } => {
+                let id = ctrl
+                    .doc
+                    .add_split_face(self.name, face_id, plane, mesh_ref);
+                if let Some(node) = ctrl.doc.feature_mut(id) {
+                    if let FeatureKind::SplitFace {
+                        face_signature: ref mut s,
+                        plane_feature_id: ref mut pfid,
+                        ..
+                    } = node.kind
+                    {
+                        if s.is_none() {
+                            *s = face_signature;
+                        }
+                        *pfid = plane_feature_id;
+                    }
+                }
+                id
+            }
+            FeatureKind::DeepHeal => ctrl.doc.add_deep_heal(self.name),
+            other => ctrl.doc.push_feature(self.name, other),
+        };
+        ctrl.rebuild();
+        Ok(fid)
     }
 }
 
@@ -893,6 +1328,7 @@ mod tests {
             surface_type: SurfaceKind::Cylinder,
             bbox_min: [-3.4, 6.6, 0.0],
             bbox_max: [3.4, 13.4, 20.0],
+            adjacency_hash: 0,
         });
 
         let cmd = PendingFeatureCmd::start_with_mesh(
@@ -921,5 +1357,211 @@ mod tests {
             }
             other => panic!("expected Thread, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn direct_edit_commands_reject_empty_face_selection_without_fallback() {
+        for cmd_ty in [
+            PendingFeatureType::DeleteFace,
+            PendingFeatureType::MoveFace,
+            PendingFeatureType::SplitFace,
+        ] {
+            let res = PendingFeatureCmd::try_start_with_mesh(cmd_ty, None, &[], &[], None);
+            assert!(
+                res.is_err(),
+                "{cmd_ty:?} must fail strictly when no face is selected"
+            );
+        }
+        // DeepHeal does not require a face selection
+        let heal = PendingFeatureCmd::try_start_with_mesh(
+            PendingFeatureType::DeepHeal,
+            None,
+            &[],
+            &[],
+            None,
+        );
+        assert!(heal.is_ok());
+    }
+
+    #[test]
+    fn direct_edit_move_split_delete_and_deep_heal_preview_and_commit_with_undo() {
+        // Build a simple 60x20x60 box with a through-hole so DeleteFace, MoveFace, SplitFace, and DeepHeal all succeed
+        let mut doc = PartDocument::empty("DirectEditTest");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "Basis",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Quader",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "Bohrung",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 15.0,
+                y_mm: 0.0,
+                diameter_mm: 10.0,
+                depth_mm: 30.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+
+        let mut ctrl = DocumentController::new(doc);
+        let orig_vol = ctrl.mass_props.volume_mm3;
+        assert!(ctrl.solid.is_some());
+
+        // 1. MoveFace on top planar face (+5 mm -> volume increases)
+        let top_face = ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top planar face")
+            .id;
+        let mut move_cmd = PendingFeatureCmd::try_start_with_mesh(
+            PendingFeatureType::MoveFace,
+            None,
+            &[],
+            &[top_face],
+            Some(&ctrl.mesh),
+        )
+        .expect("MoveFace with selected face");
+        move_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(move_cmd.preview_error.is_none(), "MoveFace preview error: {:?}", move_cmd.preview_error);
+        assert!(move_cmd.preview_mesh.is_some());
+        let move_fid = move_cmd.commit(&mut ctrl).expect("MoveFace commit");
+        assert!(matches!(
+            ctrl.doc.feature(move_fid).unwrap().kind,
+            FeatureKind::MoveFace { .. }
+        ));
+        assert!(ctrl.mass_props.volume_mm3 > orig_vol + 100.0);
+        assert!(ctrl.undo.can_undo());
+
+        // 2. SplitFace on top planar face with Right plane (X=0) -> increases face count
+        let faces_before_split = ctrl.mesh.faces.len();
+        let top_face2 = ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top planar face")
+            .id;
+        let mut split_cmd = PendingFeatureCmd::try_start_with_mesh(
+            PendingFeatureType::SplitFace,
+            None,
+            &[],
+            &[top_face2],
+            Some(&ctrl.mesh),
+        )
+        .expect("SplitFace with selected face");
+        split_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(split_cmd.preview_error.is_none(), "SplitFace preview error: {:?}", split_cmd.preview_error);
+        assert!(split_cmd.preview_mesh.is_some());
+        let split_fid = split_cmd.commit(&mut ctrl).expect("SplitFace commit");
+        assert!(matches!(
+            ctrl.doc.feature(split_fid).unwrap().kind,
+            FeatureKind::SplitFace { .. }
+        ));
+        assert!(ctrl.mesh.faces.len() > faces_before_split);
+
+        // 3. DeleteFace on the internal cylindrical hole face(s) -> fills the hole
+        let vol_with_hole = ctrl.mass_props.volume_mm3;
+        let hole_faces: Vec<u32> = ctrl
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.is_cylindrical && f.is_internal)
+            .map(|f| f.id)
+            .collect();
+        assert!(!hole_faces.is_empty(), "internal hole face(s) must exist");
+        let mut del_cmd = PendingFeatureCmd::try_start_with_mesh(
+            PendingFeatureType::DeleteFace,
+            None,
+            &[],
+            &hole_faces,
+            Some(&ctrl.mesh),
+        )
+        .expect("DeleteFace with selected hole face(s)");
+        del_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(del_cmd.preview_error.is_none(), "DeleteFace preview error: {:?}", del_cmd.preview_error);
+        assert!(del_cmd.preview_mesh.is_some());
+        let del_fid = del_cmd.commit(&mut ctrl).expect("DeleteFace commit");
+        assert!(matches!(
+            ctrl.doc.feature(del_fid).unwrap().kind,
+            FeatureKind::DeleteFace { .. }
+        ));
+        assert!(
+            ctrl.diagnostics.is_empty(),
+            "DeleteFace diagnostics: {:?}",
+            ctrl.diagnostics
+        );
+        assert!(
+            ctrl.mass_props.volume_mm3 > vol_with_hole + 500.0,
+            "DeleteFace should fill hole: before={vol_with_hole}, after={}",
+            ctrl.mass_props.volume_mm3
+        );
+
+        // 4. DeepHeal preview + commit populates last_heal_report
+        let mut heal_cmd = PendingFeatureCmd::try_start_with_mesh(
+            PendingFeatureType::DeepHeal,
+            None,
+            &[],
+            &[],
+            Some(&ctrl.mesh),
+        )
+        .expect("DeepHeal start");
+        heal_cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(heal_cmd.preview_error.is_none(), "DeepHeal preview error: {:?}", heal_cmd.preview_error);
+        assert!(heal_cmd.preview_mesh.is_some());
+        assert!(heal_cmd.preview_heal_report.is_some());
+        let heal_fid = heal_cmd.commit(&mut ctrl).expect("DeepHeal commit");
+        assert!(matches!(
+            ctrl.doc.feature(heal_fid).unwrap().kind,
+            FeatureKind::DeepHeal
+        ));
+        assert!(ctrl.last_heal_report.is_some());
+        assert!(ctrl.last_heal_report.as_ref().unwrap().is_valid_after);
+
+        // Undo removes DeepHeal cleanly
+        assert!(ctrl.undo_step());
+        assert!(ctrl.doc.feature(heal_fid).is_none());
     }
 }

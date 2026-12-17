@@ -31,6 +31,7 @@ mod ffi {
         bmax_x: f32,
         bmax_y: f32,
         bmax_z: f32,
+        adjacency_hash: u64,
     }
 
     #[derive(Debug, Clone)]
@@ -169,10 +170,24 @@ mod ffi {
         issues: Vec<String>,
     }
 
+    #[derive(Debug, Clone)]
+    struct DeepHealFfiResult {
+        before_faces: u32,
+        after_faces: u32,
+        before_edges: u32,
+        after_edges: u32,
+        was_valid_before: bool,
+        is_valid_after: bool,
+        volume_before: f64,
+        volume_after: f64,
+        error: String,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
         type ShapeHandle;
+        type ShapeBatchBuilder;
 
         fn make_box(
             dx: f64,
@@ -278,6 +293,52 @@ mod ffi {
         fn boolean_fuse(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
         fn boolean_cut(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
         fn boolean_common(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+        fn unify_same_domain_shape(shape: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn new_shape_batch_builder() -> UniquePtr<ShapeBatchBuilder>;
+        fn add_shape_to_batch(batch: Pin<&mut ShapeBatchBuilder>, shape: &ShapeHandle);
+        fn fuse_many_shapes(
+            base: &ShapeHandle,
+            tools: &ShapeBatchBuilder,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+        fn cut_many_shapes(
+            base: &ShapeHandle,
+            tools: &ShapeBatchBuilder,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn deep_heal_shape(
+            shape: &ShapeHandle,
+            report: &mut DeepHealFfiResult,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn delete_faces_shape(
+            shape: &ShapeHandle,
+            face_ids: &[u32],
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn move_face_shape(
+            shape: &ShapeHandle,
+            face_id: u32,
+            offset_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn split_face_shape(
+            shape: &ShapeHandle,
+            face_id: u32,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
 
         fn apply_fillet(
             shape: &ShapeHandle,
@@ -916,7 +977,7 @@ impl SurfaceKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FaceInfo {
     pub id: u32,
     pub area_mm2: f64,
@@ -935,6 +996,8 @@ pub struct FaceInfo {
     pub bbox_min: [f32; 3],
     #[serde(default)]
     pub bbox_max: [f32; 3],
+    #[serde(default)]
+    pub adjacency_hash: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1156,6 +1219,111 @@ impl BrepSolid {
     pub fn intersect(&self, other: &BrepSolid) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::boolean_common(&self.inner, &other.inner)?,
+        })
+    }
+
+    /// Merges coplanar / coaxial same-domain faces and collinear edges while preserving
+    /// solid validity and volume within 0.5%.
+    pub fn unify_same_domain(&self) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::unify_same_domain_shape(&self.inner)?,
+        })
+    }
+
+    /// Multi-body single-pass Boolean union (`self ∪ tools[0] ∪ tools[1] ∪ ...`).
+    pub fn fuse_many(&self, tools: &[&BrepSolid]) -> Result<Self, KernelError> {
+        if tools.is_empty() {
+            return self.deep_copy();
+        }
+        let mut batch = ffi::new_shape_batch_builder();
+        for t in tools {
+            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner);
+        }
+        Ok(Self {
+            inner: ffi::fuse_many_shapes(&self.inner, &batch)?,
+        })
+    }
+
+    /// Multi-body single-pass Boolean subtraction (`self \ (tools[0] ∪ tools[1] ∪ ...)`).
+    pub fn cut_many(&self, tools: &[&BrepSolid]) -> Result<Self, KernelError> {
+        if tools.is_empty() {
+            return self.deep_copy();
+        }
+        let mut batch = ffi::new_shape_batch_builder();
+        for t in tools {
+            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner);
+        }
+        Ok(Self {
+            inner: ffi::cut_many_shapes(&self.inner, &batch)?,
+        })
+    }
+
+    /// Runs the extended multi-stage B-Rep deep healing pipeline (`ShapeFix_Shape`,
+    /// `ShapeFix_Wireframe`, guarded `ShapeFix_FixSmallFace`, and guarded `UnifySameDomain`).
+    pub fn deep_heal(&self) -> Result<(Self, DeepHealReport), KernelError> {
+        let mut raw = ffi::DeepHealFfiResult {
+            before_faces: 0,
+            after_faces: 0,
+            before_edges: 0,
+            after_edges: 0,
+            was_valid_before: false,
+            is_valid_after: false,
+            volume_before: 0.0,
+            volume_after: 0.0,
+            error: String::new(),
+        };
+        let inner = ffi::deep_heal_shape(&self.inner, &mut raw)?;
+        let report = DeepHealReport {
+            before_faces: raw.before_faces,
+            after_faces: raw.after_faces,
+            before_edges: raw.before_edges,
+            after_edges: raw.after_edges,
+            was_valid_before: raw.was_valid_before,
+            is_valid_after: raw.is_valid_after,
+            volume_before: raw.volume_before,
+            volume_after: raw.volume_after,
+            error: raw.error,
+        };
+        Ok((Self { inner }, report))
+    }
+
+    /// Direct editing: removes the selected 1-based face IDs (e.g. holes, fillets, pockets)
+    /// and closes the surrounding analytical surfaces via OCCT `BRepAlgoAPI_Defeaturing`.
+    pub fn delete_faces(&self, face_ids: &[u32]) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::delete_faces_shape(&self.inner, face_ids)?,
+        })
+    }
+
+    /// Direct editing: pushes or pulls a planar or cylindrical face by `offset_mm`.
+    /// Positive `offset_mm` pushes along the outward material normal (adds material on planar
+    /// and external cylindrical faces, shrinks internal holes); negative pulls inward.
+    pub fn move_face(&self, face_id: u32, offset_mm: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::move_face_shape(&self.inner, face_id, offset_mm)?,
+        })
+    }
+
+    /// Direct editing: splits the target face along its intersection with `plane` while keeping
+    /// a single watertight solid (SOLIDWORKS Split Line semantics).
+    pub fn split_face(&self, face_id: u32, plane: &PlaneFrame) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::split_face_shape(
+                &self.inner,
+                face_id,
+                plane.origin[0],
+                plane.origin[1],
+                plane.origin[2],
+                plane.u_axis[0],
+                plane.u_axis[1],
+                plane.u_axis[2],
+                plane.v_axis[0],
+                plane.v_axis[1],
+                plane.v_axis[2],
+                plane.normal[0],
+                plane.normal[1],
+                plane.normal[2],
+            )?,
         })
     }
 
@@ -1437,6 +1605,7 @@ impl BrepSolid {
                 surface_type: SurfaceKind::from_u8(f.surface_type),
                 bbox_min: [f.bmin_x, f.bmin_y, f.bmin_z],
                 bbox_max: [f.bmax_x, f.bmax_y, f.bmax_z],
+                adjacency_hash: f.adjacency_hash,
             })
             .collect();
         let edges = raw
@@ -1873,6 +2042,20 @@ pub struct GeometryAuditReport {
     pub volume_mm3: f64,
     pub surface_area_mm2: f64,
     pub issues: Vec<String>,
+}
+
+/// Metrics returned by [`BrepSolid::deep_heal`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeepHealReport {
+    pub before_faces: u32,
+    pub after_faces: u32,
+    pub before_edges: u32,
+    pub after_edges: u32,
+    pub was_valid_before: bool,
+    pub is_valid_after: bool,
+    pub volume_before: f64,
+    pub volume_after: f64,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -3126,5 +3309,483 @@ mod tests {
         assert_eq!(thin_report.sliver_face_ids.len(), 4, "4 side faces of 0.02 mm^2 must be flagged");
         assert!(thin_report.min_face_area_mm2 < 0.05);
         assert!(thin_report.issues.len() >= 2);
+    }
+
+    #[test]
+    fn unify_same_domain_merges_coplanar_split_faces_after_boolean() {
+        // Two touching 20x20x20 boxes share the X=20 plane; fusing with Boolean Engine 2.0
+        // automatically runs unify_same_domain_guarded and merges the 4 coplanar face pairs.
+        let left = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("left box");
+        let right = BrepSolid::make_box([20.0, 20.0, 20.0], [20.0, 0.0, 0.0]).expect("right box");
+        let fused = left.fuse(&right).expect("fuse touching boxes");
+
+        let audit = fused.validate_geometry_report();
+        assert!(audit.is_valid, "fused solid must be valid: {:?}", audit.issues);
+        assert_eq!(audit.solid_count, 1);
+        assert_eq!(
+            audit.face_count, 6,
+            "coplanar split faces must merge cleanly into 6 faces, got {}",
+            audit.face_count
+        );
+        assert!(
+            (audit.volume_mm3 - 16_000.0).abs() < 1e-2,
+            "fused volume expected 16000 mm^3, got {}",
+            audit.volume_mm3
+        );
+
+        // Explicit unify_same_domain() must also merge a manually split coplanar face back to 6 faces.
+        let bx = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("box");
+        let mesh = bx.tessellate(0.2, 0.25);
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+        let split = bx
+            .split_face(top_face.id, &PlaneFrame::right())
+            .expect("split top face");
+        assert_eq!(split.mass_properties().num_faces, 7);
+
+        let unified = split.unify_same_domain().expect("explicit unify_same_domain");
+        let u_audit = unified.validate_geometry_report();
+        assert!(u_audit.is_valid);
+        assert_eq!(u_audit.face_count, 6);
+        assert!((u_audit.volume_mm3 - 32_000.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn multi_body_fuse_many_and_cut_many_match_exact_volumes() {
+        let base = BrepSolid::make_box([100.0, 10.0, 60.0], [-50.0, 0.0, -30.0]).expect("base");
+        let v_base = 100.0 * 10.0 * 60.0;
+
+        // 4 cylindrical bosses sitting on top (y = 10..25, R = 8)
+        let coords = [(-30.0, -15.0), (30.0, -15.0), (-30.0, 15.0), (30.0, 15.0)];
+        let bosses: Vec<BrepSolid> = coords
+            .iter()
+            .map(|&(x, z)| {
+                BrepSolid::make_cylinder(8.0, 15.0, [x, 10.0, z], [0.0, 1.0, 0.0]).expect("boss")
+            })
+            .collect();
+        let boss_refs: Vec<&BrepSolid> = bosses.iter().collect();
+
+        let with_bosses = base.fuse_many(&boss_refs).expect("fuse_many 4 bosses");
+        let expected_fused = v_base + 4.0 * std::f64::consts::PI * 64.0 * 15.0;
+        let p_fused = with_bosses.mass_properties();
+        assert_eq!(p_fused.num_solids, 1);
+        assert!(
+            (p_fused.volume_mm3 - expected_fused).abs() < 1.0,
+            "fuse_many volume mismatch: expected={expected_fused}, got={}",
+            p_fused.volume_mm3
+        );
+        assert!(with_bosses.validate_geometry_report().is_valid);
+
+        // Cut 4 concentric through-holes (R = 4) through both bosses and base plate (height 25 mm)
+        let holes: Vec<BrepSolid> = coords
+            .iter()
+            .map(|&(x, z)| {
+                BrepSolid::make_cylinder(4.0, 40.0, [x, -5.0, z], [0.0, 1.0, 0.0]).expect("hole")
+            })
+            .collect();
+        let hole_refs: Vec<&BrepSolid> = holes.iter().collect();
+
+        let final_part = with_bosses.cut_many(&hole_refs).expect("cut_many 4 holes");
+        let expected_final = expected_fused - 4.0 * std::f64::consts::PI * 16.0 * 25.0;
+        let p_final = final_part.mass_properties();
+        assert_eq!(p_final.num_solids, 1);
+        assert!(
+            (p_final.volume_mm3 - expected_final).abs() < 1.0,
+            "cut_many volume mismatch: expected={expected_final}, got={}",
+            p_final.volume_mm3
+        );
+        assert!(final_part.validate_geometry_report().is_valid);
+
+        // Verify batch-fused linear_pattern and circular_pattern preserve exact volumes
+        let unit_bar = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("bar");
+        let lin_pat = unit_bar.linear_pattern(3, 10.0, 2, 10.0).expect("3x2 touching pattern");
+        let lp = lin_pat.mass_properties();
+        assert_eq!(lp.num_solids, 1);
+        assert_eq!(lp.num_faces, 6, "touching 3x2 pattern should unify to 6 faces");
+        assert!((lp.volume_mm3 - 6_000.0).abs() < 1e-2);
+
+        let lug = BrepSolid::make_box([12.0, 8.0, 4.0], [10.0, 0.0, -2.0]).expect("lug");
+        let circ_pat = lug
+            .circular_pattern([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 6, 360.0)
+            .expect("6x circular pattern");
+        let cp = circ_pat.mass_properties();
+        assert_eq!(cp.num_solids, 6);
+        assert!((cp.volume_mm3 - 6.0 * 12.0 * 8.0 * 4.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn deep_heal_preserves_volume_and_reduces_redundant_topology() {
+        let bx = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("box");
+        let m1 = bx.tessellate(0.2, 0.25);
+        let top_id = m1
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face")
+            .id;
+        let split1 = bx
+            .split_face(top_id, &PlaneFrame::right())
+            .expect("split top along X=0");
+
+        let m2 = split1.tessellate(0.2, 0.25);
+        let bot_id = m2
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] < -0.9)
+            .expect("bottom face")
+            .id;
+        let split2 = split1
+            .split_face(bot_id, &PlaneFrame::front())
+            .expect("split bottom along Z=0");
+        assert_eq!(split2.mass_properties().num_faces, 8);
+
+        let (healed, report) = split2.deep_heal().expect("deep_heal");
+        assert!(report.was_valid_before);
+        assert!(report.is_valid_after);
+        assert!(report.error.is_empty(), "expected empty error, got: {}", report.error);
+        assert_eq!(report.before_faces, 8);
+        assert_eq!(
+            report.after_faces, 6,
+            "deep_heal must collapse redundant split faces: before={}, after={}",
+            report.before_faces, report.after_faces
+        );
+        assert!(
+            report.after_edges < report.before_edges,
+            "deep_heal must reduce redundant edges: before={}, after={}",
+            report.before_edges, report.after_edges
+        );
+        assert!((report.volume_before - 32_000.0).abs() < 1e-2);
+        assert!((report.volume_after - 32_000.0).abs() < 1e-2);
+        assert!(healed.validate_geometry_report().is_valid);
+    }
+
+    #[test]
+    fn direct_edit_delete_faces_removes_through_hole_and_fillet() {
+        // 1) Remove a through-hole from a 40x20x40 block
+        let block = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("block");
+        let hole = BrepSolid::make_cylinder(6.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("hole");
+        let drilled = block.cut(&hole).expect("drill hole");
+        let dmesh = drilled.tessellate(0.2, 0.25);
+        let bore_face = dmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("internal bore face");
+
+        let healed_block = drilled
+            .delete_faces(&[bore_face.id])
+            .expect("delete_faces through hole");
+        let hb_audit = healed_block.validate_geometry_report();
+        assert!(hb_audit.is_valid, "defeatured block invalid: {:?}", hb_audit.issues);
+        assert_eq!(hb_audit.solid_count, 1);
+        assert_eq!(hb_audit.face_count, 6);
+        assert!(
+            (hb_audit.volume_mm3 - 32_000.0).abs() < 0.5,
+            "hole removal must restore exact block volume 32000 mm^3, got {}",
+            hb_audit.volume_mm3
+        );
+
+        // 2) Remove a single-edge R=3 fillet from a 30x20x30 block
+        let box2 = BrepSolid::make_box([30.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("box2");
+        let b2mesh = box2.tessellate(0.2, 0.25);
+        let top_edge = b2mesh
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] - 20.0).abs() < 0.1 && e.midpoint[0] > 29.0)
+            .expect("top-right edge");
+        let filleted = box2.fillet(&[top_edge.id], 3.0).expect("fillet one edge");
+        assert!(filleted.mass_properties().volume_mm3 < 18_000.0 - 50.0);
+
+        let fmesh = filleted.tessellate(0.2, 0.25);
+        let fillet_face = fmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical)
+            .expect("cylindrical fillet face");
+        let unfilleted = filleted
+            .delete_faces(&[fillet_face.id])
+            .expect("delete_faces fillet");
+        let uf_audit = unfilleted.validate_geometry_report();
+        assert!(uf_audit.is_valid, "unfilleted block invalid: {:?}", uf_audit.issues);
+        assert_eq!(uf_audit.face_count, 6);
+        assert!(
+            (uf_audit.volume_mm3 - 18_000.0).abs() < 0.5,
+            "fillet removal must restore exact volume 18000 mm^3, got {}",
+            uf_audit.volume_mm3
+        );
+
+        // Invalid inputs rejected cleanly
+        assert_eq!(
+            drilled.delete_faces(&[]).err().expect("empty ids").code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            drilled.delete_faces(&[0]).err().expect("zero id").code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            drilled.delete_faces(&[9999]).err().expect("oob id").code,
+            KernelErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn direct_edit_move_face_pushes_and_pulls_planar_and_cylindrical_faces() {
+        // 1) Planar face push (+5 mm) and pull (-5 mm) on 40x20x30 box (V = 24,000 mm^3)
+        let bx = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let bmesh = bx.tessellate(0.2, 0.25);
+        let top_id = bmesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face")
+            .id;
+
+        let pushed = bx.move_face(top_id, 5.0).expect("planar push +5");
+        let pp = pushed.mass_properties();
+        assert_eq!(pp.num_solids, 1);
+        assert_eq!(pp.num_faces, 6);
+        assert!(
+            (pp.volume_mm3 - 30_000.0).abs() < 0.5,
+            "planar push +5 expected 30000 mm^3, got {}",
+            pp.volume_mm3
+        );
+        assert!((pp.bbox_max[1] - 25.0).abs() < 1e-2);
+        assert!(pushed.validate_geometry_report().is_valid);
+
+        let pulled = bx.move_face(top_id, -5.0).expect("planar pull -5");
+        let pl = pulled.mass_properties();
+        assert_eq!(pl.num_solids, 1);
+        assert_eq!(pl.num_faces, 6);
+        assert!(
+            (pl.volume_mm3 - 18_000.0).abs() < 0.5,
+            "planar pull -5 expected 18000 mm^3, got {}",
+            pl.volume_mm3
+        );
+        assert!((pl.bbox_max[1] - 15.0).abs() < 1e-2);
+        assert!(pulled.validate_geometry_report().is_valid);
+
+        // 2) External & Internal cylindrical faces on a ring (R_out=25, R_in=10, H=20)
+        let outer = BrepSolid::make_cylinder(25.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("outer cyl");
+        let bore = BrepSolid::make_cylinder(10.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("bore cyl");
+        let ring = outer.cut(&bore).expect("ring");
+        let rmesh = ring.tessellate(0.2, 0.25);
+        let ext_id = rmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && !f.is_internal)
+            .expect("external cyl face")
+            .id;
+        let int_id = rmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal)
+            .expect("internal hole face")
+            .id;
+
+        // External +3 mm -> R_out = 28, R_in still 10 (must NOT plug bore!)
+        let ext_grow = ring.move_face(ext_id, 3.0).expect("ext cyl grow +3");
+        let v_ext_grow = std::f64::consts::PI * (28.0_f64.powi(2) - 10.0_f64.powi(2)) * 20.0;
+        assert!(
+            (ext_grow.mass_properties().volume_mm3 - v_ext_grow).abs() < 2.0,
+            "ext cyl grow mismatch: expected={v_ext_grow}, got={}",
+            ext_grow.mass_properties().volume_mm3
+        );
+        assert!(ext_grow.validate_geometry_report().is_valid);
+
+        // External -3 mm -> R_out = 22, R_in still 10
+        let ext_shrink = ring.move_face(ext_id, -3.0).expect("ext cyl shrink -3");
+        let v_ext_shrink = std::f64::consts::PI * (22.0_f64.powi(2) - 10.0_f64.powi(2)) * 20.0;
+        assert!(
+            (ext_shrink.mass_properties().volume_mm3 - v_ext_shrink).abs() < 2.0,
+            "ext cyl shrink mismatch: expected={v_ext_shrink}, got={}",
+            ext_shrink.mass_properties().volume_mm3
+        );
+        assert!(ext_shrink.validate_geometry_report().is_valid);
+
+        // Internal +2 mm -> pushes hole inward (adds material), R_in = 8, R_out still 25
+        let hole_shrink = ring.move_face(int_id, 2.0).expect("internal hole shrink +2");
+        let v_hole_shrink = std::f64::consts::PI * (25.0_f64.powi(2) - 8.0_f64.powi(2)) * 20.0;
+        assert!(
+            (hole_shrink.mass_properties().volume_mm3 - v_hole_shrink).abs() < 2.0,
+            "internal hole shrink mismatch: expected={v_hole_shrink}, got={}",
+            hole_shrink.mass_properties().volume_mm3
+        );
+        assert!(hole_shrink.validate_geometry_report().is_valid);
+
+        // Internal -2 mm -> pulls hole outward (enlarges hole), R_in = 12, R_out still 25
+        let hole_enlarge = ring.move_face(int_id, -2.0).expect("internal hole enlarge -2");
+        let v_hole_enlarge = std::f64::consts::PI * (25.0_f64.powi(2) - 12.0_f64.powi(2)) * 20.0;
+        assert!(
+            (hole_enlarge.mass_properties().volume_mm3 - v_hole_enlarge).abs() < 2.0,
+            "internal hole enlarge mismatch: expected={v_hole_enlarge}, got={}",
+            hole_enlarge.mass_properties().volume_mm3
+        );
+        assert!(hole_enlarge.validate_geometry_report().is_valid);
+
+        // Invalid inputs rejected
+        assert!(bx.move_face(top_id, 0.0).is_err());
+        assert!(bx.move_face(top_id, f64::NAN).is_err());
+        assert!(bx.move_face(999, 5.0).is_err());
+        assert!(ring.move_face(int_id, 10.0).is_err()); // R_new = 0 <= 0.05
+    }
+
+    #[test]
+    fn direct_edit_split_face_keeps_single_watertight_solid_with_extra_face() {
+        let bx = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("box");
+        let mesh = bx.tessellate(0.2, 0.25);
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+
+        let split = bx
+            .split_face(top_face.id, &PlaneFrame::right())
+            .expect("split top face along X=0");
+        let audit = split.validate_geometry_report();
+        assert!(audit.is_valid, "split solid must remain valid: {:?}", audit.issues);
+        assert_eq!(audit.solid_count, 1, "split_face must keep a single watertight solid");
+        assert_eq!(audit.open_shell_count, 0);
+        assert_eq!(
+            audit.face_count, 7,
+            "splitting top face of 6-face box must yield 7 faces, got {}",
+            audit.face_count
+        );
+        assert!(
+            (audit.volume_mm3 - 32_000.0).abs() < 1e-2,
+            "split_face must preserve exact volume 32000 mm^3, got {}",
+            audit.volume_mm3
+        );
+
+        // Non-intersecting plane must fail cleanly with InvalidInput
+        let far_plane = PlaneFrame::right().offset(500.0);
+        let err = bx
+            .split_face(top_face.id, &far_plane)
+            .err()
+            .expect("non-intersecting plane must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn kernel_stress_near_tangent_cylinders_and_30_chained_booleans() {
+        // 1) Near-tangent cylinders (R=10 at x=0 and x=19.9 -> 0.1 mm overlap)
+        let c1 = BrepSolid::make_cylinder(10.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("c1");
+        let c2 = BrepSolid::make_cylinder(10.0, 20.0, [19.9, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("c2");
+        let near_tan = c1.fuse(&c2).expect("near-tangent cylinder fuse (0.1 mm overlap)");
+        let nt_audit = near_tan.validate_geometry_report();
+        assert!(nt_audit.is_valid, "near-tangent fuse invalid: {:?}", nt_audit.issues);
+        assert_eq!(nt_audit.solid_count, 1);
+        let r = 10.0_f64;
+        let d = 19.9_f64;
+        let lens_area = 2.0 * r * r * (d / (2.0 * r)).acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt();
+        let expected_nt_vol = (2.0 * std::f64::consts::PI * r * r - lens_area) * 20.0;
+        assert!(
+            (nt_audit.volume_mm3 - expected_nt_vol).abs() < 5.0,
+            "near-tangent volume mismatch: expected={expected_nt_vol}, got={}",
+            nt_audit.volume_mm3
+        );
+
+        // 2) 30 chained sequential Booleans: 15 bosses fused + 15 holes cut on a 180x16x60 plate
+        let mut part = BrepSolid::make_box([180.0, 16.0, 60.0], [0.0, 0.0, 0.0]).expect("plate");
+        let mut expected_vol = 180.0 * 16.0 * 60.0;
+        for i in 0..15 {
+            let cx = 12.0 + (i as f64) * 11.0;
+            let cz = 15.0 + ((i % 2) as f64) * 30.0;
+            let boss = BrepSolid::make_cylinder(4.0, 8.0, [cx, 16.0, cz], [0.0, 1.0, 0.0])
+                .expect("boss");
+            part = part
+                .fuse(&boss)
+                .unwrap_or_else(|e| panic!("chained fuse #{i} failed: {e}"));
+            expected_vol += std::f64::consts::PI * 16.0 * 8.0;
+        }
+        for i in 0..15 {
+            let cx = 12.0 + (i as f64) * 11.0;
+            let cz = 15.0 + ((i % 2) as f64) * 30.0;
+            let hole = BrepSolid::make_cylinder(2.0, 40.0, [cx, -5.0, cz], [0.0, 1.0, 0.0])
+                .expect("hole");
+            part = part
+                .cut(&hole)
+                .unwrap_or_else(|e| panic!("chained cut #{i} failed: {e}"));
+            expected_vol -= std::f64::consts::PI * 4.0 * 24.0;
+        }
+
+        let chain_audit = part.validate_geometry_report();
+        assert!(
+            chain_audit.is_valid,
+            "30 chained booleans produced invalid geometry: {:?}",
+            chain_audit.issues
+        );
+        assert_eq!(chain_audit.solid_count, 1);
+        assert_eq!(chain_audit.open_shell_count, 0);
+        let rel_err = (chain_audit.volume_mm3 - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 1e-3,
+            "30 chained booleans volume mismatch: expected={expected_vol}, got={}, rel_err={rel_err}",
+            chain_audit.volume_mm3
+        );
+    }
+
+    #[test]
+    fn adjacency_hash_is_deterministic_and_distinguishes_non_symmetric_faces() {
+        // Non-symmetric 40x20x30 box with a hole punched through the +X face only
+        // (blind bore from X=40 to X=25) so +X, -X, +Y, +Z faces all have distinct neighborhoods.
+        let bx = BrepSolid::make_box([40.0, 20.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
+        let pocket = BrepSolid::make_cylinder(4.0, 20.0, [25.0, 10.0, 15.0], [1.0, 0.0, 0.0])
+            .expect("blind pocket");
+        let part = bx.cut(&pocket).expect("cut blind pocket");
+
+        let m1 = part.tessellate(0.2, 0.25);
+        let m2 = part.tessellate(0.2, 0.25);
+        assert_eq!(m1.faces.len(), m2.faces.len());
+        for (a, b) in m1.faces.iter().zip(m2.faces.iter()) {
+            assert_ne!(a.adjacency_hash, 0, "adjacency_hash must be non-zero");
+            assert_eq!(
+                a.adjacency_hash, b.adjacency_hash,
+                "adjacency_hash must be deterministic across tessellations"
+            );
+        }
+
+        let f_pos_x = m1
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] > 0.9 && f.centroid[0] > 39.0)
+            .expect("+X face (with hole)");
+        let f_neg_x = m1
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[0] < -0.9 && f.centroid[0] < 1.0)
+            .expect("-X face (solid)");
+        let f_pos_y = m1
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("+Y face");
+        let f_pos_z = m1
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[2] > 0.9)
+            .expect("+Z face");
+
+        assert_ne!(
+            f_pos_x.adjacency_hash, f_neg_x.adjacency_hash,
+            "+X face (adjacent to bore) and -X face must have distinct adjacency hashes"
+        );
+        assert_ne!(
+            f_pos_y.adjacency_hash, f_pos_z.adjacency_hash,
+            "+Y (40x30) and +Z (40x20) faces must have distinct adjacency hashes"
+        );
+        assert_ne!(
+            f_neg_x.adjacency_hash, f_pos_y.adjacency_hash,
+            "-X (30x20) and +Y (40x30) faces must have distinct adjacency hashes"
+        );
     }
 }

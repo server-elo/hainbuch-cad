@@ -99,6 +99,10 @@ impl RibbonContext {
         self.selected_cylindrical_face
     }
 
+    pub fn highlight_direct_edit(&self) -> bool {
+        self.selected_faces > 0
+    }
+
     /// Returns a crisp German context pill string (strictly ASCII + Latin-1) for the ribbon.
     pub fn context_summary(&self) -> String {
         if self.pending_command_active {
@@ -252,7 +256,7 @@ pub fn draw_command_ribbon(
         .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.label(
-                    RichText::new("HAINBUCH CAD 4.3")
+                    RichText::new("HAINBUCH CAD 4.4")
                         .strong()
                         .size(12.5)
                         .color(HAINBUCH_RED),
@@ -569,6 +573,23 @@ pub fn draw_command_ribbon(
                             ui.close_menu();
                         }
                     });
+                    ui.menu_button("Direktbearbeitung", |ui| {
+                        for (lbl, cmd) in [
+                            ("Flaeche verschieben...", PendingFeatureType::MoveFace),
+                            ("Flaeche loeschen...", PendingFeatureType::DeleteFace),
+                            ("Flaeche teilen...", PendingFeatureType::SplitFace),
+                            ("Geometrie heilen (Deep Heal)...", PendingFeatureType::DeepHeal),
+                        ] {
+                            if ui
+                                .add_enabled(ctx_info.has_solid, egui::Button::new(lbl))
+                                .clicked()
+                            {
+                                *center_mode = CenterMode::Viewport3D;
+                                action = RibbonAction::StartFeatureCmd(cmd);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui
                         .button(
@@ -870,7 +891,12 @@ pub fn draw_command_ribbon(
             ui.add_space(2.0);
             ui.separator();
 
-            // Active CommandManager command row with crisp SOLIDWORKS group separators
+            // Active CommandManager command row with crisp group separators
+            egui::ScrollArea::horizontal()
+                .id_salt("ribbon_cmd_row_scroll")
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 match *ribbon_tab {
@@ -1082,7 +1108,64 @@ pub fn draw_command_ribbon(
                         });
                         ui.separator();
 
-                        // Group 4: Reference Geometry & More
+                        // Group 4: Direct Editing & Deep Heal (context-sensitive on face selection!)
+                        ui.label(RichText::new("Direktbearbeitung:").small().color(CAD_MUTED));
+                        let hl_direct = ctx_info.highlight_direct_edit();
+                        if draw_context_cmd_button(
+                            ui,
+                            "Flaeche verschieben",
+                            ctx_info.has_solid,
+                            hl_direct,
+                            no_solid_tip,
+                            Some("Ausgewaehlte 3D-Flaeche entlang ihrer Normalen verschieben"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::MoveFace);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            "Flaeche loeschen",
+                            ctx_info.has_solid,
+                            hl_direct,
+                            no_solid_tip,
+                            Some("Ausgewaehlte Flaeche(n) per B-Rep Defeaturing entfernen & schliessen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::DeleteFace);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            "Flaeche teilen",
+                            ctx_info.has_solid,
+                            hl_direct,
+                            no_solid_tip,
+                            Some("Ausgewaehlte 3D-Flaeche entlang einer Referenzebene teilen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::SplitFace);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            "Geometrie heilen",
+                            ctx_info.has_solid,
+                            false,
+                            no_solid_tip,
+                            Some("Mehrstufige B-Rep Geometrieheilung (Deep Heal)"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::DeepHeal);
+                        }
+                        ui.separator();
+
+                        // Group 5: Reference Geometry & More
                         ui.menu_button("Referenz", |ui| {
                             if ui.button("Ref-Ebene").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -1443,6 +1526,7 @@ pub fn draw_command_ribbon(
                     }
                 }
             });
+            });
         });
 
     action
@@ -1508,6 +1592,9 @@ mod tests {
             ..Default::default()
         };
         assert!(with_plane_face.highlight_sketch_on_face());
+        assert!(with_plane_face.highlight_direct_edit());
+        assert!(!empty.highlight_direct_edit());
+        assert!(!with_edges.highlight_direct_edit());
         assert_eq!(
             with_plane_face.context_summary(),
             "Kontext: Planare Flaeche gewaehlt -> Skizze / Bohrung"

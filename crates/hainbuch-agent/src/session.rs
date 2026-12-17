@@ -125,7 +125,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 25 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 26 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -138,6 +138,7 @@ impl AgentSession {
             "cad_edit_sketch" => self.tool_edit_sketch(args),
             "cad_add_feature" => self.tool_add_feature(args),
             "cad_edit_feature" => self.tool_edit_feature(args),
+            "cad_direct_edit" => self.tool_direct_edit(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -398,6 +399,9 @@ impl AgentSession {
             if let Some(sr) = solve_report_json {
                 resp["solve_report"] = sr;
             }
+            if let Some(ref hr) = test_out.last_heal_report {
+                resp["heal_report"] = json!(hr);
+            }
             return Ok((created_id, resp));
         }
 
@@ -430,6 +434,9 @@ impl AgentSession {
         });
         if let Some(sr) = solve_report_json {
             resp["solve_report"] = sr;
+        }
+        if let Some(ref hr) = self.last_build.last_heal_report {
+            resp["heal_report"] = json!(hr);
         }
         Ok((created_id, resp))
     }
@@ -4365,6 +4372,231 @@ impl AgentSession {
             "warnings": report.warnings,
         }))
     }
+
+    // -------------------------------------------------------------------------
+    // Tool 26: cad_direct_edit
+    // -------------------------------------------------------------------------
+    fn tool_direct_edit(&mut self, args: &Value) -> ToolResult {
+        let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+            return ToolResult::err(
+                "cad_direct_edit requires 'action' (delete_face | move_face | split_face | deep_heal)",
+                json!({}),
+            );
+        };
+        if self.last_build.solid.is_none() {
+            return ToolResult::err(
+                "No active solid body available for direct editing",
+                json!({ "action": action }),
+            );
+        }
+        let dry_run = args
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_rollback = args
+            .get("auto_rollback_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let faces_before = self.last_build.mass_props.num_faces;
+        let mesh = &self.last_build.mesh;
+
+        let (default_name, kind) = match action {
+            "delete_face" => {
+                let mut ids: Vec<u32> = args
+                    .get("face_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as u32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    if let Some(fid) = args.get("face_id").and_then(|v| v.as_u64()) {
+                        ids.push(fid as u32);
+                    }
+                }
+                if ids.is_empty() {
+                    return ToolResult::err(
+                        "delete_face requires non-empty 'face_ids' (or 'face_id')",
+                        json!({ "action": action }),
+                    );
+                }
+                let mut sigs = Vec::with_capacity(ids.len());
+                for &fid in &ids {
+                    let Some(fi) = mesh.faces.iter().find(|f| f.id == fid) else {
+                        return ToolResult::err(
+                            format!(
+                                "Face #{fid} not found in current mesh ({} faces available)",
+                                mesh.faces.len()
+                            ),
+                            json!({ "action": action, "face_id": fid }),
+                        );
+                    };
+                    sigs.push(FaceSignature::from(fi));
+                }
+                (
+                    "Flaeche loeschen",
+                    FeatureKind::DeleteFace {
+                        face_ids: ids,
+                        face_signatures: sigs,
+                    },
+                )
+            }
+            "move_face" => {
+                let Some(face_id) = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|u| u as u32)
+                else {
+                    return ToolResult::err(
+                        "move_face requires 'face_id'",
+                        json!({ "action": action }),
+                    );
+                };
+                let Some(offset_mm) = args.get("offset_mm").and_then(|v| v.as_f64()) else {
+                    return ToolResult::err(
+                        "move_face requires numeric 'offset_mm'",
+                        json!({ "action": action }),
+                    );
+                };
+                let Some(fi) = mesh.faces.iter().find(|f| f.id == face_id) else {
+                    return ToolResult::err(
+                        format!(
+                            "Face #{face_id} not found in current mesh ({} faces available)",
+                            mesh.faces.len()
+                        ),
+                        json!({ "action": action, "face_id": face_id }),
+                    );
+                };
+                (
+                    "Flaeche verschieben",
+                    FeatureKind::MoveFace {
+                        face_id,
+                        face_signature: Some(FaceSignature::from(fi)),
+                        offset_mm,
+                    },
+                )
+            }
+            "split_face" => {
+                let Some(face_id) = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|u| u as u32)
+                else {
+                    return ToolResult::err(
+                        "split_face requires 'face_id'",
+                        json!({ "action": action }),
+                    );
+                };
+                let Some(fi) = mesh.faces.iter().find(|f| f.id == face_id) else {
+                    return ToolResult::err(
+                        format!(
+                            "Face #{face_id} not found in current mesh ({} faces available)",
+                            mesh.faces.len()
+                        ),
+                        json!({ "action": action, "face_id": face_id }),
+                    );
+                };
+                let plane_feature_id = args
+                    .get("plane_feature_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|u| u as FeatureId);
+                let plane = if let Some(pobj) = args.get("plane").and_then(|v| v.as_object()) {
+                    let base_str = pobj
+                        .get("base")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("right");
+                    let Some(base) = parse_base_plane(base_str) else {
+                        return ToolResult::err(
+                            format!("Unknown split plane '{base_str}'"),
+                            json!({ "action": action }),
+                        );
+                    };
+                    let offset = pobj
+                        .get("offset_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let angle = pobj
+                        .get("angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    PlaneRef::with_angle(base, offset, angle)
+                } else {
+                    let plane_str = args
+                        .get("plane")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("right");
+                    let Some(base) = parse_base_plane(plane_str) else {
+                        return ToolResult::err(
+                            format!("Unknown split plane '{plane_str}'"),
+                            json!({ "action": action }),
+                        );
+                    };
+                    let offset = args
+                        .get("plane_offset_mm")
+                        .or_else(|| args.get("offset_mm"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let angle = args
+                        .get("angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    PlaneRef::with_angle(base, offset, angle)
+                };
+                (
+                    "Flaeche teilen",
+                    FeatureKind::SplitFace {
+                        face_id,
+                        face_signature: Some(FaceSignature::from(fi)),
+                        plane,
+                        plane_feature_id,
+                    },
+                )
+            }
+            "deep_heal" => ("Geometrie heilen", FeatureKind::DeepHeal),
+            other => {
+                return ToolResult::err(
+                    format!(
+                        "Unknown direct_edit action '{other}' (expected delete_face | move_face | split_face | deep_heal)"
+                    ),
+                    json!({ "action": other }),
+                );
+            }
+        };
+
+        let feat_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_name)
+            .to_string();
+
+        match self.run_transactional(dry_run, auto_rollback, |doc| {
+            let fid = doc.push_feature(feat_name, kind);
+            Ok((Some(fid), json!({ "action": action })))
+        }) {
+            Ok((fid, mut payload)) => {
+                let faces_after = payload["mass_properties"]["face_count"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let volume_mm3 = payload["mass_properties"]["volume_mm3"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                payload["action"] = json!(action);
+                payload["feature_id"] = json!(fid);
+                payload["faces_before"] = json!(faces_before);
+                payload["faces_after"] = json!(faces_after);
+                payload["volume_mm3"] = json!(volume_mm3);
+                if action != "deep_heal" {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("heal_report");
+                    }
+                }
+                ToolResult::ok(payload)
+            }
+            Err(err_res) => err_res,
+        }
+    }
 }
 
 // =============================================================================
@@ -4910,6 +5142,9 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::Groove { width_mm, .. }, "width_mm") => *width_mm = as_f64()?,
         (FeatureKind::Groove { depth_mm, .. }, "depth_mm") => *depth_mm = as_f64()?,
         (FeatureKind::Groove { is_internal, .. }, "is_internal") => *is_internal = as_bool()?,
+        (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = as_f64()?,
+        (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = as_f64()?,
+        (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = as_f64()?,
         (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
             *bolt_circle_dia_mm = as_f64()?;
         }

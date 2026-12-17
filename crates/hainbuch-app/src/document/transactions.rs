@@ -7,7 +7,7 @@ use hainbuch_core::{
     DependencyGraph, DetectedKnurl, DetectedThread, FeatureDiagnostic, FeatureId, FeatureKind,
     FeatureTiming, PartDocument, RebuildCache, ResolvedRefPlane, UndoHistory,
 };
-use hainbuch_kernel::{BrepSolid, GeometryAuditReport, MassProperties, RenderMesh};
+use hainbuch_kernel::{BrepSolid, DeepHealReport, GeometryAuditReport, MassProperties, RenderMesh};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +43,7 @@ pub struct DocumentController {
     pub detected_knurls: Vec<DetectedKnurl>,
     pub feature_timings: Vec<FeatureTiming>,
     pub geometry_audit: Option<GeometryAuditReport>,
+    pub last_heal_report: Option<DeepHealReport>,
     pub dag: DependencyGraph,
     pub rebuild_ms: f64,
 }
@@ -71,6 +72,7 @@ impl DocumentController {
             detected_knurls: Vec::new(),
             feature_timings: Vec::new(),
             geometry_audit: None,
+            last_heal_report: None,
             dag: DependencyGraph::default(),
             rebuild_ms: 0.0,
         };
@@ -270,6 +272,7 @@ impl DocumentController {
         self.detected_knurls = out.detected_knurls;
         self.feature_timings = out.feature_timings;
         self.geometry_audit = out.geometry_audit;
+        self.last_heal_report = out.last_heal_report;
         self.dag = out.dag;
         self.rebuild_ms = out.elapsed_ms;
     }

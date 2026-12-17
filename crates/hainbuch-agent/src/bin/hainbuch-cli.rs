@@ -12,6 +12,8 @@
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
 //!   hainbuch-cli modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]
 //!   hainbuch-cli drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]
+//!   hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]
+//!   hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]
 //!   hainbuch-cli batch <script.json>
 //!       Executes a JSON array of `{ "tool": "cad_...", "args": { ... } }` steps in one session!
 
@@ -66,6 +68,8 @@ fn print_usage() {
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
            modal <file.hcad|.hcproj> [--modes 4] [--mesher auto|tet4|tet10|hex8] [--res 8] [--fixed bottom]\n  \
            drawing <file.hcad|.hcproj> <out.svg|.pdf|.dxf> [--sheet A4|A3]\n  \
+           heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]\n  \
+           direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]\n  \
            batch <steps.json>  (JSON array of {{\"tool\": \"cad_...\", \"args\": {{...}}}})\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -309,6 +313,86 @@ fn main() -> ExitCode {
                         "sheet_size": flag_val(&args, "--sheet").unwrap_or("A4"),
                     }),
                 )),
+                Err(e) => print_result(&e),
+            }
+        }
+        "heal" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]");
+                return ExitCode::FAILURE;
+            };
+            match open_session(path) {
+                Ok(mut s) => {
+                    let res = s.call_tool("cad_direct_edit", &json!({ "action": "deep_heal" }));
+                    if res.is_error {
+                        return print_result(&res);
+                    }
+                    if let Some(out_path) = flag_val(&args, "--out") {
+                        let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
+                        if save_res.is_error {
+                            return print_result(&save_res);
+                        }
+                    }
+                    print_result(&res)
+                }
+                Err(e) => print_result(&e),
+            }
+        }
+        "direct-edit" => {
+            let (Some(path), Some(action)) = (args.get(1), args.get(2)) else {
+                eprintln!(
+                    "Usage: hainbuch-cli direct-edit <file.hcad|.hcproj> <delete_face|move_face|split_face|deep_heal> [--face ID] [--faces ID1,ID2] [--offset MM] [--plane right] [--plane-offset MM] [--angle DEG] [--name NAME] [--out <out.hcad|.hcproj>]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut de_args = json!({ "action": action });
+            if let Some(fstr) = flag_val(&args, "--face") {
+                if let Ok(fid) = fstr.parse::<u64>() {
+                    de_args["face_id"] = json!(fid);
+                }
+            }
+            if let Some(fids_str) = flag_val(&args, "--faces") {
+                let ids: Vec<u64> = fids_str
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u64>().ok())
+                    .collect();
+                de_args["face_ids"] = json!(ids);
+            }
+            if let Some(off_str) = flag_val(&args, "--offset") {
+                if let Ok(off) = off_str.parse::<f64>() {
+                    de_args["offset_mm"] = json!(off);
+                }
+            }
+            if let Some(plane) = flag_val(&args, "--plane") {
+                de_args["plane"] = json!(plane);
+            }
+            if let Some(poff_str) = flag_val(&args, "--plane-offset") {
+                if let Ok(poff) = poff_str.parse::<f64>() {
+                    de_args["plane_offset_mm"] = json!(poff);
+                }
+            }
+            if let Some(ang_str) = flag_val(&args, "--angle") {
+                if let Ok(ang) = ang_str.parse::<f64>() {
+                    de_args["angle_deg"] = json!(ang);
+                }
+            }
+            if let Some(name) = flag_val(&args, "--name") {
+                de_args["name"] = json!(name);
+            }
+            match open_session(path) {
+                Ok(mut s) => {
+                    let res = s.call_tool("cad_direct_edit", &de_args);
+                    if res.is_error {
+                        return print_result(&res);
+                    }
+                    if let Some(out_path) = flag_val(&args, "--out") {
+                        let save_res = s.call_tool("cad_save", &json!({ "path": out_path }));
+                        if save_res.is_error {
+                            return print_result(&save_res);
+                        }
+                    }
+                    print_result(&res)
+                }
                 Err(e) => print_result(&e),
             }
         }

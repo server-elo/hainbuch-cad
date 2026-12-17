@@ -95,8 +95,24 @@ impl DependencyGraph {
                 | FeatureKind::Rib { .. }
                 | FeatureKind::Thread { .. }
                 | FeatureKind::Knurl { .. }
-                | FeatureKind::Groove { .. } => {
+                | FeatureKind::Groove { .. }
+                | FeatureKind::DeleteFace { .. }
+                | FeatureKind::MoveFace { .. }
+                | FeatureKind::DeepHeal => {
                     produces_solid = true;
+                    if let Some(base) = last_solid_id {
+                        p.push(base);
+                    }
+                }
+                FeatureKind::SplitFace {
+                    plane_feature_id, ..
+                } => {
+                    produces_solid = true;
+                    if let Some(pid) = plane_feature_id {
+                        if existing_ids.contains(pid) {
+                            p.push(*pid);
+                        }
+                    }
                     if let Some(base) = last_solid_id {
                         p.push(base);
                     }
@@ -220,7 +236,11 @@ impl DependencyGraph {
             | FeatureKind::SketchOnFace { .. }
             | FeatureKind::Thread { .. }
             | FeatureKind::Knurl { .. }
-            | FeatureKind::Groove { .. } => true,
+            | FeatureKind::Groove { .. }
+            | FeatureKind::DeleteFace { .. }
+            | FeatureKind::MoveFace { .. }
+            | FeatureKind::SplitFace { .. }
+            | FeatureKind::DeepHeal => true,
             FeatureKind::RefPlane {
                 definition:
                     Some(RefPlaneDef::ParallelToFace { .. })
@@ -247,10 +267,13 @@ impl DependencyGraph {
             FeatureKind::Fillet { edge_signatures, .. }
             | FeatureKind::Chamfer { edge_signatures, .. }
             | FeatureKind::AsymmetricChamfer { edge_signatures, .. } => !edge_signatures.is_empty(),
-            FeatureKind::Shell { face_signatures, .. } => !face_signatures.is_empty(),
+            FeatureKind::Shell { face_signatures, .. }
+            | FeatureKind::DeleteFace { face_signatures, .. } => !face_signatures.is_empty(),
             FeatureKind::Thread { face_signature, .. }
             | FeatureKind::Knurl { face_signature, .. }
-            | FeatureKind::Groove { face_signature, .. } => face_signature.is_some(),
+            | FeatureKind::Groove { face_signature, .. }
+            | FeatureKind::MoveFace { face_signature, .. }
+            | FeatureKind::SplitFace { face_signature, .. } => face_signature.is_some(),
             _ => false,
         }
     }
@@ -283,6 +306,9 @@ impl DependencyGraph {
             // 1. Explicit sketch/plane/axis references
             let direct_refs: Vec<FeatureId> = match &f.kind {
                 FeatureKind::Sketch {
+                    plane_feature_id, ..
+                }
+                | FeatureKind::SplitFace {
                     plane_feature_id, ..
                 } => plane_feature_id.into_iter().copied().collect(),
                 FeatureKind::RefPlane {
@@ -384,6 +410,9 @@ impl DependencyGraph {
             let explicit_ref = match &f.kind {
                 FeatureKind::Sketch {
                     plane_feature_id, ..
+                }
+                | FeatureKind::SplitFace {
+                    plane_feature_id, ..
                 } => *plane_feature_id == Some(id),
                 FeatureKind::RefPlane {
                     definition:
@@ -442,6 +471,9 @@ impl DependencyGraph {
 
                 let explicit_ref = match &f.kind {
                     FeatureKind::Sketch {
+                        plane_feature_id, ..
+                    }
+                    | FeatureKind::SplitFace {
                         plane_feature_id, ..
                     } => plane_feature_id.is_some_and(|pid| to_suppress.contains(&pid)),
                     FeatureKind::RefPlane {

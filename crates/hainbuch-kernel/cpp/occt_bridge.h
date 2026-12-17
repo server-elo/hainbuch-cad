@@ -1,6 +1,7 @@
 #pragma once
 
 #include <TopoDS_Shape.hxx>
+#include <TopTools_ListOfShape.hxx>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -20,11 +21,16 @@ struct FaceFrameResult;
 struct FaceMeasureFfiResult;
 struct ProjectedCurveFfi;
 struct GeometryAuditFfiResult;
+struct DeepHealFfiResult;
 
 struct ShapeHandle {
     TopoDS_Shape shape;
     ShapeHandle() = default;
     explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
+};
+
+struct ShapeBatchBuilder {
+    TopTools_ListOfShape shapes;
 };
 
 std::unique_ptr<ShapeHandle> make_box(
@@ -78,6 +84,37 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
 std::unique_ptr<ShapeHandle> boolean_fuse(const ShapeHandle& a, const ShapeHandle& b);
 std::unique_ptr<ShapeHandle> boolean_cut(const ShapeHandle& a, const ShapeHandle& b);
 std::unique_ptr<ShapeHandle> boolean_common(const ShapeHandle& a, const ShapeHandle& b);
+std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape);
+
+std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder();
+void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape);
+std::unique_ptr<ShapeHandle> fuse_many_shapes(
+    const ShapeHandle& base,
+    const ShapeBatchBuilder& tools);
+std::unique_ptr<ShapeHandle> cut_many_shapes(
+    const ShapeHandle& base,
+    const ShapeBatchBuilder& tools);
+
+std::unique_ptr<ShapeHandle> deep_heal_shape(
+    const ShapeHandle& shape,
+    DeepHealFfiResult& report);
+
+std::unique_ptr<ShapeHandle> delete_faces_shape(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> face_ids);
+
+std::unique_ptr<ShapeHandle> move_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double offset_mm);
+
+std::unique_ptr<ShapeHandle> split_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double ox, double oy, double oz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double nx, double ny, double nz);
 
 std::unique_ptr<ShapeHandle> apply_fillet(
     const ShapeHandle& shape,
