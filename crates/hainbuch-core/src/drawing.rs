@@ -1,5 +1,7 @@
 use crate::assembly::{AssemblyBuildOutput, BomItem};
-use crate::threads::{lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread};
+use crate::threads::{
+    lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread,
+};
 use crate::{CoreError, FeatureKind, PartDocument};
 use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh};
 use serde::{Deserialize, Serialize};
@@ -211,7 +213,13 @@ pub fn is_valid_iso_date(s: &str) -> bool {
     let max_d = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if leap { 29 } else { 28 },
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
         _ => return false,
     };
     d <= max_d
@@ -220,18 +228,20 @@ pub fn is_valid_iso_date(s: &str) -> bool {
 /// Pure FIPS 180-4 SHA-256 digest returned as lowercase 64-char hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = Vec::with_capacity(data.len() + 72);
@@ -242,7 +252,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -255,13 +265,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -323,8 +340,47 @@ fn compute_audit_entry_hash(prev_hash: &str, e: &DrawingRevisionEntry) -> String
     sha256_hex(payload.as_bytes())
 }
 
+/// Serializes a `serde_json::Value` with strictly deterministic `BTreeMap`-sorted object keys
+/// so any `HashMap` inside `PartDocument` (such as `PartConfiguration::parameter_overrides`)
+/// produces an identical byte stream across runs and processes.
+fn write_canonical_json_value(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let sorted: std::collections::BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.push_str(&ks);
+                }
+                out.push(':');
+                write_canonical_json_value(v, out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json_value(item, out);
+            }
+            out.push(']');
+        }
+        other => {
+            if let Ok(s) = serde_json::to_string(other) {
+                out.push_str(&s);
+            }
+        }
+    }
+}
+
 /// Computes a true cryptographic SHA-256 fingerprint of the physical 3D CAD model by hashing:
-/// 1. Exact `PartDocument` parameters, feature tree & material
+/// 1. Exact `PartDocument` parameters, feature tree & material (with deterministic `BTreeMap` key order)
 /// 2. Raw bytes of EVERY referenced external `ImportedStep` file on disk
 /// 3. Exact analytical OpenCASCADE B-Rep geometry & topology (`BRepTools::Write`, triangulations stripped)
 /// 4. Canonical sorted quantized B-Rep face/edge geometry descriptors and mesh vertex coordinates
@@ -336,7 +392,9 @@ pub fn compute_part_model_fingerprint(
 ) -> String {
     let mut payload = String::with_capacity(4096);
     payload.push_str("DOC:");
-    payload.push_str(&serde_json::to_string(part_doc).unwrap_or_default());
+    if let Ok(val) = serde_json::to_value(part_doc) {
+        write_canonical_json_value(&val, &mut payload);
+    }
 
     // Hash exact raw contents of every imported external STEP file referenced in the feature tree!
     for feat in &part_doc.features {
@@ -634,7 +692,9 @@ impl DrawingDocument {
                 sign.revision, self.revision
             ));
         }
-        if current_model_fingerprint.is_empty() || sign.model_fingerprint != current_model_fingerprint {
+        if current_model_fingerprint.is_empty()
+            || sign.model_fingerprint != current_model_fingerprint
+        {
             return Some("3D-Modell nach Freigabe geaendert - Neupruefung erforderlich".into());
         }
         let expected_fp = compute_drawing_fingerprint(self, current_model_fingerprint);
@@ -680,7 +740,9 @@ impl DrawingDocument {
             errs.push("Oberflaechenangabe (z.B. Ra 1.6) fehlt".into());
         }
         if model_fingerprint.trim().len() < 16 {
-            errs.push("Kein gueltiger 3D-Modell-Fingerprint vorhanden (Zeichnung zuerst ableiten)".into());
+            errs.push(
+                "Kein gueltiger 3D-Modell-Fingerprint vorhanden (Zeichnung zuerst ableiten)".into(),
+            );
         }
         if approver.trim().len() < 2 {
             errs.push("Pruefer/Freigeber-Name fehlt (mind. 2 Zeichen)".into());
@@ -762,18 +824,19 @@ impl DrawingDocument {
         self.approval = None;
     }
     pub fn for_part(doc: &PartDocument) -> Self {
-        let mut drw = Self::default();
-        drw.title = doc.name.clone();
-        drw.part_number = format!(
-            "HB-{}",
-            doc.name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(10)
-                .collect::<String>()
-                .to_uppercase()
-        );
-        drw
+        Self {
+            title: doc.name.clone(),
+            part_number: format!(
+                "HB-{}",
+                doc.name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(10)
+                    .collect::<String>()
+                    .to_uppercase()
+            ),
+            ..Self::default()
+        }
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
@@ -946,7 +1009,11 @@ pub fn generate_drawing(
     let c_left = shift_view("left", [sw * 0.70, sh * 0.30]);
     let c_top = shift_view("top", [sw * 0.27, sh * 0.72]);
     let c_fourth = shift_view(
-        if section_hlr.is_some() { "section" } else { "iso" },
+        if section_hlr.is_some() {
+            "section"
+        } else {
+            "iso"
+        },
         [sw * 0.70, sh * 0.65],
     );
 
@@ -1102,7 +1169,11 @@ pub fn generate_assembly_drawing(
                 part.solid.deep_copy().ok()
             } else {
                 let mp_p = part.solid.mass_properties();
-                let sign = if mp_p.center_of_mass[1] >= 0.0 { 1.0 } else { -1.0 };
+                let sign = if mp_p.center_of_mass[1] >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let dy = sign * (22.0 + (ord as f64) * 28.0);
                 part.solid.transformed([0.0, dy, 0.0], [0.0; 3]).ok()
             };
@@ -1168,7 +1239,11 @@ pub fn generate_assembly_drawing(
 
     // Compute true assembly fingerprint covering component poses, BOM materials/quantities & compound B-Rep
     let mut fp_payload = String::with_capacity(2048);
-    let _ = write!(fp_payload, "ASM:{asm_name}|mass:{:.4}|vol:{:.4}", asm_out.total_mass_grams, mp.volume_mm3);
+    let _ = write!(
+        fp_payload,
+        "ASM:{asm_name}|mass:{:.4}|vol:{:.4}",
+        asm_out.total_mass_grams, mp.volume_mm3
+    );
     if let Ok(brep_txt) = solid.brep_ascii() {
         fp_payload.push_str("|BREP:");
         fp_payload.push_str(&sha256_hex(brep_txt.as_bytes()));
@@ -1197,7 +1272,9 @@ pub fn generate_assembly_drawing(
     }
     out.model_fingerprint = sha256_hex(fp_payload.as_bytes());
     out.content_fingerprint = compute_drawing_fingerprint(&out.config, &out.model_fingerprint);
-    out.approval_invalidation_reason = out.config.approval_invalidation_reason(&out.model_fingerprint);
+    out.approval_invalidation_reason = out
+        .config
+        .approval_invalidation_reason(&out.model_fingerprint);
     out.approval_valid = out.approval_invalidation_reason.is_none();
     out.svg = render_drawing_svg(&out);
     Some(out)
@@ -1260,7 +1337,11 @@ fn collect_explicit_threads_and_knurls(
                     )
                 } else {
                     let pf = plane.to_frame();
-                    (pf.to_world(*x_mm, *y_mm).to_array(), pf.normal, *is_internal)
+                    (
+                        pf.to_world(*x_mm, *y_mm).to_array(),
+                        pf.normal,
+                        *is_internal,
+                    )
                 };
                 let core_dia = lookup_thread_spec(designation)
                     .map(|s| s.core_drill_mm)
@@ -1348,13 +1429,7 @@ fn collect_explicit_threads_and_knurls(
                     (orig, pf.normal, 20.0)
                 };
                 knurls.push(DetectedKnurl::new(
-                    *face_id,
-                    *pattern,
-                    *pitch_mm,
-                    diameter,
-                    *length_mm,
-                    origin,
-                    dir,
+                    *face_id, *pattern, *pitch_mm, diameter, *length_mm, origin, dir,
                 ));
             }
             _ => {}
@@ -1397,13 +1472,19 @@ fn projected_threads_for_view(
         if len < 1e-9 {
             continue;
         }
-        let adir = [th.axis_dir[0] / len, th.axis_dir[1] / len, th.axis_dir[2] / len];
+        let adir = [
+            th.axis_dir[0] / len,
+            th.axis_dir[1] / len,
+            th.axis_dir[2] / len,
+        ];
         let align = (adir[0] * vdir[0] + adir[1] * vdir[1] + adir[2] * vdir[2]).abs();
         if align <= 0.92 {
             continue;
         }
-        let u = th.axis_origin[0] * xax[0] + th.axis_origin[1] * xax[1] + th.axis_origin[2] * xax[2];
-        let w = th.axis_origin[0] * yax[0] + th.axis_origin[1] * yax[1] + th.axis_origin[2] * yax[2];
+        let u =
+            th.axis_origin[0] * xax[0] + th.axis_origin[1] * xax[1] + th.axis_origin[2] * xax[2];
+        let w =
+            th.axis_origin[0] * yax[0] + th.axis_origin[1] * yax[1] + th.axis_origin[2] * yax[2];
         let (cx_mm, cy_mm) = map_view_pt(v, u as f32, w as f32);
 
         // DIN ISO 6410-1: internal thread 3/4 thin arc sits at nominal_dia/2;
@@ -1413,7 +1494,9 @@ fn projected_threads_for_view(
         } else {
             lookup_thread_spec(&th.designation)
                 .map(|s| s.minor_dia_mm)
-                .unwrap_or_else(|| (th.nominal_dia_mm - 1.2268 * th.pitch_mm).max(th.nominal_dia_mm * 0.6))
+                .unwrap_or_else(|| {
+                    (th.nominal_dia_mm - 1.2268 * th.pitch_mm).max(th.nominal_dia_mm * 0.6)
+                })
         };
         let r_arc_mm = (arc_dia_mm * 0.5 * v.scale).max(1.2);
         let spread = ((idx % 4) as f64) * 3.8;
@@ -1499,15 +1582,15 @@ fn compute_section_hatch_lines(
             // Perturb scanline slightly off any singular vertex / tolerance seam to preserve even-odd parity
             for eps in [1e-4_f64, -1e-4, 3e-4, -3e-4] {
                 intersect_scanline(v + eps, &mut xs);
-                if xs.len() % 2 == 0 {
+                if xs.len().is_multiple_of(2) {
                     v_eff = v + eps;
                     break;
                 }
             }
         }
-        if xs.len() % 2 == 0 {
+        if xs.len().is_multiple_of(2) {
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let ua = pair[0];
                 let ub = pair[1];
                 if ub - ua > 0.25 {
@@ -1761,7 +1844,12 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         let full_lbl = if m.tolerance_fit.trim().is_empty() {
             format!("{}{}", m.kind.prefix(), m.value_text)
         } else {
-            format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+            format!(
+                "{}{} {}",
+                m.kind.prefix(),
+                m.value_text,
+                m.tolerance_fit.trim()
+            )
         };
         let _ = writeln!(
             svg,
@@ -2300,7 +2388,12 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
             let full_lbl = if m.tolerance_fit.trim().is_empty() {
                 format!("{}{}", m.kind.prefix(), m.value_text)
             } else {
-                format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+                format!(
+                    "{}{} {}",
+                    m.kind.prefix(),
+                    m.value_text,
+                    m.tolerance_fit.trim()
+                )
             };
             let _ = writeln!(
                 content,
@@ -2600,10 +2693,7 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     push_obj("6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>\nendobj\n");
 
     let xref_pos = pdf.len();
-    let _ = write!(
-        String::new(),
-        ""
-    );
+    let _ = write!(String::new(), "");
     let mut trailer = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len());
     for &off in &offsets[1..] {
         let _ = writeln!(trailer, "{off:010} 00000 n ");
@@ -2671,7 +2761,13 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     dxf.push_str("0\nSECTION\n2\nENTITIES\n");
 
     let sh = drw.sheet_height_mm;
-    let emit_line = |buf: &mut String, layer: &str, color: u8, x0: f64, y0: f64, x1: f64, y1: f64| {
+    let emit_line = |buf: &mut String,
+                     layer: &str,
+                     color: u8,
+                     x0: f64,
+                     y0: f64,
+                     x1: f64,
+                     y1: f64| {
         let ltype = match layer {
             "HIDDEN" => "6\nDASHED\n",
             "CENTER" => "6\nCENTER\n",
@@ -2705,7 +2801,13 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             sh - cy
         );
     };
-    let emit_text = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, height: f64, text: &str| {
+    let emit_text = |buf: &mut String,
+                     layer: &str,
+                     color: u8,
+                     x: f64,
+                     y: f64,
+                     height: f64,
+                     text: &str| {
         let clean = dxf_sanitize(text);
         let _ = write!(
             buf,
@@ -2713,7 +2815,13 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             sh - y
         );
     };
-    let emit_italic_text = |buf: &mut String, layer: &str, color: u8, x: f64, y: f64, height: f64, text: &str| {
+    let emit_italic_text = |buf: &mut String,
+                            layer: &str,
+                            color: u8,
+                            x: f64,
+                            y: f64,
+                            height: f64,
+                            text: &str| {
         let clean = dxf_sanitize(text);
         let _ = write!(
             buf,
@@ -2741,8 +2849,24 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     let tb_x = bx + bw - tb_w;
     let tb_y = by + bh - tb_h;
     emit_rect(&mut dxf, "BORDER", 7, tb_x, tb_y, tb_w, tb_h);
-    emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 10.0, tb_x + tb_w, tb_y + 10.0);
-    emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 20.0, tb_x + tb_w, tb_y + 20.0);
+    emit_line(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x,
+        tb_y + 10.0,
+        tb_x + tb_w,
+        tb_y + 10.0,
+    );
+    emit_line(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x,
+        tb_y + 20.0,
+        tb_x + tb_w,
+        tb_y + 20.0,
+    );
     emit_text(
         &mut dxf,
         "BORDER",
@@ -2757,7 +2881,15 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     } else {
         format!("Werkstoff: {} | Norm: {}", drw.material_name, tb_standard)
     };
-    emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 16.0, 2.5, &dxf_mat_line);
+    emit_text(
+        &mut dxf,
+        "BORDER",
+        7,
+        tb_x + 3.0,
+        tb_y + 16.0,
+        2.5,
+        &dxf_mat_line,
+    );
     emit_text(
         &mut dxf,
         "BORDER",
@@ -2775,9 +2907,25 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         ),
     );
     if !tb_extras.is_empty() {
-        emit_line(&mut dxf, "BORDER", 7, tb_x, tb_y + 30.0, tb_x + tb_w, tb_y + 30.0);
+        emit_line(
+            &mut dxf,
+            "BORDER",
+            7,
+            tb_x,
+            tb_y + 30.0,
+            tb_x + tb_w,
+            tb_y + 30.0,
+        );
         let extra_line = format_title_block_extras(&tb_extras);
-        emit_text(&mut dxf, "BORDER", 7, tb_x + 3.0, tb_y + 34.8, 2.2, &extra_line);
+        emit_text(
+            &mut dxf,
+            "BORDER",
+            7,
+            tb_x + 3.0,
+            tb_y + 34.8,
+            2.2,
+            &extra_line,
+        );
     }
 
     for v in &drw.views {
@@ -2787,8 +2935,24 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         let cy = v.center_mm[1];
 
         // Centerlines
-        emit_line(&mut dxf, "CENTER", 1, cx - w_mm * 0.56, cy, cx + w_mm * 0.56, cy);
-        emit_line(&mut dxf, "CENTER", 1, cx, cy - h_mm * 0.56, cx, cy + h_mm * 0.56);
+        emit_line(
+            &mut dxf,
+            "CENTER",
+            1,
+            cx - w_mm * 0.56,
+            cy,
+            cx + w_mm * 0.56,
+            cy,
+        );
+        emit_line(
+            &mut dxf,
+            "CENTER",
+            1,
+            cx,
+            cy - h_mm * 0.56,
+            cx,
+            cy + h_mm * 0.56,
+        );
 
         // 45-degree section hatch lines
         if v.name == "section" && !drw.section_contours.is_empty() {
@@ -2812,10 +2976,27 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
         // DIN ISO 6410-1 thin 270-deg (3/4) thread arcs (true DXF ARC + TEXT entities)
         for ts in projected_threads_for_view(v, &drw.detected_threads) {
-            emit_arc(&mut dxf, "THREADS", 4, ts.cx_mm, ts.cy_mm, ts.r_arc_mm, 90.0, 360.0);
+            emit_arc(
+                &mut dxf,
+                "THREADS",
+                4,
+                ts.cx_mm,
+                ts.cy_mm,
+                ts.r_arc_mm,
+                90.0,
+                360.0,
+            );
             let ax = ts.cx_mm + ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
             let ay = ts.cy_mm - ts.r_arc_mm * std::f64::consts::FRAC_1_SQRT_2;
-            emit_line(&mut dxf, "THREADS", 5, ax, ay, ts.leader_x_mm, ts.leader_y_mm);
+            emit_line(
+                &mut dxf,
+                "THREADS",
+                5,
+                ax,
+                ay,
+                ts.leader_x_mm,
+                ts.leader_y_mm,
+            );
             emit_line(
                 &mut dxf,
                 "THREADS",
@@ -2842,8 +3023,24 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             let x1 = cx + w_mm * 0.5;
             let y_dim = cy + h_mm * 0.5 + 7.0;
             let val_w = v.hlr.max_x - v.hlr.min_x;
-            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x0, cy + h_mm * 0.5 + 1.0, x0, y_dim + 1.8);
-            emit_line(&mut dxf, "DIMENSIONS_REF", 8, x1, cy + h_mm * 0.5 + 1.0, x1, y_dim + 1.8);
+            emit_line(
+                &mut dxf,
+                "DIMENSIONS_REF",
+                8,
+                x0,
+                cy + h_mm * 0.5 + 1.0,
+                x0,
+                y_dim + 1.8,
+            );
+            emit_line(
+                &mut dxf,
+                "DIMENSIONS_REF",
+                8,
+                x1,
+                cy + h_mm * 0.5 + 1.0,
+                x1,
+                y_dim + 1.8,
+            );
             emit_line(&mut dxf, "DIMENSIONS_REF", 8, x0, y_dim, x1, y_dim);
             emit_italic_text(
                 &mut dxf,
@@ -2887,22 +3084,75 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
     // Manual/associative verified dimensions (crisp solid ink ACI 7 on DIMENSIONS layer)
     for m in &drw.config.manual_dimensions {
-        emit_line(&mut dxf, "DIMENSIONS", 7, m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm);
+        emit_line(
+            &mut dxf,
+            "DIMENSIONS",
+            7,
+            m.x1_mm,
+            m.y1_mm,
+            m.x2_mm,
+            m.y2_mm,
+        );
         let full_lbl = if m.tolerance_fit.trim().is_empty() {
             format!("{}{}", m.kind.prefix(), m.value_text)
         } else {
-            format!("{}{} {}", m.kind.prefix(), m.value_text, m.tolerance_fit.trim())
+            format!(
+                "{}{} {}",
+                m.kind.prefix(),
+                m.value_text,
+                m.tolerance_fit.trim()
+            )
         };
-        emit_text(&mut dxf, "DIMENSIONS", 7, m.text_x_mm - 4.0, m.text_y_mm - 1.0, 2.8, &full_lbl);
+        emit_text(
+            &mut dxf,
+            "DIMENSIONS",
+            7,
+            m.text_x_mm - 4.0,
+            m.text_y_mm - 1.0,
+            2.8,
+            &full_lbl,
+        );
     }
 
     // ISO Datum feature tags
     for d in &drw.config.datum_tags {
         emit_rect(&mut dxf, "DATUMS", 1, d.x_mm - 3.0, d.y_mm - 3.0, 6.0, 6.0);
-        emit_line(&mut dxf, "DATUMS", 1, d.x_mm, d.y_mm + 3.0, d.x_mm - 2.0, d.y_mm + 5.5);
-        emit_line(&mut dxf, "DATUMS", 1, d.x_mm - 2.0, d.y_mm + 5.5, d.x_mm + 2.0, d.y_mm + 5.5);
-        emit_line(&mut dxf, "DATUMS", 1, d.x_mm + 2.0, d.y_mm + 5.5, d.x_mm, d.y_mm + 3.0);
-        emit_text(&mut dxf, "DATUMS", 1, d.x_mm - 1.4, d.y_mm + 1.2, 3.0, d.letter.trim());
+        emit_line(
+            &mut dxf,
+            "DATUMS",
+            1,
+            d.x_mm,
+            d.y_mm + 3.0,
+            d.x_mm - 2.0,
+            d.y_mm + 5.5,
+        );
+        emit_line(
+            &mut dxf,
+            "DATUMS",
+            1,
+            d.x_mm - 2.0,
+            d.y_mm + 5.5,
+            d.x_mm + 2.0,
+            d.y_mm + 5.5,
+        );
+        emit_line(
+            &mut dxf,
+            "DATUMS",
+            1,
+            d.x_mm + 2.0,
+            d.y_mm + 5.5,
+            d.x_mm,
+            d.y_mm + 3.0,
+        );
+        emit_text(
+            &mut dxf,
+            "DATUMS",
+            1,
+            d.x_mm - 1.4,
+            d.y_mm + 1.2,
+            3.0,
+            d.letter.trim(),
+        );
     }
 
     // DIN 82 Knurling callouts in DXF
@@ -2923,7 +3173,10 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                 kx,
                 ky + 2.4,
                 2.5,
-                &format!("{} D{:.1} x L{:.1} mm", kn.callout, kn.diameter_mm, kn.length_mm),
+                &format!(
+                    "{} D{:.1} x L{:.1} mm",
+                    kn.callout, kn.diameter_mm, kn.length_mm
+                ),
             );
             ky += 4.8;
         }
@@ -2933,7 +3186,15 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     if !drw.config.gdt_callouts.is_empty() {
         let gx = bx + 4.0;
         let mut gy = by + bh - 6.0 - (drw.config.gdt_callouts.len() as f64) * 6.2;
-        emit_text(&mut dxf, "GDT", 1, gx, gy - 1.5, 2.5, "FORM- & LAGETOLERANZEN ISO 1101");
+        emit_text(
+            &mut dxf,
+            "GDT",
+            1,
+            gx,
+            gy - 1.5,
+            2.5,
+            "FORM- & LAGETOLERANZEN ISO 1101",
+        );
         for g in &drw.config.gdt_callouts {
             emit_rect(&mut dxf, "GDT", 1, gx, gy, 11.0, 5.5);
             emit_rect(&mut dxf, "GDT", 1, gx + 11.0, gy, 15.0, 5.5);
@@ -2945,7 +3206,13 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                 gx + 1.0,
                 gy + 3.9,
                 2.4,
-                &format!("[{} | {:.3} | {}] {}", g.symbol.ascii_code(), g.tolerance_mm, g.datum, g.note),
+                &format!(
+                    "[{} | {:.3} | {}] {}",
+                    g.symbol.ascii_code(),
+                    g.tolerance_mm,
+                    g.datum,
+                    g.note
+                ),
             );
             gy += 6.2;
         }
@@ -2957,7 +3224,15 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         let bom_h = row_h * (drw.config.bom_items.len() as f64 + 1.0);
         let bom_y = tb_y - bom_h - 1.5;
         emit_rect(&mut dxf, "BOM", 7, tb_x, bom_y, tb_w, bom_h);
-        emit_text(&mut dxf, "BOM", 7, tb_x + 2.0, bom_y + 3.3, 2.2, "Pos | Art.-Nr. | Benennung | Menge | Masse");
+        emit_text(
+            &mut dxf,
+            "BOM",
+            7,
+            tb_x + 2.0,
+            bom_y + 3.3,
+            2.2,
+            "Pos | Art.-Nr. | Benennung | Menge | Masse",
+        );
         for (idx, item) in drw.config.bom_items.iter().enumerate() {
             let ry = bom_y + row_h * ((idx + 1) as f64);
             emit_line(&mut dxf, "BOM", 8, tb_x, ry, tb_x + tb_w, ry);
@@ -2976,7 +3251,15 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             if let Some((bx_c, by_c, ax, ay)) = bom_balloon_geometry(drw, idx) {
                 emit_line(&mut dxf, "BALLOONS", 1, ax, ay, bx_c, by_c);
                 emit_circle(&mut dxf, "BALLOONS", 1, bx_c, by_c, 3.0);
-                emit_text(&mut dxf, "BALLOONS", 1, bx_c - 1.0, by_c + 1.0, 2.4, &item.item_no.to_string());
+                emit_text(
+                    &mut dxf,
+                    "BALLOONS",
+                    1,
+                    bx_c - 1.0,
+                    by_c + 1.0,
+                    2.4,
+                    &item.item_no.to_string(),
+                );
             }
         }
     }
@@ -3003,10 +3286,16 @@ fn parse_accent_hex(raw: &str) -> (String, (f64, f64, f64)) {
     ("#c8102e".to_string(), (0.78, 0.06, 0.18))
 }
 
+type ResolvedTitleBlock = (
+    String,
+    String,
+    String,
+    (f64, f64, f64),
+    Vec<(String, String)>,
+);
+
 /// Resolves effective title-block company, standard, accent color, and extra metadata fields.
-fn resolve_title_block(
-    cfg: &DrawingDocument,
-) -> (String, String, String, (f64, f64, f64), Vec<(String, String)>) {
+fn resolve_title_block(cfg: &DrawingDocument) -> ResolvedTitleBlock {
     if let Some(ref tpl) = cfg.title_block_template {
         let company = if tpl.company.trim().is_empty() {
             "HAINBUCH".to_string()
@@ -3059,7 +3348,14 @@ mod tests {
         let out = doc.rebuild(0.2);
         let solid = out.solid.as_ref().unwrap();
         let cfg = DrawingDocument::for_part(&doc);
-        let drw = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
 
         assert_eq!(drw.views.len(), 4);
         assert!(drw.views.iter().all(|v| !v.hlr.visible.is_empty()));
@@ -3072,7 +3368,10 @@ mod tests {
 
         let dxf = export_drawing_dxf(&drw);
         assert!(dxf.contains("ENTITIES") && dxf.contains("VISIBLE") && dxf.contains("EOF"));
-        assert!(!drw.section_contours.is_empty(), "expected real OCCT section contours");
+        assert!(
+            !drw.section_contours.is_empty(),
+            "expected real OCCT section contours"
+        );
         assert!(drw.svg.contains("ISO 2768-mK") && drw.svg.contains("Ra 1.6"));
     }
 
@@ -3102,12 +3401,25 @@ mod tests {
         let out = doc.rebuild(0.25);
         let solid = out.solid.as_ref().unwrap();
         let mut cfg = DrawingDocument::for_part(&doc);
-        assert!(cfg.gdt_callouts.is_empty(), "must not fabricate default GD&T callouts");
+        assert!(
+            cfg.gdt_callouts.is_empty(),
+            "must not fabricate default GD&T callouts"
+        );
 
-        let drw_draft = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        let drw_draft = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
         assert!(!drw_draft.approval_valid);
         assert!(drw_draft.config.gdt_callouts.is_empty());
-        assert!(drw_draft.dimensions.iter().all(|d| d.is_reference && d.label.contains("(REF)")));
+        assert!(drw_draft
+            .dimensions
+            .iter()
+            .all(|d| d.is_reference && d.label.contains("(REF)")));
         assert!(drw_draft.svg.contains("ENTWURF / UNVERIFIZIERT"));
         let fp_orig = drw_draft.model_fingerprint.clone();
 
@@ -3141,7 +3453,14 @@ mod tests {
         assert!(ok.is_ok());
         assert!(cfg.is_approved_for_state(&fp_orig));
         assert_eq!(cfg.revision_history.len(), 1);
-        let drw_approved = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
+        let drw_approved = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
         assert!(drw_approved.approval_valid);
         assert!(!drw_approved.svg.contains("ENTWURF / UNVERIFIZIERT"));
         assert!(drw_approved.svg.contains("FERTIGUNGSFREIGABE REV. A"));
@@ -3150,7 +3469,14 @@ mod tests {
         let mut cfg_rev_b = cfg.clone();
         cfg_rev_b.revision = "B".into();
         assert!(!cfg_rev_b.is_approved_for_state(&fp_orig));
-        let drw_rev_b = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg_rev_b);
+        let drw_rev_b = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg_rev_b,
+        );
         assert!(!drw_rev_b.approval_valid);
         assert!(drw_rev_b.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
 
@@ -3161,18 +3487,40 @@ mod tests {
 
         // 3. Modifying the source 3D model geometry (e.g. changing flange height 18 -> 24 mm)
         // MUST immediately invalidate approval while preserving revision_history!
-        if let Some(f) = doc.features.iter_mut().find(|f| matches!(f.kind, crate::FeatureKind::ExtrudeBoss { .. })) {
+        if let Some(f) = doc
+            .features
+            .iter_mut()
+            .find(|f| matches!(f.kind, crate::FeatureKind::ExtrudeBoss { .. }))
+        {
             if let crate::FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
                 *depth_mm = 24.0;
             }
         }
         let out_mod = doc.rebuild(0.25);
         let solid_mod = out_mod.solid.as_ref().unwrap();
-        let drw_stale = generate_drawing(&doc, solid_mod, &out_mod.mesh, &out_mod.mass_props, out_mod.mass_grams, &cfg);
-        assert!(!drw_stale.approval_valid, "3D model edit must invalidate old drawing approval!");
-        assert!(drw_stale.approval_invalidation_reason.as_deref().unwrap_or("").contains("3D-Modell"));
+        let drw_stale = generate_drawing(
+            &doc,
+            solid_mod,
+            &out_mod.mesh,
+            &out_mod.mass_props,
+            out_mod.mass_grams,
+            &cfg,
+        );
+        assert!(
+            !drw_stale.approval_valid,
+            "3D model edit must invalidate old drawing approval!"
+        );
+        assert!(drw_stale
+            .approval_invalidation_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("3D-Modell"));
         assert!(drw_stale.svg.contains("FREIGABE UNGUELTIG NACH AENDERUNG"));
-        assert_eq!(drw_stale.config.revision_history.len(), 1, "audit history must remain intact");
+        assert_eq!(
+            drw_stale.config.revision_history.len(),
+            1,
+            "audit history must remain intact"
+        );
         assert!(drw_stale.config.verify_revision_history_chain());
     }
 
@@ -3183,14 +3531,8 @@ mod tests {
         // a 40x20x40 mm block with an off-center Ø8 hole at X=+10 vs X=-10!
         let make_block_with_hole = |hx: f64| -> BrepSolid {
             let blk = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).unwrap();
-            let hole = BrepSolid::extrude_circle(
-                PlaneFrame::top(),
-                [hx, 0.0],
-                4.0,
-                40.0,
-                true,
-            )
-            .unwrap();
+            let hole =
+                BrepSolid::extrude_circle(PlaneFrame::top(), [hx, 0.0], 4.0, 40.0, true).unwrap();
             blk.cut(&hole).unwrap()
         };
 
@@ -3210,7 +3552,14 @@ mod tests {
         let out_a = doc.rebuild(0.25);
         let solid_a = out_a.solid.as_ref().unwrap();
         let mut cfg = DrawingDocument::for_part(&doc);
-        let drw_a = generate_drawing(&doc, solid_a, &out_a.mesh, &out_a.mass_props, out_a.mass_grams, &cfg);
+        let drw_a = generate_drawing(
+            &doc,
+            solid_a,
+            &out_a.mesh,
+            &out_a.mass_props,
+            out_a.mass_grams,
+            &cfg,
+        );
         cfg.approve_for_manufacturing(
             "Q. Pruefer",
             "2026-12-15",
@@ -3223,7 +3572,14 @@ mod tests {
             &drw_a.model_fingerprint,
         )
         .expect("approve A");
-        let drw_a_ok = generate_drawing(&doc, solid_a, &out_a.mesh, &out_a.mass_props, out_a.mass_grams, &cfg);
+        let drw_a_ok = generate_drawing(
+            &doc,
+            solid_a,
+            &out_a.mesh,
+            &out_a.mass_props,
+            out_a.mass_grams,
+            &cfg,
+        );
         assert!(drw_a_ok.approval_valid);
         assert!(cfg.verify_revision_history_chain());
 
@@ -3235,7 +3591,14 @@ mod tests {
         assert!((out_a.mass_props.volume_mm3 - out_b.mass_props.volume_mm3).abs() < 1e-2);
         assert_eq!(out_a.mesh.faces.len(), out_b.mesh.faces.len());
 
-        let drw_b = generate_drawing(&doc, solid_b, &out_b.mesh, &out_b.mass_props, out_b.mass_grams, &cfg);
+        let drw_b = generate_drawing(
+            &doc,
+            solid_b,
+            &out_b.mesh,
+            &out_b.mass_props,
+            out_b.mass_grams,
+            &cfg,
+        );
         assert_ne!(
             drw_a.model_fingerprint, drw_b.model_fingerprint,
             "silent STEP file replacement MUST change true B-Rep + STEP fingerprint!"
@@ -3259,8 +3622,10 @@ mod tests {
         let asm = crate::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
         let asm_out = asm.solve_and_build(0.35);
 
-        let mut cfg = DrawingDocument::default();
-        cfg.include_section_view = true;
+        let mut cfg = DrawingDocument {
+            include_section_view: true,
+            ..DrawingDocument::default()
+        };
         cfg.manual_dimensions.push(ManualDimension {
             id: 1,
             kind: ManualDimensionKind::Diameter,
@@ -3286,12 +3651,18 @@ mod tests {
         });
 
         let drw = generate_assembly_drawing(&asm.name, &asm_out, Some(&cfg)).expect("asm drw");
-        assert!(!drw.section_contours.is_empty(), "expected section contours");
+        assert!(
+            !drw.section_contours.is_empty(),
+            "expected section contours"
+        );
         assert!(!drw.material_name.is_empty());
         assert!(!drw.model_fingerprint.is_empty());
 
         // SVG must include 45-degree hatch path + leader lines + manual dim + datum + GD&T + BOM
-        assert!(drw.svg.contains("#475569"), "SVG must render 45-deg section hatch path");
+        assert!(
+            drw.svg.contains("#475569"),
+            "SVG must render 45-deg section hatch path"
+        );
         assert!(drw.svg.contains("120.0 H7"));
         assert!(drw.svg.contains("HB-1001-DN110"));
 
@@ -3299,34 +3670,74 @@ mod tests {
         let pdf_bytes = export_drawing_pdf(&drw);
         let pdf_str = String::from_utf8_lossy(&pdf_bytes);
         assert!(pdf_str.starts_with("%PDF-1.4"));
-        assert!(pdf_str.contains("D120.0 H7"), "PDF missing manual dimension: {pdf_str:.300}");
+        assert!(
+            pdf_str.contains("D120.0 H7"),
+            "PDF missing manual dimension: {pdf_str:.300}"
+        );
         assert!(pdf_str.contains("(A) Tj"), "PDF missing datum tag A");
-        assert!(pdf_str.contains("[CONC | 0.015 | A] Spannbohrung"), "PDF missing GD&T frame");
+        assert!(
+            pdf_str.contains("[CONC | 0.015 | A] Spannbohrung"),
+            "PDF missing GD&T frame"
+        );
         assert!(pdf_str.contains("HB-1001-DN110"), "PDF missing BOM item");
-        assert!(pdf_str.contains("0.28 0.33 0.41 RG 0.45 w"), "PDF missing 45-deg section hatch strokes");
-        assert!(pdf_str.contains("[6 2 1.5 2] 0 d"), "PDF missing centerlines");
+        assert!(
+            pdf_str.contains("0.28 0.33 0.41 RG 0.45 w"),
+            "PDF missing 45-deg section hatch strokes"
+        );
+        assert!(
+            pdf_str.contains("[6 2 1.5 2] 0 d"),
+            "PDF missing centerlines"
+        );
 
         // DXF parser check: verify layers HATCH, CENTER, DIMENSIONS, DATUMS, GDT, BOM, BALLOONS and CIRCLE/TEXT entities
         let dxf = export_drawing_dxf(&drw);
         assert!(dxf.contains("\n8\nHATCH\n"), "DXF missing HATCH layer");
         assert!(dxf.contains("\n8\nCENTER\n"), "DXF missing CENTER layer");
-        assert!(dxf.contains("\n8\nDIMENSIONS\n"), "DXF missing DIMENSIONS layer");
-        assert!(dxf.contains("%%c120.0 H7"), "DXF missing manual dimension text");
+        assert!(
+            dxf.contains("\n8\nDIMENSIONS\n"),
+            "DXF missing DIMENSIONS layer"
+        );
+        assert!(
+            dxf.contains("%%c120.0 H7"),
+            "DXF missing manual dimension text"
+        );
         assert!(dxf.contains("\n8\nDATUMS\n"), "DXF missing DATUMS layer");
         assert!(dxf.contains("\n8\nGDT\n"), "DXF missing GDT layer");
-        assert!(dxf.contains("[CONC | 0.015 | A] Spannbohrung"), "DXF missing GD&T text");
-        assert!(dxf.contains("\n8\nBOM\n") && dxf.contains("HB-1001-DN110"), "DXF missing BOM table");
-        assert!(dxf.contains("\n0\nCIRCLE\n8\nBALLOONS\n"), "DXF missing real CIRCLE entities for BOM balloons");
-        assert!(dxf.contains("\n0\nTEXT\n"), "DXF missing real TEXT entities");
+        assert!(
+            dxf.contains("[CONC | 0.015 | A] Spannbohrung"),
+            "DXF missing GD&T text"
+        );
+        assert!(
+            dxf.contains("\n8\nBOM\n") && dxf.contains("HB-1001-DN110"),
+            "DXF missing BOM table"
+        );
+        assert!(
+            dxf.contains("\n0\nCIRCLE\n8\nBALLOONS\n"),
+            "DXF missing real CIRCLE entities for BOM balloons"
+        );
+        assert!(
+            dxf.contains("\n0\nTEXT\n"),
+            "DXF missing real TEXT entities"
+        );
 
         // Large 2500mm part must slice cleanly via scale-free section_half_space (no 1000^3 truncation!)
         let huge = BrepSolid::make_box([2500.0, 200.0, 200.0], [-1250.0, 0.0, -100.0]).unwrap();
         let h_mp = huge.mass_properties();
         let h_mesh = huge.tessellate(1.0, 0.35);
         let h_doc = PartDocument::empty("HugeBeam");
-        let h_drw = generate_drawing(&h_doc, &huge, &h_mesh, &h_mp, 1000.0, &DrawingDocument::default());
+        let h_drw = generate_drawing(
+            &h_doc,
+            &huge,
+            &h_mesh,
+            &h_mp,
+            1000.0,
+            &DrawingDocument::default(),
+        );
         assert!(
-            h_drw.views.iter().any(|v| v.name == "section" && !v.hlr.visible.is_empty()),
+            h_drw
+                .views
+                .iter()
+                .any(|v| v.name == "section" && !v.hlr.visible.is_empty()),
             "2500mm beam must produce a full non-empty section view via section_half_space"
         );
     }
@@ -3361,9 +3772,9 @@ mod tests {
         let drw = generate_drawing(&doc, &solid, &mesh, &mp, 200.0, &cfg);
 
         assert!(
-            drw.detected_threads
-                .iter()
-                .any(|t| t.designation == "M8" && t.is_internal && (t.pitch_mm - 1.25).abs() < 1e-3),
+            drw.detected_threads.iter().any(|t| t.designation == "M8"
+                && t.is_internal
+                && (t.pitch_mm - 1.25).abs() < 1e-3),
             "expected auto-recognized internal M8 thread, got: {:?}",
             drw.detected_threads
         );
@@ -3376,16 +3787,28 @@ mod tests {
         );
 
         // SVG parity: thin 270-deg arc (`0 1 1`) + M8 callout + DIN 82 knurl callout
-        assert!(drw.svg.contains("0 1 1"), "SVG missing DIN ISO 6410-1 3/4 thread arc");
+        assert!(
+            drw.svg.contains("0 1 1"),
+            "SVG missing DIN ISO 6410-1 3/4 thread arc"
+        );
         assert!(drw.svg.contains(">M8<"), "SVG missing M8 thread callout");
-        assert!(drw.svg.contains("RGE 0,8 DIN 82"), "SVG missing DIN 82 knurl callout");
+        assert!(
+            drw.svg.contains("RGE 0,8 DIN 82"),
+            "SVG missing DIN 82 knurl callout"
+        );
 
         // PDF parity: thin 270-deg arc strokes + (M8) Tj + RGE 0,8 DIN 82
         let pdf_bytes = export_drawing_pdf(&drw);
         let pdf_str = String::from_utf8_lossy(&pdf_bytes);
-        assert!(pdf_str.contains("0.07 0.09 0.13 RG 0.5 w"), "PDF missing thin 3/4 thread arc stroke");
+        assert!(
+            pdf_str.contains("0.07 0.09 0.13 RG 0.5 w"),
+            "PDF missing thin 3/4 thread arc stroke"
+        );
         assert!(pdf_str.contains("(M8) Tj"), "PDF missing M8 thread callout");
-        assert!(pdf_str.contains("RGE 0,8 DIN 82"), "PDF missing DIN 82 knurl callout");
+        assert!(
+            pdf_str.contains("RGE 0,8 DIN 82"),
+            "PDF missing DIN 82 knurl callout"
+        );
 
         // DXF parity: true DXF ARC entity (90..360 deg) on THREADS layer + TEXT M8 + KNURL layer
         let dxf = export_drawing_dxf(&drw);
@@ -3411,7 +3834,10 @@ mod tests {
     fn wave1_drawing_iso_first_angle_scale_pdf_escape_dxf_tables_and_hatch_dedup() {
         // 1. ISO 5455 scale selection must strictly fit (no 0.92 overflow!) and support large assemblies
         let (s_over, lbl_over) = pick_iso_scale(0.95);
-        assert!(s_over <= 0.95, "scale {lbl_over} ({s_over}) must not overflow raw_scale 0.95");
+        assert!(
+            s_over <= 0.95,
+            "scale {lbl_over} ({s_over}) must not overflow raw_scale 0.95"
+        );
         assert_eq!(lbl_over, "1:2");
 
         // 4270 mm hypercar on A3 cell (~100 mm) -> raw_scale ~ 0.0234 -> must pick 1:50 (0.02), NOT 1:10!
@@ -3433,19 +3859,52 @@ mod tests {
         let out = doc.rebuild(0.25);
         let solid = out.solid.as_ref().unwrap();
         let cfg = DrawingDocument::for_part(&doc);
-        let drw = generate_drawing(&doc, solid, &out.mesh, &out.mass_props, out.mass_grams, &cfg);
-        let side = drw.views.iter().find(|v| v.name == "left").expect("ISO First-Angle left view");
-        let front = drw.views.iter().find(|v| v.name == "front").expect("front view");
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let side = drw
+            .views
+            .iter()
+            .find(|v| v.name == "left")
+            .expect("ISO First-Angle left view");
+        let front = drw
+            .views
+            .iter()
+            .find(|v| v.name == "front")
+            .expect("front view");
         assert_eq!(side.label, "SEITENANSICHT LINKS");
-        assert!(side.center_mm[0] > front.center_mm[0], "First-Angle left view sits right of Front");
-        assert_eq!(orthogonal_view_frame("left"), Some(([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])));
+        assert!(
+            side.center_mm[0] > front.center_mm[0],
+            "First-Angle left view sits right of Front"
+        );
+        assert_eq!(
+            orthogonal_view_frame("left"),
+            Some(([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]))
+        );
 
         // 4. DXF must include R12 TABLES section with LTYPE (DASHED, CENTER) & LAYER definitions
         let dxf = export_drawing_dxf(&drw);
-        assert!(dxf.contains("0\nSECTION\n2\nTABLES\n"), "DXF missing TABLES section");
-        assert!(dxf.contains("0\nLTYPE\n2\nDASHED\n"), "DXF missing DASHED LTYPE");
-        assert!(dxf.contains("0\nLTYPE\n2\nCENTER\n"), "DXF missing CENTER LTYPE");
-        assert!(dxf.contains("0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n"), "DXF HIDDEN layer missing DASHED linetype");
+        assert!(
+            dxf.contains("0\nSECTION\n2\nTABLES\n"),
+            "DXF missing TABLES section"
+        );
+        assert!(
+            dxf.contains("0\nLTYPE\n2\nDASHED\n"),
+            "DXF missing DASHED LTYPE"
+        );
+        assert!(
+            dxf.contains("0\nLTYPE\n2\nCENTER\n"),
+            "DXF missing CENTER LTYPE"
+        );
+        assert!(
+            dxf.contains("0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n"),
+            "DXF HIDDEN layer missing DASHED linetype"
+        );
 
         // 5. Section hatch deduplication: duplicating a square's edge in reversed order must NOT break hatch parity
         let dummy_view = DrawingViewSheet {
@@ -3478,7 +3937,11 @@ mod tests {
         let h_clean = compute_section_hatch_lines(&dummy_view, &clean_square, 2.0);
         let h_dup = compute_section_hatch_lines(&dummy_view, &dup_square, 2.0);
         assert!(!h_clean.is_empty());
-        assert_eq!(h_clean.len(), h_dup.len(), "duplicate contour edge must not corrupt hatch parity");
+        assert_eq!(
+            h_clean.len(),
+            h_dup.len(),
+            "duplicate contour edge must not corrupt hatch parity"
+        );
     }
 
     #[test]
@@ -3489,17 +3952,19 @@ mod tests {
         let asm_exploded = asm.solve_and_build(0.35);
         assert!(asm_exploded.exploded_compound_solid.is_some());
 
-        let mut cfg = DrawingDocument::default();
-        cfg.exploded = true;
-        cfg.title_block_template = Some(TitleBlockTemplate {
-            company: "ACME Precision".into(),
-            standard: "DIN ISO 7200".into(),
-            accent_hex: "#0055a5".into(),
-            extra_fields: vec![
-                ("Projekt".into(), "TOPlus-65".into()),
-                ("Pruefer".into(), "M. Weber".into()),
-            ],
-        });
+        let mut cfg = DrawingDocument {
+            exploded: true,
+            title_block_template: Some(TitleBlockTemplate {
+                company: "ACME Precision".into(),
+                standard: "DIN ISO 7200".into(),
+                accent_hex: "#0055a5".into(),
+                extra_fields: vec![
+                    ("Projekt".into(), "TOPlus-65".into()),
+                    ("Pruefer".into(), "M. Weber".into()),
+                ],
+            }),
+            ..DrawingDocument::default()
+        };
         cfg.manual_dimensions.push(ManualDimension {
             id: 1,
             kind: ManualDimensionKind::Linear,
@@ -3513,8 +3978,10 @@ mod tests {
             tolerance_fit: "h6".into(),
         });
 
-        let drw_compact = generate_assembly_drawing(&asm.name, &asm_compact, None).expect("compact");
-        let drw_exp = generate_assembly_drawing(&asm.name, &asm_exploded, Some(&cfg)).expect("exploded");
+        let drw_compact =
+            generate_assembly_drawing(&asm.name, &asm_compact, None).expect("compact");
+        let drw_exp =
+            generate_assembly_drawing(&asm.name, &asm_exploded, Some(&cfg)).expect("exploded");
 
         // Exploded view must be labeled EXPLOSIONSANSICHT and have taller HLR projection than compact
         let exp_view = drw_exp
@@ -3523,10 +3990,15 @@ mod tests {
             .find(|v| v.label == "EXPLOSIONSANSICHT")
             .expect("expected EXPLOSIONSANSICHT view");
         assert_eq!(exp_view.name, "exploded");
-        let compact_front = drw_compact.views.iter().find(|v| v.name == "front").unwrap();
+        let compact_front = drw_compact
+            .views
+            .iter()
+            .find(|v| v.name == "front")
+            .unwrap();
         let exp_front = drw_exp.views.iter().find(|v| v.name == "front").unwrap();
         assert!(
-            (exp_front.hlr.max_y - exp_front.hlr.min_y) > (compact_front.hlr.max_y - compact_front.hlr.min_y) + 20.0,
+            (exp_front.hlr.max_y - exp_front.hlr.min_y)
+                > (compact_front.hlr.max_y - compact_front.hlr.min_y) + 20.0,
             "exploded assembly projection must span taller height than assembled view"
         );
 
@@ -3537,7 +4009,9 @@ mod tests {
         assert!(drw_exp.svg.contains("#0055a5"));
         assert!(drw_exp.svg.contains("Projekt: TOPlus-65"));
         assert!(drw_exp.svg.contains("Pruefer: M. Weber"));
-        assert!(drw_exp.svg.contains(r##"font-style="italic" fill="#64748b""##));
+        assert!(drw_exp
+            .svg
+            .contains(r##"font-style="italic" fill="#64748b""##));
         assert!(drw_exp.svg.contains("(REF)"));
         assert!(drw_exp.svg.contains("110.0 h6"));
 
@@ -3563,5 +4037,56 @@ mod tests {
         assert!(dxf.contains("\n8\nDIMENSIONS_REF\n"));
         assert!(dxf.contains("\n51\n12.0\n"));
         assert!(dxf.contains("110.0 h6"));
+    }
+
+    #[test]
+    fn part_model_fingerprint_is_deterministic_for_configuration_overrides() {
+        use crate::PartConfiguration;
+        use std::collections::HashMap;
+
+        let solid = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = solid.tessellate(0.5, 0.3);
+        let mp = solid.mass_properties();
+
+        let keys = [
+            ("Alpha", "10"),
+            ("Beta", "20"),
+            ("Gamma", "30"),
+            ("Delta", "40"),
+            ("Epsilon", "50"),
+            ("Zeta", "60"),
+        ];
+
+        let mut map_a = HashMap::new();
+        for (k, v) in keys {
+            map_a.insert(k.to_string(), v.to_string());
+        }
+        let mut map_b = HashMap::new();
+        for (k, v) in keys.into_iter().rev() {
+            map_b.insert(k.to_string(), v.to_string());
+        }
+
+        let mut doc_a = PartDocument::empty("DeterminismPart");
+        doc_a.configurations.push(PartConfiguration {
+            name: "Cfg1".into(),
+            suppressed_features: vec![],
+            parameter_overrides: map_a,
+            material_override: None,
+        });
+
+        let mut doc_b = PartDocument::empty("DeterminismPart");
+        doc_b.configurations.push(PartConfiguration {
+            name: "Cfg1".into(),
+            suppressed_features: vec![],
+            parameter_overrides: map_b,
+            material_override: None,
+        });
+
+        let fp_a = compute_part_model_fingerprint(&doc_a, Some(&solid), &mp, &mesh);
+        let fp_b = compute_part_model_fingerprint(&doc_b, Some(&solid), &mp, &mesh);
+        assert_eq!(
+            fp_a, fp_b,
+            "SHA-256 model fingerprint must be deterministic regardless of HashMap override order"
+        );
     }
 }

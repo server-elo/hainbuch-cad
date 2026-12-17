@@ -142,7 +142,10 @@ fn point_to_line_dist(p: [f64; 3], line_origin: [f64; 3], line_dir: [f64; 3]) ->
 
 fn canonicalize_dir(d: [f64; 3]) -> [f64; 3] {
     let n = normalize3(d);
-    if n[0] < -1e-6 || (n[0].abs() <= 1e-6 && n[1] < -1e-6) || (n[0].abs() <= 1e-6 && n[1].abs() <= 1e-6 && n[2] < 0.0) {
+    if n[0] < -1e-6
+        || (n[0].abs() <= 1e-6 && n[1] < -1e-6)
+        || (n[0].abs() <= 1e-6 && n[1].abs() <= 1e-6 && n[2] < 0.0)
+    {
         [-n[0], -n[1], -n[2]]
     } else {
         n
@@ -209,7 +212,9 @@ pub fn recognize_brep_features(
                         .get(&face.id)
                         .map(|es| {
                             es.iter()
-                                .filter(|e| e.is_circular && e.radius_mm.is_finite() && e.radius_mm > 0.05)
+                                .filter(|e| {
+                                    e.is_circular && e.radius_mm.is_finite() && e.radius_mm > 0.05
+                                })
                                 .map(|e| e.radius_mm)
                                 .collect()
                         })
@@ -230,7 +235,7 @@ pub fn recognize_brep_features(
                     }
                 }
 
-                if radius >= 0.05 && radius <= 25.0 && neighbors.len() >= 2 {
+                if (0.05..=25.0).contains(&radius) && neighbors.len() >= 2 {
                     fillet_face_ids.insert(face.id);
                     fillets.push(RecognizedFillet {
                         face_id: face.id,
@@ -242,30 +247,27 @@ pub fn recognize_brep_features(
                     });
                 }
             }
-            SurfaceKind::Cylinder => {
-                if face.radius_mm >= 0.05 && face.radius_mm <= 25.0 && neighbors.len() >= 2 {
-                    let axis = normalize3(f32_to_f64_3(face.normal));
-                    let height = bbox_span_along(face, axis);
-                    if height > 0.05 {
-                        // A fillet blend is a partial cylindrical strip (typically ~90 deg = PI/2),
-                        // NOT a full 360-degree bore or shaft.
-                        let sweep_rad = face.area_mm2 / (face.radius_mm * height);
-                        let has_angled_neighbors = neighbors_span_distinct_orientations(
-                            neighbors,
-                            &face_by_id,
-                            axis,
-                        );
-                        if sweep_rad > 0.2 && sweep_rad < 3.4 && has_angled_neighbors {
-                            fillet_face_ids.insert(face.id);
-                            fillets.push(RecognizedFillet {
-                                face_id: face.id,
-                                radius_mm: face.radius_mm,
-                                is_concave: face.is_internal,
-                                surface_kind: SurfaceKind::Cylinder,
-                                centroid: face.centroid,
-                                area_mm2: face.area_mm2,
-                            });
-                        }
+            SurfaceKind::Cylinder
+                if (0.05..=25.0).contains(&face.radius_mm) && neighbors.len() >= 2 =>
+            {
+                let axis = normalize3(f32_to_f64_3(face.normal));
+                let height = bbox_span_along(face, axis);
+                if height > 0.05 {
+                    // A fillet blend is a partial cylindrical strip (typically ~90 deg = PI/2),
+                    // NOT a full 360-degree bore or shaft.
+                    let sweep_rad = face.area_mm2 / (face.radius_mm * height);
+                    let has_angled_neighbors =
+                        neighbors_span_distinct_orientations(neighbors, &face_by_id, axis);
+                    if sweep_rad > 0.2 && sweep_rad < 3.4 && has_angled_neighbors {
+                        fillet_face_ids.insert(face.id);
+                        fillets.push(RecognizedFillet {
+                            face_id: face.id,
+                            radius_mm: face.radius_mm,
+                            is_concave: face.is_internal,
+                            surface_kind: SurfaceKind::Cylinder,
+                            centroid: face.centroid,
+                            area_mm2: face.area_mm2,
+                        });
                     }
                 }
             }
@@ -367,7 +369,10 @@ pub fn recognize_brep_features(
                     if nb.is_planar {
                         let nb_n = normalize3(f32_to_f64_3(nb.normal));
                         let perp_to_axis = dot3(nb_n, grp.axis_dir).abs() > 0.95;
-                        if perp_to_axis && radial <= grp.radius_mm * 0.5 + 0.5 && nb.area_mm2 <= cap_area_limit {
+                        if perp_to_axis
+                            && radial <= grp.radius_mm * 0.5 + 0.5
+                            && nb.area_mm2 <= cap_area_limit
+                        {
                             has_bottom_cap = true;
                         }
                     } else if nb.surface_type == SurfaceKind::Cone {
@@ -457,9 +462,8 @@ pub fn recognize_brep_features(
                 } else {
                     face.area_mm2.sqrt()
                 };
-                if width_mm >= 0.05 && width_mm <= 20.0 {
-                    let avg_angle =
-                        bevel_angles.iter().sum::<f64>() / (bevel_angles.len() as f64);
+                if (0.05..=20.0).contains(&width_mm) {
+                    let avg_angle = bevel_angles.iter().sum::<f64>() / (bevel_angles.len() as f64);
                     chamfer_face_ids.insert(face.id);
                     chamfers.push(RecognizedChamfer {
                         face_id: face.id,
@@ -482,7 +486,7 @@ pub fn recognize_brep_features(
                 .iter()
                 .filter_map(|id| face_by_id.get(id))
                 .any(|nb| nb.is_cylindrical);
-            if has_plane_nb && has_cyl_nb && axial_span >= 0.05 && axial_span <= 15.0 {
+            if has_plane_nb && has_cyl_nb && (0.05..=15.0).contains(&axial_span) {
                 chamfer_face_ids.insert(face.id);
                 chamfers.push(RecognizedChamfer {
                     face_id: face.id,
@@ -587,7 +591,10 @@ pub fn recognize_brep_features(
                 area_mm2: face.area_mm2,
                 normal: face.normal,
                 centroid: face.centroid,
-                label_de: format!("{kind_de} (Tiefe {max_rise:.1} mm, Fläche {:.1} mm²)", face.area_mm2),
+                label_de: format!(
+                    "{kind_de} (Tiefe {max_rise:.1} mm, Fläche {:.1} mm²)",
+                    face.area_mm2
+                ),
             });
         }
     }
@@ -659,7 +666,11 @@ mod tests {
     fn featureworks_recognizes_holes_fillets_pockets_and_valid_audit_on_sample_flange() {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
-        assert!(!out.has_errors(), "sample flange errors: {:?}", out.diagnostics);
+        assert!(
+            !out.has_errors(),
+            "sample flange errors: {:?}",
+            out.diagnostics
+        );
         let solid = out.solid.as_ref().expect("sample flange solid");
 
         let report = recognize_brep_features(solid, &out.mesh, &out.detected_threads);
@@ -704,7 +715,10 @@ mod tests {
             "expected recognized R1.0 fillets on sample flange"
         );
         assert!(
-            report.fillets.iter().any(|f| (f.radius_mm - 1.0).abs() < 0.35),
+            report
+                .fillets
+                .iter()
+                .any(|f| (f.radius_mm - 1.0).abs() < 0.35),
             "expected ~R1.0 fillet radius, got: {:?}",
             report.fillets
         );

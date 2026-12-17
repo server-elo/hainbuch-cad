@@ -323,14 +323,7 @@ pub fn render_part_png_with_options(
     options: RenderOptions,
 ) -> Vec<u8> {
     render_part_png_detailed(
-        solid,
-        mesh,
-        mass_props,
-        base_color,
-        preset,
-        width,
-        height,
-        options,
+        solid, mesh, mass_props, base_color, preset, width, height, options,
     )
     .png_bytes
 }
@@ -362,7 +355,15 @@ pub fn render_part_png_detailed(
             let hh = h / 2;
             quad_dividers = Some((hw, hh));
             let panes = [
-                (0, 0, hw, hh, Vec3::new(1.0, 0.78, 1.0).normalize(), Vec3::Y, "ISOMETRISCH"),
+                (
+                    0,
+                    0,
+                    hw,
+                    hh,
+                    Vec3::new(1.0, 0.78, 1.0).normalize(),
+                    Vec3::Y,
+                    "ISOMETRISCH",
+                ),
                 (hw, 0, w - hw, hh, Vec3::Z, Vec3::Y, "VORNE (+Z)"),
                 (0, hh, hw, h - hh, Vec3::Y, -Vec3::Z, "OBEN (+Y)"),
                 (hw, hh, w - hw, h - hh, Vec3::X, Vec3::Y, "RECHTS (+X)"),
@@ -426,7 +427,7 @@ pub fn render_part_png_detailed(
                         })
                         .map(|f| f.id)
                         .collect();
-                    let mut cut_mass_props = mass_props.clone();
+                    let mut cut_mass_props = *mass_props;
                     if !cut_mesh.positions.is_empty() {
                         let mut cmin = [f64::INFINITY; 3];
                         let mut cmax = [f64::NEG_INFINITY; 3];
@@ -487,14 +488,22 @@ pub fn render_part_png_detailed(
         }
         other => {
             let (dir, up, title) = match other {
-                RenderViewPreset::Iso => (Vec3::new(1.0, 0.78, 1.0).normalize(), Vec3::Y, "ISOMETRISCH"),
+                RenderViewPreset::Iso => (
+                    Vec3::new(1.0, 0.78, 1.0).normalize(),
+                    Vec3::Y,
+                    "ISOMETRISCH",
+                ),
                 RenderViewPreset::Front => (Vec3::Z, Vec3::Y, "VORNE (+Z)"),
                 RenderViewPreset::Back => (-Vec3::Z, Vec3::Y, "HINTEN (-Z)"),
                 RenderViewPreset::Top => (Vec3::Y, -Vec3::Z, "OBEN (+Y)"),
                 RenderViewPreset::Bottom => (-Vec3::Y, Vec3::Z, "UNTEN (-Y)"),
                 RenderViewPreset::Right => (Vec3::X, Vec3::Y, "RECHTS (+X)"),
                 RenderViewPreset::Left => (-Vec3::X, Vec3::Y, "LINKS (-X)"),
-                _ => (Vec3::new(1.0, 0.78, 1.0).normalize(), Vec3::Y, "ISOMETRISCH"),
+                _ => (
+                    Vec3::new(1.0, 0.78, 1.0).normalize(),
+                    Vec3::Y,
+                    "ISOMETRISCH",
+                ),
             };
             let ov = render_pane_geometry(
                 &mut fb_hi,
@@ -517,7 +526,11 @@ pub fn render_part_png_detailed(
     }
 
     // Downsample 2x2 if SSAA enabled, then draw crisp 1x HUD overlays, borders, triad & Face ID badges
-    let mut fb = if ss == 2 { fb_hi.downsample_2x() } else { fb_hi };
+    let mut fb = if ss == 2 {
+        fb_hi.downsample_2x()
+    } else {
+        fb_hi
+    };
 
     for ov in &overlays {
         fb.draw_rect_border(ov.vx, ov.vy, ov.vw, ov.vh, [190, 198, 210]);
@@ -738,7 +751,7 @@ fn render_pane_geometry(
     let max_py = (vy + vh).saturating_sub(1) as i32;
 
     // 1. Rasterize shaded B-Rep triangles with exact Z-buffer and per-pixel face IDs
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= mesh.positions.len()
             || i1 >= mesh.positions.len()
@@ -816,7 +829,8 @@ fn render_pane_geometry(
                     Vec3::from_array(base_color)
                 };
 
-                let lit = (albedo * (hemi + Vec3::splat(d_key * 0.66 + d_fill * 0.28 + d_rim * 0.14))
+                let lit = (albedo
+                    * (hemi + Vec3::splat(d_key * 0.66 + d_fill * 0.28 + d_rim * 0.14))
                     + Vec3::splat(spec))
                 .clamp(Vec3::ZERO, Vec3::ONE);
                 fb.set_pixel_with_face(
@@ -837,7 +851,7 @@ fn render_pane_geometry(
     // 2. Crisp depth-tested B-Rep silhouette & crease edges (clipped to viewport to prevent huge step counts)
     let edge_col = [22, 28, 38];
     let max_edge_steps = ((vw + vh) as i32).max(1).saturating_mul(2);
-    for seg in mesh.edge_positions.chunks_exact(2) {
+    for seg in mesh.edge_positions.as_chunks::<2>().0 {
         let a = project(Vec3::from_array(seg[0]));
         let b = project(Vec3::from_array(seg[1]));
         let Some((ca, cb)) = clip_segment_2d(
@@ -864,10 +878,10 @@ fn render_pane_geometry(
                 fb.set_pixel(x as usize, y as usize, z, edge_col);
                 if ss > 1 {
                     // 2px wide edge at 2x SSAA yields a crisp 1px antialiased line after 2x2 downsample
-                    if x + 1 <= max_px {
+                    if x < max_px {
                         fb.set_pixel((x + 1) as usize, y as usize, z, edge_col);
                     }
-                    if y + 1 <= max_py {
+                    if y < max_py {
                         fb.set_pixel(x as usize, (y + 1) as usize, z, edge_col);
                     }
                 }
@@ -1182,9 +1196,8 @@ fn encode_distance(bw: &mut BitWriter, dist: usize) {
 
 #[inline]
 fn hash3(data: &[u8], pos: usize) -> usize {
-    let v = (data[pos] as usize)
-        | ((data[pos + 1] as usize) << 8)
-        | ((data[pos + 2] as usize) << 16);
+    let v =
+        (data[pos] as usize) | ((data[pos + 1] as usize) << 8) | ((data[pos + 2] as usize) << 16);
     ((v.wrapping_mul(0x1E35_A7BD)) >> 17) & 0x7FFF
 }
 
@@ -1380,67 +1393,185 @@ pub fn encode_base64(input: &[u8]) -> String {
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         // Digits 0-9
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
         // Uppercase A-Z
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
         // Punctuation & symbols
-        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
-        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
-        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
-        ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
-        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
-        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
-        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
-        '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
-        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ':' => [
+            0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '#' => [
+            0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        '*' => [
+            0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        ';' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '<' => [
+            0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010,
+        ],
+        '>' => [
+            0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000,
+        ],
+        '\\' => [
+            0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001,
+        ],
+        '\'' => [
+            0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '"' => [
+            0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
         _ => [0; 7],
     }
 }
@@ -1454,7 +1585,11 @@ mod tests {
     /// bit-exact lossless roundtrip, CRC-32, Adler-32, and PNG Sub unfiltering.
     fn decode_and_verify_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
         assert!(png.len() > 33, "PNG buffer too small");
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "bad PNG signature");
+        assert_eq!(
+            &png[..8],
+            &[137, 80, 78, 71, 13, 10, 26, 10],
+            "bad PNG signature"
+        );
 
         let mut pos = 8usize;
         let mut width = 0u32;
@@ -1474,7 +1609,11 @@ mod tests {
             let mut crc = 0xFFFF_FFFF_u32;
             crc = crc32_update(crc, &chunk_type);
             crc = crc32_update(crc, data);
-            assert_eq!(!crc, stored_crc, "CRC-32 mismatch on chunk {:?}", chunk_type);
+            assert_eq!(
+                !crc, stored_crc,
+                "CRC-32 mismatch on chunk {:?}",
+                chunk_type
+            );
 
             match &chunk_type {
                 b"IHDR" => {
@@ -1584,7 +1723,10 @@ mod tests {
                     let dcode = read_msb(&mut bit_pos, 5) as usize;
                     let (base_dist, dextra) = DIST_TABLE[dcode];
                     let dist = base_dist as usize + read_lsb(&mut bit_pos, dextra) as usize;
-                    assert!(dist >= 1 && dist <= out.len(), "invalid LZ77 distance {dist}");
+                    assert!(
+                        dist >= 1 && dist <= out.len(),
+                        "invalid LZ77 distance {dist}"
+                    );
                     for _ in 0..length {
                         let b = out[out.len() - dist];
                         out.push(b);
@@ -1618,7 +1760,10 @@ mod tests {
 
         let (dw, dh, decoded) = decode_and_verify_png_rgb(&png);
         assert_eq!((dw, dh), (w, h));
-        assert_eq!(decoded, fb.rgb, "PNG roundtrip pixels must match bit-for-bit");
+        assert_eq!(
+            decoded, fb.rgb,
+            "PNG roundtrip pixels must match bit-for-bit"
+        );
     }
 
     #[test]
@@ -1699,24 +1844,26 @@ mod tests {
 
     #[test]
     fn degenerate_and_offscreen_edges_clip_without_hang_or_panic() {
-        let mut mesh = RenderMesh::default();
-        mesh.positions = vec![
-            [0.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
-            [0.0, 10.0, 0.0],
-            [f32::NAN, 0.0, 0.0],
-        ];
-        // Intentionally shorter than `positions` to verify bounds checking against OOB panic
-        mesh.normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
-        mesh.indices = vec![0, 1, 2, 0, 1, 3];
-        mesh.edge_positions = vec![
-            [-1.0e9, -1.0e9, 0.0],
-            [1.0e9, 1.0e9, 0.0],
-            [f32::NAN, 0.0, 0.0],
-            [10.0, f32::INFINITY, 0.0],
-            [0.0, 0.0, 0.0],
-            [10.0, 10.0, 0.0],
-        ];
+        let mesh = RenderMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [f32::NAN, 0.0, 0.0],
+            ],
+            // Intentionally shorter than `positions` to verify bounds checking against OOB panic
+            normals: vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 1, 3],
+            edge_positions: vec![
+                [-1.0e9, -1.0e9, 0.0],
+                [1.0e9, 1.0e9, 0.0],
+                [f32::NAN, 0.0, 0.0],
+                [10.0, f32::INFINITY, 0.0],
+                [0.0, 0.0, 0.0],
+                [10.0, 10.0, 0.0],
+            ],
+            ..Default::default()
+        };
         let mp = MassProperties {
             volume_mm3: 100.0,
             surface_area_mm2: 100.0,
@@ -1741,7 +1888,10 @@ mod tests {
                 annotate_ids: false,
             },
         );
-        assert!(res.section_fallback, "SectionZ without solid must report section_fallback");
+        assert!(
+            res.section_fallback,
+            "SectionZ without solid must report section_fallback"
+        );
         let (dw, dh, _) = decode_and_verify_png_rgb(&res.png_bytes);
         assert_eq!((dw, dh), (240, 180));
     }

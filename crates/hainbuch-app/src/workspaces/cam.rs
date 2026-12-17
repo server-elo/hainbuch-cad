@@ -7,9 +7,7 @@ use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_NAVY, HAINBUCH_RED};
 use crate::viewport::OrbitCamera;
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::Vec4;
-use hainbuch_core::cam::{
-    generate_cam_program, CamConfig, CamResult, FixtureBox, PostProcessor,
-};
+use hainbuch_core::cam::{generate_cam_program, CamConfig, CamResult, FixtureBox, PostProcessor};
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{MassProperties, RenderMesh};
 
@@ -51,16 +49,32 @@ impl CamWorkspaceState {
         // Stock wireframe (slate gray)
         push_box_lines(
             &mut out,
-            [cam.stock_min[0] as f32, cam.stock_min[1] as f32, cam.stock_min[2] as f32],
-            [cam.stock_max[0] as f32, cam.stock_max[1] as f32, cam.stock_max[2] as f32],
+            [
+                cam.stock_min[0] as f32,
+                cam.stock_min[1] as f32,
+                cam.stock_min[2] as f32,
+            ],
+            [
+                cam.stock_max[0] as f32,
+                cam.stock_max[1] as f32,
+                cam.stock_max[2] as f32,
+            ],
             [0.45, 0.50, 0.58, 0.72],
         );
         // Fixture boxes (alert red)
         for f in &self.cam_cfg.fixtures {
             push_box_lines(
                 &mut out,
-                [f.min_cad[0] as f32, f.min_cad[1] as f32, f.min_cad[2] as f32],
-                [f.max_cad[0] as f32, f.max_cad[1] as f32, f.max_cad[2] as f32],
+                [
+                    f.min_cad[0] as f32,
+                    f.min_cad[1] as f32,
+                    f.min_cad[2] as f32,
+                ],
+                [
+                    f.max_cad[0] as f32,
+                    f.max_cad[1] as f32,
+                    f.max_cad[2] as f32,
+                ],
                 [0.86, 0.14, 0.18, 0.92],
             );
         }
@@ -94,9 +108,18 @@ fn push_box_lines(
         [lo[0], hi[1], hi[2]],
     ];
     for (i, j) in [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ] {
         out.push((c[i], c[j], color));
     }
@@ -112,7 +135,10 @@ pub fn ui_cam(
     status_toast: &mut String,
 ) -> bool {
     let mut open_3d_overlay = false;
-    ui.heading(RichText::new("CAM / CNC-Fertigung, Spannmittel & Werkzeugweg-Vorschau").color(HAINBUCH_RED));
+    ui.heading(
+        RichText::new("CAM / CNC-Fertigung, Spannmittel & Werkzeugweg-Vorschau")
+            .color(HAINBUCH_RED),
+    );
 
     // Row 1: Postprocessor, Stock, Operations & Export
     ui.horizontal_wrapped(|ui| {
@@ -128,9 +154,27 @@ pub fn ui_cam(
                     ui.selectable_value(&mut state.cam_cfg.post_processor, p, p.label());
                 }
             });
-        ui.add(egui::DragValue::new(&mut state.cam_cfg.stock_allowance_mm).prefix("Rohteil +").suffix(" mm").speed(0.2).range(0.0..=50.0));
-        ui.add(egui::DragValue::new(&mut state.cam_cfg.stepdown_mm).prefix("ap ").suffix(" mm").speed(0.5).range(0.5..=30.0));
-        ui.add(egui::DragValue::new(&mut state.cam_cfg.safe_z_mm).prefix("Sicherheits-Z ").suffix(" mm").speed(1.0).range(2.0..=100.0));
+        ui.add(
+            egui::DragValue::new(&mut state.cam_cfg.stock_allowance_mm)
+                .prefix("Rohteil +")
+                .suffix(" mm")
+                .speed(0.2)
+                .range(0.0..=50.0),
+        );
+        ui.add(
+            egui::DragValue::new(&mut state.cam_cfg.stepdown_mm)
+                .prefix("ap ")
+                .suffix(" mm")
+                .speed(0.5)
+                .range(0.5..=30.0),
+        );
+        ui.add(
+            egui::DragValue::new(&mut state.cam_cfg.safe_z_mm)
+                .prefix("Sicherheits-Z ")
+                .suffix(" mm")
+                .speed(1.0)
+                .range(2.0..=100.0),
+        );
         ui.checkbox(&mut state.cam_cfg.enable_facing, "Planen");
         ui.checkbox(&mut state.cam_cfg.enable_contour_25d, "2.5D Kontur");
         ui.checkbox(&mut state.cam_cfg.enable_drilling, "Bohren");
@@ -150,7 +194,11 @@ pub fn ui_cam(
         if state.cam_out.is_some() {
             ui.checkbox(&mut state.show_3d_toolpath, "3D-Wege aktiv");
             if ui
-                .button(RichText::new("Im 3D-Viewport anzeigen").strong().color(CAD_BLUE))
+                .button(
+                    RichText::new("Im 3D-Viewport anzeigen")
+                        .strong()
+                        .color(CAD_BLUE),
+                )
                 .clicked()
             {
                 state.show_3d_toolpath = true;
@@ -159,9 +207,15 @@ pub fn ui_cam(
         }
         if let Some(ref cam) = state.cam_out {
             let ext = cam.post_processor.file_ext();
-            ui.checkbox(&mut state.cam_draft_ack, "Bestaetige: ENTWURF / nicht maschinengeprueft");
+            ui.checkbox(
+                &mut state.cam_draft_ack,
+                "Bestaetige: ENTWURF / nicht maschinengeprueft",
+            );
             if ui
-                .add_enabled(state.cam_draft_ack, egui::Button::new(format!("Export .{ext}")))
+                .add_enabled(
+                    state.cam_draft_ack,
+                    egui::Button::new(format!("Export .{ext}")),
+                )
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
@@ -188,8 +242,16 @@ pub fn ui_cam(
                 let x_edge = mass_props.bbox_min[0] - state.cam_cfg.stock_allowance_mm - 2.0;
                 state.cam_cfg.fixtures.push(FixtureBox {
                     name: format!("Spannbacke #{}", state.cam_cfg.fixtures.len() + 1),
-                    min_cad: [x_edge - 25.0, mass_props.bbox_min[1], mass_props.bbox_min[2] - 10.0],
-                    max_cad: [x_edge, mass_props.bbox_max[1] + 5.0, mass_props.bbox_max[2] + 10.0],
+                    min_cad: [
+                        x_edge - 25.0,
+                        mass_props.bbox_min[1],
+                        mass_props.bbox_min[2] - 10.0,
+                    ],
+                    max_cad: [
+                        x_edge,
+                        mass_props.bbox_max[1] + 5.0,
+                        mass_props.bbox_max[2] + 10.0,
+                    ],
                 });
             }
             if !state.cam_cfg.fixtures.is_empty() && ui.small_button("Alle entfernen").clicked() {
@@ -201,13 +263,37 @@ pub fn ui_cam(
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(110.0));
                 ui.label("Min:");
-                ui.add(egui::DragValue::new(&mut f.min_cad[0]).prefix("X").speed(1.0));
-                ui.add(egui::DragValue::new(&mut f.min_cad[1]).prefix("Y").speed(1.0));
-                ui.add(egui::DragValue::new(&mut f.min_cad[2]).prefix("Z").speed(1.0));
+                ui.add(
+                    egui::DragValue::new(&mut f.min_cad[0])
+                        .prefix("X")
+                        .speed(1.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut f.min_cad[1])
+                        .prefix("Y")
+                        .speed(1.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut f.min_cad[2])
+                        .prefix("Z")
+                        .speed(1.0),
+                );
                 ui.label("Max:");
-                ui.add(egui::DragValue::new(&mut f.max_cad[0]).prefix("X").speed(1.0));
-                ui.add(egui::DragValue::new(&mut f.max_cad[1]).prefix("Y").speed(1.0));
-                ui.add(egui::DragValue::new(&mut f.max_cad[2]).prefix("Z").speed(1.0));
+                ui.add(
+                    egui::DragValue::new(&mut f.max_cad[0])
+                        .prefix("X")
+                        .speed(1.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut f.max_cad[1])
+                        .prefix("Y")
+                        .speed(1.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut f.max_cad[2])
+                        .prefix("Z")
+                        .speed(1.0),
+                );
                 if ui.small_button("×").clicked() {
                     del_fix = Some(i);
                 }
@@ -256,32 +342,36 @@ pub fn ui_cam(
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             cols[0].strong("Werkzeugbibliothek & Halter");
-            egui::Grid::new("cam_tools_v3").striped(true).show(&mut cols[0], |ui| {
-                ui.strong("T");
-                ui.strong("Werkzeug");
-                ui.strong("Ø");
-                ui.strong("Halter-Ø");
-                ui.strong("n (U/min)");
-                ui.end_row();
-                for t in &cam.tools {
-                    ui.label(format!("T{}", t.number));
-                    ui.label(&t.name);
-                    ui.label(format!("{:.1}", t.diameter_mm));
-                    ui.label(format!("{:.0}", t.holder_diameter_mm));
-                    ui.label(format!("{}", t.rpm));
+            egui::Grid::new("cam_tools_v3")
+                .striped(true)
+                .show(&mut cols[0], |ui| {
+                    ui.strong("T");
+                    ui.strong("Werkzeug");
+                    ui.strong("Ø");
+                    ui.strong("Halter-Ø");
+                    ui.strong("n (U/min)");
                     ui.end_row();
-                }
-            });
+                    for t in &cam.tools {
+                        ui.label(format!("T{}", t.number));
+                        ui.label(&t.name);
+                        ui.label(format!("{:.1}", t.diameter_mm));
+                        ui.label(format!("{:.0}", t.holder_diameter_mm));
+                        ui.label(format!("{}", t.rpm));
+                        ui.end_row();
+                    }
+                });
 
             cols[1].strong("NC-Programm Vorschau (ENTWURF)");
             let mut preview = cam.gcode.clone();
-            egui::ScrollArea::vertical().max_height(210.0).show(&mut cols[1], |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut preview)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-            });
+            egui::ScrollArea::vertical()
+                .max_height(210.0)
+                .show(&mut cols[1], |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut preview)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         });
     }
     open_3d_overlay
@@ -307,7 +397,12 @@ fn draw_cam_toolpath_preview(
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0_f32, Color32::from_rgb(245, 248, 252));
-    painter.rect_stroke(rect, 4.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(205, 212, 224)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        4.0_f32,
+        Stroke::new(1.0_f32, Color32::from_rgb(205, 212, 224)),
+        egui::StrokeKind::Inside,
+    );
 
     let aspect = rect.width() / rect.height().max(1.0);
     let vp = camera.view_proj(aspect);
@@ -327,8 +422,16 @@ fn draw_cam_toolpath_preview(
     draw_wire_box(
         &painter,
         &project,
-        [cam.stock_min[0] as f32, cam.stock_min[1] as f32, cam.stock_min[2] as f32],
-        [cam.stock_max[0] as f32, cam.stock_max[1] as f32, cam.stock_max[2] as f32],
+        [
+            cam.stock_min[0] as f32,
+            cam.stock_min[1] as f32,
+            cam.stock_min[2] as f32,
+        ],
+        [
+            cam.stock_max[0] as f32,
+            cam.stock_max[1] as f32,
+            cam.stock_max[2] as f32,
+        ],
         Stroke::new(1.0_f32, Color32::from_rgb(130, 140, 155)),
     );
 
@@ -337,8 +440,16 @@ fn draw_cam_toolpath_preview(
         draw_wire_box(
             &painter,
             &project,
-            [f.min_cad[0] as f32, f.min_cad[1] as f32, f.min_cad[2] as f32],
-            [f.max_cad[0] as f32, f.max_cad[1] as f32, f.max_cad[2] as f32],
+            [
+                f.min_cad[0] as f32,
+                f.min_cad[1] as f32,
+                f.min_cad[2] as f32,
+            ],
+            [
+                f.max_cad[0] as f32,
+                f.max_cad[1] as f32,
+                f.max_cad[2] as f32,
+            ],
             Stroke::new(1.5_f32, HAINBUCH_RED),
         );
     }
@@ -382,9 +493,18 @@ fn draw_wire_box(
         [lo[0], hi[1], hi[2]],
     ];
     let edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ];
     for (i, j) in edges {
         if let (Some(a), Some(b)) = (project(corners[i]), project(corners[j])) {

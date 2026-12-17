@@ -1,9 +1,7 @@
 //! Stateful transactional CAD session providing 26 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
-use crate::render::{
-    encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset,
-};
+use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};
 use hainbuch_core::assembly::{
     run_motion_study, AssemblyDocument, MateAnchor, MateAxis, MateKind, MotionKind,
 };
@@ -28,7 +26,82 @@ use hainbuch_core::{
 use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static SESSION_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// RAII private (`0o700` on Unix) temporary directory cleaned up automatically on Drop.
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = SESSION_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("hainbuch_agent_{prefix}_{pid}_{seq}_{nanos:09}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Failed to allocate unique private temp directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(c) => out.push(c),
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
 
 /// Structured outcome of a single agent tool call.
 #[derive(Debug, Clone)]
@@ -78,6 +151,9 @@ pub struct AgentSession {
     pub last_drawing: Option<DrawingDocument>,
     pub last_assembly: Option<AssemblyDocument>,
     pub last_assembly_build: Option<hainbuch_core::assembly::AssemblyBuildOutput>,
+    /// Optional workspace directory sandbox for all read/write/import/export tool paths.
+    pub workspace_root: Option<PathBuf>,
+    hcproj_temp_dir: Option<PrivateTempDir>,
 }
 
 impl Default for AgentSession {
@@ -100,6 +176,8 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            workspace_root: None,
+            hcproj_temp_dir: None,
         }
     }
 
@@ -116,7 +194,182 @@ impl AgentSession {
             last_drawing: None,
             last_assembly: None,
             last_assembly_build: None,
+            workspace_root: None,
+            hcproj_temp_dir: None,
         }
+    }
+
+    /// Configures an optional workspace sandbox root directory on this session.
+    pub fn with_workspace_root(mut self, root: Option<PathBuf>) -> Self {
+        self.workspace_root = root;
+        self
+    }
+
+    /// Sets or clears the optional workspace sandbox root directory.
+    pub fn set_workspace_root(&mut self, root: Option<PathBuf>) {
+        self.workspace_root = root;
+    }
+
+    /// Returns `true` if `name` is one of the 26 official Hainbuch CAD agent tools.
+    pub fn is_known_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "cad_new_part"
+                | "cad_open"
+                | "cad_save"
+                | "cad_get_state"
+                | "cad_inspect_topology"
+                | "cad_add_ref_plane"
+                | "cad_add_sketch"
+                | "cad_edit_sketch"
+                | "cad_add_feature"
+                | "cad_edit_feature"
+                | "cad_direct_edit"
+                | "cad_set_parameter"
+                | "cad_undo_redo"
+                | "cad_measure"
+                | "cad_dfm_check"
+                | "cad_featureworks"
+                | "cad_design_table"
+                | "cad_render_views"
+                | "cad_run_fem"
+                | "cad_modal_analysis"
+                | "cad_assembly_run"
+                | "cad_motion_study"
+                | "cad_cam_generate"
+                | "cad_drawing_annotate"
+                | "cad_generate_drawing"
+                | "cad_export"
+        )
+    }
+
+    /// Validates and resolves a filesystem path against `self.workspace_root` when set.
+    /// Rejects NUL bytes, `..` traversal escaping the root, and symlinks escaping the canonical root.
+    pub fn resolve_sandboxed_path(&self, raw: &str) -> Result<PathBuf, String> {
+        if raw.contains('\0') {
+            return Err("Invalid path: contains NUL byte".into());
+        }
+        if raw.trim().is_empty() {
+            return Err("Invalid path: empty path".into());
+        }
+        let Some(ref root) = self.workspace_root else {
+            return Ok(PathBuf::from(raw));
+        };
+
+        let canon_root = std::fs::canonicalize(root).map_err(|e| {
+            format!(
+                "Workspace root '{}' cannot be resolved: {e}",
+                root.display()
+            )
+        })?;
+        let norm_root = normalize_lexical(root).unwrap_or_else(|| root.clone());
+        let raw_path = Path::new(raw);
+
+        let rel_inside_root: PathBuf = if raw_path.is_relative() {
+            let joined = canon_root.join(raw_path);
+            let Some(norm) = normalize_lexical(&joined) else {
+                return Err(format!("Path '{raw}' escapes workspace root"));
+            };
+            let Ok(rel) = norm.strip_prefix(&canon_root) else {
+                return Err(format!(
+                    "Path '{raw}' escapes workspace root '{}'",
+                    canon_root.display()
+                ));
+            };
+            rel.to_path_buf()
+        } else {
+            let Some(norm) = normalize_lexical(raw_path) else {
+                return Err(format!("Path '{raw}' escapes workspace root"));
+            };
+            if let Ok(rel) = norm.strip_prefix(&canon_root) {
+                rel.to_path_buf()
+            } else if let Ok(rel) = norm.strip_prefix(&norm_root) {
+                rel.to_path_buf()
+            } else {
+                // Handle platform symlinked parent roots (e.g. /var -> /private/var on macOS)
+                let mut ancestor = norm.as_path();
+                let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                let mut resolved_rel: Option<PathBuf> = None;
+                loop {
+                    if let Ok(canon_anc) = std::fs::canonicalize(ancestor) {
+                        if let Ok(base_rel) = canon_anc.strip_prefix(&canon_root) {
+                            let mut combined = base_rel.to_path_buf();
+                            for seg in tail.iter().rev() {
+                                combined.push(seg);
+                            }
+                            resolved_rel = Some(combined);
+                        }
+                        break;
+                    }
+                    let Some(name) = ancestor.file_name() else {
+                        break;
+                    };
+                    tail.push(name.to_os_string());
+                    let Some(parent) = ancestor.parent() else {
+                        break;
+                    };
+                    ancestor = parent;
+                }
+                match resolved_rel {
+                    Some(rel) => rel,
+                    None => {
+                        return Err(format!(
+                            "Path '{raw}' is outside workspace root '{}'",
+                            canon_root.display()
+                        ));
+                    }
+                }
+            }
+        };
+
+        // Walk each path component from canonical root, rejecting symlinks escaping root or dangling symlinks
+        let mut cur = canon_root.clone();
+        for comp in rel_inside_root.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            let target = std::fs::canonicalize(&cur).map_err(|_| {
+                                format!(
+                                    "Symlink '{}' is dangling or unreadable inside workspace root",
+                                    cur.display()
+                                )
+                            })?;
+                            if !target.starts_with(&canon_root) {
+                                return Err(format!(
+                                    "Symlink '{raw}' escapes workspace root '{}'",
+                                    canon_root.display()
+                                ));
+                            }
+                            cur = target;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed to validate path '{}': {e}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(format!(
+                        "Path '{raw}' contains disallowed traversal component"
+                    ));
+                }
+            }
+        }
+
+        if !cur.starts_with(&canon_root) {
+            return Err(format!(
+                "Path '{raw}' escapes workspace root '{}'",
+                canon_root.display()
+            ));
+        }
+        Ok(cur)
     }
 
     pub fn rebuild(&mut self) {
@@ -477,6 +730,7 @@ impl AgentSession {
         }
         self.cache = RebuildCache::default();
         self.last_assembly_build = None;
+        self.hcproj_temp_dir = None;
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -488,7 +742,10 @@ impl AgentSession {
         let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'path' string", json!({}));
         };
-        let path = PathBuf::from(path_str);
+        let path = match self.resolve_sandboxed_path(path_str) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
+        };
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -531,35 +788,42 @@ impl AgentSession {
                 self.cache = prev_cache;
                 self.rebuild();
                 return ToolResult::err(
-                    format!("Failed to import CAD file '{}': no valid solid produced", path.display()),
+                    format!(
+                        "Failed to import CAD file '{}': no valid solid produced",
+                        path.display()
+                    ),
                     json!({ "diagnostics": diags }),
                 );
             }
             self.history.push(prev_doc);
             self.last_assembly_build = None;
+            self.hcproj_temp_dir = None;
             return ToolResult::ok(self.state_summary_json());
         }
 
-        let loaded = if ext == "hcproj" {
-            static HCPROJ_EXTRACT_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
-            let seq = HCPROJ_EXTRACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let extract_dir = std::env::temp_dir().join(format!(
-                "hainbuch_agent_hcproj_{}_{}",
-                std::process::id(),
-                seq
-            ));
-            match ProjectPackage::open_hcproj(&path, &extract_dir) {
+        let (loaded, next_hcproj_dir) = if ext == "hcproj" {
+            let extract_dir = match PrivateTempDir::new("hcproj") {
+                Ok(d) => d,
+                Err(e) => {
+                    return ToolResult::err(
+                        format!("Failed to allocate private temp dir for .hcproj: {e}"),
+                        json!({}),
+                    );
+                }
+            };
+            match ProjectPackage::open_hcproj(&path, extract_dir.path()) {
                 Ok(pkg) => {
                     self.last_drawing = pkg.drawing;
                     self.last_assembly = pkg.assembly;
-                    pkg.part
+                    (pkg.part, Some(extract_dir))
                 }
-                Err(e) => return ToolResult::err(format!("Failed to open .hcproj: {e}"), json!({})),
+                Err(e) => {
+                    return ToolResult::err(format!("Failed to open .hcproj: {e}"), json!({}))
+                }
             }
         } else {
             match PartDocument::load_from_file(&path) {
-                Ok(doc) => doc,
+                Ok(doc) => (doc, None),
                 Err(e) => return ToolResult::err(format!("Failed to open .hcad: {e}"), json!({})),
             }
         };
@@ -568,6 +832,7 @@ impl AgentSession {
         self.doc = loaded;
         self.cache = RebuildCache::default();
         self.last_assembly_build = None;
+        self.hcproj_temp_dir = next_hcproj_dir;
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -579,7 +844,10 @@ impl AgentSession {
         let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'path' string", json!({}));
         };
-        let path = PathBuf::from(path_str);
+        let path = match self.resolve_sandboxed_path(path_str) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
+        };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -807,8 +1075,14 @@ impl AgentSession {
                     .get("parent_plane_id")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as FeatureId);
-                let offset_mm = args.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let angle_deg = args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let offset_mm = args
+                    .get("offset_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let angle_deg = args
+                    .get("angle_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 let angle_v_deg = args
                     .get("angle_v_deg")
                     .and_then(|v| v.as_f64())
@@ -825,8 +1099,15 @@ impl AgentSession {
                 )
             }
             "parallel_to_face" => {
-                let Some(fid) = args.get("face_id").and_then(|v| v.as_u64()).map(|v| v as u32) else {
-                    return ToolResult::err("parallel_to_face requires integer 'face_id'", json!({}));
+                let Some(fid) = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                else {
+                    return ToolResult::err(
+                        "parallel_to_face requires integer 'face_id'",
+                        json!({}),
+                    );
                 };
                 let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
                     return ToolResult::err(
@@ -834,7 +1115,10 @@ impl AgentSession {
                         json!({}),
                     );
                 };
-                let offset_mm = args.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let offset_mm = args
+                    .get("offset_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 (
                     PlaneRef::new(BasePlane::Top, offset_mm),
                     RefPlaneDef::ParallelToFace {
@@ -846,8 +1130,12 @@ impl AgentSession {
             }
             "midplane_between_faces" => {
                 let (Some(f1), Some(f2)) = (
-                    args.get("face1_id").and_then(|v| v.as_u64()).map(|v| v as u32),
-                    args.get("face2_id").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    args.get("face1_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    args.get("face2_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
                 ) else {
                     return ToolResult::err(
                         "midplane_between_faces requires 'face1_id' and 'face2_id'",
@@ -858,7 +1146,10 @@ impl AgentSession {
                     self.last_build.mesh.faces.iter().find(|f| f.id == f1),
                     self.last_build.mesh.faces.iter().find(|f| f.id == f2),
                 ) else {
-                    return ToolResult::err("One or both face IDs not found in active solid", json!({}));
+                    return ToolResult::err(
+                        "One or both face IDs not found in active solid",
+                        json!({}),
+                    );
                 };
                 (
                     PlaneRef::new(BasePlane::Top, 0.0),
@@ -871,13 +1162,26 @@ impl AgentSession {
                 )
             }
             "tangent_to_cylinder" => {
-                let Some(fid) = args.get("face_id").and_then(|v| v.as_u64()).map(|v| v as u32) else {
-                    return ToolResult::err("tangent_to_cylinder requires cylindrical 'face_id'", json!({}));
+                let Some(fid) = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                else {
+                    return ToolResult::err(
+                        "tangent_to_cylinder requires cylindrical 'face_id'",
+                        json!({}),
+                    );
                 };
                 let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
-                    return ToolResult::err(format!("Face #{fid} not found in active solid"), json!({}));
+                    return ToolResult::err(
+                        format!("Face #{fid} not found in active solid"),
+                        json!({}),
+                    );
                 };
-                let angle_deg = args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let angle_deg = args
+                    .get("angle_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 (
                     PlaneRef::new(BasePlane::Right, 0.0),
                     RefPlaneDef::TangentToCylinder {
@@ -978,7 +1282,11 @@ impl AgentSession {
         }
 
         // Determine sketch support: 3D face_id (SketchOnFace), RefPlane feature_id, or standard plane
-        let kind = if let Some(fid) = args.get("face_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
+        let kind = if let Some(fid) = args
+            .get("face_id")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+        {
             let Some(fi) = self.last_build.mesh.faces.iter().find(|f| f.id == fid) else {
                 return ToolResult::err(
                     format!("Face #{fid} not found in active solid for SketchOnFace"),
@@ -998,13 +1306,13 @@ impl AgentSession {
                 sketch,
             }
         } else {
-            let base = parse_base_plane(
-                args.get("plane")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("top"),
-            )
-            .unwrap_or(BasePlane::Top);
-            let offset_mm = args.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let base =
+                parse_base_plane(args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"))
+                    .unwrap_or(BasePlane::Top);
+            let offset_mm = args
+                .get("offset_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
             let plane_feature_id = args
                 .get("plane_feature_id")
                 .and_then(|v| v.as_u64())
@@ -1047,81 +1355,80 @@ impl AgentSession {
             .unwrap_or(true);
 
         // Optional Convert Entities: project 3D face boundary curves onto the sketch plane
-        let projected_curves_for_convert: Option<Vec<ProjectedInput2D>> =
-            if let Some(cfid) = args
-                .get("convert_face_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-            {
-                let Some(ref solid) = self.last_build.solid else {
-                    return ToolResult::err(
-                        "convert_face_id requires an active 3D solid",
-                        json!({ "convert_face_id": cfid }),
-                    );
-                };
-                let Some(feat) = self.doc.feature(fid) else {
-                    return ToolResult::err(format!("Feature #{fid} not found"), json!({}));
-                };
-                let target_frame = match &feat.kind {
-                    FeatureKind::Sketch {
-                        plane,
-                        plane_feature_id,
-                        ..
-                    } => {
-                        if let Some(pfid) = plane_feature_id {
-                            self.last_build
-                                .resolved_planes
-                                .iter()
-                                .find(|p| p.feature_id == Some(*pfid))
-                                .map(|p| p.frame)
-                                .unwrap_or_else(|| plane.to_frame())
-                        } else {
-                            plane.to_frame()
-                        }
+        let projected_curves_for_convert: Option<Vec<ProjectedInput2D>> = if let Some(cfid) = args
+            .get("convert_face_id")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+        {
+            let Some(ref solid) = self.last_build.solid else {
+                return ToolResult::err(
+                    "convert_face_id requires an active 3D solid",
+                    json!({ "convert_face_id": cfid }),
+                );
+            };
+            let Some(feat) = self.doc.feature(fid) else {
+                return ToolResult::err(format!("Feature #{fid} not found"), json!({}));
+            };
+            let target_frame = match &feat.kind {
+                FeatureKind::Sketch {
+                    plane,
+                    plane_feature_id,
+                    ..
+                } => {
+                    if let Some(pfid) = plane_feature_id {
+                        self.last_build
+                            .resolved_planes
+                            .iter()
+                            .find(|p| p.feature_id == Some(*pfid))
+                            .map(|p| p.frame)
+                            .unwrap_or_else(|| plane.to_frame())
+                    } else {
+                        plane.to_frame()
                     }
-                    FeatureKind::SketchOnFace {
-                        face_id,
-                        fallback_plane,
-                        ..
-                    } => solid
-                        .planar_face_frame(*face_id)
-                        .unwrap_or_else(|| fallback_plane.to_frame()),
-                    _ => {
-                        return ToolResult::err(
-                            format!(
-                                "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
-                                feat.name
-                            ),
-                            json!({}),
-                        );
-                    }
-                };
-                let curves = solid.project_face_boundary_2d(cfid, target_frame);
-                if curves.is_empty() {
+                }
+                FeatureKind::SketchOnFace {
+                    face_id,
+                    fallback_plane,
+                    ..
+                } => solid
+                    .planar_face_frame(*face_id)
+                    .unwrap_or_else(|| fallback_plane.to_frame()),
+                _ => {
                     return ToolResult::err(
-                        format!("Face #{cfid} produced no projected 2D curves on sketch #{fid}"),
-                        json!({ "convert_face_id": cfid }),
+                        format!(
+                            "Feature #{fid} ('{}') is not a Sketch or SketchOnFace",
+                            feat.name
+                        ),
+                        json!({}),
                     );
                 }
-                Some(
-                    curves
-                        .into_iter()
-                        .map(|c| match c {
-                            ProjectedCurve2D::Line { start, end } => {
-                                ProjectedInput2D::Line { start, end }
-                            }
-                            ProjectedCurve2D::Circle { cx, cy, radius } => {
-                                ProjectedInput2D::Circle { cx, cy, radius }
-                            }
-                            ProjectedCurve2D::Arc3Pt { start, mid, end } => {
-                                ProjectedInput2D::Arc3Pt { start, mid, end }
-                            }
-                        })
-                        .collect(),
-                )
-            } else {
-                None
             };
+            let curves = solid.project_face_boundary_2d(cfid, target_frame);
+            if curves.is_empty() {
+                return ToolResult::err(
+                    format!("Face #{cfid} produced no projected 2D curves on sketch #{fid}"),
+                    json!({ "convert_face_id": cfid }),
+                );
+            }
+            Some(
+                curves
+                    .into_iter()
+                    .map(|c| match c {
+                        ProjectedCurve2D::Line { start, end } => {
+                            ProjectedInput2D::Line { start, end }
+                        }
+                        ProjectedCurve2D::Circle { cx, cy, radius } => {
+                            ProjectedInput2D::Circle { cx, cy, radius }
+                        }
+                        ProjectedCurve2D::Arc3Pt { start, mid, end } => {
+                            ProjectedInput2D::Arc3Pt { start, mid, end }
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         let args_cloned = args.clone();
 
@@ -1246,7 +1553,9 @@ impl AgentSession {
                         }
                     }
                     if !found {
-                        return Err(format!("Circle entity #{target_id} not found in sketch #{fid}"));
+                        return Err(format!(
+                            "Circle entity #{target_id} not found in sketch #{fid}"
+                        ));
                     }
                     // Keep any existing Radius constraint on this circle synchronized
                     for c in &mut sketch.constraints {
@@ -1338,7 +1647,10 @@ impl AgentSession {
             }
 
             let mut added_constraints = 0usize;
-            if let Some(cons) = args_cloned.get("add_constraints").and_then(|v| v.as_array()) {
+            if let Some(cons) = args_cloned
+                .get("add_constraints")
+                .and_then(|v| v.as_array())
+            {
                 for (idx, c) in cons.iter().enumerate() {
                     add_sketch_constraint_from_json(sketch, c)
                         .map_err(|msg| format!("Constraint #{idx}: {msg}"))?;
@@ -1435,12 +1747,9 @@ impl AgentSession {
                     json!({ "valid_item_ids": valid_ids }),
                 );
             };
-            let base = parse_base_plane(
-                args.get("plane")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("top"),
-            )
-            .unwrap_or(BasePlane::Top);
+            let base =
+                parse_base_plane(args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"))
+                    .unwrap_or(BasePlane::Top);
             let offset_mm = args
                 .get("offset_mm")
                 .and_then(|v| v.as_f64())
@@ -1521,12 +1830,22 @@ impl AgentSession {
         };
         let collect_edge_sigs = |ids: &[u32]| -> Vec<EdgeSignature> {
             ids.iter()
-                .filter_map(|&id| mesh.edges.iter().find(|e| e.id == id).map(EdgeSignature::from))
+                .filter_map(|&id| {
+                    mesh.edges
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(EdgeSignature::from)
+                })
                 .collect()
         };
         let collect_face_sigs = |ids: &[u32]| -> Vec<FaceSignature> {
             ids.iter()
-                .filter_map(|&id| mesh.faces.iter().find(|f| f.id == id).map(FaceSignature::from))
+                .filter_map(|&id| {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == id)
+                        .map(FaceSignature::from)
+                })
                 .collect()
         };
 
@@ -1914,9 +2233,8 @@ impl AgentSession {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .ok_or("import_step requires 'path'")?;
-                Ok(FeatureKind::ImportedStep {
-                    path: PathBuf::from(p),
-                })
+                let resolved = self.resolve_sandboxed_path(p)?;
+                Ok(FeatureKind::ImportedStep { path: resolved })
             }
             "thread" => {
                 let face_id = args.get("face_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -2196,7 +2514,8 @@ impl AgentSession {
                     let fid = b
                         .get("feature_id")
                         .and_then(|v| v.as_u64())
-                        .ok_or("binding requires 'feature_id'")? as FeatureId;
+                        .ok_or("binding requires 'feature_id'")?
+                        as FeatureId;
                     let field = b
                         .get("field")
                         .and_then(|v| v.as_str())
@@ -2264,8 +2583,10 @@ impl AgentSession {
                 json!({ "valid": ["quad", "iso", "front", "back", "top", "bottom", "right", "left", "section_z", "section_x"] }),
             );
         };
-        let width = (args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32).clamp(160, 2048);
-        let height = (args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32).clamp(120, 2048);
+        let width =
+            (args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32).clamp(160, 2048);
+        let height =
+            (args.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32).clamp(120, 2048);
         let ssaa = args.get("ssaa").and_then(|v| v.as_bool()).unwrap_or(true);
         let annotate_ids = args
             .get("annotate_ids")
@@ -2285,7 +2606,10 @@ impl AgentSession {
         let png_bytes = render_res.png_bytes;
 
         let saved_path = if let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) {
-            let p = PathBuf::from(out_path);
+            let p = match self.resolve_sandboxed_path(out_path) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
+            };
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
@@ -2313,7 +2637,8 @@ impl AgentSession {
             "mass_properties": Self::mass_props_json(&self.last_build),
         });
         if render_res.section_fallback {
-            payload["warning"] = json!("OCCT section cut failed; rendered unsectioned part as fallback");
+            payload["warning"] =
+                json!("OCCT section cut failed; rendered unsectioned part as fallback");
         }
         ToolResult::ok_with_image(payload, b64)
     }
@@ -2325,8 +2650,10 @@ impl AgentSession {
         let Some(ref solid) = self.last_build.solid else {
             return ToolResult::err("No valid 3D solid available for FEM analysis", json!({}));
         };
-        let mut cfg = FemConfig::default();
-        cfg.material = self.doc.material;
+        let mut cfg = FemConfig {
+            material: self.doc.material,
+            ..Default::default()
+        };
         if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
             cfg.grid_resolution = (res as usize).clamp(4, 24);
         }
@@ -2398,7 +2725,10 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     fn tool_generate_drawing(&mut self, args: &Value) -> ToolResult {
         let Some(ref solid) = self.last_build.solid else {
-            return ToolResult::err("No valid 3D solid available for technical drawing", json!({}));
+            return ToolResult::err(
+                "No valid 3D solid available for technical drawing",
+                json!({}),
+            );
         };
         let format = args
             .get("format")
@@ -2408,12 +2738,18 @@ impl AgentSession {
         let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
+        let p = match self.resolve_sandboxed_path(out_path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
+        };
 
-        let mut drw_cfg = self.last_drawing.clone().unwrap_or_else(|| {
-            let mut d = DrawingDocument::default();
-            d.title = self.doc.name.clone();
-            d
-        });
+        let mut drw_cfg = self
+            .last_drawing
+            .clone()
+            .unwrap_or_else(|| DrawingDocument {
+                title: self.doc.name.clone(),
+                ..Default::default()
+            });
         if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
             drw_cfg.title = t.to_string();
         }
@@ -2452,7 +2788,6 @@ impl AgentSession {
         let gdt_callouts_count = drw_cfg.gdt_callouts.len();
         self.last_drawing = Some(drw_cfg);
 
-        let p = PathBuf::from(out_path);
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -2513,10 +2848,22 @@ impl AgentSession {
             return ToolResult::err("No valid 3D solid available for measurement", json!({}));
         }
         let mesh = &self.last_build.mesh;
-        let face_a_id = args.get("face_a").and_then(|v| v.as_u64()).map(|n| n as u32);
-        let face_b_id = args.get("face_b").and_then(|v| v.as_u64()).map(|n| n as u32);
-        let edge_a_id = args.get("edge_a").and_then(|v| v.as_u64()).map(|n| n as u32);
-        let edge_b_id = args.get("edge_b").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let face_a_id = args
+            .get("face_a")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let face_b_id = args
+            .get("face_b")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let edge_a_id = args
+            .get("edge_a")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let edge_b_id = args
+            .get("edge_b")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
 
         let f64_vec3 = |v: [f32; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
         let v3_sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -2579,12 +2926,16 @@ impl AgentSession {
             let mut axis_separation_mm: Option<f64> = None;
             let mut are_coaxial: Option<bool> = None;
             if fa.is_cylindrical && fb.is_cylindrical {
-                let ca = if v3_len(f64_vec3(fa.axis_origin)) > 1e-6 || fa.axis_origin != [0.0, 0.0, 0.0] {
+                let ca = if v3_len(f64_vec3(fa.axis_origin)) > 1e-6
+                    || fa.axis_origin != [0.0, 0.0, 0.0]
+                {
                     f64_vec3(fa.axis_origin)
                 } else {
                     bbox_mid(fa.bbox_min, fa.bbox_max)
                 };
-                let cb = if v3_len(f64_vec3(fb.axis_origin)) > 1e-6 || fb.axis_origin != [0.0, 0.0, 0.0] {
+                let cb = if v3_len(f64_vec3(fb.axis_origin)) > 1e-6
+                    || fb.axis_origin != [0.0, 0.0, 0.0]
+                {
                     f64_vec3(fb.axis_origin)
                 } else {
                     bbox_mid(fb.bbox_min, fb.bbox_max)
@@ -2609,10 +2960,7 @@ impl AgentSession {
                 };
                 axis_separation_mm = Some(sep);
                 are_coaxial = Some(cross_len < 1e-4 && sep < 1e-2);
-            } else if fa.is_planar && fb.is_cylindrical {
-                let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
-                axis_angle_deg = Some(dot_ax.acos().to_degrees());
-            } else if fa.is_cylindrical && fb.is_planar {
+            } else if (fa.is_planar && fb.is_cylindrical) || (fa.is_cylindrical && fb.is_planar) {
                 let dot_ax = v3_dot(na, nb).abs().clamp(0.0, 1.0);
                 axis_angle_deg = Some(dot_ax.acos().to_degrees());
             }
@@ -2723,10 +3071,7 @@ impl AgentSession {
         }
 
         // Case 3: Mixed Face-to-Edge
-        if let (Some(f_id), Some(e_id)) = (
-            face_a_id.or(face_b_id),
-            edge_a_id.or(edge_b_id),
-        ) {
+        if let (Some(f_id), Some(e_id)) = (face_a_id.or(face_b_id), edge_a_id.or(edge_b_id)) {
             let Some(f) = mesh.faces.iter().find(|x| x.id == f_id) else {
                 return ToolResult::err(format!("Face #{f_id} not found"), json!({}));
             };
@@ -2870,12 +3215,15 @@ impl AgentSession {
             let cy = 0.5 * (f.bbox_min[1] + f.bbox_max[1]) as f64;
             let cz = 0.5 * (f.bbox_min[2] + f.bbox_max[2]) as f64;
             let ax = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
-            let ax_len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt().max(1e-9);
+            let ax_len = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2])
+                .sqrt()
+                .max(1e-9);
             let axis = [ax[0] / ax_len, ax[1] / ax_len, ax[2] / ax_len];
             let span_x = (f.bbox_max[0] - f.bbox_min[0]).abs() as f64;
             let span_y = (f.bbox_max[1] - f.bbox_min[1]).abs() as f64;
             let span_z = (f.bbox_max[2] - f.bbox_min[2]).abs() as f64;
-            let depth = (span_x * axis[0].abs() + span_y * axis[1].abs() + span_z * axis[2].abs()).max(0.1);
+            let depth =
+                (span_x * axis[0].abs() + span_y * axis[1].abs() + span_z * axis[2].abs()).max(0.1);
             let is_likely_bore = f.is_internal && f.radius_mm >= min_fillet_mm;
 
             if let Some(ex) = cyls.iter_mut().find(|c| {
@@ -2927,7 +3275,10 @@ impl AgentSession {
                 "code": "REBUILD_ERRORS",
                 "message": "Active feature tree has unresolved CAD rebuild errors",
             }));
-            recommendations.push("Resolve all feature-tree diagnostics before releasing to CAM/manufacturing.".into());
+            recommendations.push(
+                "Resolve all feature-tree diagnostics before releasing to CAM/manufacturing."
+                    .into(),
+            );
         }
 
         // 2. Buy-to-fly material utilization check
@@ -3194,7 +3545,9 @@ impl AgentSession {
             });
 
         let mut asm = match mode.to_ascii_lowercase().as_str() {
-            "sample_chuck" | "sample" | "chuck" => AssemblyDocument::sample_hainbuch_chuck_assembly(),
+            "sample_chuck" | "sample" | "chuck" => {
+                AssemblyDocument::sample_hainbuch_chuck_assembly()
+            }
             "inspect" => match self.last_assembly.clone() {
                 Some(a) => a,
                 None => {
@@ -3208,7 +3561,11 @@ impl AgentSession {
                 let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
                     return ToolResult::err("mode='open' requires 'path' (.hcasm)", json!({}));
                 };
-                match AssemblyDocument::load_from_file(&PathBuf::from(path_str)) {
+                let resolved = match self.resolve_sandboxed_path(path_str) {
+                    Ok(p) => p,
+                    Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
+                };
+                match AssemblyDocument::load_from_file(&resolved) {
                     Ok(a) => a,
                     Err(e) => {
                         return ToolResult::err(format!("Failed to load assembly: {e}"), json!({}));
@@ -3239,7 +3596,10 @@ impl AgentSession {
         let build = asm.solve_and_build(defl);
 
         let saved_hcasm_path = if let Some(sp) = args.get("save_path").and_then(|v| v.as_str()) {
-            let p = PathBuf::from(sp);
+            let p = match self.resolve_sandboxed_path(sp) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({ "save_path": sp })),
+            };
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
@@ -3253,21 +3613,25 @@ impl AgentSession {
             None
         };
 
-        let exported_step_path =
-            if let Some(ep) = args.get("export_step_path").and_then(|v| v.as_str()) {
-                let p = PathBuf::from(ep);
-                if let Some(parent) = p.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                if let Err(e) = build.export_assembly_step(&p, &asm.name) {
-                    return ToolResult::err(format!("Failed to export assembly STEP: {e}"), json!({}));
-                }
-                Some(p.to_string_lossy().to_string())
-            } else {
-                None
+        let exported_step_path = if let Some(ep) =
+            args.get("export_step_path").and_then(|v| v.as_str())
+        {
+            let p = match self.resolve_sandboxed_path(ep) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({ "export_step_path": ep })),
             };
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = build.export_assembly_step(&p, &asm.name) {
+                return ToolResult::err(format!("Failed to export assembly STEP: {e}"), json!({}));
+            }
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        };
 
         let comps_json: Vec<Value> = build
             .components
@@ -3364,8 +3728,10 @@ impl AgentSession {
             }
         };
 
-        let mut cfg = CamConfig::default();
-        cfg.post_processor = post;
+        let mut cfg = CamConfig {
+            post_processor: post,
+            ..Default::default()
+        };
         if let Some(v) = args.get("stock_allowance_mm").and_then(|v| v.as_f64()) {
             cfg.stock_allowance_mm = v.clamp(0.0, 15.0);
         }
@@ -3402,7 +3768,10 @@ impl AgentSession {
         );
 
         let output_path = if let Some(op) = args.get("output_path").and_then(|v| v.as_str()) {
-            let p = PathBuf::from(op);
+            let p = match self.resolve_sandboxed_path(op) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({ "output_path": op })),
+            };
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = std::fs::create_dir_all(parent);
@@ -3462,13 +3831,7 @@ impl AgentSession {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            Some(
-                res.gcode
-                    .lines()
-                    .take(40)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
+            Some(res.gcode.lines().take(40).collect::<Vec<_>>().join("\n"))
         } else {
             None
         };
@@ -3511,11 +3874,13 @@ impl AgentSession {
     // Tool 20: cad_drawing_annotate
     // -------------------------------------------------------------------------
     fn tool_drawing_annotate(&mut self, args: &Value) -> ToolResult {
-        let mut drw = self.last_drawing.clone().unwrap_or_else(|| {
-            let mut d = DrawingDocument::default();
-            d.title = self.doc.name.clone();
-            d
-        });
+        let mut drw = self
+            .last_drawing
+            .clone()
+            .unwrap_or_else(|| DrawingDocument {
+                title: self.doc.name.clone(),
+                ..Default::default()
+            });
 
         if args
             .get("clear_existing")
@@ -3551,7 +3916,7 @@ impl AgentSession {
 
         let mut added_dims = 0usize;
         if let Some(dims) = args.get("manual_dimensions").and_then(|v| v.as_array()) {
-            let mut next_id = drw
+            let base_id = drw
                 .manual_dimensions
                 .iter()
                 .map(|m| m.id)
@@ -3559,6 +3924,7 @@ impl AgentSession {
                 .unwrap_or(0)
                 + 1;
             for (idx, d) in dims.iter().enumerate() {
+                let next_id = base_id + idx as u32;
                 let kind_str = d.get("kind").and_then(|v| v.as_str()).unwrap_or("linear");
                 let kind = match kind_str.to_ascii_lowercase().as_str() {
                     "linear" => ManualDimensionKind::Linear,
@@ -3615,7 +3981,6 @@ impl AgentSession {
                     value_text,
                     tolerance_fit,
                 });
-                next_id += 1;
                 added_dims += 1;
             }
         }
@@ -3742,7 +4107,10 @@ impl AgentSession {
         let Some(out_path) = args.get("output_path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'output_path'", json!({}));
         };
-        let p = PathBuf::from(out_path);
+        let p = match self.resolve_sandboxed_path(out_path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, json!({ "output_path": out_path })),
+        };
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -3775,7 +4143,9 @@ impl AgentSession {
                             "component_count": asm_build.component_parts.len(),
                         }))
                     }
-                    Err(e) => ToolResult::err(format!("Assembly STEP export failed: {e}"), json!({})),
+                    Err(e) => {
+                        ToolResult::err(format!("Assembly STEP export failed: {e}"), json!({}))
+                    }
                 };
             }
         }
@@ -3906,18 +4276,13 @@ impl AgentSession {
                             reverse: false,
                         },
                     );
-                    doc.add_part_component(
-                        cname,
-                        pn,
-                        part,
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "cylinder" => {
-                    let dia = c.get("diameter_mm").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                    let dia = c
+                        .get("diameter_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(30.0);
                     let height = c.get("height_mm").and_then(|v| v.as_f64()).unwrap_or(40.0);
                     let mut part = PartDocument::empty(&cname);
                     if let Some(ms) = c.get("material").and_then(|v| v.as_str()) {
@@ -3944,15 +4309,7 @@ impl AgentSession {
                             reverse: false,
                         },
                     );
-                    doc.add_part_component(
-                        cname,
-                        pn,
-                        part,
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "hcad_path" => {
                     let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
@@ -3961,7 +4318,16 @@ impl AgentSession {
                             json!({}),
                         ));
                     };
-                    let part = match PartDocument::load_from_file(&PathBuf::from(p)) {
+                    let resolved = match self.resolve_sandboxed_path(p) {
+                        Ok(rp) => rp,
+                        Err(e) => {
+                            return Err(ToolResult::err(
+                                format!("Component #{idx}: {e}"),
+                                json!({ "path": p }),
+                            ));
+                        }
+                    };
+                    let part = match PartDocument::load_from_file(&resolved) {
                         Ok(d) => d,
                         Err(e) => {
                             return Err(ToolResult::err(
@@ -3970,15 +4336,7 @@ impl AgentSession {
                             ));
                         }
                     };
-                    doc.add_part_component(
-                        cname,
-                        pn,
-                        part,
-                        translation,
-                        rotation,
-                        fixed,
-                        color,
-                    );
+                    doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "step_path" => {
                     let Some(p) = c.get("path").and_then(|v| v.as_str()) else {
@@ -3987,10 +4345,19 @@ impl AgentSession {
                             json!({}),
                         ));
                     };
+                    let resolved = match self.resolve_sandboxed_path(p) {
+                        Ok(rp) => rp,
+                        Err(e) => {
+                            return Err(ToolResult::err(
+                                format!("Component #{idx}: {e}"),
+                                json!({ "path": p }),
+                            ));
+                        }
+                    };
                     doc.add_step_component(
                         cname,
                         pn,
-                        PathBuf::from(p),
+                        resolved,
                         translation,
                         rotation,
                         fixed,
@@ -4187,18 +4554,17 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     fn tool_modal_analysis(&self, args: &Value) -> ToolResult {
         let Some(ref solid) = self.last_build.solid else {
-            return ToolResult::err(
-                "No valid 3D solid available for modal analysis",
-                json!({}),
-            );
+            return ToolResult::err("No valid 3D solid available for modal analysis", json!({}));
         };
         let num_modes = args
             .get("num_modes")
             .and_then(|v| v.as_u64())
             .unwrap_or(4)
             .clamp(1, 6) as usize;
-        let mut cfg = FemConfig::default();
-        cfg.material = self.doc.material;
+        let mut cfg = FemConfig {
+            material: self.doc.material,
+            ..Default::default()
+        };
         if let Some(res) = args.get("grid_resolution").and_then(|v| v.as_u64()) {
             cfg.grid_resolution = (res as usize).clamp(4, 20);
         }
@@ -4273,7 +4639,9 @@ impl AgentSession {
             });
 
         let asm = match mode.to_ascii_lowercase().as_str() {
-            "sample_chuck" | "sample" | "chuck" => AssemblyDocument::sample_hainbuch_chuck_assembly(),
+            "sample_chuck" | "sample" | "chuck" => {
+                AssemblyDocument::sample_hainbuch_chuck_assembly()
+            }
             "active" | "inspect" => match self.last_assembly.clone() {
                 Some(a) => a,
                 None => {
@@ -4508,10 +4876,7 @@ impl AgentSession {
                     .and_then(|v| v.as_u64())
                     .map(|u| u as FeatureId);
                 let plane = if let Some(pobj) = args.get("plane").and_then(|v| v.as_object()) {
-                    let base_str = pobj
-                        .get("base")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("right");
+                    let base_str = pobj.get("base").and_then(|v| v.as_str()).unwrap_or("right");
                     let Some(base) = parse_base_plane(base_str) else {
                         return ToolResult::err(
                             format!("Unknown split plane '{base_str}'"),
@@ -4641,7 +5006,12 @@ fn parse_vec3_opt(v: Option<&Value>) -> Option<[f64; 3]> {
     if arr.len() != 3 {
         return None;
     }
-    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+    let out = [arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?];
+    if out.iter().all(|x| x.is_finite()) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn parse_u32_vec(v: Option<&Value>) -> Vec<u32> {
@@ -4843,14 +5213,10 @@ fn add_sketch_entities_from_json(
             "polygon" => {
                 let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let radius = item
-                    .get("radius")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(20.0);
+                let radius = item.get("radius").and_then(|v| v.as_f64()).unwrap_or(20.0);
                 let sides = item.get("sides").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
                 let ids = sketch.add_polygon(cx, cy, radius, sides, construction);
-                created_entities
-                    .push(json!({ "index": idx, "type": "polygon", "line_ids": ids }));
+                created_entities.push(json!({ "index": idx, "type": "polygon", "line_ids": ids }));
             }
             "point" => {
                 let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -5083,22 +5449,54 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::HoleWizard { x_mm, .. }, "x_mm") => *x_mm = as_f64()?,
         (FeatureKind::HoleWizard { y_mm, .. }, "y_mm") => *y_mm = as_f64()?,
         (FeatureKind::HoleWizard { through_all, .. }, "through_all") => *through_all = as_bool()?,
-        (FeatureKind::HoleWizard { counterbore_dia_mm, .. }, "counterbore_dia_mm") => {
+        (
+            FeatureKind::HoleWizard {
+                counterbore_dia_mm, ..
+            },
+            "counterbore_dia_mm",
+        ) => {
             *counterbore_dia_mm = as_f64()?;
         }
-        (FeatureKind::HoleWizard { counterbore_depth_mm, .. }, "counterbore_depth_mm") => {
+        (
+            FeatureKind::HoleWizard {
+                counterbore_depth_mm,
+                ..
+            },
+            "counterbore_depth_mm",
+        ) => {
             *counterbore_depth_mm = as_f64()?;
         }
-        (FeatureKind::HoleWizard { countersink_dia_mm, .. }, "countersink_dia_mm") => {
+        (
+            FeatureKind::HoleWizard {
+                countersink_dia_mm, ..
+            },
+            "countersink_dia_mm",
+        ) => {
             *countersink_dia_mm = as_f64()?;
         }
-        (FeatureKind::HoleWizard { countersink_angle_deg, .. }, "countersink_angle_deg") => {
+        (
+            FeatureKind::HoleWizard {
+                countersink_angle_deg,
+                ..
+            },
+            "countersink_angle_deg",
+        ) => {
             *countersink_angle_deg = as_f64()?;
         }
-        (FeatureKind::HoleWizard { modeled_thread_3d, .. }, "modeled_thread_3d") => {
+        (
+            FeatureKind::HoleWizard {
+                modeled_thread_3d, ..
+            },
+            "modeled_thread_3d",
+        ) => {
             *modeled_thread_3d = as_bool()?;
         }
-        (FeatureKind::HoleWizard { thread_designation, .. }, "thread_designation") => {
+        (
+            FeatureKind::HoleWizard {
+                thread_designation, ..
+            },
+            "thread_designation",
+        ) => {
             if val.is_null() {
                 *thread_designation = None;
             } else if let Some(s) = val.as_str() {
@@ -5130,7 +5528,12 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::Thread { is_internal, .. }, "is_internal") => *is_internal = as_bool()?,
         (FeatureKind::Thread { left_hand, .. }, "left_hand") => *left_hand = as_bool()?,
         (FeatureKind::Thread { modeled_3d, .. }, "modeled_3d") => *modeled_3d = as_bool()?,
-        (FeatureKind::Thread { add_chamfer_lead, .. }, "add_chamfer_lead") => {
+        (
+            FeatureKind::Thread {
+                add_chamfer_lead, ..
+            },
+            "add_chamfer_lead",
+        ) => {
             *add_chamfer_lead = as_bool()?;
         }
         (FeatureKind::Knurl { pattern, .. }, "pattern") => {
@@ -5150,7 +5553,12 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = as_f64()?,
         (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = as_f64()?,
         (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = as_f64()?,
-        (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
+        (
+            FeatureKind::CircularHolePattern {
+                bolt_circle_dia_mm, ..
+            },
+            "bolt_circle_dia_mm",
+        ) => {
             *bolt_circle_dia_mm = as_f64()?;
         }
         (FeatureKind::CircularHolePattern { hole_dia_mm, .. }, "hole_dia_mm") => {
@@ -5162,7 +5570,9 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm") => *dist1_mm = as_f64()?,
         (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm") => *dist2_mm = as_f64()?,
         (FeatureKind::Shell { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
-        (FeatureKind::LoftConic { bottom_dia_mm, .. }, "bottom_dia_mm") => *bottom_dia_mm = as_f64()?,
+        (FeatureKind::LoftConic { bottom_dia_mm, .. }, "bottom_dia_mm") => {
+            *bottom_dia_mm = as_f64()?
+        }
         (FeatureKind::LoftConic { mid_dia_mm, .. }, "mid_dia_mm") => *mid_dia_mm = as_f64()?,
         (FeatureKind::LoftConic { top_dia_mm, .. }, "top_dia_mm") => *top_dia_mm = as_f64()?,
         (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => *height_mm = as_f64()?,
@@ -5188,10 +5598,19 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::Draft { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
         (FeatureKind::LinearPattern { count_x, .. }, "count_x") => *count_x = as_u32()?,
         (FeatureKind::LinearPattern { count_z, .. }, "count_z") => *count_z = as_u32()?,
-        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => *spacing_x_mm = as_f64()?,
-        (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => *spacing_z_mm = as_f64()?,
+        (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => {
+            *spacing_x_mm = as_f64()?
+        }
+        (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => {
+            *spacing_z_mm = as_f64()?
+        }
         (FeatureKind::CircularBodyPattern { count, .. }, "count") => *count = as_u32()?,
-        (FeatureKind::CircularBodyPattern { total_angle_deg, .. }, "total_angle_deg") => {
+        (
+            FeatureKind::CircularBodyPattern {
+                total_angle_deg, ..
+            },
+            "total_angle_deg",
+        ) => {
             *total_angle_deg = as_f64()?;
         }
         (FeatureKind::RefPlane { visible, .. }, "visible") => *visible = as_bool()?,
@@ -5247,11 +5666,12 @@ mod tests {
         sample_asm.save_to_file(&hcasm_path).unwrap();
 
         let mut sess = AgentSession::new_sample_flange();
-        let res_open = sess.call_tool(
-            "cad_open",
-            &json!({ "path": hcasm_path.to_string_lossy() }),
+        let res_open = sess.call_tool("cad_open", &json!({ "path": hcasm_path.to_string_lossy() }));
+        assert!(
+            !res_open.is_error,
+            "cad_open(.hcasm) failed: {}",
+            res_open.payload
         );
-        assert!(!res_open.is_error, "cad_open(.hcasm) failed: {}", res_open.payload);
         assert!(sess.last_assembly.is_some());
         assert_eq!(
             sess.last_assembly.as_ref().unwrap().components.len(),
@@ -5264,7 +5684,11 @@ mod tests {
             "cad_save",
             &json!({ "path": hcproj_path.to_string_lossy() }),
         );
-        assert!(!res_save.is_error, "cad_save(.hcproj) failed: {}", res_save.payload);
+        assert!(
+            !res_save.is_error,
+            "cad_save(.hcproj) failed: {}",
+            res_save.payload
+        );
 
         let mut sess2 = AgentSession::default();
         assert!(sess2.last_assembly.is_none());
@@ -5279,9 +5703,144 @@ mod tests {
         );
         let loaded_asm = sess2
             .last_assembly
+            .as_ref()
             .expect("cad_open(.hcproj) must restore saved assembly");
         assert_eq!(loaded_asm.components.len(), sample_asm.components.len());
 
+        // 3. Verify RAII .hcproj temp dir exists while open and cleans up on replacement/drop
+        let extracted_path = sess2
+            .hcproj_temp_dir
+            .as_ref()
+            .expect("hcproj temp dir must be tracked for RAII cleanup")
+            .path()
+            .to_path_buf();
+        assert!(extracted_path.is_dir());
+        let _ = sess2.call_tool("cad_new_part", &json!({ "template": "empty" }));
+        assert!(
+            !extracted_path.exists(),
+            "replacing session document must drop and delete extracted .hcproj temp dir"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_root_sandbox_rejects_traversal_nul_and_escaping_symlinks() {
+        let base = PrivateTempDir::new("sandbox_test").expect("create test root");
+        let ws = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_secret = outside.join("secret.hcad");
+        std::fs::write(&outside_secret, "{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(&outside_secret, ws.join("escape_file.hcad")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("nonexistent_target.step"),
+                ws.join("dangling_out.step"),
+            )
+            .unwrap();
+        }
+
+        let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+        // Valid relative save inside workspace succeeds
+        let ok_save = sess.call_tool("cad_save", &json!({ "path": "parts/flange.hcad" }));
+        assert!(
+            !ok_save.is_error,
+            "in-workspace save must succeed: {}",
+            ok_save.payload
+        );
+        assert!(ws.join("parts/flange.hcad").is_file());
+
+        // Valid absolute path inside workspace succeeds
+        let abs_export = ws.join("exports/flange.step");
+        let ok_exp = sess.call_tool(
+            "cad_export",
+            &json!({ "format": "step", "output_path": abs_export.to_string_lossy() }),
+        );
+        assert!(
+            !ok_exp.is_error,
+            "in-workspace absolute export must succeed: {}",
+            ok_exp.payload
+        );
+        assert!(abs_export.is_file());
+
+        // Reject NUL byte
+        let nul_res = sess.call_tool("cad_save", &json!({ "path": "bad\0name.hcad" }));
+        assert!(nul_res.is_error, "NUL byte path must be rejected");
+
+        // Reject relative '..' traversal escaping root
+        let trav_save = sess.call_tool("cad_save", &json!({ "path": "../outside/pwn.hcad" }));
+        assert!(
+            trav_save.is_error,
+            "relative traversal save must be rejected"
+        );
+        assert!(!outside.join("pwn.hcad").exists());
+
+        let trav_open = sess.call_tool(
+            "cad_open",
+            &json!({ "path": "parts/../../outside/secret.hcad" }),
+        );
+        assert!(
+            trav_open.is_error,
+            "nested relative traversal open must be rejected"
+        );
+
+        // Reject absolute path outside workspace root
+        let abs_out = sess.call_tool(
+            "cad_open",
+            &json!({ "path": outside_secret.to_string_lossy() }),
+        );
+        assert!(abs_out.is_error, "absolute outside path must be rejected");
+
+        let imp_out = sess.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "import_step", "path": "../outside/secret.step" }),
+        );
+        assert!(imp_out.is_error, "import_step traversal must be rejected");
+
+        // Reject symlinks escaping canonical workspace root
+        #[cfg(unix)]
+        {
+            let sym_dir = sess.call_tool(
+                "cad_export",
+                &json!({ "format": "step", "output_path": "escape_dir/leaked.step" }),
+            );
+            assert!(
+                sym_dir.is_error,
+                "symlinked dir escaping root must be rejected"
+            );
+            assert!(!outside.join("leaked.step").exists());
+
+            let sym_file = sess.call_tool("cad_open", &json!({ "path": "escape_file.hcad" }));
+            assert!(
+                sym_file.is_error,
+                "symlinked file escaping root must be rejected"
+            );
+
+            let sym_dangling = sess.call_tool(
+                "cad_export",
+                &json!({ "format": "step", "output_path": "dangling_out.step" }),
+            );
+            assert!(
+                sym_dangling.is_error,
+                "dangling symlink escaping root must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_vec3_opt_validates_finite_components() {
+        assert_eq!(
+            parse_vec3_opt(Some(&json!([1.0, -2.5, 3.0]))),
+            Some([1.0, -2.5, 3.0])
+        );
+        assert_eq!(parse_vec3_opt(Some(&json!([1.0, 2.0]))), None);
+        assert_eq!(parse_vec3_opt(Some(&json!([1.0, "x", 3.0]))), None);
+        assert_eq!(parse_vec3_opt(None), None);
     }
 }

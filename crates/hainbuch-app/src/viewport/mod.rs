@@ -18,13 +18,11 @@ pub use breadcrumbs::{
 pub use bvh::MeshBvh;
 pub use camera::{OrbitCamera, ProjectionMode, StandardView};
 #[allow(unused_imports)]
-pub use gestures::{
-    draw_mouse_gesture_wheel, GestureCommand, GestureWheelMode, MouseGestureState,
-};
+pub use gestures::{draw_mouse_gesture_wheel, GestureCommand, GestureWheelMode, MouseGestureState};
 #[allow(unused_imports)]
 pub use gizmos::{
-    draw_drag_gizmo, draw_triad_gizmo, project_triad_axes, snap_value_mm, DragGizmoSpec,
-    TriadAxis, TriadDelta, TriadGizmoSpec, TriadProjection,
+    draw_drag_gizmo, draw_triad_gizmo, project_triad_axes, snap_value_mm, DragGizmoSpec, TriadAxis,
+    TriadDelta, TriadGizmoSpec, TriadProjection,
 };
 #[allow(unused_imports)]
 pub use heads_up::{

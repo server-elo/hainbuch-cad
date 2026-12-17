@@ -125,98 +125,98 @@ pub fn draw_property_manager_contents(
 ) -> PropertyAction {
     let mut action = PropertyAction::None;
 
-            // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY - OK / Cancel!)
-            if let Some(cmd) = pending_cmd.as_mut() {
-                // Keep edge/face selection live-synced from 3D viewport
-                if cmd.cmd_type.wants_edges() || cmd.cmd_type.wants_faces() {
-                    cmd.sync_viewport_selection(
-                        &selection.selected_edges,
-                        &selection.selected_faces,
-                        &ctrl.mesh,
-                    );
-                }
+    // 1. Active Pending Feature Creation Command (HIGHEST PRIORITY - OK / Cancel!)
+    if let Some(cmd) = pending_cmd.as_mut() {
+        // Keep edge/face selection live-synced from 3D viewport
+        if cmd.cmd_type.wants_edges() || cmd.cmd_type.wants_faces() {
+            cmd.sync_viewport_selection(
+                &selection.selected_edges,
+                &selection.selected_faces,
+                &ctrl.mesh,
+            );
+        }
 
-                ui.label(
-                    RichText::new(cmd.cmd_type.title_de())
-                        .strong()
-                        .size(14.0)
-                        .color(HAINBUCH_RED),
-                );
-                ui.label(
-                    RichText::new("Parameter einstellen und mit OK in den Feature-Baum uebernehmen.")
-                        .small()
-                        .color(CAD_MUTED),
-                );
-                ui.add_space(4.0);
+        ui.label(
+            RichText::new(cmd.cmd_type.title_de())
+                .strong()
+                .size(14.0)
+                .color(HAINBUCH_RED),
+        );
+        ui.label(
+            RichText::new("Parameter einstellen und mit OK in den Feature-Baum uebernehmen.")
+                .small()
+                .color(CAD_MUTED),
+        );
+        ui.add_space(4.0);
 
-                let missing_face_tip: Option<&'static str> = match &cmd.kind {
-                    FeatureKind::Shell {
-                        remove_face_ids, ..
-                    } if remove_face_ids.is_empty() => {
-                        Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
-                    }
-                    FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
-                        Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
-                    }
-                    FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
-                        Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
-                    }
-                    FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
-                        Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
-                    }
-                    _ => None,
-                };
-                let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
-                    "[OK] Geometrie heilen"
-                } else {
-                    "[OK] Uebernehmen"
-                };
+        let missing_face_tip: Option<&'static str> = match &cmd.kind {
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } if remove_face_ids.is_empty() => {
+                Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
+            }
+            FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
+                Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
+            }
+            FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
+                Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
+            }
+            FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
+                Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
+            }
+            _ => None,
+        };
+        let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
+            "[OK] Geometrie heilen"
+        } else {
+            "[OK] Uebernehmen"
+        };
 
-                ui.horizontal(|ui| {
-                    let ok_btn = ui.add_enabled(
-                        missing_face_tip.is_none(),
-                        egui::Button::new(RichText::new(ok_label).strong().color(CAD_GREEN)),
-                    );
-                    if ok_btn.clicked() {
-                        action = PropertyAction::CommitPendingFeature;
-                    }
-                    if let Some(tip) = missing_face_tip {
-                        ok_btn.on_disabled_hover_text(tip);
-                    }
-                    if ui
-                        .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
-                        .clicked()
-                    {
-                        action = PropertyAction::CancelPendingFeature;
-                    }
-                    if ui.checkbox(&mut cmd.preview_enabled, "Vorschau").changed() {
-                        cmd.preview_dirty = true;
-                    }
-                });
-                ui.separator();
+        ui.horizontal(|ui| {
+            let ok_btn = ui.add_enabled(
+                missing_face_tip.is_none(),
+                egui::Button::new(RichText::new(ok_label).strong().color(CAD_GREEN)),
+            );
+            if ok_btn.clicked() {
+                action = PropertyAction::CommitPendingFeature;
+            }
+            if let Some(tip) = missing_face_tip {
+                ok_btn.on_disabled_hover_text(tip);
+            }
+            if ui
+                .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
+                .clicked()
+            {
+                action = PropertyAction::CancelPendingFeature;
+            }
+            if ui.checkbox(&mut cmd.preview_enabled, "Vorschau").changed() {
+                cmd.preview_dirty = true;
+            }
+        });
+        ui.separator();
 
-                // Collect available sketches & reference planes for dropdowns
-                let sketches: Vec<(FeatureId, String)> = ctrl
-                    .doc
-                    .features
-                    .iter()
-                    .filter(|f| {
-                        matches!(
-                            f.kind,
-                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                        )
-                    })
-                    .map(|f| (f.id, f.name.clone()))
-                    .collect();
-                let ref_planes: Vec<(FeatureId, String)> = ctrl
-                    .doc
-                    .features
-                    .iter()
-                    .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
-                    .map(|f| (f.id, f.name.clone()))
-                    .collect();
+        // Collect available sketches & reference planes for dropdowns
+        let sketches: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let ref_planes: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
 
-                egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical()
                     .id_salt("pending_prop_scroll")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -277,193 +277,185 @@ pub fn draw_property_manager_contents(
                         }
                     });
 
-                return action;
-            }
+        return action;
+    }
 
-            // 2. Section View Inspector (collapsible when active)
-            if section.enabled {
-                ui.label(
-                    RichText::new("ECHTE SCHNITTANSICHT (OCCT)")
-                        .strong()
-                        .size(13.5)
-                        .color(HAINBUCH_RED),
-                );
-                draw_section_controls(ui, section);
-                ui.separator();
-            }
+    // 2. Section View Inspector (collapsible when active)
+    if section.enabled {
+        ui.label(
+            RichText::new("ECHTE SCHNITTANSICHT (OCCT)")
+                .strong()
+                .size(13.5)
+                .color(HAINBUCH_RED),
+        );
+        draw_section_controls(ui, section);
+        ui.separator();
+    }
 
-            // 3. Existing Feature Inspector (Transactional Editing -> 1 Undo step!)
-            if let Some(fid) = selected_feature {
-                let sketches: Vec<(FeatureId, String)> = ctrl
-                    .doc
-                    .features
-                    .iter()
-                    .filter(|f| {
-                        matches!(
-                            f.kind,
-                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                        )
-                    })
-                    .map(|f| (f.id, f.name.clone()))
-                    .collect();
-                let ref_planes: Vec<(FeatureId, String)> = ctrl
-                    .doc
-                    .features
-                    .iter()
-                    .take_while(|f| f.id != fid)
-                    .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
-                    .map(|f| (f.id, f.name.clone()))
-                    .collect();
+    // 3. Existing Feature Inspector (Transactional Editing -> 1 Undo step!)
+    if let Some(fid) = selected_feature {
+        let sketches: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let ref_planes: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .take_while(|f| f.id != fid)
+            .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
 
-                let is_tx_dirty = ctrl
-                    .active_tx
-                    .as_ref()
-                    .map(|t| t.feature_id == Some(fid) && t.modified)
-                    .unwrap_or(false);
+        let is_tx_dirty = ctrl
+            .active_tx
+            .as_ref()
+            .map(|t| t.feature_id == Some(fid) && t.modified)
+            .unwrap_or(false);
 
-                if is_tx_dirty {
-                    egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(254, 249, 235))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Transaktion aktiv (ungespeicherte Aenderung)")
-                                    .small()
-                                    .strong()
-                                    .color(CAD_AMBER),
-                            );
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
-                                    .clicked()
-                                {
-                                    if let Some(lbl) = ctrl.commit_transaction() {
-                                        action = PropertyAction::Toast(format!(
-                                            "{lbl} uebernommen (1 Undo-Schritt)"
-                                        ));
-                                    }
-                                }
-                                if ui
-                                    .button(RichText::new("Verwerfen").color(HAINBUCH_RED))
-                                    .clicked()
-                                {
-                                    ctrl.rollback_transaction();
-                                    action = PropertyAction::Toast("Aenderung verworfen".into());
-                                }
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-
-                let feat_name_for_tx = ctrl
-                    .doc
-                    .feature(fid)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| format!("Feature #{fid}"));
-                let is_sketch = ctrl
-                    .doc
-                    .feature(fid)
-                    .map(|f| {
-                        matches!(
-                            f.kind,
-                            FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                        )
-                    })
-                    .unwrap_or(false);
-
-                if is_sketch {
-                    if ui
-                        .button(
-                            RichText::new("Im 2D-Skizzierer bearbeiten")
-                                .strong()
-                                .color(CAD_BLUE),
-                        )
-                        .clicked()
-                    {
-                        action = PropertyAction::OpenSketchEditor(fid);
-                    }
-                    ui.add_space(4.0);
-                }
-
-                // Ensure editing transaction snapshot exists before mutating feature fields
-                let mut mutated = false;
-                let mut kind_clone_for_tx = false;
-                if ctrl
-                    .active_tx
-                    .as_ref()
-                    .map(|t| t.feature_id != Some(fid))
-                    .unwrap_or(true)
-                {
-                    kind_clone_for_tx = true;
-                }
-                if kind_clone_for_tx {
-                    ctrl.begin_transaction(format!("Bearbeiten: {feat_name_for_tx}"), Some(fid));
-                }
-
-                let mesh_arc = ctrl.mesh.clone();
-                let last_heal = ctrl.last_heal_report.clone();
-                egui::ScrollArea::vertical()
-                    .id_salt("existing_prop_scroll")
-                    .show(ui, |ui| {
-                        if let Some(node) = ctrl.doc.feature_mut(fid) {
-                            ui.horizontal(|ui| {
-                                ui.label("Name:");
-                                if ui.text_edit_singleline(&mut node.name).changed() {
-                                    mutated = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if draw_feature_kind_editor(
-                                ui,
-                                &mut node.kind,
-                                Some(fid),
-                                &sketches,
-                                &ref_planes,
-                                &mesh_arc,
-                                &selection.selected_edges,
-                                &selection.selected_faces,
-                                last_heal.as_ref(),
-                            ) {
-                                mutated = true;
+        if is_tx_dirty {
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(254, 249, 235))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Transaktion aktiv (ungespeicherte Aenderung)")
+                            .small()
+                            .strong()
+                            .color(CAD_AMBER),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
+                            .clicked()
+                        {
+                            if let Some(lbl) = ctrl.commit_transaction() {
+                                action = PropertyAction::Toast(format!(
+                                    "{lbl} uebernommen (1 Undo-Schritt)"
+                                ));
                             }
                         }
-
-                        // Dependency inspection panel (DAG parents & children)
-                        ui.separator();
-                        let parents = ctrl.dag.parents_of(fid);
-                        let children = ctrl.dag.children_of(fid);
-                        ui.label(RichText::new("Abhaengigkeiten (DAG)").strong().small());
-                        ui.label(
-                            RichText::new(format!(
-                                "Eltern ({}): {:?}",
-                                parents.len(),
-                                parents
-                            ))
-                            .small()
-                            .color(CAD_AMBER),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Kinder ({}): {:?}",
-                                children.len(),
-                                children
-                            ))
-                            .small()
-                            .color(CAD_BLUE),
-                        );
+                        if ui
+                            .button(RichText::new("Verwerfen").color(HAINBUCH_RED))
+                            .clicked()
+                        {
+                            ctrl.rollback_transaction();
+                            action = PropertyAction::Toast("Aenderung verworfen".into());
+                        }
                     });
+                });
+            ui.add_space(4.0);
+        }
 
-                if mutated {
-                    ctrl.mark_tx_modified_and_rebuild();
+        let feat_name_for_tx = ctrl
+            .doc
+            .feature(fid)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| format!("Feature #{fid}"));
+        let is_sketch = ctrl
+            .doc
+            .feature(fid)
+            .map(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
+            .unwrap_or(false);
+
+        if is_sketch {
+            if ui
+                .button(
+                    RichText::new("Im 2D-Skizzierer bearbeiten")
+                        .strong()
+                        .color(CAD_BLUE),
+                )
+                .clicked()
+            {
+                action = PropertyAction::OpenSketchEditor(fid);
+            }
+            ui.add_space(4.0);
+        }
+
+        // Ensure editing transaction snapshot exists before mutating feature fields
+        let mut mutated = false;
+        let mut kind_clone_for_tx = false;
+        if ctrl
+            .active_tx
+            .as_ref()
+            .map(|t| t.feature_id != Some(fid))
+            .unwrap_or(true)
+        {
+            kind_clone_for_tx = true;
+        }
+        if kind_clone_for_tx {
+            ctrl.begin_transaction(format!("Bearbeiten: {feat_name_for_tx}"), Some(fid));
+        }
+
+        let mesh_arc = ctrl.mesh.clone();
+        let last_heal = ctrl.last_heal_report.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("existing_prop_scroll")
+            .show(ui, |ui| {
+                if let Some(node) = ctrl.doc.feature_mut(fid) {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        if ui.text_edit_singleline(&mut node.name).changed() {
+                            mutated = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if draw_feature_kind_editor(
+                        ui,
+                        &mut node.kind,
+                        Some(fid),
+                        &sketches,
+                        &ref_planes,
+                        &mesh_arc,
+                        &selection.selected_edges,
+                        &selection.selected_faces,
+                        last_heal.as_ref(),
+                    ) {
+                        mutated = true;
+                    }
                 }
-            } else {
+
+                // Dependency inspection panel (DAG parents & children)
+                ui.separator();
+                let parents = ctrl.dag.parents_of(fid);
+                let children = ctrl.dag.children_of(fid);
+                ui.label(RichText::new("Abhaengigkeiten (DAG)").strong().small());
                 ui.label(
+                    RichText::new(format!("Eltern ({}): {:?}", parents.len(), parents))
+                        .small()
+                        .color(CAD_AMBER),
+                );
+                ui.label(
+                    RichText::new(format!("Kinder ({}): {:?}", children.len(), children))
+                        .small()
+                        .color(CAD_BLUE),
+                );
+            });
+
+        if mutated {
+            ctrl.mark_tx_modified_and_rebuild();
+        }
+    } else {
+        ui.label(
                     RichText::new(
                         "Waehle ein Feature im FeatureManager links oder starte oben einen Modellierungsbefehl.\n\n- Linksklick: Flaeche / Kante / Ebene waehlen\n- Mittlere Maustaste (oder Linksklick) ziehen: Drehen (Orbit)\n- Shift + Mittlere / Linke oder Rechte Maustaste ziehen: Verschieben (Pan)\n- Mausrad / Trackpad-Pinch: Zoomen\n- Alt + Ziehen (oder 'Rahmen'): Auswahlrahmen",
                     )
                     .small()
                     .color(CAD_MUTED),
                 );
-            }
+    }
 
     action
 }
@@ -622,7 +614,11 @@ fn draw_feature_kind_editor(
                         .selected_text(bind_label)
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(plane_feature_id, None, "Standard-Ebene (PlaneRef)")
+                                .selectable_value(
+                                    plane_feature_id,
+                                    None,
+                                    "Standard-Ebene (PlaneRef)",
+                                )
                                 .changed()
                             {
                                 changed = true;
@@ -687,15 +683,31 @@ fn draw_feature_kind_editor(
                         ui.label(RichText::new(format!("Rechteck #{id}")).strong());
                         ui.horizontal(|ui| {
                             changed |= ui
-                                .add(egui::DragValue::new(width).prefix("B ").suffix(" mm").speed(0.5).range(0.5..=1000.0))
+                                .add(
+                                    egui::DragValue::new(width)
+                                        .prefix("B ")
+                                        .suffix(" mm")
+                                        .speed(0.5)
+                                        .range(0.5..=1000.0),
+                                )
                                 .changed();
                             changed |= ui
-                                .add(egui::DragValue::new(height).prefix("H ").suffix(" mm").speed(0.5).range(0.5..=1000.0))
+                                .add(
+                                    egui::DragValue::new(height)
+                                        .prefix("H ")
+                                        .suffix(" mm")
+                                        .speed(0.5)
+                                        .range(0.5..=1000.0),
+                                )
                                 .changed();
                         });
                         ui.horizontal(|ui| {
-                            changed |= ui.add(egui::DragValue::new(cx).prefix("X ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(cy).prefix("Y ").speed(0.5)).changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(cx).prefix("X ").speed(0.5))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(cy).prefix("Y ").speed(0.5))
+                                .changed();
                         });
                     }
                     _ => {}
@@ -720,7 +732,9 @@ fn draw_feature_kind_editor(
                     )
                     .changed();
             });
-            changed |= ui.checkbox(symmetric, "Mittelebene (Symmetrisch)").changed();
+            changed |= ui
+                .checkbox(symmetric, "Mittelebene (Symmetrisch)")
+                .changed();
             changed |= ui.checkbox(reverse, "Richtung umkehren").changed();
         }
         FeatureKind::ExtrudeCut {
@@ -784,15 +798,27 @@ fn draw_feature_kind_editor(
             cut,
         } => {
             changed |= draw_sketch_selector(ui, "sweep_prof_sk_cb", sketch_id, sketches);
-            changed |= ui.checkbox(cut, "Als Schnitt (Material abtragen)").changed();
-            ui.label(RichText::new("Leitkurve (3D-Stuetzpunkte mm):").strong().small());
+            changed |= ui
+                .checkbox(cut, "Als Schnitt (Material abtragen)")
+                .changed();
+            ui.label(
+                RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
+                    .strong()
+                    .small(),
+            );
             let mut remove_pt: Option<usize> = None;
             for (idx, pt) in spine_points.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("P{}:", idx + 1));
-                    changed |= ui.add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0)).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0)).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0)).changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                        .changed();
                     if idx >= 2 && ui.small_button("X").clicked() {
                         remove_pt = Some(idx);
                     }
@@ -860,8 +886,7 @@ fn draw_feature_kind_editor(
                             changed = true;
                         }
                         for spec in ISO_THREAD_SPECS {
-                            let is_sel =
-                                thread_designation.as_deref() == Some(spec.designation);
+                            let is_sel = thread_designation.as_deref() == Some(spec.designation);
                             let lbl = format!(
                                 "{} (Kern Ø{:.2}, P{:.2})",
                                 spec.designation, spec.core_drill_mm, spec.pitch_mm
@@ -882,32 +907,79 @@ fn draw_feature_kind_editor(
                     .changed();
             }
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(x_mm).prefix("X ").suffix(" mm").speed(0.5)).changed();
-                changed |= ui.add(egui::DragValue::new(y_mm).prefix("Y ").suffix(" mm").speed(0.5)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(x_mm)
+                            .prefix("X ")
+                            .suffix(" mm")
+                            .speed(0.5),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(y_mm)
+                            .prefix("Y ")
+                            .suffix(" mm")
+                            .speed(0.5),
+                    )
+                    .changed();
             });
             changed |= ui
-                .add(egui::DragValue::new(diameter_mm).prefix("Ø ").suffix(" mm").speed(0.2).range(1.0..=200.0))
+                .add(
+                    egui::DragValue::new(diameter_mm)
+                        .prefix("Ø ")
+                        .suffix(" mm")
+                        .speed(0.2)
+                        .range(1.0..=200.0),
+                )
                 .changed();
             changed |= ui.checkbox(through_all, "Durchgangsbohrung").changed();
             if !*through_all {
                 changed |= ui
-                    .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").speed(0.5).range(1.0..=500.0))
+                    .add(
+                        egui::DragValue::new(depth_mm)
+                            .prefix("Tiefe ")
+                            .suffix(" mm")
+                            .speed(0.5)
+                            .range(1.0..=500.0),
+                    )
                     .changed();
             }
             ui.horizontal(|ui| {
                 changed |= ui
-                    .add(egui::DragValue::new(counterbore_dia_mm).prefix("Zyl.-Senk Ø ").speed(0.2).range(0.0..=250.0))
+                    .add(
+                        egui::DragValue::new(counterbore_dia_mm)
+                            .prefix("Zyl.-Senk Ø ")
+                            .speed(0.2)
+                            .range(0.0..=250.0),
+                    )
                     .changed();
                 changed |= ui
-                    .add(egui::DragValue::new(counterbore_depth_mm).prefix("T ").speed(0.2).range(0.0..=100.0))
+                    .add(
+                        egui::DragValue::new(counterbore_depth_mm)
+                            .prefix("T ")
+                            .speed(0.2)
+                            .range(0.0..=100.0),
+                    )
                     .changed();
             });
             ui.horizontal(|ui| {
                 changed |= ui
-                    .add(egui::DragValue::new(countersink_dia_mm).prefix("Kegelsenkung Ø ").speed(0.2).range(0.0..=250.0))
+                    .add(
+                        egui::DragValue::new(countersink_dia_mm)
+                            .prefix("Kegelsenkung Ø ")
+                            .speed(0.2)
+                            .range(0.0..=250.0),
+                    )
                     .changed();
                 changed |= ui
-                    .add(egui::DragValue::new(countersink_angle_deg).prefix("Winkel ").suffix("°").speed(1.0).range(30.0..=150.0))
+                    .add(
+                        egui::DragValue::new(countersink_angle_deg)
+                            .prefix("Winkel ")
+                            .suffix("°")
+                            .speed(1.0)
+                            .range(30.0..=150.0),
+                    )
                     .changed();
             });
         }
@@ -922,19 +994,46 @@ fn draw_feature_kind_editor(
         } => {
             changed |= draw_plane_editor(ui, plane);
             changed |= ui
-                .add(egui::DragValue::new(bolt_circle_dia_mm).prefix("Teilkreis Ø ").suffix(" mm").speed(0.5).range(5.0..=1000.0))
+                .add(
+                    egui::DragValue::new(bolt_circle_dia_mm)
+                        .prefix("Teilkreis Ø ")
+                        .suffix(" mm")
+                        .speed(0.5)
+                        .range(5.0..=1000.0),
+                )
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(hole_dia_mm).prefix("Bohrung Ø ").suffix(" mm").speed(0.2).range(1.0..=100.0))
+                .add(
+                    egui::DragValue::new(hole_dia_mm)
+                        .prefix("Bohrung Ø ")
+                        .suffix(" mm")
+                        .speed(0.2)
+                        .range(1.0..=100.0),
+                )
                 .changed();
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(count).prefix("Anzahl ").range(1..=48)).changed();
-                changed |= ui.add(egui::DragValue::new(start_angle_deg).prefix("Start ").suffix("°").speed(1.0)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(count).prefix("Anzahl ").range(1..=48))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(start_angle_deg)
+                            .prefix("Start ")
+                            .suffix("°")
+                            .speed(1.0),
+                    )
+                    .changed();
             });
             changed |= ui.checkbox(through_all, "Durch Alles").changed();
             if !*through_all {
                 changed |= ui
-                    .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").speed(0.5).range(1.0..=500.0))
+                    .add(
+                        egui::DragValue::new(depth_mm)
+                            .prefix("Tiefe ")
+                            .suffix(" mm")
+                            .speed(0.5)
+                            .range(1.0..=500.0),
+                    )
                     .changed();
             }
         }
@@ -944,7 +1043,13 @@ fn draw_feature_kind_editor(
             ..
         } => {
             changed |= ui
-                .add(egui::DragValue::new(radius_mm).prefix("Radius R ").suffix(" mm").speed(0.1).range(0.1..=25.0))
+                .add(
+                    egui::DragValue::new(radius_mm)
+                        .prefix("Radius R ")
+                        .suffix(" mm")
+                        .speed(0.1)
+                        .range(0.1..=25.0),
+                )
                 .changed();
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
@@ -954,7 +1059,13 @@ fn draw_feature_kind_editor(
             ..
         } => {
             changed |= ui
-                .add(egui::DragValue::new(distance_mm).prefix("Abstand (45°) ").suffix(" mm").speed(0.1).range(0.1..=25.0))
+                .add(
+                    egui::DragValue::new(distance_mm)
+                        .prefix("Abstand (45°) ")
+                        .suffix(" mm")
+                        .speed(0.1)
+                        .range(0.1..=25.0),
+                )
                 .changed();
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
@@ -965,10 +1076,22 @@ fn draw_feature_kind_editor(
             ..
         } => {
             changed |= ui
-                .add(egui::DragValue::new(dist1_mm).prefix("Abstand 1: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
+                .add(
+                    egui::DragValue::new(dist1_mm)
+                        .prefix("Abstand 1: ")
+                        .suffix(" mm")
+                        .range(0.1..=50.0)
+                        .speed(0.2),
+                )
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(dist2_mm).prefix("Abstand 2: ").suffix(" mm").range(0.1..=50.0).speed(0.2))
+                .add(
+                    egui::DragValue::new(dist2_mm)
+                        .prefix("Abstand 2: ")
+                        .suffix(" mm")
+                        .range(0.1..=50.0)
+                        .speed(0.2),
+                )
                 .changed();
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
@@ -978,7 +1101,13 @@ fn draw_feature_kind_editor(
             ..
         } => {
             changed |= ui
-                .add(egui::DragValue::new(thickness_mm).prefix("Wandstaerke ").suffix(" mm").speed(0.2).range(0.5..=25.0))
+                .add(
+                    egui::DragValue::new(thickness_mm)
+                        .prefix("Wandstaerke ")
+                        .suffix(" mm")
+                        .speed(0.2)
+                        .range(0.5..=25.0),
+                )
                 .changed();
             if remove_face_ids.is_empty() {
                 ui.colored_label(
@@ -993,7 +1122,9 @@ fn draw_feature_kind_editor(
                     RichText::new(format!("Oeffnungsflaechen: {:?}", remove_face_ids)).small(),
                 );
             }
-            if !selected_faces.is_empty() && ui.small_button("Markierte Flaechen uebernehmen").clicked() {
+            if !selected_faces.is_empty()
+                && ui.small_button("Markierte Flaechen uebernehmen").clicked()
+            {
                 *remove_face_ids = selected_faces.to_vec();
                 changed = true;
             }
@@ -1007,10 +1138,34 @@ fn draw_feature_kind_editor(
             ruled,
         } => {
             changed |= draw_plane_editor(ui, plane);
-            changed |= ui.add(egui::DragValue::new(bottom_dia_mm).prefix("Unten Ø ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(mid_dia_mm).prefix("Mitte Ø ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(top_dia_mm).prefix("Oben Ø ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(height_mm).prefix("Hoehe ").suffix(" mm")).changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(bottom_dia_mm)
+                        .prefix("Unten Ø ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(mid_dia_mm)
+                        .prefix("Mitte Ø ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(top_dia_mm)
+                        .prefix("Oben Ø ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(height_mm)
+                        .prefix("Hoehe ")
+                        .suffix(" mm"),
+                )
+                .changed();
             changed |= ui.checkbox(ruled, "Regelflaeche (gerade)").changed();
         }
         FeatureKind::MirrorBody { plane, fuse } => {
@@ -1023,8 +1178,16 @@ fn draw_feature_kind_editor(
             cut,
             ..
         } => {
-            changed |= ui.add(egui::DragValue::new(outer_dia_mm).prefix("Aussen-Ø ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(wall_mm).prefix("Wand ").suffix(" mm")).changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(outer_dia_mm)
+                        .prefix("Aussen-Ø ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(wall_mm).prefix("Wand ").suffix(" mm"))
+                .changed();
             changed |= ui.checkbox(cut, "Als Kanal ausschneiden").changed();
         }
         FeatureKind::Draft {
@@ -1033,7 +1196,13 @@ fn draw_feature_kind_editor(
         } => {
             changed |= draw_plane_editor(ui, neutral_plane);
             changed |= ui
-                .add(egui::DragValue::new(angle_deg).prefix("Winkel ").suffix("°").speed(0.5).range(-25.0..=25.0))
+                .add(
+                    egui::DragValue::new(angle_deg)
+                        .prefix("Winkel ")
+                        .suffix("°")
+                        .speed(0.5)
+                        .range(-25.0..=25.0),
+                )
                 .changed();
         }
         FeatureKind::LinearPattern {
@@ -1042,26 +1211,70 @@ fn draw_feature_kind_editor(
             count_z,
             spacing_z_mm,
         } => {
-            changed |= ui.add(egui::DragValue::new(count_x).prefix("X Anz. ").range(1..=10)).changed();
-            changed |= ui.add(egui::DragValue::new(spacing_x_mm).prefix("dX ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(count_z).prefix("Z Anz. ").range(1..=10)).changed();
-            changed |= ui.add(egui::DragValue::new(spacing_z_mm).prefix("dZ ").suffix(" mm")).changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(count_x)
+                        .prefix("X Anz. ")
+                        .range(1..=10),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(spacing_x_mm)
+                        .prefix("dX ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(count_z)
+                        .prefix("Z Anz. ")
+                        .range(1..=10),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(spacing_z_mm)
+                        .prefix("dZ ")
+                        .suffix(" mm"),
+                )
+                .changed();
         }
         FeatureKind::CircularBodyPattern {
             count,
             total_angle_deg,
             ..
         } => {
-            changed |= ui.add(egui::DragValue::new(count).prefix("Anz. ").range(1..=24)).changed();
-            changed |= ui.add(egui::DragValue::new(total_angle_deg).prefix("Winkel ").suffix("°")).changed();
+            changed |= ui
+                .add(egui::DragValue::new(count).prefix("Anz. ").range(1..=24))
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(total_angle_deg)
+                        .prefix("Winkel ")
+                        .suffix("°"),
+                )
+                .changed();
         }
         FeatureKind::Rib {
             thickness_mm,
             height_mm,
             ..
         } => {
-            changed |= ui.add(egui::DragValue::new(thickness_mm).prefix("Dicke ").suffix(" mm")).changed();
-            changed |= ui.add(egui::DragValue::new(height_mm).prefix("Hoehe ").suffix(" mm")).changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(thickness_mm)
+                        .prefix("Dicke ")
+                        .suffix(" mm"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(height_mm)
+                        .prefix("Hoehe ")
+                        .suffix(" mm"),
+                )
+                .changed();
         }
         FeatureKind::MultiSketchLoft { ruled, .. } => {
             changed |= ui.checkbox(ruled, "Regelflaeche").changed();
@@ -1094,7 +1307,11 @@ fn draw_feature_kind_editor(
             };
             ui.label(RichText::new("Definitionstyp:").small().strong());
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(cur_mode == 0, "Versatz/Winkel").clicked() && cur_mode != 0 {
+                if ui
+                    .selectable_label(cur_mode == 0, "Versatz/Winkel")
+                    .clicked()
+                    && cur_mode != 0
+                {
                     *def = RefPlaneDef::OffsetAngle {
                         parent_plane_id: None,
                         base: plane.base,
@@ -1104,7 +1321,10 @@ fn draw_feature_kind_editor(
                     };
                     changed = true;
                 }
-                if ui.selectable_label(cur_mode == 1, "Parallel Flaeche").clicked() && cur_mode != 1
+                if ui
+                    .selectable_label(cur_mode == 1, "Parallel Flaeche")
+                    .clicked()
+                    && cur_mode != 1
                 {
                     let pick_f = selected_faces
                         .last()
@@ -1151,7 +1371,9 @@ fn draw_feature_kind_editor(
                 if ui.selectable_label(cur_mode == 3, "Tangential").clicked() && cur_mode != 3 {
                     let pick_c = selected_faces
                         .last()
-                        .and_then(|&fid| mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical))
+                        .and_then(|&fid| {
+                            mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        })
                         .or_else(|| mesh.faces.iter().find(|f| f.is_cylindrical));
                     let (fid, sig) = pick_c
                         .map(|f| (f.id, FaceSignature::from(f)))
@@ -1268,8 +1490,10 @@ fn draw_feature_kind_editor(
                     offset_mm,
                 } => {
                     ui.label(
-                        RichText::new(format!("Referenzflaeche: #{face_id} (planar, Topologie-Name)"))
-                            .small(),
+                        RichText::new(format!(
+                            "Referenzflaeche: #{face_id} (planar, Topologie-Name)"
+                        ))
+                        .small(),
                     );
                     if let Some(&sfid) = selected_faces.last() {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_planar) {
@@ -1313,19 +1537,27 @@ fn draw_feature_kind_editor(
                         .small(),
                     );
                     ui.label(
-                        RichText::new("Strg+Klick auf 2 planare Flaechen im 3D-Viewport oder einzeln setzen:")
-                            .small()
-                            .color(CAD_MUTED),
+                        RichText::new(
+                            "Strg+Klick auf 2 planare Flaechen im 3D-Viewport oder einzeln setzen:",
+                        )
+                        .small()
+                        .color(CAD_MUTED),
                     );
                     if let Some(&sfid) = selected_faces.last() {
                         if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_planar) {
                             ui.horizontal(|ui| {
-                                if ui.small_button(format!("Als Flaeche 1 (#{sfid})")).clicked() {
+                                if ui
+                                    .small_button(format!("Als Flaeche 1 (#{sfid})"))
+                                    .clicked()
+                                {
                                     *face1_id = sfid;
                                     *face1_signature = FaceSignature::from(fm);
                                     changed = true;
                                 }
-                                if ui.small_button(format!("Als Flaeche 2 (#{sfid})")).clicked() {
+                                if ui
+                                    .small_button(format!("Als Flaeche 2 (#{sfid})"))
+                                    .clicked()
+                                {
                                     *face2_id = sfid;
                                     *face2_signature = FaceSignature::from(fm);
                                     changed = true;
@@ -1344,10 +1576,14 @@ fn draw_feature_kind_editor(
                             .small(),
                     );
                     if let Some(&sfid) = selected_faces.last() {
-                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical)
+                        if let Some(fm) =
+                            mesh.faces.iter().find(|f| f.id == sfid && f.is_cylindrical)
                         {
                             if ui
-                                .small_button(format!("Zylinder #{sfid} (Ø{:.1}) uebernehmen", fm.radius_mm * 2.0))
+                                .small_button(format!(
+                                    "Zylinder #{sfid} (Ø{:.1}) uebernehmen",
+                                    fm.radius_mm * 2.0
+                                ))
                                 .clicked()
                             {
                                 *face_id = sfid;
@@ -1375,19 +1611,29 @@ fn draw_feature_kind_editor(
                     });
                 }
                 RefPlaneDef::ThroughThreePoints { p1, p2, p3 } => {
-                    for (lbl, pt) in [("P1", p1.as_mut()), ("P2", p2.as_mut()), ("P3", p3.as_mut())]
-                    {
+                    for (lbl, pt) in [
+                        ("P1", p1.as_mut()),
+                        ("P2", p2.as_mut()),
+                        ("P3", p3.as_mut()),
+                    ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(lbl).strong());
-                            changed |= ui.add(egui::DragValue::new(&mut pt[0]).prefix("X ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut pt[1]).prefix("Y ").speed(0.5)).changed();
-                            changed |= ui.add(egui::DragValue::new(&mut pt[2]).prefix("Z ").speed(0.5)).changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pt[0]).prefix("X ").speed(0.5))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pt[1]).prefix("Y ").speed(0.5))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pt[2]).prefix("Z ").speed(0.5))
+                                .changed();
                         });
                     }
                     if PlaneFrame::from_three_points(*p1, *p2, *p3).is_none() {
                         ui.colored_label(
                             HAINBUCH_RED,
-                            RichText::new("Punkte sind kollinear - keine Ebene definierbar").small(),
+                            RichText::new("Punkte sind kollinear - keine Ebene definierbar")
+                                .small(),
                         );
                     }
                 }
@@ -1396,23 +1642,65 @@ fn draw_feature_kind_editor(
         FeatureKind::RefAxis { origin, direction } => {
             ui.label("Ursprung (mm):");
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(&mut origin[0]).prefix("X ").speed(0.5)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut origin[1]).prefix("Y ").speed(0.5)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut origin[2]).prefix("Z ").speed(0.5)).changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut origin[0]).prefix("X ").speed(0.5))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut origin[1]).prefix("Y ").speed(0.5))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut origin[2]).prefix("Z ").speed(0.5))
+                    .changed();
             });
             ui.label("Richtung:");
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(&mut direction[0]).prefix("X ").speed(0.05)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut direction[1]).prefix("Y ").speed(0.05)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut direction[2]).prefix("Z ").speed(0.05)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut direction[0])
+                            .prefix("X ")
+                            .speed(0.05),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut direction[1])
+                            .prefix("Y ")
+                            .speed(0.05),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut direction[2])
+                            .prefix("Z ")
+                            .speed(0.05),
+                    )
+                    .changed();
             });
         }
         FeatureKind::RefPoint { position } => {
             ui.label("Position (mm):");
             ui.horizontal(|ui| {
-                changed |= ui.add(egui::DragValue::new(&mut position[0]).prefix("X ").speed(0.5)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut position[1]).prefix("Y ").speed(0.5)).changed();
-                changed |= ui.add(egui::DragValue::new(&mut position[2]).prefix("Z ").speed(0.5)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut position[0])
+                            .prefix("X ")
+                            .speed(0.5),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut position[1])
+                            .prefix("Y ")
+                            .speed(0.5),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut position[2])
+                            .prefix("Z ")
+                            .speed(0.5),
+                    )
+                    .changed();
             });
         }
         FeatureKind::SketchOnFace {
@@ -1435,12 +1723,24 @@ fn draw_feature_kind_editor(
         } => {
             changed |= draw_sketch_selector(ui, "bool_sk_cb", secondary_sketch_id, sketches);
             ui.horizontal(|ui| {
-                changed |= ui.selectable_value(op, BooleanOp::Fuse, "Vereinen").changed();
-                changed |= ui.selectable_value(op, BooleanOp::Cut, "Abziehen").changed();
-                changed |= ui.selectable_value(op, BooleanOp::Common, "Schnittmenge").changed();
+                changed |= ui
+                    .selectable_value(op, BooleanOp::Fuse, "Vereinen")
+                    .changed();
+                changed |= ui
+                    .selectable_value(op, BooleanOp::Cut, "Abziehen")
+                    .changed();
+                changed |= ui
+                    .selectable_value(op, BooleanOp::Common, "Schnittmenge")
+                    .changed();
             });
             changed |= ui
-                .add(egui::DragValue::new(depth_mm).prefix("Tiefe ").suffix(" mm").range(0.5..=500.0).speed(0.5))
+                .add(
+                    egui::DragValue::new(depth_mm)
+                        .prefix("Tiefe ")
+                        .suffix(" mm")
+                        .range(0.5..=500.0)
+                        .speed(0.5),
+                )
                 .changed();
             changed |= ui.checkbox(symmetric, "Symmetrisch").changed();
         }
@@ -1540,8 +1840,12 @@ fn draw_feature_kind_editor(
 
             // Internal / External toggle
             ui.horizontal(|ui| {
-                changed |= ui.selectable_value(is_internal, true, "Innengewinde").changed();
-                changed |= ui.selectable_value(is_internal, false, "Aussengewinde").changed();
+                changed |= ui
+                    .selectable_value(is_internal, true, "Innengewinde")
+                    .changed();
+                changed |= ui
+                    .selectable_value(is_internal, false, "Aussengewinde")
+                    .changed();
             });
 
             changed |= ui
@@ -1582,8 +1886,22 @@ fn draw_feature_kind_editor(
                 ui.separator();
                 changed |= draw_plane_editor(ui, plane);
                 ui.horizontal(|ui| {
-                    changed |= ui.add(egui::DragValue::new(x_mm).prefix("X ").suffix(" mm").speed(0.5)).changed();
-                    changed |= ui.add(egui::DragValue::new(y_mm).prefix("Y ").suffix(" mm").speed(0.5)).changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(x_mm)
+                                .prefix("X ")
+                                .suffix(" mm")
+                                .speed(0.5),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(y_mm)
+                                .prefix("Y ")
+                                .suffix(" mm")
+                                .speed(0.5),
+                        )
+                        .changed();
                 });
             }
         }
@@ -1736,8 +2054,12 @@ fn draw_feature_kind_editor(
             }
             ui.separator();
             ui.horizontal(|ui| {
-                changed |= ui.selectable_value(is_internal, false, "Aussen-Einstich").changed();
-                changed |= ui.selectable_value(is_internal, true, "Innen-Nut").changed();
+                changed |= ui
+                    .selectable_value(is_internal, false, "Aussen-Einstich")
+                    .changed();
+                changed |= ui
+                    .selectable_value(is_internal, true, "Innen-Nut")
+                    .changed();
             });
             changed |= ui
                 .add(
@@ -1834,9 +2156,7 @@ fn draw_feature_kind_editor(
                             .collect();
                     }
                 }
-                if !selected_faces.is_empty()
-                    && ui.small_button("Auswahl ersetzen").clicked()
-                {
+                if !selected_faces.is_empty() && ui.small_button("Auswahl ersetzen").clicked() {
                     *face_ids = selected_faces.to_vec();
                     *face_signatures = face_ids
                         .iter()
@@ -1998,10 +2318,7 @@ fn draw_feature_kind_editor(
             if let Some(pid) = plane_feature_id {
                 ui.colored_label(
                     CAD_GREEN,
-                    RichText::new(format!(
-                        "Parametrisch an Ref-Ebene #{pid} gebunden"
-                    ))
-                    .small(),
+                    RichText::new(format!("Parametrisch an Ref-Ebene #{pid} gebunden")).small(),
                 );
             } else {
                 changed |= draw_plane_editor(ui, plane);
@@ -2081,7 +2398,8 @@ fn draw_edge_selection_box(
     let mut changed = false;
     ui.label(
         RichText::new(if edge_ids.is_empty() {
-            "Kanten: ALLE gueltigen Kanten (Klicke Kanten im 3D-Viewport fuer gezielte Auswahl)".into()
+            "Kanten: ALLE gueltigen Kanten (Klicke Kanten im 3D-Viewport fuer gezielte Auswahl)"
+                .into()
         } else {
             format!("Ausgewaehlte Kanten ({}): {:?}", edge_ids.len(), edge_ids)
         })

@@ -23,7 +23,7 @@ enum Hotzone {
     Direction(Vec3, &'static str),
 }
 
-const CUBE_EDGES: [([i8; 3], [i8; 3], &'static str); 12] = [
+const CUBE_EDGES: [([i8; 3], [i8; 3], &str); 12] = [
     ([-1, 1, 1], [1, 1, 1], "Oben/Vorne"),
     ([-1, -1, 1], [1, -1, 1], "Unten/Vorne"),
     ([-1, 1, -1], [1, 1, -1], "Oben/Hinten"),
@@ -38,7 +38,7 @@ const CUBE_EDGES: [([i8; 3], [i8; 3], &'static str); 12] = [
     ([-1, -1, -1], [-1, -1, 1], "Unten/Links"),
 ];
 
-const CUBE_CORNERS: [([i8; 3], &'static str); 8] = [
+const CUBE_CORNERS: [([i8; 3], &str); 8] = [
     ([1, 1, 1], "ISO V/O/R"),
     ([-1, 1, 1], "ISO V/O/L"),
     ([1, -1, 1], "ISO V/U/R"),
@@ -51,8 +51,16 @@ const CUBE_CORNERS: [([i8; 3], &'static str); 8] = [
 
 /// Renders an interactive 26-hotzone 3D View Cube + XYZ triad in the top-right corner of `viewport_rect`.
 pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut OrbitCamera) {
-    let cube_size = if viewport_rect.width() < 560.0 { 98.0 } else { 116.0 };
-    let top_offset = if viewport_rect.width() < 580.0 { 66.0 } else { 46.0 };
+    let cube_size = if viewport_rect.width() < 560.0 {
+        98.0
+    } else {
+        116.0
+    };
+    let top_offset = if viewport_rect.width() < 580.0 {
+        66.0
+    } else {
+        46.0
+    };
     let cube_rect = Rect::from_min_size(
         Pos2::new(
             viewport_rect.right() - cube_size - 12.0,
@@ -162,12 +170,19 @@ pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut Orbit
         },
     ];
 
-    let scale = if cube_size < 104.0 { 25.5_f32 } else { 30.5_f32 };
+    let scale = if cube_size < 104.0 {
+        25.5_f32
+    } else {
+        30.5_f32
+    };
     let project = |p: Vec3| -> (Pos2, f32) {
         let q = rot * p;
         let persp = 4.5 / (4.5 - q.z);
         (
-            Pos2::new(center.x + q.x * scale * persp, center.y - q.y * scale * persp),
+            Pos2::new(
+                center.x + q.x * scale * persp,
+                center.y - q.y * scale * persp,
+            ),
             q.z,
         )
     };
@@ -285,7 +300,10 @@ pub fn draw_view_cube(ui: &mut egui::Ui, viewport_rect: Rect, camera: &mut Orbit
 
     // 3. Draw highlighted edge or corner hotzone overlay + label chip
     if let Some((pa, pb)) = hovered_edge_seg {
-        painter.line_segment([pa, pb], Stroke::new(3.2_f32, Color32::from_rgb(209, 18, 26)));
+        painter.line_segment(
+            [pa, pb],
+            Stroke::new(3.2_f32, Color32::from_rgb(209, 18, 26)),
+        );
     }
     if let Some(cp) = hovered_corner_pos {
         painter.circle_filled(cp, 4.8, Color32::from_rgb(209, 18, 26));

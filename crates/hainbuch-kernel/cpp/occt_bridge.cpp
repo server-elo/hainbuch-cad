@@ -1,6 +1,7 @@
 #include "occt_bridge.h"
 #include "hainbuch-kernel/src/lib.rs.h"
 
+#include <fstream>
 #include <mutex>
 #include <sstream>
 
@@ -80,6 +81,7 @@
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
+#include <RWStl.hxx>
 #include <Standard_Failure.hxx>
 #include <StlAPI_Reader.hxx>
 #include <StlAPI_Writer.hxx>
@@ -127,7 +129,7 @@ static std::string to_std_string(rust::Str s) {
 
 static std::string occt_err_msg(const Standard_Failure& ex) {
     const char* msg = ex.GetMessageString();
-    return (msg && msg[0] != '\0') ? std::string(msg) : std::string("OCCT Standard_Failure");
+    return (msg && msg[0] != '\0') ? std::string(msg) : std::string("OCCT exception");
 }
 
 static constexpr double MAX_CAD_DIM = 1e6;
@@ -136,6 +138,30 @@ static constexpr double MAX_CAD_DIM = 1e6;
 // internal static/global cache races in OCCT 7.6–7.9 when invoked concurrently from
 // parallel Rust test threads or concurrent HTTP workers.
 static std::recursive_mutex g_occt_kernel_mutex;
+
+ShapeHandle::~ShapeHandle() {
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        shape.Nullify();
+    } catch (...) {
+    }
+}
+
+ShapeBatchBuilder::~ShapeBatchBuilder() {
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        shapes.Clear();
+    } catch (...) {
+    }
+}
+
+AssemblyStepBuilder::~AssemblyStepBuilder() {
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+        parts.clear();
+    } catch (...) {
+    }
+}
 
 static bool is_valid_pos(double v, double min_val = 1e-6) {
     return std::isfinite(v) && v > min_val && v <= MAX_CAD_DIM;
@@ -154,58 +180,63 @@ static bool is_valid_dir(double dx, double dy, double dz) {
 }
 
 static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const char* op) {
-    if (in.IsNull()) {
-        throw std::runtime_error(std::string("E_NULL_SHAPE|") + op + ": Ergebnis ist leer");
-    }
-    TopoDS_Shape s = in;
-    BRepCheck_Analyzer analyzer(s);
-    if (!analyzer.IsValid()) {
-        Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
-        fix->Perform();
-        s = fix->Shape();
-        if (s.IsNull()) {
-            throw std::runtime_error(
-                std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
+    try {
+        if (in.IsNull()) {
+            throw std::runtime_error(std::string("E_NULL_SHAPE|") + op + ": Ergebnis ist leer");
         }
-        BRepCheck_Analyzer recheck(s);
-        if (!recheck.IsValid()) {
-            throw std::runtime_error(
-                std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
-        }
-    }
-
-    int num_solids = 0;
-    for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
-        num_solids++;
-    }
-    if (num_solids == 0) {
-        throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": kein Volumenkörper");
-    }
-
-    GProp_GProps vprops;
-    BRepGProp::VolumeProperties(s, vprops);
-    if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
-        // Fix inverted (negative-volume) orientation, e.g. after mirror/reflection transforms.
-        Handle(ShapeFix_Shape) fix_orient = new ShapeFix_Shape(s);
-        fix_orient->Perform();
-        TopoDS_Shape fixed = fix_orient->Shape();
-        if (!fixed.IsNull()) {
-            GProp_GProps fprops;
-            BRepGProp::VolumeProperties(fixed, fprops);
-            if (std::isfinite(fprops.Mass()) && fprops.Mass() > 1e-6) {
-                s = fixed;
-                vprops = fprops;
+        TopoDS_Shape s = in;
+        BRepCheck_Analyzer analyzer(s);
+        if (!analyzer.IsValid()) {
+            Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(s);
+            fix->Perform();
+            s = fix->Shape();
+            if (s.IsNull()) {
+                throw std::runtime_error(
+                    std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
+            }
+            BRepCheck_Analyzer recheck(s);
+            if (!recheck.IsValid()) {
+                throw std::runtime_error(
+                    std::string("E_INVALID_SHAPE|") + op + ": ungültige B-Rep-Geometrie (BRepCheck)");
             }
         }
-        if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
-            s.Reverse();
-            BRepGProp::VolumeProperties(s, vprops);
+
+        int num_solids = 0;
+        for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) {
+            num_solids++;
         }
+        if (num_solids == 0) {
+            throw std::runtime_error(std::string("E_NO_SOLID|") + op + ": kein Volumenkörper");
+        }
+
+        GProp_GProps vprops;
+        BRepGProp::VolumeProperties(s, vprops);
+        if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
+            // Fix inverted (negative-volume) orientation, e.g. after mirror/reflection transforms.
+            Handle(ShapeFix_Shape) fix_orient = new ShapeFix_Shape(s);
+            fix_orient->Perform();
+            TopoDS_Shape fixed = fix_orient->Shape();
+            if (!fixed.IsNull()) {
+                GProp_GProps fprops;
+                BRepGProp::VolumeProperties(fixed, fprops);
+                if (std::isfinite(fprops.Mass()) && fprops.Mass() > 1e-6) {
+                    s = fixed;
+                    vprops = fprops;
+                }
+            }
+            if (std::isfinite(vprops.Mass()) && vprops.Mass() < -1e-6) {
+                s.Reverse();
+                BRepGProp::VolumeProperties(s, vprops);
+            }
+        }
+        if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
+            throw std::runtime_error(std::string("E_ZERO_VOLUME|") + op + ": Volumen ist null oder negativ");
+        }
+        return std::make_unique<ShapeHandle>(s);
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|") + op + " finalize_solid error: " + occt_err_msg(ex));
     }
-    if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
-        throw std::runtime_error(std::string("E_ZERO_VOLUME|") + op + ": Volumen ist null oder negativ");
-    }
-    return std::make_unique<ShapeHandle>(s);
 }
 
 std::unique_ptr<ShapeHandle> make_box(
@@ -224,7 +255,7 @@ std::unique_ptr<ShapeHandle> make_box(
         }
         return finalize_solid(mk.Shape(), "MakeBox");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeBox error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeBox error: ") + occt_err_msg(ex));
     }
 }
 
@@ -247,7 +278,7 @@ std::unique_ptr<ShapeHandle> make_cylinder(
         }
         return finalize_solid(mk.Shape(), "MakeCylinder");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeCylinder error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MakeCylinder error: ") + occt_err_msg(ex));
     }
 }
 
@@ -304,7 +335,7 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
         }
         return finalize_solid(prism.Shape(), "ExtrudePolygon");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudePolygon error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudePolygon error: ") + occt_err_msg(ex));
     }
 }
 
@@ -347,7 +378,7 @@ std::unique_ptr<ShapeHandle> extrude_circle(
         }
         return finalize_solid(prism.Shape(), "ExtrudeCircle");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeCircle error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeCircle error: ") + occt_err_msg(ex));
     }
 }
 
@@ -432,7 +463,7 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
         }
         return finalize_solid(prism.Shape(), "ExtrudeWire");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeWire error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeWire error: ") + occt_err_msg(ex));
     }
 }
 
@@ -485,7 +516,7 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
         }
         return finalize_solid(revol.Shape(), "RevolvePolygon");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvePolygon error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvePolygon error: ") + occt_err_msg(ex));
     }
 }
 
@@ -732,12 +763,24 @@ std::unique_ptr<ShapeHandle> unify_same_domain_shape(const ShapeHandle& shape) {
 }
 
 std::unique_ptr<ShapeBatchBuilder> new_shape_batch_builder() {
-    return std::make_unique<ShapeBatchBuilder>();
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    try {
+        return std::make_unique<ShapeBatchBuilder>();
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT ShapeBatchBuilder init error: ") + occt_err_msg(ex));
+    }
 }
 
 void add_shape_to_batch(ShapeBatchBuilder& batch, const ShapeHandle& shape) {
-    if (!shape.shape.IsNull()) {
-        batch.shapes.Append(shape.shape);
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    try {
+        if (!shape.shape.IsNull()) {
+            batch.shapes.Append(shape.shape);
+        }
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT add_shape_to_batch error: ") + occt_err_msg(ex));
     }
 }
 
@@ -745,14 +788,24 @@ std::unique_ptr<ShapeHandle> fuse_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
-    return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
+    try {
+        return run_batch_boolean_with_healing<BRepAlgoAPI_Fuse>(base.shape, tools.shapes, "BooleanFuseMany");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_BOOLEAN_FAILED|OCCT BooleanFuseMany error: ") + occt_err_msg(ex));
+    }
 }
 
 std::unique_ptr<ShapeHandle> cut_many_shapes(
     const ShapeHandle& base,
     const ShapeBatchBuilder& tools) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
-    return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
+    try {
+        return run_batch_boolean_with_healing<BRepAlgoAPI_Cut>(base.shape, tools.shapes, "BooleanCutMany");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_BOOLEAN_FAILED|OCCT BooleanCutMany error: ") + occt_err_msg(ex));
+    }
 }
 
 static bool has_any_solid(const TopoDS_Shape& s) {
@@ -1533,7 +1586,7 @@ std::unique_ptr<ShapeHandle> make_loft_circles(
         }
         return finalize_solid(loft.Shape(), "LoftCircles");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Loft error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Loft error: ") + occt_err_msg(ex));
     }
 }
 
@@ -1868,7 +1921,7 @@ std::unique_ptr<ShapeHandle> make_sweep_polygon(
         }
         return finalize_solid(pipe.Shape(), "SweepPolygon");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SweepPolygon error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SweepPolygon error: ") + occt_err_msg(ex));
     }
 }
 
@@ -1922,7 +1975,7 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
         }
         return finalize_solid(draft.Shape(), "Draft");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Draft error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Draft error: ") + occt_err_msg(ex));
     }
 }
 
@@ -2691,9 +2744,37 @@ static TopoDS_Shape flatten_shape(const TopoDS_Shape& src) {
 
 static std::string sanitize_step_name(const std::string& raw, const std::string& fallback) {
     std::string out;
-    out.reserve(raw.size());
+    out.reserve(raw.size() + 8);
     bool prev_sep = true;
-    for (unsigned char c : raw) {
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        // Transliterate UTF-8 German umlauts / Eszett to strict ASCII so STEP AP214
+        // entity names remain clean ASCII while preserving readability.
+        if (c == 0xC3 && i + 1 < raw.size()) {
+            unsigned char next = static_cast<unsigned char>(raw[i + 1]);
+            const char* repl = nullptr;
+            switch (next) {
+                case 0xA4: repl = "ae"; break; // ä
+                case 0xB6: repl = "oe"; break; // ö
+                case 0xBC: repl = "ue"; break; // ü
+                case 0x84: repl = "Ae"; break; // Ä
+                case 0x96: repl = "Oe"; break; // Ö
+                case 0x9C: repl = "Ue"; break; // Ü
+                case 0x9F: repl = "ss"; break; // ß
+                default: break;
+            }
+            if (repl != nullptr) {
+                if (out.size() + 2 <= 80) {
+                    out.append(repl);
+                    prev_sep = false;
+                }
+                ++i;
+                if (out.size() >= 80) {
+                    break;
+                }
+                continue;
+            }
+        }
         bool keep = (c >= 'A' && c <= 'Z') ||
                     (c >= 'a' && c <= 'z') ||
                     (c >= '0' && c <= '9') ||
@@ -2707,7 +2788,7 @@ static std::string sanitize_step_name(const std::string& raw, const std::string&
                 prev_sep = true;
             }
         } else if (c >= 0x80) {
-            // Skip non-ASCII UTF-8 bytes so STEP product names remain clean ASCII for SolidWorks.
+            // Skip remaining non-ASCII UTF-8 bytes so STEP product names remain strict ASCII.
         } else {
             if (!prev_sep) {
                 out.push_back('_');
@@ -2762,8 +2843,14 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
             Handle(XCAFApp_Application) app;
             Handle(TDocStd_Document) doc;
             ~DocCloser() {
-                if (!app.IsNull() && !doc.IsNull()) {
-                    app->Close(doc);
+                try {
+                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    if (!app.IsNull() && !doc.IsNull()) {
+                        app->Close(doc);
+                    }
+                    doc.Nullify();
+                    app.Nullify();
+                } catch (...) {
                 }
             }
         } doc_guard{app, doc};
@@ -2791,9 +2878,15 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {
-    auto b = std::make_unique<AssemblyStepBuilder>();
-    b->assembly_name = to_std_string(assembly_name);
-    return b;
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    try {
+        auto b = std::make_unique<AssemblyStepBuilder>();
+        b->assembly_name = to_std_string(assembly_name);
+        return b;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT AssemblyStepBuilder init error: ") + occt_err_msg(ex));
+    }
 }
 
 void add_assembly_step_part(
@@ -2804,17 +2897,23 @@ void add_assembly_step_part(
     float g,
     float b,
     float a) {
-    if (shape.shape.IsNull()) {
-        return;
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    try {
+        if (shape.shape.IsNull()) {
+            return;
+        }
+        AssemblyStepPartEntry entry;
+        entry.shape = shape.shape;
+        entry.name = to_std_string(name);
+        entry.r = std::isfinite(r) ? std::clamp(r, 0.0f, 1.0f) : 0.7f;
+        entry.g = std::isfinite(g) ? std::clamp(g, 0.0f, 1.0f) : 0.7f;
+        entry.b = std::isfinite(b) ? std::clamp(b, 0.0f, 1.0f) : 0.7f;
+        entry.a = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
+        builder.parts.push_back(std::move(entry));
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT add_assembly_step_part error: ") + occt_err_msg(ex));
     }
-    AssemblyStepPartEntry entry;
-    entry.shape = shape.shape;
-    entry.name = to_std_string(name);
-    entry.r = std::isfinite(r) ? std::clamp(r, 0.0f, 1.0f) : 0.7f;
-    entry.g = std::isfinite(g) ? std::clamp(g, 0.0f, 1.0f) : 0.7f;
-    entry.b = std::isfinite(b) ? std::clamp(b, 0.0f, 1.0f) : 0.7f;
-    entry.a = std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 1.0f;
-    builder.parts.push_back(std::move(entry));
 }
 
 void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
@@ -2839,8 +2938,14 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             Handle(XCAFApp_Application) app;
             Handle(TDocStd_Document) doc;
             ~DocCloser() {
-                if (!app.IsNull() && !doc.IsNull()) {
-                    app->Close(doc);
+                try {
+                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    if (!app.IsNull() && !doc.IsNull()) {
+                        app->Close(doc);
+                    }
+                    doc.Nullify();
+                    app.Nullify();
+                } catch (...) {
                 }
             }
         } doc_guard{app, doc};
@@ -3028,16 +3133,73 @@ std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path) {
     }
 }
 
-std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
+std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scale_factor) {
+    static constexpr std::streamoff MAX_STL_FILE_BYTES = 50LL * 1024LL * 1024LL; // 50 MiB
+    static constexpr int MAX_STL_TRIANGLES = 100000;
+
     std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    if (!std::isfinite(scale_factor) || scale_factor <= 1e-4 || scale_factor > 1e4) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|STL scale_factor must be finite and in (1e-4, 1e4]");
+    }
     try {
         std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
         silence_occt_stdout();
         std::string p = to_std_string(path);
+
+        // Guard 1: Check file size <= 50 MiB before parsing to prevent OOM/DoS.
+        {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) {
+                throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+            }
+            std::streamoff file_size = ifs.tellg();
+            if (file_size < 0) {
+                throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+            }
+            if (file_size > MAX_STL_FILE_BYTES) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|STL file exceeds maximum allowed size of 50 MiB");
+            }
+        }
+
+        // Guard 2: Load triangulation via RWStl first and reject meshes > 100,000 triangles
+        // before BRep topology creation / BRepBuilderAPI_Sewing (prevents CPU/memory DoS).
+        Handle(Poly_Triangulation) tri = RWStl::ReadFile(p.c_str());
+        if (tri.IsNull() || tri->NbTriangles() <= 0) {
+            throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        }
+        if (tri->NbTriangles() > MAX_STL_TRIANGLES) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|STL mesh exceeds maximum allowed 100000 triangles (got " +
+                std::to_string(tri->NbTriangles()) + ")");
+        }
+
         StlAPI_Reader reader;
         TopoDS_Shape raw;
         if (!reader.Read(raw, p.c_str()) || raw.IsNull()) {
             throw std::runtime_error("E_IO|OCCT STL read failed: " + p);
+        }
+
+        // Double-check face count before Sewing (e.g., multi-solid ASCII STLs).
+        int face_count = 0;
+        for (TopExp_Explorer fexp(raw, TopAbs_FACE); fexp.More(); fexp.Next()) {
+            if (++face_count > MAX_STL_TRIANGLES) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|STL mesh exceeds maximum allowed 100000 triangles");
+            }
+        }
+
+        // Apply uniform scale (e.g., 25.4 for inch -> mm) prior to Sewing so tolerances
+        // and volume checks operate in consistent millimeter space.
+        if (std::abs(scale_factor - 1.0) > 1e-12) {
+            gp_Trsf trsf;
+            trsf.SetScale(gp_Pnt(0.0, 0.0, 0.0), scale_factor);
+            BRepBuilderAPI_Transform xform(raw, trsf, Standard_True);
+            if (!xform.IsDone() || xform.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT STL scale transform failed");
+            }
+            raw = xform.Shape();
         }
 
         BRepBuilderAPI_Sewing sewer(1e-4);
@@ -3100,10 +3262,29 @@ std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
         if (!std::isfinite(vprops.Mass()) || vprops.Mass() < 1e-6) {
             throw std::runtime_error("E_INVALID_INPUT|STL mesh is not a closed watertight solid");
         }
+
+        BRepCheck_Analyzer analyzer(result);
+        if (!analyzer.IsValid()) {
+            Handle(ShapeFix_Shape) fix_final = new ShapeFix_Shape(result);
+            fix_final->Perform();
+            if (!fix_final->Shape().IsNull()) {
+                result = fix_final->Shape();
+            }
+            BRepCheck_Analyzer recheck(result);
+            if (!recheck.IsValid()) {
+                throw std::runtime_error(
+                    "E_INVALID_SHAPE|Imported STL solid failed BRepCheck_Analyzer validation");
+            }
+        }
+
         return std::make_unique<ShapeHandle>(result);
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_IO|OCCT STL import error: ") + occt_err_msg(ex));
     }
+}
+
+std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path) {
+    return import_stl_shape_scaled(path, 1.0);
 }
 
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection) {
@@ -4091,7 +4272,7 @@ std::unique_ptr<ShapeHandle> apply_helical_thread(
         }
         return finalize_solid(cut.Shape(), "HelicalThread");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT HelicalThread error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT HelicalThread error: ") + occt_err_msg(ex));
     }
 }
 
@@ -4291,7 +4472,7 @@ std::unique_ptr<ShapeHandle> apply_knurl(
 
         return finalize_solid(result, "Knurl");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Knurl error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Knurl error: ") + occt_err_msg(ex));
     }
 }
 
@@ -4381,7 +4562,7 @@ std::unique_ptr<ShapeHandle> apply_revolved_groove(
         }
         return finalize_solid(cut.Shape(), "RevolvedGroove");
     } catch (const Standard_Failure& ex) {
-        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvedGroove error: ") + ex.GetMessageString());
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvedGroove error: ") + occt_err_msg(ex));
     }
 }
 

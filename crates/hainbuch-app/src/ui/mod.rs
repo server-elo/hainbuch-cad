@@ -35,7 +35,8 @@ pub enum ViewportTool {
     Measure,
 }
 
-/// Tabs in the unified SOLIDWORKS-style left Manager panel.
+/// Tabs in the unified Hainbuch CAD left Manager panel.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftManagerTab {
     FeatureManager,
@@ -145,8 +146,10 @@ mod tests {
 
     #[test]
     fn left_manager_tab_switching_opens_panel_and_tracks_active_tab() {
-        let mut vis = PanelVisibility::default();
-        vis.show_feature_manager = false;
+        let mut vis = PanelVisibility {
+            show_feature_manager: false,
+            ..Default::default()
+        };
 
         vis.select_left_tab(LeftManagerTab::PropertyManager);
         assert!(vis.show_feature_manager);

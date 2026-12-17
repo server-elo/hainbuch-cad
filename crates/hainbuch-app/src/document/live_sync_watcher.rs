@@ -20,11 +20,7 @@ pub struct LiveSyncBridge {
 impl LiveSyncBridge {
     /// Starts the live-sync bridge and spawns a low-overhead watcher thread that wakes
     /// `egui_ctx` immediately whenever `hainbuch-mcp` commits an update.
-    pub fn start(
-        path: PathBuf,
-        egui_ctx: egui::Context,
-        initial_seq: u64,
-    ) -> Self {
+    pub fn start(path: PathBuf, egui_ctx: egui::Context, initial_seq: u64) -> Self {
         let (tx, rx) = mpsc::channel();
         let last_seq = Arc::new(AtomicU64::new(initial_seq));
         let stop = Arc::new(AtomicBool::new(false));

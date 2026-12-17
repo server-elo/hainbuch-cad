@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+#[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "hainbuch")]
 mod ffi {
     #[derive(Debug, Clone)]
@@ -610,7 +611,8 @@ mod ffi {
         type AssemblyStepBuilder;
 
         fn export_step_file(shape: &ShapeHandle, path: &str) -> Result<()>;
-        fn new_assembly_step_builder(assembly_name: &str) -> Result<UniquePtr<AssemblyStepBuilder>>;
+        fn new_assembly_step_builder(assembly_name: &str)
+            -> Result<UniquePtr<AssemblyStepBuilder>>;
         fn add_assembly_step_part(
             builder: Pin<&mut AssemblyStepBuilder>,
             shape: &ShapeHandle,
@@ -627,7 +629,8 @@ mod ffi {
         fn import_step_file(path: &str) -> Result<UniquePtr<ShapeHandle>>;
         fn import_iges_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
         fn import_brep_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
-        fn import_stl_shape(path: &str) -> Result<UniquePtr<ShapeHandle>>;
+        fn import_stl_shape_scaled(path: &str, scale_factor: f64)
+            -> Result<UniquePtr<ShapeHandle>>;
         fn export_stl_file(shape: &ShapeHandle, path: &str, deflection: f64) -> Result<()>;
         fn export_iges_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
@@ -668,9 +671,7 @@ pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
             other
                 if other.starts_with("E_")
                     && other.len() > 2
-                    && other
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_') =>
+                    && other.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') =>
             {
                 Some(KernelErrorCode::OperationFailed)
             }
@@ -824,7 +825,8 @@ impl PlaneFrame {
 
     /// Rotates the plane around both local U and local V axes (full 2-axis spatial orientation).
     pub fn rotated_uv(&self, angle_u_deg: f64, angle_v_deg: f64) -> Self {
-        self.rotated_around_u(angle_u_deg).rotated_around_v(angle_v_deg)
+        self.rotated_around_u(angle_u_deg)
+            .rotated_around_v(angle_v_deg)
     }
 
     /// Constructs the exact symmetric midplane between two planar frames (supports both parallel
@@ -834,7 +836,11 @@ impl PlaneFrame {
         let ob = DVec3::from_array(b.origin);
         let na = DVec3::from_array(a.normal).normalize_or_zero();
         let mut nb = DVec3::from_array(b.normal).normalize_or_zero();
-        if !oa.is_finite() || !ob.is_finite() || na.length_squared() < 0.5 || nb.length_squared() < 0.5 {
+        if !oa.is_finite()
+            || !ob.is_finite()
+            || na.length_squared() < 0.5
+            || nb.length_squared() < 0.5
+        {
             return None;
         }
         if na.dot(nb) < 0.0 {
@@ -876,7 +882,11 @@ impl PlaneFrame {
         if !ap.is_finite() || ax.length_squared() < 0.5 {
             return None;
         }
-        let ref_v = if ax.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+        let ref_v = if ax.x.abs() < 0.85 {
+            DVec3::X
+        } else {
+            DVec3::Y
+        };
         let e1 = (ref_v - ax * ref_v.dot(ax)).normalize();
         let e2 = ax.cross(e1).normalize();
         let (s, c) = angle_deg.to_radians().sin_cos();
@@ -1372,11 +1382,7 @@ impl BrepSolid {
         })
     }
 
-    pub fn mirror(
-        &self,
-        plane: PlaneFrame,
-        fuse_with_original: bool,
-    ) -> Result<Self, KernelError> {
+    pub fn mirror(&self, plane: PlaneFrame, fuse_with_original: bool) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::mirror_shape(
                 &self.inner,
@@ -1577,21 +1583,9 @@ impl BrepSolid {
 
     pub fn tessellate(&self, linear_deflection: f64, angular_deflection: f64) -> RenderMesh {
         let raw = ffi::tessellate_shape(&self.inner, linear_deflection, angular_deflection);
-        let positions = raw
-            .positions
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect();
-        let normals = raw
-            .normals
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect();
-        let edge_positions = raw
-            .edge_positions
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect();
+        let positions = raw.positions.as_chunks::<3>().0.to_vec();
+        let normals = raw.normals.as_chunks::<3>().0.to_vec();
+        let edge_positions = raw.edge_positions.as_chunks::<3>().0.to_vec();
         let faces: Vec<FaceInfo> = raw
             .faces
             .into_iter()
@@ -1729,9 +1723,36 @@ impl BrepSolid {
     }
 
     pub fn import_stl(path: &Path) -> Result<Self, KernelError> {
+        Self::import_stl_scaled(path, 1.0)
+    }
+
+    /// Imports a closed watertight STL mesh and converts it to a validated B-Rep solid,
+    /// applying uniform `scale_factor` (e.g. `1.0` for mm, `25.4` for inches -> mm).
+    /// Enforces file size <= 50 MiB, triangle count <= 100,000, and `BRepCheck_Analyzer`.
+    pub fn import_stl_scaled(path: &Path, scale_factor: f64) -> Result<Self, KernelError> {
+        const MAX_STL_FILE_BYTES: u64 = 50 * 1024 * 1024;
+        if !scale_factor.is_finite() || scale_factor <= 1e-4 || scale_factor > 1e4 {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: format!(
+                    "STL scale_factor must be finite and in (1e-4, 1e4], got {scale_factor}"
+                ),
+            });
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_STL_FILE_BYTES {
+                return Err(KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message: format!(
+                        "STL file exceeds maximum allowed size of 50 MiB ({} bytes)",
+                        meta.len()
+                    ),
+                });
+            }
+        }
         let s = path.to_string_lossy();
         Ok(Self {
-            inner: ffi::import_stl_shape(&s)?,
+            inner: ffi::import_stl_shape_scaled(&s, scale_factor)?,
         })
     }
 
@@ -1774,7 +1795,7 @@ impl BrepSolid {
             let n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let _ = writeln!(out, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2]);
         }
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let a = tri[0] as usize + 1;
             let b = tri[1] as usize + 1;
             let c = tri[2] as usize + 1;
@@ -1819,9 +1840,16 @@ impl BrepSolid {
         let mut pmin = [f32::INFINITY; 3];
         let mut pmax = [f32::NEG_INFINITY; 3];
         for p in &mesh.positions {
-            let x = if p[0].is_finite() { p[0] } else { 0.0 };
-            let y = if p[1].is_finite() { p[1] } else { 0.0 };
-            let z = if p[2].is_finite() { p[2] } else { 0.0 };
+            let clean = |v: f32| {
+                if !v.is_finite() || v == 0.0 {
+                    0.0_f32
+                } else {
+                    v
+                }
+            };
+            let x = clean(p[0]);
+            let y = clean(p[1]);
+            let z = clean(p[2]);
             pmin[0] = pmin[0].min(x);
             pmin[1] = pmin[1].min(y);
             pmin[2] = pmin[2].min(z);
@@ -1857,7 +1885,7 @@ impl BrepSolid {
                 "  \"asset\": {{ \"version\": \"2.0\", \"generator\": \"Hainbuch CAD\" }},\n",
                 "  \"scene\": 0,\n",
                 "  \"scenes\": [{{ \"name\": \"HainbuchScene\", \"nodes\": [0] }}],\n",
-                "  \"nodes\": [{{ \"name\": \"HainbuchPart\", \"mesh\": 0 }}],\n",
+                "  \"nodes\": [{{ \"name\": \"HainbuchPart\", \"mesh\": 0, \"scale\": [0.001, 0.001, 0.001] }}],\n",
                 "  \"materials\": [{{\n",
                 "    \"name\": \"HainbuchSteel\",\n",
                 "    \"pbrMetallicRoughness\": {{\n",
@@ -1886,7 +1914,7 @@ impl BrepSolid {
                 "  ],\n",
                 "  \"accessors\": [\n",
                 "    {{ \"bufferView\": 0, \"componentType\": 5125, \"count\": {idx_count}, \"type\": \"SCALAR\", \"min\": [{min_idx}], \"max\": [{max_idx}] }},\n",
-                "    {{ \"bufferView\": 1, \"componentType\": 5126, \"count\": {vert_count}, \"type\": \"VEC3\", \"min\": [{pmin0:.6}, {pmin1:.6}, {pmin2:.6}], \"max\": [{pmax0:.6}, {pmax1:.6}, {pmax2:.6}] }},\n",
+                "    {{ \"bufferView\": 1, \"componentType\": 5126, \"count\": {vert_count}, \"type\": \"VEC3\", \"min\": [{pmin0}, {pmin1}, {pmin2}], \"max\": [{pmax0}, {pmax1}, {pmax2}] }},\n",
                 "    {{ \"bufferView\": 2, \"componentType\": 5126, \"count\": {vert_count}, \"type\": \"VEC3\" }}\n",
                 "  ]\n",
                 "}}\n"
@@ -1957,12 +1985,7 @@ impl BrepSolid {
         }
     }
 
-    pub fn project_hlr(
-        &self,
-        view_dir: [f64; 3],
-        up_dir: [f64; 3],
-        deflection: f64,
-    ) -> HlrView2D {
+    pub fn project_hlr(&self, view_dir: [f64; 3], up_dir: [f64; 3], deflection: f64) -> HlrView2D {
         let r = ffi::project_hlr_view(
             &self.inner,
             view_dir[0],
@@ -1973,11 +1996,7 @@ impl BrepSolid {
             up_dir[2],
             deflection,
         );
-        let to_segs = |raw: &[f32]| -> Vec<[f32; 4]> {
-            raw.chunks_exact(4)
-                .map(|c| [c[0], c[1], c[2], c[3]])
-                .collect()
-        };
+        let to_segs = |raw: &[f32]| -> Vec<[f32; 4]> { raw.as_chunks::<4>().0.to_vec() };
         HlrView2D {
             visible: to_segs(&r.visible_xy),
             hidden: to_segs(&r.hidden_xy),
@@ -2068,11 +2087,7 @@ impl BrepSolid {
             plane.normal[2],
             deflection,
         );
-        let visible = r
-            .visible_xy
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .collect();
+        let visible = r.visible_xy.as_chunks::<4>().0.to_vec();
         HlrView2D {
             visible,
             hidden: Vec::new(),
@@ -2085,19 +2100,9 @@ impl BrepSolid {
 
     /// Cuts the solid with a half-space (`dot(p, normal) > offset` removed), producing a
     /// watertight closed B-Rep solid with true triangulable planar section cap faces and hollow bores.
-    pub fn section_half_space(
-        &self,
-        normal: [f64; 3],
-        offset: f64,
-    ) -> Result<Self, KernelError> {
+    pub fn section_half_space(&self, normal: [f64; 3], offset: f64) -> Result<Self, KernelError> {
         Ok(Self {
-            inner: ffi::section_half_space(
-                &self.inner,
-                normal[0],
-                normal[1],
-                normal[2],
-                offset,
-            )?,
+            inner: ffi::section_half_space(&self.inner, normal[0], normal[1], normal[2], offset)?,
         })
     }
 
@@ -2207,9 +2212,20 @@ fn convert_projected_curves(raw: Vec<ffi::ProjectedCurveFfi>) -> Vec<ProjectedCu
 /// Exact analytical 2D curve produced by projecting 3D B-Rep face boundaries or edges onto a `PlaneFrame`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProjectedCurve2D {
-    Line { start: [f64; 2], end: [f64; 2] },
-    Circle { cx: f64, cy: f64, radius: f64 },
-    Arc3Pt { start: [f64; 2], mid: [f64; 2], end: [f64; 2] },
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+    },
+    Circle {
+        cx: f64,
+        cy: f64,
+        radius: f64,
+    },
+    Arc3Pt {
+        start: [f64; 2],
+        mid: [f64; 2],
+        end: [f64; 2],
+    },
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -2332,7 +2348,10 @@ mod tests {
         let base = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("base");
         let cutter =
             BrepSolid::make_box([100.0, 100.0, 100.0], [-45.0, -45.0, -45.0]).expect("cutter");
-        let err = base.cut(&cutter).err().expect("cut removing all material must fail");
+        let err = base
+            .cut(&cutter)
+            .err()
+            .expect("cut removing all material must fail");
         assert!(
             matches!(
                 err.code,
@@ -2346,8 +2365,8 @@ mod tests {
 
     #[test]
     fn deep_copy_preserves_volume() {
-        let cyl = BrepSolid::make_cylinder(18.0, 42.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("cyl");
+        let cyl =
+            BrepSolid::make_cylinder(18.0, 42.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
         let cp = cyl.deep_copy().expect("deep_copy");
         let v1 = cyl.mass_properties().volume_mm3;
         let v2 = cp.mass_properties().volume_mm3;
@@ -2371,15 +2390,21 @@ mod tests {
         let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
         let bmesh = bx.tessellate(0.2, 0.25);
         assert_eq!(bmesh.faces.len(), 6);
-        assert!(bmesh.faces.iter().all(|f| f.surface_type == SurfaceKind::Plane));
+        assert!(bmesh
+            .faces
+            .iter()
+            .all(|f| f.surface_type == SurfaceKind::Plane));
         assert!(!bmesh.edges.is_empty());
         assert!(bmesh.edges.iter().all(|e| e.curve_type == CurveKind::Line));
         assert!(bmesh.edges.iter().all(|e| e.face_ids.len() == 2));
 
-        let cyl = BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("cyl");
+        let cyl =
+            BrepSolid::make_cylinder(15.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
         let cmesh = cyl.tessellate(0.2, 0.25);
-        assert!(cmesh.faces.iter().any(|f| f.surface_type == SurfaceKind::Cylinder));
+        assert!(cmesh
+            .faces
+            .iter()
+            .any(|f| f.surface_type == SurfaceKind::Cylinder));
         assert!(cmesh
             .edges
             .iter()
@@ -2389,12 +2414,16 @@ mod tests {
     #[test]
     fn transform_and_collision_detects_separation_and_interference() {
         let a = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("a");
-        let b_sep = a.transformed([30.0, 0.0, 0.0], [0.0, 0.0, 0.0]).expect("b_sep");
+        let b_sep = a
+            .transformed([30.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+            .expect("b_sep");
         let rep_sep = a.check_collision(&b_sep);
         assert!(!rep_sep.interferes);
         assert!((rep_sep.min_distance_mm - 10.0).abs() < 1e-3);
 
-        let b_hit = a.transformed([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]).expect("b_hit");
+        let b_hit = a
+            .transformed([10.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+            .expect("b_hit");
         let rep_hit = a.check_collision(&b_hit);
         assert!(rep_hit.interferes);
         assert!((rep_hit.interference_volume_mm3 - 4000.0).abs() < 5.0);
@@ -2403,11 +2432,15 @@ mod tests {
     #[test]
     fn hlr_projects_visible_and_hidden_edges() {
         let outer = BrepSolid::make_cylinder(30.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let inner = BrepSolid::make_cylinder(12.0, 60.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner =
+            BrepSolid::make_cylinder(12.0, 60.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let tube = outer.cut(&inner).unwrap();
         let hlr = tube.project_hlr([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0.25);
         assert!(!hlr.visible.is_empty(), "expected visible HLR edges");
-        assert!(!hlr.hidden.is_empty(), "expected hidden bore edges in side view");
+        assert!(
+            !hlr.hidden.is_empty(),
+            "expected hidden bore edges in side view"
+        );
         assert!(hlr.max_x - hlr.min_x > 55.0);
     }
 
@@ -2437,24 +2470,32 @@ mod tests {
         assert!(frame.normal[1] > 0.99);
 
         // Asymmetric chamfer
-        let ch = bx.chamfer_two_dist(&[1], 1.5, 3.0).expect("two-dist chamfer");
+        let ch = bx
+            .chamfer_two_dist(&[1], 1.5, 3.0)
+            .expect("two-dist chamfer");
         assert!(ch.mass_properties().volume_mm3 < bx.mass_properties().volume_mm3);
 
         // Section slice through middle Z=15
         let slice = bx.section_slice_2d(PlaneFrame::front().offset(15.0), 0.2);
-        assert!(!slice.visible.is_empty(), "section slice should produce edges");
+        assert!(
+            !slice.visible.is_empty(),
+            "section slice should produce edges"
+        );
         assert!((slice.max_x - slice.min_x - 40.0).abs() < 0.5);
     }
 
     #[test]
     fn section_half_space_creates_watertight_capped_half_and_quarter_solids() {
         let outer = BrepSolid::make_cylinder(40.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let bore = BrepSolid::make_cylinder(15.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let bore =
+            BrepSolid::make_cylinder(15.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let ring = outer.cut(&bore).unwrap();
         let v_full = ring.mass_properties().volume_mm3;
 
         // Half section along Z = 0
-        let half = ring.section_half_space([0.0, 0.0, 1.0], 0.0).expect("half section");
+        let half = ring
+            .section_half_space([0.0, 0.0, 1.0], 0.0)
+            .expect("half section");
         let v_half = half.mass_properties().volume_mm3;
         assert!(
             ((v_half / v_full) - 0.5).abs() < 1e-3,
@@ -2509,22 +2550,41 @@ mod tests {
             assert!(u.dot(v).abs() < 1e-9);
             assert!(u.dot(n).abs() < 1e-9);
             assert!(v.dot(n).abs() < 1e-9);
-            assert!((u.cross(v) - n).length() < 1e-9, "must be right-handed: u x v == n");
+            assert!(
+                (u.cross(v) - n).length() < 1e-9,
+                "must be right-handed: u x v == n"
+            );
         }
         // Collinear points must be rejected
-        assert!(PlaneFrame::from_three_points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [25.0, 0.0, 0.0]).is_none());
-        assert!(PlaneFrame::from_three_points([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [5.0, 6.0, 7.0]).is_none());
+        assert!(
+            PlaneFrame::from_three_points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [25.0, 0.0, 0.0])
+                .is_none()
+        );
+        assert!(
+            PlaneFrame::from_three_points([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [5.0, 6.0, 7.0])
+                .is_none()
+        );
 
         // 2-axis rotation, midplane & cylinder tangent must stay right-handed orthonormal
         let uv = PlaneFrame::front().rotated_uv(30.0, -40.0);
-        let mid = PlaneFrame::midplane(&PlaneFrame::top(), &PlaneFrame::top().offset(40.0)).unwrap();
+        let mid =
+            PlaneFrame::midplane(&PlaneFrame::top(), &PlaneFrame::top().offset(40.0)).unwrap();
         assert!((mid.origin[1] - 20.0).abs() < 1e-9);
         let cyl = BrepSolid::make_cylinder(25.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let cmesh = cyl.tessellate(0.2, 0.25);
-        let cface = cmesh.faces.iter().find(|f| f.is_cylindrical).expect("cyl face");
-        let tang = cyl.cylindrical_face_tangent(cface.id, 90.0).expect("tangent frame");
+        let cface = cmesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical)
+            .expect("cyl face");
+        let tang = cyl
+            .cylindrical_face_tangent(cface.id, 90.0)
+            .expect("tangent frame");
         let r_dist = (tang.origin[0].hypot(tang.origin[2]) - 25.0).abs();
-        assert!(r_dist < 1e-3, "tangent plane must lie on R=25 cylinder, got err={r_dist}");
+        assert!(
+            r_dist < 1e-3,
+            "tangent plane must lie on R=25 cylinder, got err={r_dist}"
+        );
         for f in [uv, mid, tang] {
             let u = DVec3::from_array(f.u_axis);
             let v = DVec3::from_array(f.v_axis);
@@ -2553,8 +2613,12 @@ mod tests {
         assert!(bx.linear_pattern(0, 10.0, 1, 10.0).is_err());
         assert!(bx.linear_pattern(20, 10.0, 20, 10.0).is_err()); // 400 > 256
         assert!(bx.linear_pattern(2, f64::NAN, 1, 10.0).is_err());
-        assert!(bx.circular_pattern([0.0; 3], [0.0, 0.0, 0.0], 4, 360.0).is_err());
-        assert!(bx.circular_pattern([0.0; 3], [0.0, 1.0, 0.0], 300, 360.0).is_err());
+        assert!(bx
+            .circular_pattern([0.0; 3], [0.0, 0.0, 0.0], 4, 360.0)
+            .is_err());
+        assert!(bx
+            .circular_pattern([0.0; 3], [0.0, 1.0, 0.0], 300, 360.0)
+            .is_err());
     }
 
     #[test]
@@ -2617,7 +2681,9 @@ mod tests {
         assert!(inner.axis_origin[1] >= -1e-2 && inner.axis_origin[1] <= 25.0 + 1e-2);
 
         // Two-distance chamfer on a cylinder with seam edges must cleanly skip seams
-        let chamfered = part.chamfer_two_dist(&[], 1.0, 2.0).expect("chamfer cylinder edges");
+        let chamfered = part
+            .chamfer_two_dist(&[], 1.0, 2.0)
+            .expect("chamfer cylinder edges");
         assert!(chamfered.mass_properties().volume_mm3 < part.mass_properties().volume_mm3);
     }
 
@@ -2693,7 +2759,8 @@ mod tests {
 
         // Coaxial outer cylinder (R=30) vs inner bore (R=12) -> exact 18mm wall thickness & 0 deg
         let outer = BrepSolid::make_cylinder(30.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let inner = BrepSolid::make_cylinder(12.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let inner =
+            BrepSolid::make_cylinder(12.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
         let ring = outer.cut(&inner).unwrap();
         let rmesh = ring.tessellate(0.2, 0.25);
         let f_out = rmesh
@@ -2789,9 +2856,7 @@ mod tests {
                             [0.0, 1.0, 0.0],
                         )
                         .map_err(|e| format!("t{tid} make_cylinder: {e}"))?;
-                        let cut = base
-                            .cut(&bore)
-                            .map_err(|e| format!("t{tid} cut: {e}"))?;
+                        let cut = base.cut(&bore).map_err(|e| format!("t{tid} cut: {e}"))?;
                         let filleted = cut
                             .fillet(&[], 1.0 * scale)
                             .map_err(|e| format!("t{tid} fillet: {e}"))?;
@@ -2844,7 +2909,9 @@ mod tests {
             .collect();
 
         for (idx, h) in handles.into_iter().enumerate() {
-            let res = h.join().unwrap_or_else(|_| panic!("worker thread {idx} panicked"));
+            let res = h
+                .join()
+                .unwrap_or_else(|_| panic!("worker thread {idx} panicked"));
             assert!(res.is_ok(), "worker thread {idx} failed: {:?}", res.err());
         }
     }
@@ -2857,7 +2924,15 @@ mod tests {
         let props_before = shaft.mass_properties();
 
         let ext_rh = shaft
-            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 12.0, false, false)
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                8.0,
+                1.25,
+                12.0,
+                false,
+                false,
+            )
             .expect("external M8x1.25 RH thread");
         let props_ext = ext_rh.mass_properties();
         assert_eq!(props_ext.num_solids, 1);
@@ -2879,22 +2954,38 @@ mod tests {
 
         // External left-hand thread on same shaft
         let ext_lh = shaft
-            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 10.0, false, true)
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                8.0,
+                1.25,
+                10.0,
+                false,
+                true,
+            )
             .expect("external M8x1.25 LH thread");
         let props_lh = ext_lh.mass_properties();
         assert_eq!(props_lh.num_solids, 1);
         assert!(props_lh.volume_mm3 < props_before.volume_mm3 - 40.0);
 
         // 2) Internal M8x1.25 thread inside a Ø6.8 mm core bore in a Ø20 mm x 16 mm boss
-        let boss = BrepSolid::make_cylinder(10.0, 16.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("boss");
+        let boss =
+            BrepSolid::make_cylinder(10.0, 16.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("boss");
         let core_bore = BrepSolid::make_cylinder(3.4, 24.0, [0.0, -4.0, 0.0], [0.0, 1.0, 0.0])
             .expect("Ø6.8 core bore");
         let nut_blank = boss.cut(&core_bore).expect("nut blank");
         let nut_before = nut_blank.mass_properties();
 
         let int_thread = nut_blank
-            .apply_helical_thread([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 1.25, 12.0, true, false)
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                8.0,
+                1.25,
+                12.0,
+                true,
+                false,
+            )
             .expect("internal M8x1.25 thread");
         let nut_after = int_thread.mass_properties();
         assert_eq!(nut_after.num_solids, 1);
@@ -2918,10 +3009,20 @@ mod tests {
         let long_shaft = BrepSolid::make_cylinder(5.0, 50.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
             .expect("long X-axis shaft");
         let long_threaded = long_shaft
-            .apply_helical_thread([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, 1.0, 45.0, false, false)
+            .apply_helical_thread(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                10.0,
+                1.0,
+                45.0,
+                false,
+                false,
+            )
             .expect("long M10x1.0 X-axis thread (>30 turns capped)");
         assert_eq!(long_threaded.mass_properties().num_solids, 1);
-        assert!(long_threaded.mass_properties().volume_mm3 < long_shaft.mass_properties().volume_mm3);
+        assert!(
+            long_threaded.mass_properties().volume_mm3 < long_shaft.mass_properties().volume_mm3
+        );
 
         // 3) Invalid parameters must be rejected cleanly
         assert!(shaft
@@ -2940,7 +3041,15 @@ mod tests {
             .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], 8.0, 1.25, 600.0, false, false)
             .is_err());
         assert!(shaft
-            .apply_helical_thread([0.0; 3], [0.0, 1.0, 0.0], f64::NAN, 1.25, 10.0, false, false)
+            .apply_helical_thread(
+                [0.0; 3],
+                [0.0, 1.0, 0.0],
+                f64::NAN,
+                1.25,
+                10.0,
+                false,
+                false
+            )
             .is_err());
     }
 
@@ -3020,15 +3129,16 @@ mod tests {
     #[test]
     fn revolved_groove_cuts_external_din76_undercut_and_internal_oring_groove() {
         // 1) External DIN 76 relief groove on Ø20 mm x 40 mm shaft: width=3.0 mm, depth=1.5 mm
-        let shaft = BrepSolid::make_cylinder(10.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("shaft");
+        let shaft =
+            BrepSolid::make_cylinder(10.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("shaft");
         let v_shaft = shaft.mass_properties().volume_mm3;
         let grooved_shaft = shaft
             .apply_revolved_groove([0.0, 20.0, 0.0], [0.0, 1.0, 0.0], 20.0, 3.0, 1.5, false)
             .expect("external DIN 76 groove");
         let p_ext = grooved_shaft.mass_properties();
         assert_eq!(p_ext.num_solids, 1);
-        let expected_ext_removed = std::f64::consts::PI * (10.0_f64.powi(2) - 8.5_f64.powi(2)) * 3.0;
+        let expected_ext_removed =
+            std::f64::consts::PI * (10.0_f64.powi(2) - 8.5_f64.powi(2)) * 3.0;
         let actual_ext_removed = v_shaft - p_ext.volume_mm3;
         assert!(
             (actual_ext_removed - expected_ext_removed).abs() < 0.5,
@@ -3048,7 +3158,8 @@ mod tests {
             .expect("internal O-Ring groove");
         let p_int = grooved_bore.mass_properties();
         assert_eq!(p_int.num_solids, 1);
-        let expected_int_removed = std::f64::consts::PI * (11.8_f64.powi(2) - 10.0_f64.powi(2)) * 2.6;
+        let expected_int_removed =
+            std::f64::consts::PI * (11.8_f64.powi(2) - 10.0_f64.powi(2)) * 2.6;
         let actual_int_removed = v_sleeve - p_int.volume_mm3;
         assert!(
             (actual_int_removed - expected_int_removed).abs() < 0.5,
@@ -3095,8 +3206,12 @@ mod tests {
         assert!(bad_tan.is_none());
 
         // Result-returning FFI boundaries must cleanly reject NaN / degenerate inputs.
-        assert!(bx.transformed([f64::NAN, 0.0, 0.0], [0.0, 0.0, 0.0]).is_err());
-        assert!(bx.transformed([0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]).is_err());
+        assert!(bx
+            .transformed([f64::NAN, 0.0, 0.0], [0.0, 0.0, 0.0])
+            .is_err());
+        assert!(bx
+            .transformed([0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0])
+            .is_err());
         assert!(bx.section_half_space([0.0, 1.0, 0.0], f64::NAN).is_err());
         assert!(bx.section_half_space([f64::NAN, 0.0, 0.0], 10.0).is_err());
         let zero_normal_plane = PlaneFrame {
@@ -3156,10 +3271,8 @@ mod tests {
 
         // Curved 3-point BSpline hollow pipe
         let spine_curved = [[0.0, 0.0, 0.0], [40.0, 20.0, 0.0], [80.0, 0.0, 0.0]];
-        let solid_curved =
-            BrepSolid::sweep_pipe(&spine_curved, 8.0, 0.0).expect("solid curved");
-        let hollow_curved =
-            BrepSolid::sweep_pipe(&spine_curved, 8.0, 5.5).expect("hollow curved");
+        let solid_curved = BrepSolid::sweep_pipe(&spine_curved, 8.0, 0.0).expect("solid curved");
+        let hollow_curved = BrepSolid::sweep_pipe(&spine_curved, 8.0, 5.5).expect("hollow curved");
         assert!(
             hollow_curved.mass_properties().volume_mm3
                 < solid_curved.mass_properties().volume_mm3 * 0.65,
@@ -3167,18 +3280,15 @@ mod tests {
         );
 
         // Invalid wall thickness must return Err, never silently fall back to solid rod
-        assert!(
-            BrepSolid::sweep_pipe(&[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], 10.0, 9.95).is_err()
-        );
-        assert!(
-            BrepSolid::sweep_pipe(&[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], 10.0, 0.05).is_err()
-        );
+        assert!(BrepSolid::sweep_pipe(&[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], 10.0, 9.95).is_err());
+        assert!(BrepSolid::sweep_pipe(&[[0.0, 0.0, 0.0], [50.0, 0.0, 0.0]], 10.0, 0.05).is_err());
     }
 
     #[test]
     fn section_slice_2d_handles_large_offset_models_past_5m() {
         // Place a box at X = 12,000..12,200 mm (> 5 m from origin) and slice at Y = 50 mm.
-        let far_box = BrepSolid::make_box([200.0, 100.0, 200.0], [12_000.0, 0.0, 0.0]).expect("far box");
+        let far_box =
+            BrepSolid::make_box([200.0, 100.0, 200.0], [12_000.0, 0.0, 0.0]).expect("far box");
         let xz_plane = PlaneFrame {
             origin: [0.0, 50.0, 0.0],
             u_axis: [1.0, 0.0, 0.0],
@@ -3196,22 +3306,32 @@ mod tests {
     fn combine_compound_flattens_nested_compounds_in_step_export() {
         let mut acc = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("b0");
         for i in 1..5 {
-            let bx = BrepSolid::make_box([10.0, 10.0, 10.0], [i as f64 * 25.0, 0.0, 0.0])
-                .expect("box");
+            let bx =
+                BrepSolid::make_box([10.0, 10.0, 10.0], [i as f64 * 25.0, 0.0, 0.0]).expect("box");
             acc = acc.combine_compound(&bx).expect("combine");
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "flat_compound_5solids_{}.step",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("flat_compound_5solids_{}.step", std::process::id()));
         acc.export_step(&tmp).expect("export flat compound step");
         let text = std::fs::read_to_string(&tmp).expect("read step");
         let _ = std::fs::remove_file(&tmp);
 
-        assert!(text.contains("AUTOMOTIVE_DESIGN") || text.contains("AP214"), "expected AP214 schema");
-        assert!(text.contains("MILLI") && text.contains("METRE"), "expected MM units");
-        assert!(!text.contains("1.1.1"), "compound STEP must not contain nested 1.1.1 chains");
-        assert!(!text.contains("OPEN_SHELL"), "compound STEP must have 0 OPEN_SHELL");
+        assert!(
+            text.contains("AUTOMOTIVE_DESIGN") || text.contains("AP214"),
+            "expected AP214 schema"
+        );
+        assert!(
+            text.contains("MILLI") && text.contains("METRE"),
+            "expected MM units"
+        );
+        assert!(
+            !text.contains("1.1.1"),
+            "compound STEP must not contain nested 1.1.1 chains"
+        );
+        assert!(
+            !text.contains("OPEN_SHELL"),
+            "compound STEP must have 0 OPEN_SHELL"
+        );
         let expected_stem = format!("flat_compound_5solids_{}", std::process::id());
         assert!(
             text.contains(&format!("PRODUCT('{expected_stem}'")),
@@ -3221,8 +3341,8 @@ mod tests {
 
     #[test]
     fn export_step_sets_ap214_mm_and_clean_product_stem() {
-        let cyl = BrepSolid::make_cylinder(15.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("cyl");
+        let cyl =
+            BrepSolid::make_cylinder(15.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
         let tmp = std::env::temp_dir().join(format!(
             "01_trochoid_rotor_housing_{}.step",
             std::process::id()
@@ -3241,10 +3361,10 @@ mod tests {
 
     #[test]
     fn export_assembly_step_writes_flat_named_colored_ap214_and_roundtrips() {
-        let gear = BrepSolid::make_cylinder(20.0, 15.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
-            .expect("gear");
-        let shaft = BrepSolid::make_cylinder(8.0, 60.0, [0.0, 0.0, 25.0], [0.0, 0.0, 1.0])
-            .expect("shaft");
+        let gear =
+            BrepSolid::make_cylinder(20.0, 15.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]).expect("gear");
+        let shaft =
+            BrepSolid::make_cylinder(8.0, 60.0, [0.0, 0.0, 25.0], [0.0, 0.0, 1.0]).expect("shaft");
         // Also test a multi-solid compound part to verify it stays a single leaf part (no sub-assembly nesting)
         let pin1 = BrepSolid::make_box([6.0, 6.0, 12.0], [40.0, 0.0, 0.0]).expect("pin1");
         let pin2 = BrepSolid::make_box([6.0, 6.0, 12.0], [55.0, 0.0, 0.0]).expect("pin2");
@@ -3272,18 +3392,13 @@ mod tests {
             },
         ];
 
-        let tmp = std::env::temp_dir().join(format!(
-            "test_xde_assembly_{}.step",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("test_xde_assembly_{}.step", std::process::id()));
         BrepSolid::export_assembly_step(&tmp, "TestGearboxAsm", &parts)
             .expect("export xde assembly step");
         let text = std::fs::read_to_string(&tmp).expect("read assembly step");
 
-        let product_lines: Vec<&str> = text
-            .lines()
-            .filter(|l| l.contains("PRODUCT("))
-            .collect();
+        let product_lines: Vec<&str> = text.lines().filter(|l| l.contains("PRODUCT(")).collect();
         assert!(
             text.contains("PRODUCT('TestGearboxAsm'"),
             "missing root assembly PRODUCT; lines={product_lines:?}"
@@ -3300,10 +3415,22 @@ mod tests {
             text.contains("PRODUCT('DowelPins2x'"),
             "missing DowelPins2x PRODUCT; lines={product_lines:?}"
         );
-        assert!(text.contains("COLOUR_RGB"), "expected AP214 COLOUR_RGB entries");
-        assert!(text.contains("MILLI") && text.contains("METRE"), "expected MM units");
-        assert!(!text.contains("OPEN_SHELL"), "assembly STEP must have 0 OPEN_SHELL");
-        assert!(!text.contains("1.1.1"), "assembly STEP must have zero 1.1.1 nesting");
+        assert!(
+            text.contains("COLOUR_RGB"),
+            "expected AP214 COLOUR_RGB entries"
+        );
+        assert!(
+            text.contains("MILLI") && text.contains("METRE"),
+            "expected MM units"
+        );
+        assert!(
+            !text.contains("OPEN_SHELL"),
+            "assembly STEP must have 0 OPEN_SHELL"
+        );
+        assert!(
+            !text.contains("1.1.1"),
+            "assembly STEP must have zero 1.1.1 nesting"
+        );
         assert!(
             !text.contains("Open CASCADE STEP translator"),
             "assembly STEP must not contain anonymous OCCT translator product names; lines={product_lines:?}"
@@ -3324,7 +3451,9 @@ mod tests {
         let base = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("base");
         let coplanar_cutter =
             BrepSolid::make_box([20.0, 20.0, 20.0], [-10.0, 0.0, -10.0]).expect("coplanar cutter");
-        let cut_exact = base.cut(&coplanar_cutter).expect("coplanar cut must heal cleanly");
+        let cut_exact = base
+            .cut(&coplanar_cutter)
+            .expect("coplanar cut must heal cleanly");
         let expected_vol = 40.0 * 20.0 * 40.0 - 20.0 * 20.0 * 20.0;
         let v_exact = cut_exact.mass_properties().volume_mm3;
         assert!(
@@ -3335,11 +3464,9 @@ mod tests {
 
         // 2) Borderline micron-shifted coplanar cut (5e-5 mm offset at top/bottom faces)
         //    which would risk sliver/coplanar issues at tight 1e-5 fuzzy tolerance
-        let borderline_cutter = BrepSolid::make_box(
-            [20.0, 20.0 + 5e-5, 20.0],
-            [-10.0, -2.5e-5, -10.0],
-        )
-        .expect("borderline cutter");
+        let borderline_cutter =
+            BrepSolid::make_box([20.0, 20.0 + 5e-5, 20.0], [-10.0, -2.5e-5, -10.0])
+                .expect("borderline cutter");
         let cut_borderline = base
             .cut(&borderline_cutter)
             .expect("borderline coplanar cut must self-heal across fuzzy stages");
@@ -3355,7 +3482,9 @@ mod tests {
             .expect("outer cyl");
         let bore = BrepSolid::make_cylinder(12.0, 20.0 - 2e-5, [0.0, 1e-5, 0.0], [0.0, 1.0, 0.0])
             .expect("borderline bore");
-        let healed_ring = cyl.cut(&bore).expect("borderline cylindrical cut must self-heal");
+        let healed_ring = cyl
+            .cut(&bore)
+            .expect("borderline cylindrical cut must self-heal");
         let expected_ring = std::f64::consts::PI * (30.0_f64.powi(2) - 12.0_f64.powi(2)) * 20.0;
         assert!(
             (healed_ring.mass_properties().volume_mm3 - expected_ring).abs() < 2.0,
@@ -3387,12 +3516,12 @@ mod tests {
     #[test]
     fn project_face_boundary_2d_recovers_exact_outer_circle_and_hole_circles() {
         // Flange R=50, H=20 with coaxial through-bore R=20 and off-center bolt hole R=5 at (35, 0)
-        let flange = BrepSolid::make_cylinder(50.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("flange");
-        let bore = BrepSolid::make_cylinder(20.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("bore");
-        let bolt = BrepSolid::make_cylinder(5.0, 40.0, [35.0, -10.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("bolt");
+        let flange =
+            BrepSolid::make_cylinder(50.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("flange");
+        let bore =
+            BrepSolid::make_cylinder(20.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).expect("bore");
+        let bolt =
+            BrepSolid::make_cylinder(5.0, 40.0, [35.0, -10.0, 0.0], [0.0, 1.0, 0.0]).expect("bolt");
         let part = flange
             .cut(&bore)
             .expect("cut bore")
@@ -3436,7 +3565,10 @@ mod tests {
         // Project the same circular edges onto an orthogonal side plane (Front XY):
         // circle planes are perpendicular to Front normal -> must cleanly discretize into Line segments
         let side_curves = part.project_face_boundary_2d(top_face.id, PlaneFrame::front());
-        assert!(!side_curves.is_empty(), "orthogonal projection should emit line segments");
+        assert!(
+            !side_curves.is_empty(),
+            "orthogonal projection should emit line segments"
+        );
         assert!(
             side_curves
                 .iter()
@@ -3460,7 +3592,8 @@ mod tests {
             .filter(|e| (e.midpoint[1] - 10.0).abs() < 0.1)
             .map(|e| e.id)
             .collect();
-        let proj_fillet = filleted.project_edges_to_plane_2d(&top_edge_ids, PlaneFrame::top().offset(10.0));
+        let proj_fillet =
+            filleted.project_edges_to_plane_2d(&top_edge_ids, PlaneFrame::top().offset(10.0));
         assert!(
             proj_fillet
                 .iter()
@@ -3481,7 +3614,9 @@ mod tests {
             origin: [f64::NAN, 0.0, 0.0],
             ..top_plane
         };
-        assert!(part.project_face_boundary_2d(top_face.id, bad_plane).is_empty());
+        assert!(part
+            .project_face_boundary_2d(top_face.id, bad_plane)
+            .is_empty());
     }
 
     #[test]
@@ -3496,7 +3631,11 @@ mod tests {
         let report = filleted.validate_geometry_report();
         let mp = filleted.mass_properties();
 
-        assert!(report.is_valid, "watertight flange must be valid, issues={:?}", report.issues);
+        assert!(
+            report.is_valid,
+            "watertight flange must be valid, issues={:?}",
+            report.issues
+        );
         assert_eq!(report.solid_count, 1);
         assert_eq!(report.shell_count, 1);
         assert_eq!(report.open_shell_count, 0);
@@ -3507,17 +3646,32 @@ mod tests {
         assert!(report.min_face_area_mm2 > 0.05);
         assert!(report.sliver_face_ids.is_empty());
         assert!(report.short_edge_ids.is_empty());
-        assert!(report.issues.is_empty(), "expected zero issues, got: {:?}", report.issues);
+        assert!(
+            report.issues.is_empty(),
+            "expected zero issues, got: {:?}",
+            report.issues
+        );
         assert!((report.volume_mm3 - mp.volume_mm3).abs() < 1e-3);
         assert!((report.surface_area_mm2 - mp.surface_area_mm2).abs() < 1e-3);
 
         // Verify short-edge & sliver-face detection on a micro-thin plate (0.02 mm thick)
         let thin = BrepSolid::make_box([1.0, 0.02, 1.0], [0.0, 0.0, 0.0]).expect("thin plate");
         let thin_report = thin.validate_geometry_report();
-        assert!(thin_report.is_valid, "thin box is still topologically valid");
-        assert_eq!(thin_report.short_edge_ids.len(), 4, "4 vertical 0.02mm edges must be flagged");
+        assert!(
+            thin_report.is_valid,
+            "thin box is still topologically valid"
+        );
+        assert_eq!(
+            thin_report.short_edge_ids.len(),
+            4,
+            "4 vertical 0.02mm edges must be flagged"
+        );
         assert!(thin_report.min_edge_length_mm < 0.05);
-        assert_eq!(thin_report.sliver_face_ids.len(), 4, "4 side faces of 0.02 mm^2 must be flagged");
+        assert_eq!(
+            thin_report.sliver_face_ids.len(),
+            4,
+            "4 side faces of 0.02 mm^2 must be flagged"
+        );
         assert!(thin_report.min_face_area_mm2 < 0.05);
         assert!(thin_report.issues.len() >= 2);
     }
@@ -3531,7 +3685,11 @@ mod tests {
         let fused = left.fuse(&right).expect("fuse touching boxes");
 
         let audit = fused.validate_geometry_report();
-        assert!(audit.is_valid, "fused solid must be valid: {:?}", audit.issues);
+        assert!(
+            audit.is_valid,
+            "fused solid must be valid: {:?}",
+            audit.issues
+        );
         assert_eq!(audit.solid_count, 1);
         assert_eq!(
             audit.face_count, 6,
@@ -3557,7 +3715,9 @@ mod tests {
             .expect("split top face");
         assert_eq!(split.mass_properties().num_faces, 7);
 
-        let unified = split.unify_same_domain().expect("explicit unify_same_domain");
+        let unified = split
+            .unify_same_domain()
+            .expect("explicit unify_same_domain");
         let u_audit = unified.validate_geometry_report();
         assert!(u_audit.is_valid);
         assert_eq!(u_audit.face_count, 6);
@@ -3612,10 +3772,15 @@ mod tests {
 
         // Verify batch-fused linear_pattern and circular_pattern preserve exact volumes
         let unit_bar = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("bar");
-        let lin_pat = unit_bar.linear_pattern(3, 10.0, 2, 10.0).expect("3x2 touching pattern");
+        let lin_pat = unit_bar
+            .linear_pattern(3, 10.0, 2, 10.0)
+            .expect("3x2 touching pattern");
         let lp = lin_pat.mass_properties();
         assert_eq!(lp.num_solids, 1);
-        assert_eq!(lp.num_faces, 6, "touching 3x2 pattern should unify to 6 faces");
+        assert_eq!(
+            lp.num_faces, 6,
+            "touching 3x2 pattern should unify to 6 faces"
+        );
         assert!((lp.volume_mm3 - 6_000.0).abs() < 1e-2);
 
         let lug = BrepSolid::make_box([12.0, 8.0, 4.0], [10.0, 0.0, -2.0]).expect("lug");
@@ -3656,7 +3821,11 @@ mod tests {
         let (healed, report) = split2.deep_heal().expect("deep_heal");
         assert!(report.was_valid_before);
         assert!(report.is_valid_after);
-        assert!(report.error.is_empty(), "expected empty error, got: {}", report.error);
+        assert!(
+            report.error.is_empty(),
+            "expected empty error, got: {}",
+            report.error
+        );
         assert_eq!(report.before_faces, 8);
         assert_eq!(
             report.after_faces, 6,
@@ -3666,7 +3835,8 @@ mod tests {
         assert!(
             report.after_edges < report.before_edges,
             "deep_heal must reduce redundant edges: before={}, after={}",
-            report.before_edges, report.after_edges
+            report.before_edges,
+            report.after_edges
         );
         assert!((report.volume_before - 32_000.0).abs() < 1e-2);
         assert!((report.volume_after - 32_000.0).abs() < 1e-2);
@@ -3677,8 +3847,8 @@ mod tests {
     fn direct_edit_delete_faces_removes_through_hole_and_fillet() {
         // 1) Remove a through-hole from a 40x20x40 block
         let block = BrepSolid::make_box([40.0, 20.0, 40.0], [-20.0, 0.0, -20.0]).expect("block");
-        let hole = BrepSolid::make_cylinder(6.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("hole");
+        let hole =
+            BrepSolid::make_cylinder(6.0, 40.0, [0.0, -10.0, 0.0], [0.0, 1.0, 0.0]).expect("hole");
         let drilled = block.cut(&hole).expect("drill hole");
         let dmesh = drilled.tessellate(0.2, 0.25);
         let bore_face = dmesh
@@ -3691,7 +3861,11 @@ mod tests {
             .delete_faces(&[bore_face.id])
             .expect("delete_faces through hole");
         let hb_audit = healed_block.validate_geometry_report();
-        assert!(hb_audit.is_valid, "defeatured block invalid: {:?}", hb_audit.issues);
+        assert!(
+            hb_audit.is_valid,
+            "defeatured block invalid: {:?}",
+            hb_audit.issues
+        );
         assert_eq!(hb_audit.solid_count, 1);
         assert_eq!(hb_audit.face_count, 6);
         assert!(
@@ -3721,7 +3895,11 @@ mod tests {
             .delete_faces(&[fillet_face.id])
             .expect("delete_faces fillet");
         let uf_audit = unfilleted.validate_geometry_report();
-        assert!(uf_audit.is_valid, "unfilleted block invalid: {:?}", uf_audit.issues);
+        assert!(
+            uf_audit.is_valid,
+            "unfilleted block invalid: {:?}",
+            uf_audit.issues
+        );
         assert_eq!(uf_audit.face_count, 6);
         assert!(
             (uf_audit.volume_mm3 - 18_000.0).abs() < 0.5,
@@ -3821,7 +3999,9 @@ mod tests {
         assert!(ext_shrink.validate_geometry_report().is_valid);
 
         // Internal +2 mm -> pushes hole inward (adds material), R_in = 8, R_out still 25
-        let hole_shrink = ring.move_face(int_id, 2.0).expect("internal hole shrink +2");
+        let hole_shrink = ring
+            .move_face(int_id, 2.0)
+            .expect("internal hole shrink +2");
         let v_hole_shrink = std::f64::consts::PI * (25.0_f64.powi(2) - 8.0_f64.powi(2)) * 20.0;
         assert!(
             (hole_shrink.mass_properties().volume_mm3 - v_hole_shrink).abs() < 2.0,
@@ -3831,7 +4011,9 @@ mod tests {
         assert!(hole_shrink.validate_geometry_report().is_valid);
 
         // Internal -2 mm -> pulls hole outward (enlarges hole), R_in = 12, R_out still 25
-        let hole_enlarge = ring.move_face(int_id, -2.0).expect("internal hole enlarge -2");
+        let hole_enlarge = ring
+            .move_face(int_id, -2.0)
+            .expect("internal hole enlarge -2");
         let v_hole_enlarge = std::f64::consts::PI * (25.0_f64.powi(2) - 12.0_f64.powi(2)) * 20.0;
         assert!(
             (hole_enlarge.mass_properties().volume_mm3 - v_hole_enlarge).abs() < 2.0,
@@ -3861,8 +4043,15 @@ mod tests {
             .split_face(top_face.id, &PlaneFrame::right())
             .expect("split top face along X=0");
         let audit = split.validate_geometry_report();
-        assert!(audit.is_valid, "split solid must remain valid: {:?}", audit.issues);
-        assert_eq!(audit.solid_count, 1, "split_face must keep a single watertight solid");
+        assert!(
+            audit.is_valid,
+            "split solid must remain valid: {:?}",
+            audit.issues
+        );
+        assert_eq!(
+            audit.solid_count, 1,
+            "split_face must keep a single watertight solid"
+        );
         assert_eq!(audit.open_shell_count, 0);
         assert_eq!(
             audit.face_count, 7,
@@ -3887,17 +4076,24 @@ mod tests {
     #[test]
     fn kernel_stress_near_tangent_cylinders_and_30_chained_booleans() {
         // 1) Near-tangent cylinders (R=10 at x=0 and x=19.9 -> 0.1 mm overlap)
-        let c1 = BrepSolid::make_cylinder(10.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("c1");
-        let c2 = BrepSolid::make_cylinder(10.0, 20.0, [19.9, 0.0, 0.0], [0.0, 1.0, 0.0])
-            .expect("c2");
-        let near_tan = c1.fuse(&c2).expect("near-tangent cylinder fuse (0.1 mm overlap)");
+        let c1 =
+            BrepSolid::make_cylinder(10.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("c1");
+        let c2 =
+            BrepSolid::make_cylinder(10.0, 20.0, [19.9, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("c2");
+        let near_tan = c1
+            .fuse(&c2)
+            .expect("near-tangent cylinder fuse (0.1 mm overlap)");
         let nt_audit = near_tan.validate_geometry_report();
-        assert!(nt_audit.is_valid, "near-tangent fuse invalid: {:?}", nt_audit.issues);
+        assert!(
+            nt_audit.is_valid,
+            "near-tangent fuse invalid: {:?}",
+            nt_audit.issues
+        );
         assert_eq!(nt_audit.solid_count, 1);
         let r = 10.0_f64;
         let d = 19.9_f64;
-        let lens_area = 2.0 * r * r * (d / (2.0 * r)).acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt();
+        let lens_area =
+            2.0 * r * r * (d / (2.0 * r)).acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt();
         let expected_nt_vol = (2.0 * std::f64::consts::PI * r * r - lens_area) * 20.0;
         assert!(
             (nt_audit.volume_mm3 - expected_nt_vol).abs() < 5.0,
@@ -3911,8 +4107,8 @@ mod tests {
         for i in 0..15 {
             let cx = 12.0 + (i as f64) * 11.0;
             let cz = 15.0 + ((i % 2) as f64) * 30.0;
-            let boss = BrepSolid::make_cylinder(4.0, 8.0, [cx, 16.0, cz], [0.0, 1.0, 0.0])
-                .expect("boss");
+            let boss =
+                BrepSolid::make_cylinder(4.0, 8.0, [cx, 16.0, cz], [0.0, 1.0, 0.0]).expect("boss");
             part = part
                 .fuse(&boss)
                 .unwrap_or_else(|e| panic!("chained fuse #{i} failed: {e}"));
@@ -3921,8 +4117,8 @@ mod tests {
         for i in 0..15 {
             let cx = 12.0 + (i as f64) * 11.0;
             let cz = 15.0 + ((i % 2) as f64) * 30.0;
-            let hole = BrepSolid::make_cylinder(2.0, 40.0, [cx, -5.0, cz], [0.0, 1.0, 0.0])
-                .expect("hole");
+            let hole =
+                BrepSolid::make_cylinder(2.0, 40.0, [cx, -5.0, cz], [0.0, 1.0, 0.0]).expect("hole");
             part = part
                 .cut(&hole)
                 .unwrap_or_else(|e| panic!("chained cut #{i} failed: {e}"));
@@ -4003,8 +4199,8 @@ mod tests {
     #[test]
     fn iges_export_and_import_roundtrip_preserves_volume() {
         let bx = BrepSolid::make_box([40.0, 25.0, 30.0], [0.0, 0.0, 0.0]).expect("box");
-        let bore = BrepSolid::make_cylinder(6.0, 40.0, [20.0, -5.0, 15.0], [0.0, 1.0, 0.0])
-            .expect("bore");
+        let bore =
+            BrepSolid::make_cylinder(6.0, 40.0, [20.0, -5.0, 15.0], [0.0, 1.0, 0.0]).expect("bore");
         let part = bx.cut(&bore).expect("cut bore");
         let v_orig = part.mass_properties().volume_mm3;
 
@@ -4022,10 +4218,10 @@ mod tests {
 
     #[test]
     fn brep_export_and_import_roundtrip_preserves_volume() {
-        let flange =
-            BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 35.0, 18.0, false).expect("flange");
-        let bore =
-            BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 12.0, 30.0, true).expect("bore");
+        let flange = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 35.0, 18.0, false)
+            .expect("flange");
+        let bore = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 12.0, 30.0, true)
+            .expect("bore");
         let part = flange.cut(&bore).expect("cut");
         let v_orig = part.mass_properties().volume_mm3;
 
@@ -4087,7 +4283,9 @@ mod tests {
         assert!(obj_text.starts_with("# Hainbuch CAD OBJ Export"));
         assert!(obj_text.lines().any(|l| l.starts_with("v ")));
         assert!(obj_text.lines().any(|l| l.starts_with("vn ")));
-        assert!(obj_text.lines().any(|l| l.starts_with("f ") && l.contains("//")));
+        assert!(obj_text
+            .lines()
+            .any(|l| l.starts_with("f ") && l.contains("//")));
 
         let gltf_path = std::env::temp_dir().join("hainbuch_v45_test.gltf");
         bx.export_gltf(&gltf_path).expect("export gltf");
@@ -4099,7 +4297,215 @@ mod tests {
         assert!(gltf_text.contains("\"POSITION\": 1"));
         assert!(gltf_text.contains("\"NORMAL\": 2"));
         assert!(gltf_text.contains("\"pbrMetallicRoughness\""));
-        assert!(gltf_text.contains("\"min\": [0.000000, 0.000000, 0.000000]"));
-        assert!(gltf_text.contains("\"max\": [25.000000, 15.000000, 10.000000]"));
+        assert!(gltf_text.contains("\"scale\": [0.001, 0.001, 0.001]"));
+        assert!(gltf_text.contains("\"min\": [0, 0, 0]"));
+        assert!(gltf_text.contains("\"max\": [25, 15, 10]"));
+    }
+
+    #[test]
+    fn export_gltf_writes_exact_f32_bounds_and_meter_scale() {
+        // Use fractional dimensions + curved cylinder so tessellated f32 vertices are
+        // non-integers whose exact f32 representations differ from `{:.6}` truncation.
+        let cyl = BrepSolid::make_cylinder(
+            7.1234567,
+            13.9876543,
+            [0.3333333, -1.7777777, 0.1234567],
+            [0.0, 0.0, 1.0],
+        )
+        .expect("cylinder");
+
+        let gltf_path = std::env::temp_dir().join("hainbuch_v46_gltf_exact_bounds.gltf");
+        cyl.export_gltf(&gltf_path).expect("export gltf");
+        let gltf_text = std::fs::read_to_string(&gltf_path).expect("read gltf");
+        let _ = std::fs::remove_file(&gltf_path);
+
+        assert!(
+            gltf_text.contains("\"scale\": [0.001, 0.001, 0.001]"),
+            "glTF node must include mm->m scale [0.001, 0.001, 0.001]"
+        );
+
+        // Extract base64 payload
+        let uri_prefix = "\"uri\": \"data:application/octet-stream;base64,";
+        let uri_start = gltf_text.find(uri_prefix).expect("base64 uri") + uri_prefix.len();
+        let uri_end = gltf_text[uri_start..].find('"').expect("uri end") + uri_start;
+        let b64 = &gltf_text[uri_start..uri_end];
+
+        let decode_b64 = |s: &str| -> Vec<u8> {
+            let val = |b: u8| -> Option<u8> {
+                match b {
+                    b'A'..=b'Z' => Some(b - b'A'),
+                    b'a'..=b'z' => Some(b - b'a' + 26),
+                    b'0'..=b'9' => Some(b - b'0' + 52),
+                    b'+' => Some(62),
+                    b'/' => Some(63),
+                    _ => None,
+                }
+            };
+            let bytes = s.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+            let mut i = 0;
+            while i + 3 < bytes.len() {
+                let a = val(bytes[i]).unwrap();
+                let b = val(bytes[i + 1]).unwrap();
+                out.push((a << 2) | (b >> 4));
+                if bytes[i + 2] != b'=' {
+                    let c = val(bytes[i + 2]).unwrap();
+                    out.push((b << 4) | (c >> 2));
+                    if bytes[i + 3] != b'=' {
+                        let d = val(bytes[i + 3]).unwrap();
+                        out.push((c << 6) | d);
+                    }
+                }
+                i += 4;
+            }
+            out
+        };
+
+        let bin = decode_b64(b64);
+
+        // Parse bufferView 1 (POSITION) byteOffset and byteLength
+        let parse_u64_after = |hay: &str, key: &str| -> usize {
+            let idx = hay.find(key).expect(key) + key.len();
+            let rest = hay[idx..].trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse::<usize>().expect("parse usize")
+        };
+        let bv1_line = gltf_text
+            .lines()
+            .find(|l| l.contains("\"target\": 34962"))
+            .expect("POSITION bufferView");
+        let pos_offset = parse_u64_after(bv1_line, "\"byteOffset\":");
+        let pos_len = parse_u64_after(bv1_line, "\"byteLength\":");
+        let pos_bytes = &bin[pos_offset..pos_offset + pos_len];
+
+        let mut buf_min = [f32::INFINITY; 3];
+        let mut buf_max = [f32::NEG_INFINITY; 3];
+        for v in pos_bytes.as_chunks::<12>().0 {
+            let x = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+            let y = f32::from_le_bytes([v[4], v[5], v[6], v[7]]);
+            let z = f32::from_le_bytes([v[8], v[9], v[10], v[11]]);
+            buf_min[0] = buf_min[0].min(x);
+            buf_min[1] = buf_min[1].min(y);
+            buf_min[2] = buf_min[2].min(z);
+            buf_max[0] = buf_max[0].max(x);
+            buf_max[1] = buf_max[1].max(y);
+            buf_max[2] = buf_max[2].max(z);
+        }
+
+        // Parse POSITION accessor min and max arrays
+        let acc1_line = gltf_text
+            .lines()
+            .find(|l| l.contains("\"bufferView\": 1"))
+            .expect("POSITION accessor");
+        let parse_vec3 = |line: &str, key: &str| -> [f32; 3] {
+            let s = line.find(key).expect(key) + key.len();
+            let lb = line[s..].find('[').expect("[") + s + 1;
+            let rb = line[lb..].find(']').expect("]") + lb;
+            let parts: Vec<f32> = line[lb..rb]
+                .split(',')
+                .map(|p| p.trim().parse::<f32>().expect("f32"))
+                .collect();
+            assert_eq!(parts.len(), 3);
+            [parts[0], parts[1], parts[2]]
+        };
+        let json_min = parse_vec3(acc1_line, "\"min\":");
+        let json_max = parse_vec3(acc1_line, "\"max\":");
+
+        for k in 0..3 {
+            assert_eq!(
+                json_min[k].to_bits(),
+                buf_min[k].to_bits(),
+                "POSITION min[{k}] mismatch: json={} vs buf={}",
+                json_min[k],
+                buf_min[k]
+            );
+            assert_eq!(
+                json_max[k].to_bits(),
+                buf_max[k].to_bits(),
+                "POSITION max[{k}] mismatch: json={} vs buf={}",
+                json_max[k],
+                buf_max[k]
+            );
+        }
+    }
+
+    #[test]
+    fn import_stl_scaled_inch_to_mm_scales_volume_and_rejects_invalid_scales() {
+        // 2 in x 1 in x 0.5 in box => 1.0 in^3
+        let inch_box = BrepSolid::make_box([2.0, 1.0, 0.5], [0.0, 0.0, 0.0]).expect("inch box");
+        let v_in3 = inch_box.mass_properties().volume_mm3;
+
+        let tmp = std::env::temp_dir().join("hainbuch_v46_stl_inch_scaled.stl");
+        inch_box.export_stl(&tmp, 0.05).expect("export inch stl");
+
+        // Reject non-finite, zero, negative, and out-of-range scales
+        for bad_scale in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -25.4,
+            0.0,
+            1e-5,
+            1e5,
+        ] {
+            let err = BrepSolid::import_stl_scaled(&tmp, bad_scale)
+                .err()
+                .expect("invalid scale_factor must be rejected");
+            assert_eq!(
+                err.code,
+                KernelErrorCode::InvalidInput,
+                "expected InvalidInput for scale={bad_scale}, got {:?}",
+                err.code
+            );
+        }
+
+        // Scale inches -> mm (25.4): volume must scale by 25.4^3
+        let mm_solid =
+            BrepSolid::import_stl_scaled(&tmp, 25.4).expect("import scaled stl (inch -> mm)");
+        let _ = std::fs::remove_file(&tmp);
+
+        let props = mm_solid.mass_properties();
+        let expected_vol = v_in3 * 25.4_f64.powi(3);
+        assert!(
+            (props.volume_mm3 - expected_vol).abs() / expected_vol < 1e-3,
+            "scaled STL volume mismatch: got={}, expected={expected_vol}",
+            props.volume_mm3
+        );
+        let dx = props.bbox_max[0] - props.bbox_min[0];
+        let dy = props.bbox_max[1] - props.bbox_min[1];
+        let dz = props.bbox_max[2] - props.bbox_min[2];
+        assert!((dx - 50.8).abs() < 0.05, "dx={dx}");
+        assert!((dy - 25.4).abs() < 0.05, "dy={dy}");
+        assert!((dz - 12.7).abs() < 0.05, "dz={dz}");
+    }
+
+    #[test]
+    fn step_export_transliterates_german_umlauts_to_strict_ascii() {
+        let bx = BrepSolid::make_box([20.0, 20.0, 10.0], [0.0, 0.0, 0.0]).expect("box");
+        let tmp = std::env::temp_dir().join("hainbuch_v46_umlaut_step.step");
+        let parts = [AssemblyStepPart {
+            name: "Spannhülse_Größe_ÄÖÜ_ß".to_string(),
+            solid: &bx,
+            rgba: [0.6, 0.65, 0.7, 1.0],
+        }];
+        BrepSolid::export_assembly_step(&tmp, "Baugruppe_Übersicht", &parts)
+            .expect("export umlaut assembly step");
+        let step_text = std::fs::read_to_string(&tmp).expect("read step");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(
+            step_text.contains("Baugruppe_Uebersicht"),
+            "expected transliterated assembly name in STEP"
+        );
+        assert!(
+            step_text.contains("Spannhuelse_Groesse_AeOeUe_ss"),
+            "expected transliterated part name in STEP"
+        );
+        assert!(
+            step_text.is_ascii(),
+            "STEP AP214 output must remain strict ASCII"
+        );
     }
 }

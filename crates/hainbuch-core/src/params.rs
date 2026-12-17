@@ -187,16 +187,35 @@ pub fn extract_identifiers(expr: &str) -> Result<Vec<String>, ParamError> {
     Ok(ids)
 }
 
+/// Maximum allowed nesting depth for parametric expressions to prevent stack overflow.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser<'a> {
     expr: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
     env: &'a HashMap<String, f64>,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
+    }
+
+    fn enter_depth(&mut self) -> Result<(), ParamError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(ParamError::Syntax {
+                expr: self.expr.to_string(),
+                msg: format!("Maximale Ausdruckstiefe ({MAX_EXPR_DEPTH}) ueberschritten"),
+            });
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn parse_add_sub(&mut self) -> Result<f64, ParamError> {
@@ -243,11 +262,17 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Plus) => {
                 self.pos += 1;
-                self.parse_unary()
+                self.enter_depth()?;
+                let res = self.parse_unary();
+                self.exit_depth();
+                res
             }
             Some(Token::Minus) => {
                 self.pos += 1;
-                Ok(-self.parse_unary()?)
+                self.enter_depth()?;
+                let res = self.parse_unary();
+                self.exit_depth();
+                Ok(-res?)
             }
             _ => self.parse_power(),
         }
@@ -257,7 +282,10 @@ impl<'a> Parser<'a> {
         let base = self.parse_primary()?;
         if matches!(self.peek(), Some(Token::Caret)) {
             self.pos += 1;
-            let exp = self.parse_unary()?;
+            self.enter_depth()?;
+            let exp_res = self.parse_unary();
+            self.exit_depth();
+            let exp = exp_res?;
             let res = base.powf(exp);
             if !res.is_finite() {
                 return Err(ParamError::NonFinite(self.expr.to_string()));
@@ -276,7 +304,10 @@ impl<'a> Parser<'a> {
             }
             Some(Token::LParen) => {
                 self.pos += 1;
-                let v = self.parse_add_sub()?;
+                self.enter_depth()?;
+                let v = self.parse_add_sub();
+                self.exit_depth();
+                let v = v?;
                 if !matches!(self.peek(), Some(Token::RParen)) {
                     return Err(ParamError::Syntax {
                         expr: self.expr.to_string(),
@@ -290,10 +321,17 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 if matches!(self.peek(), Some(Token::LParen)) {
                     self.pos += 1;
+                    self.enter_depth()?;
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Some(Token::RParen)) {
                         loop {
-                            args.push(self.parse_add_sub()?);
+                            match self.parse_add_sub() {
+                                Ok(arg) => args.push(arg),
+                                Err(e) => {
+                                    self.exit_depth();
+                                    return Err(e);
+                                }
+                            }
                             if matches!(self.peek(), Some(Token::Comma)) {
                                 self.pos += 1;
                             } else {
@@ -301,6 +339,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
+                    self.exit_depth();
                     if !matches!(self.peek(), Some(Token::RParen)) {
                         return Err(ParamError::Syntax {
                             expr: self.expr.to_string(),
@@ -333,7 +372,10 @@ fn eval_builtin(name: &str, args: &[f64], expr: &str) -> Result<f64, ParamError>
         if args.len() != n {
             Err(ParamError::Syntax {
                 expr: expr.to_string(),
-                msg: format!("Funktion '{name}' erwartet {n} Argument(e), erhalten: {}", args.len()),
+                msg: format!(
+                    "Funktion '{name}' erwartet {n} Argument(e), erhalten: {}",
+                    args.len()
+                ),
             })
         } else {
             Ok(())
@@ -416,6 +458,7 @@ pub fn eval_expression(expr: &str, env: &HashMap<String, f64>) -> Result<f64, Pa
         expr: trimmed,
         tokens,
         pos: 0,
+        depth: 0,
         env,
     };
     let val = parser.parse_add_sub()?;
@@ -451,86 +494,84 @@ pub fn resolve_parameters(
         }
     }
 
-    let mut resolved = HashMap::new();
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut stack = Vec::new();
-
-    fn visit<'a>(
-        name: &'a str,
-        map: &HashMap<&'a str, &'a GlobalParameter>,
-        duplicates: &HashSet<&'a str>,
-        resolved: &mut HashMap<String, f64>,
-        errors: &mut Vec<(String, ParamError)>,
-        visiting: &mut HashSet<&'a str>,
-        visited: &mut HashSet<&'a str>,
-        stack: &mut Vec<&'a str>,
-    ) {
-        if visited.contains(name) || duplicates.contains(name) {
-            return;
-        }
-        if visiting.contains(name) {
-            let start_idx = stack.iter().position(|&s| s == name).unwrap_or(0);
-            let mut cycle: Vec<&str> = stack[start_idx..].to_vec();
-            cycle.push(name);
-            let cycle_desc = cycle.join(" -> ");
-            // Record the cycle error for EVERY participant so unwinding nodes do not emit
-            // spurious UnknownIdentifier errors.
-            for &member in &stack[start_idx..] {
-                if !errors.iter().any(|(n, _)| n == member) {
-                    errors.push((member.to_string(), ParamError::Cycle(cycle_desc.clone())));
-                }
-            }
-            return;
-        }
-        let Some(param) = map.get(name) else {
-            return;
-        };
-        visiting.insert(name);
-        stack.push(name);
-
-        match extract_identifiers(&param.expr) {
-            Ok(deps) => {
-                for dep in &deps {
-                    if let Some((&dep_key, _)) = map.get_key_value(dep.as_str()) {
-                        visit(
-                            dep_key, map, duplicates, resolved, errors, visiting, visited, stack,
-                        );
-                    }
-                }
-                if !errors.iter().any(|(n, _)| n == name) {
-                    match eval_expression(&param.expr, resolved) {
-                        Ok(v) => {
-                            resolved.insert(name.to_string(), v);
-                        }
-                        Err(e) => {
-                            errors.push((name.to_string(), e));
-                        }
-                    }
-                }
-            }
-            Err(e) => errors.push((name.to_string(), e)),
-        }
-
-        stack.pop();
-        visiting.remove(name);
-        visited.insert(name);
+    struct ResolveState<'a> {
+        map: HashMap<&'a str, &'a GlobalParameter>,
+        duplicates: HashSet<&'a str>,
+        resolved: HashMap<String, f64>,
+        errors: Vec<(String, ParamError)>,
+        visiting: HashSet<&'a str>,
+        visited: HashSet<&'a str>,
+        stack: Vec<&'a str>,
     }
+
+    impl<'a> ResolveState<'a> {
+        fn visit(&mut self, name: &'a str) {
+            if self.visited.contains(name) || self.duplicates.contains(name) {
+                return;
+            }
+            if self.visiting.contains(name) {
+                let start_idx = self.stack.iter().position(|&s| s == name).unwrap_or(0);
+                let mut cycle: Vec<&str> = self.stack[start_idx..].to_vec();
+                cycle.push(name);
+                let cycle_desc = cycle.join(" -> ");
+                // Record the cycle error for EVERY participant so unwinding nodes do not emit
+                // spurious UnknownIdentifier errors.
+                for &member in &self.stack[start_idx..] {
+                    if !self.errors.iter().any(|(n, _)| n == member) {
+                        self.errors
+                            .push((member.to_string(), ParamError::Cycle(cycle_desc.clone())));
+                    }
+                }
+                return;
+            }
+            let Some(&param) = self.map.get(name) else {
+                return;
+            };
+            self.visiting.insert(name);
+            self.stack.push(name);
+
+            match extract_identifiers(&param.expr) {
+                Ok(deps) => {
+                    for dep in &deps {
+                        if let Some((&dep_key, _)) = self.map.get_key_value(dep.as_str()) {
+                            self.visit(dep_key);
+                        }
+                    }
+                    if !self.errors.iter().any(|(n, _)| n == name) {
+                        match eval_expression(&param.expr, &self.resolved) {
+                            Ok(v) => {
+                                self.resolved.insert(name.to_string(), v);
+                            }
+                            Err(e) => {
+                                self.errors.push((name.to_string(), e));
+                            }
+                        }
+                    }
+                }
+                Err(e) => self.errors.push((name.to_string(), e)),
+            }
+
+            self.stack.pop();
+            self.visiting.remove(name);
+            self.visited.insert(name);
+        }
+    }
+
+    let mut state = ResolveState {
+        map,
+        duplicates,
+        resolved: HashMap::new(),
+        errors,
+        visiting: HashSet::new(),
+        visited: HashSet::new(),
+        stack: Vec::new(),
+    };
 
     for p in params {
-        visit(
-            p.name.as_str(),
-            &map,
-            &duplicates,
-            &mut resolved,
-            &mut errors,
-            &mut visiting,
-            &mut visited,
-            &mut stack,
-        );
+        state.visit(p.name.as_str());
     }
 
-    (resolved, errors)
+    (state.resolved, state.errors)
 }
 
 #[cfg(test)]
@@ -607,7 +648,11 @@ mod tests {
             GlobalParameter::new("B", "A * 2"),
         ];
         let (_vals, errs) = resolve_parameters(&cyc);
-        assert_eq!(errs.len(), 2, "expected cycle errors for both A and B: {errs:?}");
+        assert_eq!(
+            errs.len(),
+            2,
+            "expected cycle errors for both A and B: {errs:?}"
+        );
         assert!(
             errs.iter().all(|(_, e)| matches!(e, ParamError::Cycle(_))),
             "all cycle participants must get ParamError::Cycle, got: {errs:?}"
@@ -620,8 +665,52 @@ mod tests {
         ];
         let (_vals, dup_errs) = resolve_parameters(&dups);
         assert!(
-            dup_errs.iter().any(|(n, e)| n == "D" && matches!(e, ParamError::Syntax { .. })),
+            dup_errs
+                .iter()
+                .any(|(n, e)| n == "D" && matches!(e, ParamError::Syntax { .. })),
             "expected duplicate parameter error, got: {dup_errs:?}"
         );
+    }
+
+    #[test]
+    fn rejects_expressions_exceeding_max_nesting_depth() {
+        let env = HashMap::new();
+
+        // Depth within MAX_EXPR_DEPTH (64) must succeed
+        let ok_expr = format!(
+            "{}42{}",
+            "(".repeat(MAX_EXPR_DEPTH),
+            ")".repeat(MAX_EXPR_DEPTH)
+        );
+        assert!((eval_expression(&ok_expr, &env).unwrap() - 42.0).abs() < 1e-12);
+
+        // Parentheses nesting > 64 must return a clean Syntax error instead of overflowing stack
+        let deep_parens = format!(
+            "{}1{}",
+            "(".repeat(MAX_EXPR_DEPTH + 1),
+            ")".repeat(MAX_EXPR_DEPTH + 1)
+        );
+        assert!(matches!(
+            eval_expression(&deep_parens, &env),
+            Err(ParamError::Syntax { .. })
+        ));
+
+        // Deeply nested unary signs > 64 must also be rejected cleanly
+        let deep_unary = format!("{}1", "-".repeat(MAX_EXPR_DEPTH + 1));
+        assert!(matches!(
+            eval_expression(&deep_unary, &env),
+            Err(ParamError::Syntax { .. })
+        ));
+
+        // Deeply nested function calls > 64 must also be rejected cleanly
+        let deep_fn = format!(
+            "{}5{}",
+            "abs(".repeat(MAX_EXPR_DEPTH + 1),
+            ")".repeat(MAX_EXPR_DEPTH + 1)
+        );
+        assert!(matches!(
+            eval_expression(&deep_fn, &env),
+            Err(ParamError::Syntax { .. })
+        ));
     }
 }

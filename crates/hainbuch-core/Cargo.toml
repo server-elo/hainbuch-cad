@@ -10,3 +10,4 @@ hainbuch-sketch = { path = "../hainbuch-sketch" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+flate2 = "1.1"

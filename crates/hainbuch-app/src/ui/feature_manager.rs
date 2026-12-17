@@ -203,316 +203,315 @@ pub fn draw_feature_manager_contents(
     let mut action = FeatureTreeAction::None;
     state.hovered_plane = None;
 
-            // Bauteil Root Node (inline rename on double-click or button)
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("[Teil]").strong().small().color(HAINBUCH_RED));
-                if state.renaming_part {
-                    let edit = ui.text_edit_singleline(&mut state.part_rename_buffer);
-                    if edit.gained_focus() {
-                        ctrl.begin_transaction("Bauteil umbenennen", None);
-                    }
-                    edit.request_focus();
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if enter || esc || edit.lost_focus() {
-                        if !esc && !state.part_rename_buffer.trim().is_empty() {
-                            let new_name = state.part_rename_buffer.trim().to_string();
-                            if new_name != ctrl.doc.name {
-                                if !ctrl.in_transaction() {
-                                    ctrl.begin_transaction("Bauteil umbenennen", None);
-                                }
-                                ctrl.doc.name = new_name;
-                                ctrl.mark_tx_modified_metadata();
-                            }
+    // Bauteil Root Node (inline rename on double-click or button)
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("[Teil]").strong().small().color(HAINBUCH_RED));
+        if state.renaming_part {
+            let edit = ui.text_edit_singleline(&mut state.part_rename_buffer);
+            if edit.gained_focus() {
+                ctrl.begin_transaction("Bauteil umbenennen", None);
+            }
+            edit.request_focus();
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter || esc || edit.lost_focus() {
+                if !esc && !state.part_rename_buffer.trim().is_empty() {
+                    let new_name = state.part_rename_buffer.trim().to_string();
+                    if new_name != ctrl.doc.name {
+                        if !ctrl.in_transaction() {
+                            ctrl.begin_transaction("Bauteil umbenennen", None);
                         }
-                        if esc {
-                            ctrl.rollback_transaction();
-                        } else {
-                            ctrl.commit_transaction();
-                        }
-                        state.renaming_part = false;
+                        ctrl.doc.name = new_name;
+                        ctrl.mark_tx_modified_metadata();
                     }
+                }
+                if esc {
+                    ctrl.rollback_transaction();
                 } else {
-                    let root_lbl = ui
-                        .selectable_label(
-                            false,
-                            RichText::new(&ctrl.doc.name).strong().color(CAD_NAVY),
-                        )
-                        .on_hover_text("Doppelklick zum Umbenennen des Bauteils");
-                    if root_lbl.double_clicked() {
-                        state.renaming_part = true;
-                        state.part_rename_buffer = ctrl.doc.name.clone();
-                    }
-                    root_lbl.context_menu(|ui| {
-                        if ui.button("Bauteil umbenennen").clicked() {
-                            state.renaming_part = true;
-                            state.part_rename_buffer = ctrl.doc.name.clone();
-                            ui.close_menu();
-                        }
-                    });
+                    ctrl.commit_transaction();
+                }
+                state.renaming_part = false;
+            }
+        } else {
+            let root_lbl = ui
+                .selectable_label(
+                    false,
+                    RichText::new(&ctrl.doc.name).strong().color(CAD_NAVY),
+                )
+                .on_hover_text("Doppelklick zum Umbenennen des Bauteils");
+            if root_lbl.double_clicked() {
+                state.renaming_part = true;
+                state.part_rename_buffer = ctrl.doc.name.clone();
+            }
+            root_lbl.context_menu(|ui| {
+                if ui.button("Bauteil umbenennen").clicked() {
+                    state.renaming_part = true;
+                    state.part_rename_buffer = ctrl.doc.name.clone();
+                    ui.close_menu();
                 }
             });
-            ui.label(
-                RichText::new(format!(
-                    "Werkstoff: {} ({:.3} kg)",
-                    ctrl.doc.material.name(),
-                    ctrl.mass_grams / 1000.0
-                ))
-                .small()
-                .color(CAD_MUTED),
-            );
+        }
+    });
+    ui.label(
+        RichText::new(format!(
+            "Werkstoff: {} ({:.3} kg)",
+            ctrl.doc.material.name(),
+            ctrl.mass_grams / 1000.0
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
 
-            // Configurations selector
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Konfig:").small().strong().color(CAD_NAVY));
-                let active_label = ctrl
-                    .doc
-                    .active_configuration
-                    .clone()
-                    .unwrap_or_else(|| "Standard".to_string());
-                let cfg_names: Vec<String> = ctrl
-                    .doc
-                    .configurations
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect();
-                let mut chosen: Option<String> = None;
-                egui::ComboBox::from_id_salt("cfg_combo_v4")
-                    .selected_text(&active_label)
-                    .width(122.0)
-                    .show_ui(ui, |ui| {
-                        for name in &cfg_names {
-                            let sel = ctrl.doc.active_configuration.as_deref() == Some(name);
-                            if ui.selectable_label(sel, name).clicked() {
-                                chosen = Some(name.clone());
+    // Configurations selector
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Konfig:").small().strong().color(CAD_NAVY));
+        let active_label = ctrl
+            .doc
+            .active_configuration
+            .clone()
+            .unwrap_or_else(|| "Standard".to_string());
+        let cfg_names: Vec<String> = ctrl
+            .doc
+            .configurations
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let mut chosen: Option<String> = None;
+        egui::ComboBox::from_id_salt("cfg_combo_v4")
+            .selected_text(&active_label)
+            .width(122.0)
+            .show_ui(ui, |ui| {
+                for name in &cfg_names {
+                    let sel = ctrl.doc.active_configuration.as_deref() == Some(name);
+                    if ui.selectable_label(sel, name).clicked() {
+                        chosen = Some(name.clone());
+                    }
+                }
+            });
+        if let Some(cname) = chosen {
+            ctrl.push_undo_atomic();
+            if ctrl.doc.activate_configuration(&cname) {
+                ctrl.rebuild();
+                action = FeatureTreeAction::Toast(format!("Konfiguration '{cname}' aktiviert"));
+            }
+        }
+        if ui
+            .small_button("+")
+            .on_hover_text("Neue Konfiguration speichern")
+            .clicked()
+        {
+            ctrl.push_undo_labeled("Konfiguration speichern");
+            let next_n = ctrl.doc.configurations.len() + 1;
+            ctrl.doc.save_configuration(format!("Konfig {next_n}"));
+            action =
+                FeatureTreeAction::Toast(format!("Konfiguration 'Konfig {next_n}' gespeichert"));
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("CSV exportieren")
+            .on_hover_text(
+                "Konfigurationstabelle als CSV exportieren (Hainbuch CAD Design-Tabelle)",
+            )
+            .clicked()
+        {
+            let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);
+            if let Some(p) = rfd::FileDialog::new()
+                .set_file_name(format!("{}_konfigurationen.csv", ctrl.doc.name))
+                .add_filter("CSV-Tabelle", &["csv"])
+                .save_file()
+            {
+                match std::fs::write(&p, csv) {
+                    Ok(()) => {
+                        action = FeatureTreeAction::Toast(format!(
+                            "CSV-Konfigurationstabelle exportiert: {}",
+                            p.display()
+                        ));
+                    }
+                    Err(e) => {
+                        action =
+                            FeatureTreeAction::Toast(format!("CSV-Export fehlgeschlagen: {e}"));
+                    }
+                }
+            }
+        }
+        if ui
+            .small_button("CSV importieren")
+            .on_hover_text("Konfigurationen & Parameter aus CSV-Tabelle importieren")
+            .clicked()
+        {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("CSV-Tabelle", &["csv"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&p) {
+                    Ok(csv_text) => {
+                        let pre_snap = ctrl.doc.clone();
+                        match hainbuch_core::design_table::import_configurations_csv(
+                            &mut ctrl.doc,
+                            &csv_text,
+                        ) {
+                            Ok(rep) => {
+                                ctrl.push_undo_snapshot_labeled(
+                                    pre_snap,
+                                    "CSV-Konfigurationstabelle importieren",
+                                );
+                                ctrl.rebuild();
+                                action = FeatureTreeAction::Toast(format!(
+                                    "CSV importiert: {} Konfig., {} Parameter",
+                                    rep.configs_imported, rep.parameters_mapped
+                                ));
+                            }
+                            Err(e) => {
+                                action = FeatureTreeAction::Toast(format!(
+                                    "CSV-Import fehlgeschlagen: {e}"
+                                ));
                             }
                         }
-                    });
-                if let Some(cname) = chosen {
-                    ctrl.push_undo_atomic();
-                    if ctrl.doc.activate_configuration(&cname) {
-                        ctrl.rebuild();
+                    }
+                    Err(e) => {
                         action = FeatureTreeAction::Toast(format!(
-                            "Konfiguration '{cname}' aktiviert"
+                            "CSV konnte nicht gelesen werden: {e}"
                         ));
                     }
                 }
-                if ui.small_button("+").on_hover_text("Neue Konfiguration speichern").clicked() {
-                    ctrl.push_undo_labeled("Konfiguration speichern");
-                    let next_n = ctrl.doc.configurations.len() + 1;
-                    ctrl.doc.save_configuration(format!("Konfig {next_n}"));
-                    action = FeatureTreeAction::Toast(format!(
-                        "Konfiguration 'Konfig {next_n}' gespeichert"
-                    ));
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("CSV exportieren")
-                    .on_hover_text("Konfigurationstabelle als CSV exportieren (Hainbuch CAD Design-Tabelle)")
-                    .clicked()
-                {
-                    let csv = hainbuch_core::design_table::export_configurations_csv(&ctrl.doc);
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}_konfigurationen.csv", ctrl.doc.name))
-                        .add_filter("CSV-Tabelle", &["csv"])
-                        .save_file()
-                    {
-                        match std::fs::write(&p, csv) {
-                            Ok(()) => {
-                                action = FeatureTreeAction::Toast(format!(
-                                    "CSV-Konfigurationstabelle exportiert: {}",
-                                    p.display()
-                                ));
-                            }
-                            Err(e) => {
-                                action = FeatureTreeAction::Toast(format!(
-                                    "CSV-Export fehlgeschlagen: {e}"
-                                ));
-                            }
-                        }
-                    }
-                }
-                if ui
-                    .small_button("CSV importieren")
-                    .on_hover_text("Konfigurationen & Parameter aus CSV-Tabelle importieren")
-                    .clicked()
-                {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("CSV-Tabelle", &["csv"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&p) {
-                            Ok(csv_text) => {
-                                let pre_snap = ctrl.doc.clone();
-                                match hainbuch_core::design_table::import_configurations_csv(
-                                    &mut ctrl.doc,
-                                    &csv_text,
-                                ) {
-                                    Ok(rep) => {
-                                        ctrl.push_undo_snapshot_labeled(
-                                            pre_snap,
-                                            "CSV-Konfigurationstabelle importieren",
-                                        );
-                                        ctrl.rebuild();
-                                        action = FeatureTreeAction::Toast(format!(
-                                            "CSV importiert: {} Konfig., {} Parameter",
-                                            rep.configs_imported, rep.parameters_mapped
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        action = FeatureTreeAction::Toast(format!(
-                                            "CSV-Import fehlgeschlagen: {e}"
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                action = FeatureTreeAction::Toast(format!(
-                                    "CSV konnte nicht gelesen werden: {e}"
-                                ));
-                            }
-                        }
-                    }
-                }
-            });
+            }
+        }
+    });
 
-            // Compact Rollback step bar
-            let total = ctrl.doc.features.len();
-            let current_limit = ctrl.doc.rollback_count.unwrap_or(total).min(total);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Rollback:").strong().small().color(CAD_NAVY));
-                if ui
-                    .add_enabled(current_limit > 0, egui::Button::new("<").small())
-                    .on_hover_text("Ein Feature zurueckrollen")
-                    .clicked()
-                {
-                    if apply_rollback_limit(&mut ctrl.doc, current_limit - 1) {
-                        ctrl.rebuild_no_autosave();
-                    }
-                }
-                if ui
-                    .add_enabled(current_limit < total, egui::Button::new(">").small())
-                    .on_hover_text("Ein Feature vorrollen")
-                    .clicked()
-                {
-                    if apply_rollback_limit(&mut ctrl.doc, current_limit + 1) {
-                        ctrl.rebuild_no_autosave();
-                    }
-                }
-                if ui
-                    .add_enabled(current_limit < total, egui::Button::new("Ende").small())
-                    .on_hover_text("Rollback-Leiste ans Ende setzen")
-                    .clicked()
-                {
-                    if apply_rollback_limit(&mut ctrl.doc, total) {
-                        ctrl.rebuild_no_autosave();
-                    }
-                }
-                ui.label(
-                    RichText::new(format!("{current_limit}/{total}"))
-                        .small()
-                        .color(if current_limit < total {
-                            CAD_AMBER
-                        } else {
-                            CAD_MUTED
-                        }),
-                );
-            });
-
-            ui.separator();
-
-            // Precompute parent/child highlight sets & diagnostic tooltip map
-            let (parents_set, children_set): (HashSet<FeatureId>, HashSet<FeatureId>) =
-                if let Some(sel) = state.selected_feature {
-                    (
-                        ctrl.dag.parents_of(sel).iter().copied().collect(),
-                        ctrl.dag.children_of(sel).iter().copied().collect(),
-                    )
+    // Compact Rollback step bar
+    let total = ctrl.doc.features.len();
+    let current_limit = ctrl.doc.rollback_count.unwrap_or(total).min(total);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Rollback:").strong().small().color(CAD_NAVY));
+        if ui
+            .add_enabled(current_limit > 0, egui::Button::new("<").small())
+            .on_hover_text("Ein Feature zurueckrollen")
+            .clicked()
+            && apply_rollback_limit(&mut ctrl.doc, current_limit - 1)
+        {
+            ctrl.rebuild_no_autosave();
+        }
+        if ui
+            .add_enabled(current_limit < total, egui::Button::new(">").small())
+            .on_hover_text("Ein Feature vorrollen")
+            .clicked()
+            && apply_rollback_limit(&mut ctrl.doc, current_limit + 1)
+        {
+            ctrl.rebuild_no_autosave();
+        }
+        if ui
+            .add_enabled(current_limit < total, egui::Button::new("Ende").small())
+            .on_hover_text("Rollback-Leiste ans Ende setzen")
+            .clicked()
+            && apply_rollback_limit(&mut ctrl.doc, total)
+        {
+            ctrl.rebuild_no_autosave();
+        }
+        ui.label(
+            RichText::new(format!("{current_limit}/{total}"))
+                .small()
+                .color(if current_limit < total {
+                    CAD_AMBER
                 } else {
-                    (HashSet::new(), HashSet::new())
-                };
+                    CAD_MUTED
+                }),
+        );
+    });
 
-            let mut diag_map: HashMap<FeatureId, Vec<String>> = HashMap::new();
-            for d in &ctrl.diagnostics {
-                diag_map
-                    .entry(d.feature_id)
-                    .or_default()
-                    .push(d.message.clone());
+    ui.separator();
+
+    // Precompute parent/child highlight sets & diagnostic tooltip map
+    let (parents_set, children_set): (HashSet<FeatureId>, HashSet<FeatureId>) =
+        if let Some(sel) = state.selected_feature {
+            (
+                ctrl.dag.parents_of(sel).iter().copied().collect(),
+                ctrl.dag.children_of(sel).iter().copied().collect(),
+            )
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
+
+    let mut diag_map: HashMap<FeatureId, Vec<String>> = HashMap::new();
+    for d in &ctrl.diagnostics {
+        diag_map
+            .entry(d.feature_id)
+            .or_default()
+            .push(d.message.clone());
+    }
+
+    // Nest sketches consumed by a 3D feature directly underneath their parent feature
+    let mut nested_sketches: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
+    let mut consumed_sketch_ids: HashSet<FeatureId> = HashSet::new();
+    for f in &ctrl.doc.features {
+        let sk_opt = match f.kind {
+            FeatureKind::ExtrudeBoss { sketch_id, .. }
+            | FeatureKind::ExtrudeCut { sketch_id, .. }
+            | FeatureKind::RevolveBoss { sketch_id, .. }
+            | FeatureKind::RevolveCut { sketch_id, .. }
+            | FeatureKind::SweepProfile { sketch_id, .. } => Some(sketch_id),
+            _ => None,
+        };
+        if let Some(sid) = sk_opt {
+            if !consumed_sketch_ids.contains(&sid) {
+                consumed_sketch_ids.insert(sid);
+                nested_sketches.entry(f.id).or_default().push(sid);
             }
+        }
+    }
 
-            // Nest sketches consumed by a 3D feature directly underneath their parent feature
-            let mut nested_sketches: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
-            let mut consumed_sketch_ids: HashSet<FeatureId> = HashSet::new();
-            for f in &ctrl.doc.features {
-                let sk_opt = match f.kind {
-                    FeatureKind::ExtrudeBoss { sketch_id, .. }
-                    | FeatureKind::ExtrudeCut { sketch_id, .. }
-                    | FeatureKind::RevolveBoss { sketch_id, .. }
-                    | FeatureKind::RevolveCut { sketch_id, .. }
-                    | FeatureKind::SweepProfile { sketch_id, .. } => Some(sketch_id),
-                    _ => None,
-                };
-                if let Some(sid) = sk_opt {
-                    if !consumed_sketch_ids.contains(&sid) {
-                        consumed_sketch_ids.insert(sid);
-                        nested_sketches.entry(f.id).or_default().push(sid);
-                    }
-                }
-            }
+    // Collect user reference geometry items for Bezugselemente section
+    let user_ref_items: Vec<(FeatureId, String, u8, bool, String)> = ctrl
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::RefPlane { visible, .. } => Some((
+                f.id,
+                f.name.clone(),
+                0u8,
+                *visible && !f.suppressed,
+                "Benutzer-Referenzebene".to_string(),
+            )),
+            FeatureKind::RefAxis { origin, direction } => Some((
+                f.id,
+                f.name.clone(),
+                1u8,
+                !f.suppressed,
+                format!(
+                    "Ursprung ({:.1}, {:.1}, {:.1}) | Dir ({:.2}, {:.2}, {:.2})",
+                    origin[0], origin[1], origin[2], direction[0], direction[1], direction[2]
+                ),
+            )),
+            FeatureKind::RefPoint { position } => Some((
+                f.id,
+                f.name.clone(),
+                2u8,
+                !f.suppressed,
+                format!(
+                    "Punkt ({:.1}, {:.1}, {:.1}) mm",
+                    position[0], position[1], position[2]
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
 
-            // Collect user reference geometry items for Bezugselemente section
-            let user_ref_items: Vec<(FeatureId, String, u8, bool, String)> = ctrl
-                .doc
-                .features
-                .iter()
-                .filter_map(|f| match &f.kind {
-                    FeatureKind::RefPlane { visible, .. } => Some((
-                        f.id,
-                        f.name.clone(),
-                        0u8,
-                        *visible && !f.suppressed,
-                        "Benutzer-Referenzebene".to_string(),
-                    )),
-                    FeatureKind::RefAxis { origin, direction } => Some((
-                        f.id,
-                        f.name.clone(),
-                        1u8,
-                        !f.suppressed,
-                        format!(
-                            "Ursprung ({:.1}, {:.1}, {:.1}) | Dir ({:.2}, {:.2}, {:.2})",
-                            origin[0], origin[1], origin[2], direction[0], direction[1], direction[2]
-                        ),
-                    )),
-                    FeatureKind::RefPoint { position } => Some((
-                        f.id,
-                        f.name.clone(),
-                        2u8,
-                        !f.suppressed,
-                        format!(
-                            "Punkt ({:.1}, {:.1}, {:.1}) mm",
-                            position[0], position[1], position[2]
-                        ),
-                    )),
-                    _ => None,
-                })
-                .collect();
+    let mut need_rebuild = false;
+    let mut delete_id: Option<FeatureId> = None;
+    let mut move_op: Option<(FeatureId, usize)> = None;
+    let mut suppress_op: Option<(FeatureId, bool)> = None;
+    let mut assign_folder_op: Option<(FeatureId, Option<String>)> = None;
+    let mut new_rollback_limit: Option<usize> = None;
 
-            let mut need_rebuild = false;
-            let mut delete_id: Option<FeatureId> = None;
-            let mut move_op: Option<(FeatureId, usize)> = None;
-            let mut suppress_op: Option<(FeatureId, bool)> = None;
-            let mut assign_folder_op: Option<(FeatureId, Option<String>)> = None;
-            let mut new_rollback_limit: Option<usize> = None;
+    // Track row rects for interactive drag-and-drop & rollback bar dragging
+    let mut feature_row_rects: Vec<(usize, FeatureId, Rect)> = Vec::new();
+    let pointer_pos = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+    let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
 
-            // Track row rects for interactive drag-and-drop & rollback bar dragging
-            let mut feature_row_rects: Vec<(usize, FeatureId, Rect)> = Vec::new();
-            let pointer_pos = ui
-                .ctx()
-                .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-            let pointer_released = ui.ctx().input(|i| i.pointer.any_released());
-
-            egui::ScrollArea::vertical()
+    egui::ScrollArea::vertical()
                 .id_salt("feature_tree_scroll_v4")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1059,67 +1058,66 @@ pub fn draw_feature_manager_contents(
                     }
                 });
 
-            // Apply deferred tree mutations atomically
-            if let Some(lim) = new_rollback_limit {
-                if apply_rollback_limit(&mut ctrl.doc, lim) {
-                    ctrl.rebuild_no_autosave();
-                    let shown = ctrl.doc.rollback_count.unwrap_or(total);
+    // Apply deferred tree mutations atomically
+    if let Some(lim) = new_rollback_limit {
+        if apply_rollback_limit(&mut ctrl.doc, lim) {
+            ctrl.rebuild_no_autosave();
+            let shown = ctrl.doc.rollback_count.unwrap_or(total);
+            action =
+                FeatureTreeAction::Toast(format!("Rollback-Leiste auf {shown}/{total} gesetzt"));
+        }
+    }
+    if let Some((fid, sup)) = suppress_op {
+        ctrl.push_undo_atomic();
+        match ctrl.doc.set_feature_suppressed_checked(fid, sup) {
+            Ok(cascaded) => {
+                if !cascaded.is_empty() {
                     action = FeatureTreeAction::Toast(format!(
-                        "Rollback-Leiste auf {shown}/{total} gesetzt"
+                        "Feature #{fid} + {} abhaengige Kinder unterdrueckt",
+                        cascaded.len()
                     ));
                 }
+                need_rebuild = true;
             }
-            if let Some((fid, sup)) = suppress_op {
-                ctrl.push_undo_atomic();
-                match ctrl.doc.set_feature_suppressed_checked(fid, sup) {
-                    Ok(cascaded) => {
-                        if !cascaded.is_empty() {
-                            action = FeatureTreeAction::Toast(format!(
-                                "Feature #{fid} + {} abhaengige Kinder unterdrueckt",
-                                cascaded.len()
-                            ));
-                        }
-                        need_rebuild = true;
-                    }
-                    Err(msg) => action = FeatureTreeAction::Toast(msg),
+            Err(msg) => action = FeatureTreeAction::Toast(msg),
+        }
+    }
+    if let Some((mid, target)) = move_op {
+        match try_move_feature_with_undo(ctrl, mid, target) {
+            Ok(()) => {
+                action = FeatureTreeAction::Toast(format!(
+                    "Feature #{mid} auf Position {} verschoben",
+                    target + 1
+                ));
+            }
+            Err(msg) => action = FeatureTreeAction::Toast(msg),
+        }
+    }
+    if let Some((fid, fld)) = assign_folder_op {
+        ctrl.push_undo_atomic();
+        if let Some(f) = ctrl.doc.feature_mut(fid) {
+            f.folder = fld;
+        }
+        ctrl.dirty = true;
+    }
+    if let Some(did) = delete_id {
+        ctrl.push_undo_atomic();
+        match ctrl.doc.delete_feature_checked(did) {
+            Ok(()) => {
+                if state.selected_feature == Some(did) {
+                    state.selected_feature = None;
                 }
+                state.multi_selected.retain(|&x| x != did);
+                need_rebuild = true;
+                action = FeatureTreeAction::Toast(format!("Feature #{did} geloescht"));
             }
-            if let Some((mid, target)) = move_op {
-                match try_move_feature_with_undo(ctrl, mid, target) {
-                    Ok(()) => {
-                        action = FeatureTreeAction::Toast(format!(
-                            "Feature #{mid} auf Position {} verschoben",
-                            target + 1
-                        ));
-                    }
-                    Err(msg) => action = FeatureTreeAction::Toast(msg),
-                }
-            }
-            if let Some((fid, fld)) = assign_folder_op {
-                ctrl.push_undo_atomic();
-                if let Some(f) = ctrl.doc.feature_mut(fid) {
-                    f.folder = fld;
-                }
-                ctrl.dirty = true;
-            }
-            if let Some(did) = delete_id {
-                ctrl.push_undo_atomic();
-                match ctrl.doc.delete_feature_checked(did) {
-                    Ok(()) => {
-                        if state.selected_feature == Some(did) {
-                            state.selected_feature = None;
-                        }
-                        state.multi_selected.retain(|&x| x != did);
-                        need_rebuild = true;
-                        action = FeatureTreeAction::Toast(format!("Feature #{did} geloescht"));
-                    }
-                    Err(msg) => action = FeatureTreeAction::Toast(msg),
-                }
-            }
+            Err(msg) => action = FeatureTreeAction::Toast(msg),
+        }
+    }
 
-            if need_rebuild {
-                ctrl.rebuild();
-            }
+    if need_rebuild {
+        ctrl.rebuild();
+    }
 
     action
 }
@@ -1525,6 +1523,9 @@ mod tests {
             .map(|f| f.id)
             .expect("sample flange has ExtrudeBoss");
         let err = try_move_feature_with_undo(&mut ctrl, extrude_id, 0);
-        assert!(err.is_err(), "DAG must block moving ExtrudeBoss before its sketch");
+        assert!(
+            err.is_err(),
+            "DAG must block moving ExtrudeBoss before its sketch"
+        );
     }
 }

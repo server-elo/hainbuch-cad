@@ -68,7 +68,9 @@ impl AssemblySolidCache {
 
     fn insert_lru(&mut self, key: SolidCacheKey, mut entry: CachedLocalPart) {
         entry.last_used = self.next_tick();
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_ASSEMBLY_SOLID_CACHE_ENTRIES {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_ASSEMBLY_SOLID_CACHE_ENTRIES
+        {
             if let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -181,7 +183,7 @@ fn lookup_cached_part(
     let entry = guard.entries.get_mut(key)?;
     entry.last_used = tick;
     let solid = entry.solid.deep_copy().ok()?;
-    let mp = entry.mass_props.clone();
+    let mp = entry.mass_props;
     let mesh = entry
         .meshes
         .iter()
@@ -246,7 +248,7 @@ fn is_zero_vec3(v: [f64; 3]) -> bool {
 
 #[inline]
 fn translate_mass_props(mp: &MassProperties, p: [f64; 3]) -> MassProperties {
-    let mut out = mp.clone();
+    let mut out = *mp;
     out.center_of_mass = v3_add(mp.center_of_mass, p);
     out.bbox_min = v3_add(mp.bbox_min, p);
     out.bbox_max = v3_add(mp.bbox_max, p);
@@ -344,10 +346,20 @@ impl MateAnchor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MateKind {
-    Rigid { offset_mm: [f64; 3] },
-    Coincident { axis: MateAxis, offset_mm: f64 },
-    Concentric { axis: MateAxis },
-    Distance { axis: MateAxis, distance_mm: f64 },
+    Rigid {
+        offset_mm: [f64; 3],
+    },
+    Coincident {
+        axis: MateAxis,
+        offset_mm: f64,
+    },
+    Concentric {
+        axis: MateAxis,
+    },
+    Distance {
+        axis: MateAxis,
+        distance_mm: f64,
+    },
     /// Revolute (hinge) joint: constrains all 3 translations + 2 axis tilts (5 DOF),
     /// leaving 1 rotational DOF free about the mate axis.
     Revolute {
@@ -362,11 +374,25 @@ pub enum MateKind {
         #[serde(default)]
         angle_deg: f64,
     },
-    Parallel { axis: MateAxis },
-    Perpendicular { axis: MateAxis },
-    Angle { axis: MateAxis, angle_deg: f64 },
-    LimitDistance { axis: MateAxis, min_mm: f64, max_mm: f64 },
-    GearRatio { axis: MateAxis, ratio: f64 },
+    Parallel {
+        axis: MateAxis,
+    },
+    Perpendicular {
+        axis: MateAxis,
+    },
+    Angle {
+        axis: MateAxis,
+        angle_deg: f64,
+    },
+    LimitDistance {
+        axis: MateAxis,
+        min_mm: f64,
+        max_mm: f64,
+    },
+    GearRatio {
+        axis: MateAxis,
+        ratio: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,6 +652,7 @@ impl AssemblyDocument {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_part_component(
         &mut self,
         name: impl Into<String>,
@@ -653,6 +680,7 @@ impl AssemblyDocument {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_step_component(
         &mut self,
         name: impl Into<String>,
@@ -680,6 +708,7 @@ impl AssemblyDocument {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_subassembly_component(
         &mut self,
         name: impl Into<String>,
@@ -965,7 +994,8 @@ impl AssemblyDocument {
         // 1. Build 6-DOF SE(3) pose state (translation + unit quaternion) for all active components
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
-        let mut active_ids: std::collections::HashSet<ComponentId> = std::collections::HashSet::new();
+        let mut active_ids: std::collections::HashSet<ComponentId> =
+            std::collections::HashSet::new();
         let mut fixed_poses: HashMap<ComponentId, Pose3D> = HashMap::new();
         let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
         let mut free_ids: Vec<ComponentId> = Vec::new();
@@ -1040,146 +1070,154 @@ impl AssemblyDocument {
         // Optional `frozen_bases` locks each mate's `(ua, va)` tangent basis during finite-difference
         // Jacobian evaluation so `ortho_basis` threshold switching at `|n[0]| == 0.8` never injects
         // a discontinuous Jacobian jump.
-        let eval_residuals_with_bases = |poses: &[Pose3D],
-                                         frozen_bases: Option<&[([f64; 3], [f64; 3])]>|
-         -> (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>) {
-            let mut buf = ResidualBuf {
-                scaled: Vec::new(),
-                raw: Vec::new(),
-                is_ang: Vec::new(),
-            };
-            let mut spans = Vec::with_capacity(active_mates.len());
-
-            for (mi, &(_, mate)) in active_mates.iter().enumerate() {
-                let start = buf.scaled.len();
-                let pa_pose = eval_pose(poses, mate.comp_a);
-                let pb_pose = eval_pose(poses, mate.comp_b);
-
-                let default_axis = match &mate.kind {
-                    MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
-                    MateKind::Coincident { axis, .. }
-                    | MateKind::Concentric { axis }
-                    | MateKind::Distance { axis, .. }
-                    | MateKind::Revolute { axis, .. }
-                    | MateKind::Slider { axis, .. }
-                    | MateKind::Parallel { axis }
-                    | MateKind::Perpendicular { axis }
-                    | MateKind::Angle { axis, .. }
-                    | MateKind::LimitDistance { axis, .. }
-                    | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+        type ResidualEval = (Vec<f64>, Vec<f64>, Vec<bool>, Vec<(usize, usize)>);
+        let eval_residuals_with_bases =
+            |poses: &[Pose3D], frozen_bases: Option<&[([f64; 3], [f64; 3])]>| -> ResidualEval {
+                let mut buf = ResidualBuf {
+                    scaled: Vec::new(),
+                    raw: Vec::new(),
+                    is_ang: Vec::new(),
                 };
-                let anc_a = mate
-                    .anchor_a
-                    .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
-                let anc_b = mate
-                    .anchor_b
-                    .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                let mut spans = Vec::with_capacity(active_mates.len());
 
-                // Transform local anchor points & unit axes into world space via exact SO(3) quaternions
-                let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
-                let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
-                let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
-                let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
-                let (ua, va) = if let Some(fb) = frozen_bases {
-                    // Gram-Schmidt re-orthogonalize frozen tangent basis against perturbed wa_n smoothly
-                    let u0 = fb[mi].0;
-                    let d = v3_dot(u0, wa_n);
-                    let u_proj = [u0[0] - d * wa_n[0], u0[1] - d * wa_n[1], u0[2] - d * wa_n[2]];
-                    let u_len = v3_dot(u_proj, u_proj).sqrt();
-                    if u_len > 1e-8 {
-                        let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
-                        (u, v3_cross(wa_n, u))
+                for (mi, &(_, mate)) in active_mates.iter().enumerate() {
+                    let start = buf.scaled.len();
+                    let pa_pose = eval_pose(poses, mate.comp_a);
+                    let pb_pose = eval_pose(poses, mate.comp_b);
+
+                    let default_axis = match &mate.kind {
+                        MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+                        MateKind::Coincident { axis, .. }
+                        | MateKind::Concentric { axis }
+                        | MateKind::Distance { axis, .. }
+                        | MateKind::Revolute { axis, .. }
+                        | MateKind::Slider { axis, .. }
+                        | MateKind::Parallel { axis }
+                        | MateKind::Perpendicular { axis }
+                        | MateKind::Angle { axis, .. }
+                        | MateKind::LimitDistance { axis, .. }
+                        | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+                    };
+                    let anc_a = mate
+                        .anchor_a
+                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                    let anc_b = mate
+                        .anchor_b
+                        .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+
+                    // Transform local anchor points & unit axes into world space via exact SO(3) quaternions
+                    let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
+                    let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
+                    let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+                    let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
+                    let (ua, va) = if let Some(fb) = frozen_bases {
+                        // Gram-Schmidt re-orthogonalize frozen tangent basis against perturbed wa_n smoothly
+                        let u0 = fb[mi].0;
+                        let d = v3_dot(u0, wa_n);
+                        let u_proj = [
+                            u0[0] - d * wa_n[0],
+                            u0[1] - d * wa_n[1],
+                            u0[2] - d * wa_n[2],
+                        ];
+                        let u_len = v3_dot(u_proj, u_proj).sqrt();
+                        if u_len > 1e-8 {
+                            let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
+                            (u, v3_cross(wa_n, u))
+                        } else {
+                            ortho_basis(wa_n)
+                        }
                     } else {
                         ortho_basis(wa_n)
-                    }
-                } else {
-                    ortho_basis(wa_n)
-                };
-                let dp = v3_sub(wb_p, wa_p);
+                    };
+                    let dp = v3_sub(wb_p, wa_p);
 
-                match &mate.kind {
-                    MateKind::Rigid { offset_mm } => {
-                        let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
-                        let err_p = v3_sub(wb_p, target);
-                        for k in 0..3 {
-                            buf.lin(err_p[k]);
+                    match &mate.kind {
+                        MateKind::Rigid { offset_mm } => {
+                            let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
+                            let err_p = v3_sub(wb_p, target);
+                            for &e in &err_p {
+                                buf.lin(e);
+                            }
+                            let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
+                            let rv = q_rel.to_rotvec();
+                            for &r in &rv {
+                                buf.ang(r);
+                            }
                         }
-                        let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
-                        let rv = q_rel.to_rotvec();
-                        for k in 0..3 {
-                            buf.ang(rv[k]);
+                        MateKind::Coincident { offset_mm, .. } => {
+                            buf.lin(v3_dot(dp, wa_n) - *offset_mm);
+                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                            buf.ang(ea);
+                            buf.ang(eb);
+                        }
+                        MateKind::Concentric { .. } => {
+                            buf.lin(v3_dot(dp, ua));
+                            buf.lin(v3_dot(dp, va));
+                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                            buf.ang(ea);
+                            buf.ang(eb);
+                        }
+                        MateKind::Distance { distance_mm, .. } => {
+                            buf.lin(v3_dot(dp, wa_n) - *distance_mm);
+                        }
+                        MateKind::Revolute {
+                            axial_offset_mm, ..
+                        } => {
+                            // True Revolute (Hinge) joint: locks all 3 translations + 2 axis tilts = 5 constraints.
+                            // Rotation about the mate axis `wa_n` remains FREE (1 rotational DOF).
+                            buf.lin(v3_dot(dp, ua));
+                            buf.lin(v3_dot(dp, va));
+                            buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
+                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                            buf.ang(ea);
+                            buf.ang(eb);
+                        }
+                        MateKind::Slider { angle_deg, .. } => {
+                            // True Prismatic (Slider) joint: locks 2 transverse translations + all 3 rotations = 5 constraints.
+                            // Translation along the mate axis `wa_n` remains FREE (1 translational DOF).
+                            buf.lin(v3_dot(dp, ua));
+                            buf.lin(v3_dot(dp, va));
+                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                            buf.ang(ea);
+                            buf.ang(eb);
+                            let rel_rad =
+                                twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+                            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
+                        }
+                        MateKind::Parallel { .. } => {
+                            let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                            buf.ang(ea);
+                            buf.ang(eb);
+                        }
+                        MateKind::Perpendicular { .. } => {
+                            buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin());
+                        }
+                        MateKind::Angle { angle_deg, .. } => {
+                            let rel_rad =
+                                twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+                            buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
+                        }
+                        MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                            let rel = v3_dot(dp, wa_n);
+                            if rel < *min_mm {
+                                buf.lin(rel - *min_mm);
+                            } else if rel > *max_mm {
+                                buf.lin(rel - *max_mm);
+                            } else {
+                                buf.lin(0.0);
+                            }
+                        }
+                        MateKind::GearRatio { axis, ratio } => {
+                            let ax = axis.unit_vec();
+                            let ta = twist_between_frames(Quat::IDENTITY, ax, pa_pose.q, ax);
+                            let tb = twist_between_frames(Quat::IDENTITY, ax, pb_pose.q, ax);
+                            buf.ang(wrap_rad(tb + ta * (*ratio)));
                         }
                     }
-                    MateKind::Coincident { offset_mm, .. } => {
-                        buf.lin(v3_dot(dp, wa_n) - *offset_mm);
-                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                        buf.ang(ea);
-                        buf.ang(eb);
-                    }
-                    MateKind::Concentric { .. } => {
-                        buf.lin(v3_dot(dp, ua));
-                        buf.lin(v3_dot(dp, va));
-                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                        buf.ang(ea);
-                        buf.ang(eb);
-                    }
-                    MateKind::Distance { distance_mm, .. } => {
-                        buf.lin(v3_dot(dp, wa_n) - *distance_mm);
-                    }
-                    MateKind::Revolute { axial_offset_mm, .. } => {
-                        // True Revolute (Hinge) joint: locks all 3 translations + 2 axis tilts = 5 constraints.
-                        // Rotation about the mate axis `wa_n` remains FREE (1 rotational DOF).
-                        buf.lin(v3_dot(dp, ua));
-                        buf.lin(v3_dot(dp, va));
-                        buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
-                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                        buf.ang(ea);
-                        buf.ang(eb);
-                    }
-                    MateKind::Slider { angle_deg, .. } => {
-                        // True Prismatic (Slider) joint: locks 2 transverse translations + all 3 rotations = 5 constraints.
-                        // Translation along the mate axis `wa_n` remains FREE (1 translational DOF).
-                        buf.lin(v3_dot(dp, ua));
-                        buf.lin(v3_dot(dp, va));
-                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                        buf.ang(ea);
-                        buf.ang(eb);
-                        let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
-                        buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
-                    }
-                    MateKind::Parallel { .. } => {
-                        let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
-                        buf.ang(ea);
-                        buf.ang(eb);
-                    }
-                    MateKind::Perpendicular { .. } => {
-                        buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin());
-                    }
-                    MateKind::Angle { angle_deg, .. } => {
-                        let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
-                        buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
-                    }
-                    MateKind::LimitDistance { min_mm, max_mm, .. } => {
-                        let rel = v3_dot(dp, wa_n);
-                        if rel < *min_mm {
-                            buf.lin(rel - *min_mm);
-                        } else if rel > *max_mm {
-                            buf.lin(rel - *max_mm);
-                        } else {
-                            buf.lin(0.0);
-                        }
-                    }
-                    MateKind::GearRatio { axis, ratio } => {
-                        let ax = axis.unit_vec();
-                        let ta = twist_between_frames(Quat::IDENTITY, ax, pa_pose.q, ax);
-                        let tb = twist_between_frames(Quat::IDENTITY, ax, pb_pose.q, ax);
-                        buf.ang(wrap_rad(tb + ta * (*ratio)));
-                    }
+                    spans.push((start, buf.scaled.len() - start));
                 }
-                spans.push((start, buf.scaled.len() - start));
-            }
-            (buf.scaled, buf.raw, buf.is_ang, spans)
-        };
+                (buf.scaled, buf.raw, buf.is_ang, spans)
+            };
         let eval_residuals = |poses: &[Pose3D]| eval_residuals_with_bases(poses, None);
 
         let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
@@ -1399,7 +1437,8 @@ impl AssemblyDocument {
                 .copied()
                 .unwrap_or(("Komponente B", false));
 
-            let (status, severity, cause_de, suggestion_de) = if m_lin_mm > 1e-2 || m_ang_deg > 0.1 {
+            let (status, severity, cause_de, suggestion_de) = if m_lin_mm > 1e-2 || m_ang_deg > 0.1
+            {
                 any_conflicting = true;
                 diagnostics.push(format!(
                     "Konflikt in Verknüpfung '{}': Restfehler {:.3} mm / {:.2}°",
@@ -1585,7 +1624,7 @@ impl AssemblyDocument {
                                     insert_cached_part(
                                         key.clone(),
                                         solid,
-                                        out.mass_props.clone(),
+                                        out.mass_props,
                                         Some((deflection_bits, out.mesh.clone())),
                                         raw_diags,
                                     );
@@ -1621,34 +1660,14 @@ impl AssemblyDocument {
                             if let Some((solid, mp, mesh, _)) =
                                 lookup_cached_part(key, deflection_bits)
                             {
-                                (
-                                    Some(solid),
-                                    Some(mp),
-                                    mesh,
-                                    step_mat,
-                                    None,
-                                    key_opt,
-                                )
+                                (Some(solid), Some(mp), mesh, step_mat, None, key_opt)
                             } else {
                                 record_cache_miss();
                                 match crate::import_cad_file(path) {
                                     Ok(s) => {
                                         let mp = s.mass_properties();
-                                        insert_cached_part(
-                                            key.clone(),
-                                            &s,
-                                            mp.clone(),
-                                            None,
-                                            Vec::new(),
-                                        );
-                                        (
-                                            Some(s),
-                                            Some(mp),
-                                            None,
-                                            step_mat,
-                                            None,
-                                            key_opt,
-                                        )
+                                        insert_cached_part(key.clone(), &s, mp, None, Vec::new());
+                                        (Some(s), Some(mp), None, step_mat, None, key_opt)
                                     }
                                     Err(e) => {
                                         diagnostics.push(format!(
@@ -1663,14 +1682,7 @@ impl AssemblyDocument {
                             match crate::import_cad_file(path) {
                                 Ok(s) => {
                                     let mp = s.mass_properties();
-                                    (
-                                        Some(s),
-                                        Some(mp),
-                                        None,
-                                        step_mat,
-                                        None,
-                                        None,
-                                    )
+                                    (Some(s), Some(mp), None, step_mat, None, None)
                                 }
                                 Err(e) => {
                                     diagnostics.push(format!(
@@ -1771,7 +1783,11 @@ impl AssemblyDocument {
                     } else {
                         mp.center_of_mass
                     };
-                    let vol = if sub_vol > 0.0 { sub_vol } else { mp.volume_mm3 };
+                    let vol = if sub_vol > 0.0 {
+                        sub_vol
+                    } else {
+                        mp.volume_mm3
+                    };
                     (sub_mass, vol, world_cog, Some(sbom))
                 } else {
                     let mg = (mp.volume_mm3 / 1000.0) * mat_kind.density_g_cm3();
@@ -2073,13 +2089,18 @@ impl AssemblyDocument {
                     if !bom_map.contains_key(&key) {
                         bom_order.push(key.clone());
                     }
-                    let entry = bom_map
-                        .entry(key)
-                        .or_insert((0, item.unit_mass_grams, item.volume_cm3));
+                    let entry =
+                        bom_map
+                            .entry(key)
+                            .or_insert((0, item.unit_mass_grams, item.volume_cm3));
                     entry.0 += item.quantity;
                 }
             } else {
-                let key = (b.part_number.clone(), b.name.clone(), b.material_name.clone());
+                let key = (
+                    b.part_number.clone(),
+                    b.name.clone(),
+                    b.material_name.clone(),
+                );
                 if !bom_map.contains_key(&key) {
                     bom_order.push(key.clone());
                 }
@@ -2142,6 +2163,7 @@ impl AssemblyDocument {
 /// Sweeps a single assembly component across `steps` kinematic frames (translation along or rotation
 /// around an arbitrary 3D axis) and evaluates exact OCCT volumetric collisions and minimum clearance
 /// at every frame.
+#[allow(clippy::too_many_arguments)]
 pub fn run_motion_study(
     doc: &AssemblyDocument,
     component_id: &str,
@@ -2473,9 +2495,24 @@ impl Quat {
             deg[1].to_radians() * 0.5,
             deg[2].to_radians() * 0.5,
         );
-        let qx = Self { w: hx.cos(), x: hx.sin(), y: 0.0, z: 0.0 };
-        let qy = Self { w: hy.cos(), x: 0.0, y: hy.sin(), z: 0.0 };
-        let qz = Self { w: hz.cos(), x: 0.0, y: 0.0, z: hz.sin() };
+        let qx = Self {
+            w: hx.cos(),
+            x: hx.sin(),
+            y: 0.0,
+            z: 0.0,
+        };
+        let qy = Self {
+            w: hy.cos(),
+            x: 0.0,
+            y: hy.sin(),
+            z: 0.0,
+        };
+        let qz = Self {
+            w: hz.cos(),
+            x: 0.0,
+            y: 0.0,
+            z: hz.sin(),
+        };
         qz.mul(qy).mul(qx).normalized()
     }
 
@@ -2648,7 +2685,11 @@ fn twist_between_frames(qa: Quat, local_ax_a: [f64; 3], qb: Quat, local_ax_b: [f
     if tb_norm < 1e-9 {
         return 0.0;
     }
-    let tb = [tb_proj[0] / tb_norm, tb_proj[1] / tb_norm, tb_proj[2] / tb_norm];
+    let tb = [
+        tb_proj[0] / tb_norm,
+        tb_proj[1] / tb_norm,
+        tb_proj[2] / tb_norm,
+    ];
     let sin_a = v3_dot(wa_n, v3_cross(ta, tb));
     let cos_a = v3_dot(ta, tb);
     sin_a.atan2(cos_a)
@@ -2879,7 +2920,9 @@ fn dense_nullspace_subset(
 }
 
 pub fn bom_to_csv(bom: &[BomItem]) -> String {
-    let mut out = String::from("Pos;Artikelnummer;Benennung;Werkstoff;Menge;Einzelmasse_g;Gesamtmasse_g;Volumen_cm3\n");
+    let mut out = String::from(
+        "Pos;Artikelnummer;Benennung;Werkstoff;Menge;Einzelmasse_g;Gesamtmasse_g;Volumen_cm3\n",
+    );
     for row in bom {
         out.push_str(&format!(
             "{};{};{};{};{};{:.1};{:.1};{:.2}\n",
@@ -2907,8 +2950,16 @@ mod tests {
         assert_eq!(out.components.len(), 4);
         assert_eq!(out.bom.len(), 4);
         assert!(out.total_mass_grams > 1000.0);
-        let hits: Vec<_> = out.collisions.iter().filter(|c| c.report.interferes).collect();
-        assert!(hits.is_empty(), "expected 0 collisions in default assembly, got: {:?}", hits);
+        let hits: Vec<_> = out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "expected 0 collisions in default assembly, got: {:?}",
+            hits
+        );
         assert!(out.compound_solid.is_some());
         let csv = bom_to_csv(&out.bom);
         assert!(csv.contains("HB-1001-DN110"));
@@ -2926,8 +2977,15 @@ mod tests {
             }
         }
         let out = asm.solve_and_build(0.3);
-        let hits: Vec<_> = out.collisions.iter().filter(|c| c.report.interferes).collect();
-        assert!(!hits.is_empty(), "expected volumetric collision when collet overlaps flange");
+        let hits: Vec<_> = out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
+        assert!(
+            !hits.is_empty(),
+            "expected volumetric collision when collet overlaps flange"
+        );
         assert!(hits[0].report.interference_volume_mm3 > 100.0);
     }
 
@@ -2948,13 +3006,54 @@ mod tests {
     fn subassembly_limit_gear_mates_clearance_and_cog() {
         let mut sub = AssemblyDocument::empty("SubSpindle");
         let base_part = PartDocument::sample_hainbuch_flange();
-        sub.add_part_component("FlanschSub", "SUB-01", base_part.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7, 0.7, 0.75]);
+        sub.add_part_component(
+            "FlanschSub",
+            "SUB-01",
+            base_part.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7, 0.7, 0.75],
+        );
 
         let mut top = AssemblyDocument::empty("TopMachine");
-        let c1 = top.add_subassembly_component("SpindelBaugruppe", "ASM-100", sub, [0.0, 0.0, 0.0], [0.0; 3], true, [0.7, 0.7, 0.75]);
-        let c2 = top.add_part_component("Gegenstueck", "PRT-200", base_part, [0.0, 200.0, 0.0], [0.0; 3], false, [0.8, 0.2, 0.2]);
-        top.add_mate("LimitY", c1, c2, MateKind::LimitDistance { axis: MateAxis::Y, min_mm: 70.0, max_mm: 120.0 });
-        top.add_mate("GearY", c1, c2, MateKind::GearRatio { axis: MateAxis::Y, ratio: 2.0 });
+        let c1 = top.add_subassembly_component(
+            "SpindelBaugruppe",
+            "ASM-100",
+            sub,
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7, 0.7, 0.75],
+        );
+        let c2 = top.add_part_component(
+            "Gegenstueck",
+            "PRT-200",
+            base_part,
+            [0.0, 200.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8, 0.2, 0.2],
+        );
+        top.add_mate(
+            "LimitY",
+            c1,
+            c2,
+            MateKind::LimitDistance {
+                axis: MateAxis::Y,
+                min_mm: 70.0,
+                max_mm: 120.0,
+            },
+        );
+        top.add_mate(
+            "GearY",
+            c1,
+            c2,
+            MateKind::GearRatio {
+                axis: MateAxis::Y,
+                ratio: 2.0,
+            },
+        );
 
         let out = top.solve_and_build(0.35);
         assert_eq!(out.components.len(), 2);
@@ -2972,28 +3071,101 @@ mod tests {
         // Case 1: TWO duplicate Coincident(Y) mates MUST NOT falsely report 0 remaining DOF!
         // Rank of two identical Coincident(Y) mates is 3 -> remaining DOF = 3, status = OverConstrained.
         let mut red_asm = AssemblyDocument::empty("RedundantTest");
-        let a = red_asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-        let b = red_asm.add_part_component("PartB", "B", base_part.clone(), [10.0, 50.0, 0.0], [5.0, 0.0, 0.0], false, [0.8; 3]);
-        red_asm.add_mate("Coinc1", a, b, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 20.0 });
-        red_asm.add_mate("Coinc2_Dup", a, b, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 20.0 });
+        let a = red_asm.add_part_component(
+            "Base",
+            "A",
+            base_part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let b = red_asm.add_part_component(
+            "PartB",
+            "B",
+            base_part.clone(),
+            [10.0, 50.0, 0.0],
+            [5.0, 0.0, 0.0],
+            false,
+            [0.8; 3],
+        );
+        red_asm.add_mate(
+            "Coinc1",
+            a,
+            b,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 20.0,
+            },
+        );
+        red_asm.add_mate(
+            "Coinc2_Dup",
+            a,
+            b,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 20.0,
+            },
+        );
         let out_red = red_asm.solve_and_build(0.4);
         assert_eq!(out_red.solve_status, AssemblySolveStatus::OverConstrained);
-        assert_eq!(out_red.total_remaining_dof, 3, "duplicate Coincident(Y) must leave 3 DOF, not 0");
-        assert_eq!(out_red.dof_status.get(&b), Some(&ComponentDofStatus::UnderConstrained(3)));
+        assert_eq!(
+            out_red.total_remaining_dof, 3,
+            "duplicate Coincident(Y) must leave 3 DOF, not 0"
+        );
+        assert_eq!(
+            out_red.dof_status.get(&b),
+            Some(&ComponentDofStatus::UnderConstrained(3))
+        );
         assert_eq!(out_red.mate_diagnostics[0].status, MateStatus::Satisfied);
         assert_eq!(out_red.mate_diagnostics[1].status, MateStatus::Redundant);
         assert!(out_red.mate_residual_mm < 1e-4);
 
         // Case 2: Conflicting Distance(Y, 40) + Distance(Y, 80) MUST report Inconsistent + Conflicting mates!
         let mut conf_asm = AssemblyDocument::empty("ConflictTest");
-        let ca = conf_asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-        let cb = conf_asm.add_part_component("PartB", "B", base_part, [0.0, 50.0, 0.0], [0.0; 3], false, [0.8; 3]);
-        conf_asm.add_mate("Dist40", ca, cb, MateKind::Distance { axis: MateAxis::Y, distance_mm: 40.0 });
-        conf_asm.add_mate("Dist80", ca, cb, MateKind::Distance { axis: MateAxis::Y, distance_mm: 80.0 });
+        let ca = conf_asm.add_part_component(
+            "Base",
+            "A",
+            base_part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let cb = conf_asm.add_part_component(
+            "PartB",
+            "B",
+            base_part,
+            [0.0, 50.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        conf_asm.add_mate(
+            "Dist40",
+            ca,
+            cb,
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 40.0,
+            },
+        );
+        conf_asm.add_mate(
+            "Dist80",
+            ca,
+            cb,
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 80.0,
+            },
+        );
         let out_conf = conf_asm.solve_and_build(0.4);
         assert_eq!(out_conf.solve_status, AssemblySolveStatus::Inconsistent);
         assert!(out_conf.mate_residual_mm > 15.0);
-        assert!(out_conf.mate_diagnostics.iter().all(|d| d.status == MateStatus::Conflicting));
+        assert!(out_conf
+            .mate_diagnostics
+            .iter()
+            .all(|d| d.status == MateStatus::Conflicting));
     }
 
     #[test]
@@ -3001,29 +3173,79 @@ mod tests {
         let base_part = PartDocument::sample_hainbuch_flange();
         let mut asm = AssemblyDocument::empty("Rotated3DMateTest");
         let rot_a = [30.0, 10.0, 45.0];
-        let a = asm.add_part_component("TiltedBase", "A", base_part.clone(), [15.0, -5.0, 8.0], rot_a, true, [0.7; 3]);
-        let b = asm.add_part_component("FreeSpindle", "B", base_part, [80.0, -40.0, 50.0], [20.0, -35.0, 15.0], false, [0.8; 3]);
+        let a = asm.add_part_component(
+            "TiltedBase",
+            "A",
+            base_part.clone(),
+            [15.0, -5.0, 8.0],
+            rot_a,
+            true,
+            [0.7; 3],
+        );
+        let b = asm.add_part_component(
+            "FreeSpindle",
+            "B",
+            base_part,
+            [80.0, -40.0, 50.0],
+            [20.0, -35.0, 15.0],
+            false,
+            [0.8; 3],
+        );
 
         let anc_a = MateAnchor::new([10.0, 20.0, 5.0], [0.0, 1.0, 0.0]);
         let anc_b = MateAnchor::new([0.0, -15.0, 0.0], [0.0, 1.0, 0.0]);
-        asm.add_geometric_mate("GeoConcentric", a, b, MateKind::Concentric { axis: MateAxis::Y }, Some(anc_a), Some(anc_b));
-        asm.add_geometric_mate("GeoDist12", a, b, MateKind::Distance { axis: MateAxis::Y, distance_mm: 12.0 }, Some(anc_a), Some(anc_b));
+        asm.add_geometric_mate(
+            "GeoConcentric",
+            a,
+            b,
+            MateKind::Concentric { axis: MateAxis::Y },
+            Some(anc_a),
+            Some(anc_b),
+        );
+        asm.add_geometric_mate(
+            "GeoDist12",
+            a,
+            b,
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 12.0,
+            },
+            Some(anc_a),
+            Some(anc_b),
+        );
 
         let out = asm.solve_and_build(0.4);
         assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
-        assert_eq!(out.total_remaining_dof, 1, "expected 1 spin DOF around tilted 3D axis");
-        assert!(out.mate_residual_mm < 1e-4, "linear residual too high: {} mm", out.mate_residual_mm);
-        assert!(out.mate_angular_residual_deg < 1e-3, "angular residual too high: {} deg", out.mate_angular_residual_deg);
+        assert_eq!(
+            out.total_remaining_dof, 1,
+            "expected 1 spin DOF around tilted 3D axis"
+        );
+        assert!(
+            out.mate_residual_mm < 1e-4,
+            "linear residual too high: {} mm",
+            out.mate_residual_mm
+        );
+        assert!(
+            out.mate_angular_residual_deg < 1e-3,
+            "angular residual too high: {} deg",
+            out.mate_angular_residual_deg
+        );
 
         // Verify exact 3D world-space alignment of the two local anchors
         let qa = Quat::from_euler_xyz_deg(rot_a);
         let qb = Quat::from_euler_xyz_deg(out.components[1].rotation_deg);
         let wa_n = qa.rot_vec(anc_a.axis);
         let wb_n = qb.rot_vec(anc_b.axis);
-        assert!((v3_dot(wa_n, wb_n) - 1.0).abs() < 1e-5, "3D axes not aligned");
+        assert!(
+            (v3_dot(wa_n, wb_n) - 1.0).abs() < 1e-5,
+            "3D axes not aligned"
+        );
 
         let wa_p = v3_add([15.0, -5.0, 8.0], qa.rot_vec(anc_a.origin_mm));
-        let wb_p = v3_add(out.components[1].translation_mm, qb.rot_vec(anc_b.origin_mm));
+        let wb_p = v3_add(
+            out.components[1].translation_mm,
+            qb.rot_vec(anc_b.origin_mm),
+        );
         let sep = v3_sub(wb_p, wa_p);
         let expected_sep = [wa_n[0] * 12.0, wa_n[1] * 12.0, wa_n[2] * 12.0];
         let pos_err = v3_dot(v3_sub(sep, expected_sep), v3_sub(sep, expected_sep)).sqrt();
@@ -3037,63 +3259,196 @@ mod tests {
         // 1. REVOLUTE JOINT: perturb axial Y, transverse X/Z, tilt X/Z, AND spin around Y (37 deg & -112 deg)
         for &spin_deg in &[37.0_f64, -112.0_f64] {
             let mut asm = AssemblyDocument::empty("RevoluteDofTest");
-            let a = asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-            let b = asm.add_part_component("Rotor", "B", base_part.clone(), [15.0, 42.0, -9.0], [18.0, spin_deg, -14.0], false, [0.8; 3]);
-            asm.add_mate("HingeY", a, b, MateKind::Revolute { axis: MateAxis::Y, axial_offset_mm: 20.0 });
+            let a = asm.add_part_component(
+                "Base",
+                "A",
+                base_part.clone(),
+                [0.0; 3],
+                [0.0; 3],
+                true,
+                [0.7; 3],
+            );
+            let b = asm.add_part_component(
+                "Rotor",
+                "B",
+                base_part.clone(),
+                [15.0, 42.0, -9.0],
+                [18.0, spin_deg, -14.0],
+                false,
+                [0.8; 3],
+            );
+            asm.add_mate(
+                "HingeY",
+                a,
+                b,
+                MateKind::Revolute {
+                    axis: MateAxis::Y,
+                    axial_offset_mm: 20.0,
+                },
+            );
             let out = asm.solve_and_build(0.5);
             assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
-            assert_eq!(out.total_remaining_dof, 1, "Revolute must leave exactly 1 rotational DOF");
+            assert_eq!(
+                out.total_remaining_dof, 1,
+                "Revolute must leave exactly 1 rotational DOF"
+            );
             assert!(out.mate_residual_mm < 1e-4);
             assert!(out.mate_angular_residual_deg < 1e-3);
             // Axial position MUST be locked to 20.0 mm, transverse to 0.0 mm
             let p = out.components[1].translation_mm;
-            assert!((p[0]).abs() < 1e-3 && (p[1] - 20.0).abs() < 1e-3 && (p[2]).abs() < 1e-3, "Revolute translation not locked: {:?}", p);
+            assert!(
+                (p[0]).abs() < 1e-3 && (p[1] - 20.0).abs() < 1e-3 && (p[2]).abs() < 1e-3,
+                "Revolute translation not locked: {:?}",
+                p
+            );
             // Verify exact SO(3) axis alignment (zero tilt) and preserved free spin around Y
             // (checked via quaternion invariants rather than Euler branches which flip at |ry|>90 deg!)
             let qb = Quat::from_euler_xyz_deg(out.components[1].rotation_deg);
             let wb_n = qb.rot_vec([0.0, 1.0, 0.0]);
-            assert!(wb_n[1] > 0.99999, "Revolute tilt not zeroed: world axis = {:?}", wb_n);
-            let solved_spin = twist_between_frames(Quat::IDENTITY, [0.0, 1.0, 0.0], qb, [0.0, 1.0, 0.0]).to_degrees();
-            let spin_diff = wrap_rad((solved_spin - spin_deg).to_radians()).to_degrees().abs();
-            assert!(spin_diff < 25.0, "Revolute should leave spin free near {spin_deg}, got {solved_spin}");
+            assert!(
+                wb_n[1] > 0.99999,
+                "Revolute tilt not zeroed: world axis = {:?}",
+                wb_n
+            );
+            let solved_spin =
+                twist_between_frames(Quat::IDENTITY, [0.0, 1.0, 0.0], qb, [0.0, 1.0, 0.0])
+                    .to_degrees();
+            let spin_diff = wrap_rad((solved_spin - spin_deg).to_radians())
+                .to_degrees()
+                .abs();
+            assert!(
+                spin_diff < 25.0,
+                "Revolute should leave spin free near {spin_deg}, got {solved_spin}"
+            );
         }
 
         // 2. SLIDER (PRISMATIC) JOINT: perturb axial Y (25 mm & 95 mm), transverse X/Z, AND all 3 rotations
         for &slide_y in &[25.0_f64, 95.0_f64] {
             let mut asm = AssemblyDocument::empty("SliderDofTest");
-            let a = asm.add_part_component("Rail", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-            let b = asm.add_part_component("Carriage", "B", base_part.clone(), [12.0, slide_y, -8.0], [15.0, 40.0, -12.0], false, [0.8; 3]);
-            asm.add_mate("SlideY", a, b, MateKind::Slider { axis: MateAxis::Y, angle_deg: 0.0 });
+            let a = asm.add_part_component(
+                "Rail",
+                "A",
+                base_part.clone(),
+                [0.0; 3],
+                [0.0; 3],
+                true,
+                [0.7; 3],
+            );
+            let b = asm.add_part_component(
+                "Carriage",
+                "B",
+                base_part.clone(),
+                [12.0, slide_y, -8.0],
+                [15.0, 40.0, -12.0],
+                false,
+                [0.8; 3],
+            );
+            asm.add_mate(
+                "SlideY",
+                a,
+                b,
+                MateKind::Slider {
+                    axis: MateAxis::Y,
+                    angle_deg: 0.0,
+                },
+            );
             let out = asm.solve_and_build(0.5);
             assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
-            assert_eq!(out.total_remaining_dof, 1, "Slider must leave exactly 1 translational DOF");
+            assert_eq!(
+                out.total_remaining_dof, 1,
+                "Slider must leave exactly 1 translational DOF"
+            );
             assert!(out.mate_residual_mm < 1e-4);
             assert!(out.mate_angular_residual_deg < 1e-3);
             // Transverse X, Z locked to 0; axial Y MUST stay free at slide_y!
             let p = out.components[1].translation_mm;
-            assert!(p[0].abs() < 1e-3 && p[2].abs() < 1e-3, "Slider transverse not locked: {:?}", p);
-            assert!((p[1] - slide_y).abs() < 1e-3, "Slider must preserve free axial position {slide_y}, got {}", p[1]);
+            assert!(
+                p[0].abs() < 1e-3 && p[2].abs() < 1e-3,
+                "Slider transverse not locked: {:?}",
+                p
+            );
+            assert!(
+                (p[1] - slide_y).abs() < 1e-3,
+                "Slider must preserve free axial position {slide_y}, got {}",
+                p[1]
+            );
             // ALL 3 rotations (including axial spin!) MUST be locked to 0 deg!
             let r = out.components[1].rotation_deg;
-            assert!(r[0].abs() < 1e-2 && r[1].abs() < 1e-2 && r[2].abs() < 1e-2, "Slider must lock all 3 rotations: {:?}", r);
+            assert!(
+                r[0].abs() < 1e-2 && r[1].abs() < 1e-2 && r[2].abs() < 1e-2,
+                "Slider must lock all 3 rotations: {:?}",
+                r
+            );
         }
 
         // 3. 170-deg INVERTED AXIS MUST ALIGN TO +axis (NEVER CONVERGE TO 180-deg ANTIPARALLEL!)
         let mut inv_asm = AssemblyDocument::empty("InvertedAxisTest");
-        let a = inv_asm.add_part_component("Base", "A", base_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-        let b = inv_asm.add_part_component("Flipped", "B", base_part.clone(), [0.0, 30.0, 0.0], [170.0, 0.0, 0.0], false, [0.8; 3]);
-        inv_asm.add_mate("CoincFlip", a, b, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
+        let a = inv_asm.add_part_component(
+            "Base",
+            "A",
+            base_part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let b = inv_asm.add_part_component(
+            "Flipped",
+            "B",
+            base_part.clone(),
+            [0.0, 30.0, 0.0],
+            [170.0, 0.0, 0.0],
+            false,
+            [0.8; 3],
+        );
+        inv_asm.add_mate(
+            "CoincFlip",
+            a,
+            b,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 10.0,
+            },
+        );
         let out_inv = inv_asm.solve_and_build(0.5);
         assert!(out_inv.mate_residual_mm < 1e-3 && out_inv.mate_angular_residual_deg < 0.05);
         let qb = Quat::from_euler_xyz_deg(out_inv.components[1].rotation_deg);
         let wb_n = qb.rot_vec([0.0, 1.0, 0.0]);
-        assert!(wb_n[1] > 0.9999, "170-deg flipped body must align to +Y, not -Y! got {:?}", wb_n);
+        assert!(
+            wb_n[1] > 0.9999,
+            "170-deg flipped body must align to +Y, not -Y! got {:?}",
+            wb_n
+        );
 
         // 4. MULTIPLE FIXED COMPONENTS CONFLICT DETECTION
         let mut two_fix = AssemblyDocument::empty("TwoFixedConflict");
-        let fa = two_fix.add_part_component("FixA", "A", base_part.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
-        let fb = two_fix.add_part_component("FixB", "B", base_part, [0.0, 50.0, 0.0], [0.0; 3], true, [0.8; 3]);
-        two_fix.add_mate("ImpossibleDist", fa, fb, MateKind::Distance { axis: MateAxis::Y, distance_mm: 20.0 });
+        let fa = two_fix.add_part_component(
+            "FixA",
+            "A",
+            base_part.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let fb = two_fix.add_part_component(
+            "FixB",
+            "B",
+            base_part,
+            [0.0, 50.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
+        two_fix.add_mate(
+            "ImpossibleDist",
+            fa,
+            fb,
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 20.0,
+            },
+        );
         let out_two = two_fix.solve_and_build(0.5);
         assert_eq!(out_two.solve_status, AssemblySolveStatus::Inconsistent);
         assert!((out_two.mate_residual_mm - 30.0).abs() < 1e-3);
@@ -3124,15 +3479,44 @@ mod tests {
 
         // Two unfixed parts rigidly mated together -> 6 global floating DOF, NOT FullyConstrained!
         let mut asm = AssemblyDocument::empty("FloatingChain");
-        let a = asm.add_part_component("PartA", "A-1", part.clone(), [0.0, 0.0, 0.0], [0.0; 3], false, [0.7; 3]);
-        let b = asm.add_part_component("PartB", "B-1", part, [0.0, 15.0, 0.0], [0.0; 3], false, [0.8; 3]);
-        asm.add_mate("RigidAB", a, b, MateKind::Rigid { offset_mm: [0.0, 15.0, 0.0] });
+        let a = asm.add_part_component(
+            "PartA",
+            "A-1",
+            part.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.7; 3],
+        );
+        let b = asm.add_part_component(
+            "PartB",
+            "B-1",
+            part,
+            [0.0, 15.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        asm.add_mate(
+            "RigidAB",
+            a,
+            b,
+            MateKind::Rigid {
+                offset_mm: [0.0, 15.0, 0.0],
+            },
+        );
 
         let out = asm.solve_and_build(0.5);
         assert_eq!(out.total_remaining_dof, 6);
         assert_eq!(out.solve_status, AssemblySolveStatus::UnderConstrained);
-        assert_eq!(out.dof_status.get(&a), Some(&ComponentDofStatus::UnderConstrained(6)));
-        assert_eq!(out.dof_status.get(&b), Some(&ComponentDofStatus::UnderConstrained(6)));
+        assert_eq!(
+            out.dof_status.get(&a),
+            Some(&ComponentDofStatus::UnderConstrained(6))
+        );
+        assert_eq!(
+            out.dof_status.get(&b),
+            Some(&ComponentDofStatus::UnderConstrained(6))
+        );
     }
 
     #[test]
@@ -3161,13 +3545,37 @@ mod tests {
         let expected_alu_mass = (4000.0 / 1000.0) * MaterialKind::Aluminum6061.density_g_cm3();
 
         let mut sub = AssemblyDocument::empty("AluSub");
-        sub.add_part_component("AluLeaf", "ALU-01", alu_part.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
+        sub.add_part_component(
+            "AluLeaf",
+            "ALU-01",
+            alu_part.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
 
         let mut top = AssemblyDocument::empty("TopAsm");
         top.exploded_factor = 1.5;
-        let c1 = top.add_subassembly_component("Sub1", "SUB-TOP", sub, [0.0; 3], [0.0; 3], true, [0.7; 3]);
-        let c2 = top.add_part_component("AluLeaf", "ALU-01", alu_part, [0.0, 12.0, 0.0], [0.0; 3], false, [0.8; 3]);
-        top.add_mate("Rigid", c1, c2, MateKind::Rigid { offset_mm: [0.0, 12.0, 0.0] });
+        let c1 = top
+            .add_subassembly_component("Sub1", "SUB-TOP", sub, [0.0; 3], [0.0; 3], true, [0.7; 3]);
+        let c2 = top.add_part_component(
+            "AluLeaf",
+            "ALU-01",
+            alu_part,
+            [0.0, 12.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        top.add_mate(
+            "Rigid",
+            c1,
+            c2,
+            MateKind::Rigid {
+                offset_mm: [0.0, 12.0, 0.0],
+            },
+        );
 
         let out = top.solve_and_build(0.4);
         // Display component is exploded (Y > 40), but compound_solid MUST remain assembled (max Y <= 23)!
@@ -3187,21 +3595,41 @@ mod tests {
     #[test]
     fn aabb_closest_points_and_branch_and_bound_pruning_are_exact() {
         // 1. Overlapping AABBs -> 0.0 distance
-        let (d_ov, _, _) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [5.0, 5.0, 5.0], [15.0, 15.0, 15.0]);
+        let (d_ov, _, _) = aabb_closest_points(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [5.0, 5.0, 5.0],
+            [15.0, 15.0, 15.0],
+        );
         assert_eq!(d_ov, 0.0);
 
         // 2. Touching AABBs along X -> 0.0 distance
-        let (d_touch, pa, pb) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+        let (d_touch, pa, pb) = aabb_closest_points(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [10.0, 0.0, 0.0],
+            [20.0, 10.0, 10.0],
+        );
         assert_eq!(d_touch, 0.0);
         assert!((pa[0] - 10.0).abs() < 1e-12 && (pb[0] - 10.0).abs() < 1e-12);
 
         // 3. Separated along single axis (+Y by 12.5 mm)
-        let (d_y, pa, pb) = aabb_closest_points([-5.0, 0.0, -5.0], [5.0, 10.0, 5.0], [-2.0, 22.5, -2.0], [2.0, 30.0, 2.0]);
+        let (d_y, pa, pb) = aabb_closest_points(
+            [-5.0, 0.0, -5.0],
+            [5.0, 10.0, 5.0],
+            [-2.0, 22.5, -2.0],
+            [2.0, 30.0, 2.0],
+        );
         assert!((d_y - 12.5).abs() < 1e-12);
         assert!((pa[1] - 10.0).abs() < 1e-12 && (pb[1] - 22.5).abs() < 1e-12);
 
         // 4. Separated in 3D by (3, 4, 12) -> exact Euclidean distance 13.0 mm
-        let (d_3d, pa, pb) = aabb_closest_points([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], [13.0, 14.0, 22.0], [20.0, 20.0, 30.0]);
+        let (d_3d, pa, pb) = aabb_closest_points(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [13.0, 14.0, 22.0],
+            [20.0, 20.0, 30.0],
+        );
         assert!((d_3d - 13.0).abs() < 1e-12);
         assert_eq!(pa, [10.0, 10.0, 10.0]);
         assert_eq!(pb, [13.0, 14.0, 22.0]);
@@ -3242,11 +3670,35 @@ mod tests {
         );
 
         let mut asm = AssemblyDocument::empty("CacheConsistencyAsm");
-        asm.add_part_component("B1", "BLK-1", block.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
+        asm.add_part_component(
+            "B1",
+            "BLK-1",
+            block.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
         // Identical part placed 5 mm above -> 2nd instance hits cache on the very same build!
-        asm.add_part_component("B2", "BLK-2", block.clone(), [0.0, 20.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        asm.add_part_component(
+            "B2",
+            "BLK-2",
+            block.clone(),
+            [0.0, 20.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
         // Distant 3rd instance 200 mm away -> exercises branch-and-bound pruning (> 50 mm & > 5 mm)
-        asm.add_part_component("B3", "BLK-3", block, [0.0, 220.0, 0.0], [0.0; 3], true, [0.9; 3]);
+        asm.add_part_component(
+            "B3",
+            "BLK-3",
+            block,
+            [0.0, 220.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.9; 3],
+        );
 
         let (_, hits_before, _) = assembly_solid_cache_stats();
         let out1 = asm.solve_and_build(0.35);
@@ -3273,7 +3725,10 @@ mod tests {
         // Exact min clearance is 5.0 mm between B1 (Y=0..15) and B2 (Y=20..35)
         assert!((out1.min_clearance_mm.unwrap() - 5.0).abs() < 1e-3);
         assert!((out2.min_clearance_mm.unwrap() - 5.0).abs() < 1e-3);
-        assert_eq!(out1.components[0].mesh.indices.len(), out2.components[0].mesh.indices.len());
+        assert_eq!(
+            out1.components[0].mesh.indices.len(),
+            out2.components[0].mesh.indices.len()
+        );
     }
 
     #[test]
@@ -3302,15 +3757,51 @@ mod tests {
 
         let mut asm = AssemblyDocument::empty("MixedDistanceAsm");
         // C1: Y in [0, 20], C2: Y in [15, 35] -> 5 mm volumetric overlap (20*20*5 = 2000 mm3)
-        asm.add_part_component("C1", "C-1", cube.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
-        asm.add_part_component("C2", "C-2", cube.clone(), [0.0, 15.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        asm.add_part_component(
+            "C1",
+            "C-1",
+            cube.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        asm.add_part_component(
+            "C2",
+            "C-2",
+            cube.clone(),
+            [0.0, 15.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
         // C3: Y in [45, 65] -> 10 mm gap above C2 (within 50 mm exact radius)
-        asm.add_part_component("C3", "C-3", cube.clone(), [0.0, 45.0, 0.0], [0.0; 3], true, [0.9; 3]);
+        asm.add_part_component(
+            "C3",
+            "C-3",
+            cube.clone(),
+            [0.0, 45.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.9; 3],
+        );
         // C4: Y in [300, 320] -> 235 mm above C3 (pruned via branch-and-bound)
-        asm.add_part_component("C4", "C-4", cube, [0.0, 300.0, 0.0], [0.0; 3], true, [0.6; 3]);
+        asm.add_part_component(
+            "C4",
+            "C-4",
+            cube,
+            [0.0, 300.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
 
         let out = asm.solve_and_build(0.4);
-        let hits: Vec<_> = out.collisions.iter().filter(|c| c.report.interferes).collect();
+        let hits: Vec<_> = out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .collect();
         assert_eq!(hits.len(), 1, "expected exactly 1 interfering pair (C1-C2)");
         assert!((hits[0].report.interference_volume_mm3 - 2000.0).abs() < 25.0);
         // Closest non-interfering pair is C2-C3 with exact 10.0 mm clearance
@@ -3339,7 +3830,8 @@ mod tests {
             let q_rt = Quat::from_euler_xyz_deg(euler_rt);
             let v1 = q_orig.rot_vec(test_vec);
             let v2 = q_rt.rot_vec(test_vec);
-            let err = ((v1[0] - v2[0]).powi(2) + (v1[1] - v2[1]).powi(2) + (v1[2] - v2[2]).powi(2)).sqrt();
+            let err = ((v1[0] - v2[0]).powi(2) + (v1[1] - v2[1]).powi(2) + (v1[2] - v2[2]).powi(2))
+                .sqrt();
             assert!(
                 err < 1e-6,
                 "gimbal lock round-trip failed for [{rx},{ry},{rz}] -> {:?}, err={err}",
@@ -3352,7 +3844,9 @@ mod tests {
         assert_eq!(wrap_rad(f64::NEG_INFINITY), 0.0);
         assert_eq!(wrap_rad(f64::NAN), 0.0);
         assert!((wrap_rad(3.0 * std::f64::consts::PI) - std::f64::consts::PI).abs() < 1e-12);
-        assert!((wrap_rad(-1.5 * std::f64::consts::PI) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(
+            (wrap_rad(-1.5 * std::f64::consts::PI) - std::f64::consts::FRAC_PI_2).abs() < 1e-12
+        );
 
         // 3. Mates referencing suppressed components must be ignored (no ghost fixed anchor!)
         let mut cube = PartDocument::empty("SupCube");
@@ -3376,12 +3870,38 @@ mod tests {
             },
         );
         let mut asm = AssemblyDocument::empty("SuppressedMateTest");
-        let id_ghost = asm.add_part_component("Ghost", "G-1", cube.clone(), [100.0, 0.0, 0.0], [0.0; 3], true, [0.5; 3]);
+        let id_ghost = asm.add_part_component(
+            "Ghost",
+            "G-1",
+            cube.clone(),
+            [100.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.5; 3],
+        );
         asm.components[0].suppressed = true;
-        let id_live = asm.add_part_component("Live", "L-1", cube, [0.0, 0.0, 0.0], [0.0; 3], false, [0.8; 3]);
-        asm.add_mate("GhostRigid", id_ghost, id_live, MateKind::Rigid { offset_mm: [0.0; 3] });
+        let id_live = asm.add_part_component(
+            "Live",
+            "L-1",
+            cube,
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        asm.add_mate(
+            "GhostRigid",
+            id_ghost,
+            id_live,
+            MateKind::Rigid {
+                offset_mm: [0.0; 3],
+            },
+        );
         let out = asm.solve_and_build(0.4);
-        assert!(out.mate_diagnostics.is_empty(), "mate to suppressed component must be inactive");
+        assert!(
+            out.mate_diagnostics.is_empty(),
+            "mate to suppressed component must be inactive"
+        );
         assert!(
             out.components[0].translation_mm[0].abs() < 1e-6,
             "live component must not snap to suppressed ghost anchor: {:?}",
@@ -3389,7 +3909,8 @@ mod tests {
         );
 
         // 4. EmbeddedPart cache key changes when external ImportedStep file changes on disk
-        let tmp_step = std::env::temp_dir().join(format!("hainbuch_cache_inval_{}.step", std::process::id()));
+        let tmp_step =
+            std::env::temp_dir().join(format!("hainbuch_cache_inval_{}.step", std::process::id()));
         let s1 = hainbuch_kernel::BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
         s1.export_step(&tmp_step).unwrap();
         let mut p_doc = PartDocument::empty("StepWrap");
@@ -3404,14 +3925,26 @@ mod tests {
         s2.export_step(&tmp_step).unwrap();
         let k2 = embedded_part_cache_key(&p_doc).unwrap();
         let _ = std::fs::remove_file(&tmp_step);
-        assert_ne!(k1, k2, "EmbeddedPart cache key must invalidate when external STEP file changes");
+        assert_ne!(
+            k1, k2,
+            "EmbeddedPart cache key must invalidate when external STEP file changes"
+        );
 
         // 5. StepFile component respects optional `material` override for BOM/mass
-        let tmp_step2 = std::env::temp_dir().join(format!("hainbuch_step_mat_{}.step", std::process::id()));
+        let tmp_step2 =
+            std::env::temp_dir().join(format!("hainbuch_step_mat_{}.step", std::process::id()));
         let b10 = hainbuch_kernel::BrepSolid::make_box([10.0, 10.0, 10.0], [0.0; 3]).unwrap();
         b10.export_step(&tmp_step2).unwrap();
         let mut mat_asm = AssemblyDocument::empty("StepMatAsm");
-        mat_asm.add_step_component("CfrpBlock", "CF-1", tmp_step2.clone(), [0.0; 3], [0.0; 3], true, [0.2; 3]);
+        mat_asm.add_step_component(
+            "CfrpBlock",
+            "CF-1",
+            tmp_step2.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.2; 3],
+        );
         mat_asm.components[0].material = Some(MaterialKind::CarbonFiberCFRP);
         let mat_out = mat_asm.solve_and_build(0.4);
         let _ = std::fs::remove_file(&tmp_step2);
@@ -3467,16 +4000,30 @@ mod tests {
         );
 
         let mut asm = AssemblyDocument::empty("MiniGearbox");
-        asm.add_part_component("GearA", "GA-01", p1, [0.0, 0.0, 0.0], [0.0; 3], true, [0.82, 0.22, 0.18]);
-        asm.add_part_component("ShaftB", "SB-02", p2, [50.0, 0.0, 0.0], [0.0; 3], true, [0.22, 0.50, 0.85]);
+        asm.add_part_component(
+            "GearA",
+            "GA-01",
+            p1,
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.82, 0.22, 0.18],
+        );
+        asm.add_part_component(
+            "ShaftB",
+            "SB-02",
+            p2,
+            [50.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.22, 0.50, 0.85],
+        );
 
         let out = asm.solve_and_build(0.35);
         assert_eq!(out.component_parts.len(), 2);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "core_flat_asm_export_{}.step",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("core_flat_asm_export_{}.step", std::process::id()));
         out.export_assembly_step(&tmp, &asm.name)
             .expect("export_assembly_step");
         let text = std::fs::read_to_string(&tmp).expect("read step");
@@ -3523,9 +4070,33 @@ mod tests {
 
         // 1) Two fixed components with impossible distance mate -> error diagnostic mentioning fixed parts
         let mut asm_fix = AssemblyDocument::empty("FixedConflictDiag");
-        let a = asm_fix.add_part_component("PlatteA", "P-A", block.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
-        let b = asm_fix.add_part_component("PlatteB", "P-B", block.clone(), [0.0, 40.0, 0.0], [0.0; 3], true, [0.8; 3]);
-        asm_fix.add_mate("Abstand15", a, b, MateKind::Distance { axis: MateAxis::Y, distance_mm: 15.0 });
+        let a = asm_fix.add_part_component(
+            "PlatteA",
+            "P-A",
+            block.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let b = asm_fix.add_part_component(
+            "PlatteB",
+            "P-B",
+            block.clone(),
+            [0.0, 40.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
+        asm_fix.add_mate(
+            "Abstand15",
+            a,
+            b,
+            MateKind::Distance {
+                axis: MateAxis::Y,
+                distance_mm: 15.0,
+            },
+        );
 
         let out_fix = asm_fix.solve_and_build(0.4);
         assert_eq!(out_fix.solve_status, AssemblySolveStatus::Inconsistent);
@@ -3538,10 +4109,42 @@ mod tests {
 
         // 2) Duplicate coincident mate -> warning diagnostic for mate_index 1
         let mut asm_red = AssemblyDocument::empty("RedundantDiag");
-        let ra = asm_red.add_part_component("Base", "B-1", block.clone(), [0.0; 3], [0.0; 3], true, [0.7; 3]);
-        let rb = asm_red.add_part_component("Top", "T-1", block, [0.0, 25.0, 0.0], [0.0; 3], false, [0.8; 3]);
-        asm_red.add_mate("Auflage1", ra, rb, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
-        asm_red.add_mate("Auflage2Dup", ra, rb, MateKind::Coincident { axis: MateAxis::Y, offset_mm: 10.0 });
+        let ra = asm_red.add_part_component(
+            "Base",
+            "B-1",
+            block.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        let rb = asm_red.add_part_component(
+            "Top",
+            "T-1",
+            block,
+            [0.0, 25.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.8; 3],
+        );
+        asm_red.add_mate(
+            "Auflage1",
+            ra,
+            rb,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 10.0,
+            },
+        );
+        asm_red.add_mate(
+            "Auflage2Dup",
+            ra,
+            rb,
+            MateKind::Coincident {
+                axis: MateAxis::Y,
+                offset_mm: 10.0,
+            },
+        );
 
         let out_red = asm_red.solve_and_build(0.4);
         assert_eq!(out_red.solve_status, AssemblySolveStatus::OverConstrained);
@@ -3578,9 +4181,33 @@ mod tests {
         // Each plate uncut volume = 40 * 40 * 15 = 24_000 mm^3
 
         let mut asm = AssemblyDocument::empty("DrilledStack");
-        asm.add_part_component("LowerPlate", "LP-1", plate.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
-        asm.add_part_component("UpperPlate", "UP-2", plate.clone(), [0.0, 16.0, 0.0], [0.0; 3], true, [0.8; 3]);
-        asm.add_part_component("UntargetedPlate", "NT-3", plate, [0.0, 32.0, 0.0], [0.0; 3], true, [0.9; 3]);
+        asm.add_part_component(
+            "LowerPlate",
+            "LP-1",
+            plate.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        asm.add_part_component(
+            "UpperPlate",
+            "UP-2",
+            plate.clone(),
+            [0.0, 16.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
+        asm.add_part_component(
+            "UntargetedPlate",
+            "NT-3",
+            plate,
+            [0.0, 32.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.9; 3],
+        );
 
         // Drill Ø10 mm through LowerPlate + UpperPlate along +Y (depth 40 mm), excluding UntargetedPlate
         asm.assembly_features.push(AssemblyFeature::CutHole {
@@ -3640,8 +4267,24 @@ mod tests {
 
         let mut asm = AssemblyDocument::empty("LinearMotionStudy");
         // Base spans Y=[0..20], Slider starts at Y=[30..50] -> initial clearance = 10 mm
-        asm.add_part_component("Base", "B-1", cube.clone(), [0.0, 0.0, 0.0], [0.0; 3], true, [0.7; 3]);
-        asm.add_part_component("Slider", "S-2", cube, [0.0, 30.0, 0.0], [0.0; 3], true, [0.8; 3]);
+        asm.add_part_component(
+            "Base",
+            "B-1",
+            cube.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.7; 3],
+        );
+        asm.add_part_component(
+            "Slider",
+            "S-2",
+            cube,
+            [0.0, 30.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.8; 3],
+        );
 
         // Sweep Slider downward along -Y from 0 mm to 16 mm in 5 steps: [0, 4, 8, 12, 16]
         // Clearances: 10 mm, 6 mm, 2 mm, COLLISION (2 mm overlap), COLLISION (6 mm overlap)
@@ -3656,7 +4299,10 @@ mod tests {
             5,
         );
         assert_eq!(rep.frames.len(), 5);
-        assert!(rep.any_collision, "expected collision at end of downward sweep");
+        assert!(
+            rep.any_collision,
+            "expected collision at end of downward sweep"
+        );
         assert!(!rep.frames[0].has_collision);
         assert!((rep.frames[0].min_clearance_mm.unwrap() - 10.0).abs() < 1e-2);
         assert!(!rep.frames[1].has_collision);
@@ -3679,7 +4325,10 @@ mod tests {
             4,
         );
         assert_eq!(rot_rep.frames.len(), 4);
-        assert!(!rot_rep.any_collision, "pure Y spin 10 mm above base must stay collision-free");
+        assert!(
+            !rot_rep.any_collision,
+            "pure Y spin 10 mm above base must stay collision-free"
+        );
         assert!((rot_rep.overall_min_clearance_mm.unwrap() - 10.0).abs() < 1e-2);
     }
 }

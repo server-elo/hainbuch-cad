@@ -112,9 +112,7 @@ pub fn pick_sketch_plane_target(
         planes_only,
     );
     let hit_count = plane_hits.len();
-    let plane_hit = plane_hits
-        .get(plane_cycle_idx % hit_count.max(1))
-        .copied();
+    let plane_hit = plane_hits.get(plane_cycle_idx % hit_count.max(1)).copied();
 
     let plane_wins = if planes_only {
         plane_hit.is_some()
@@ -130,7 +128,10 @@ pub fn pick_sketch_plane_target(
     };
 
     if plane_wins {
-        return (plane_hit.map(|ph| SketchPlaneHover::Plane(ph.target)), hit_count);
+        return (
+            plane_hit.map(|ph| SketchPlaneHover::Plane(ph.target)),
+            hit_count,
+        );
     }
 
     if let Some(mh) = mesh_hit {
@@ -161,6 +162,7 @@ pub struct RayPick {
 }
 
 /// Ray-casts against the current B-Rep tessellation using the BVH acceleration structure.
+#[allow(clippy::too_many_arguments)]
 pub fn pick_mesh_bvh(
     mesh: &RenderMesh,
     bvh: &MeshBvh,
@@ -346,6 +348,7 @@ pub fn pick_marquee(
 /// Returns ALL visible `ResolvedRefPlane` hits under cursor `(u, v)` ordered by selection priority:
 /// - In `planes_only` mode, interior hits are first-class and sorted strictly by distance `t`.
 /// - In normal mode, hits near a plane border rank ahead of interior hits so overlapping borders are easy to pick.
+#[allow(clippy::too_many_arguments)]
 pub fn pick_ref_planes_all(
     planes: &[ResolvedRefPlane],
     half_size: f32,
@@ -433,9 +436,11 @@ pub fn pick_ref_plane(
     viewport_w: f32,
     viewport_h: f32,
 ) -> Option<PlanePick> {
-    pick_ref_planes_all(planes, half_size, camera, u, v, viewport_w, viewport_h, false)
-        .into_iter()
-        .next()
+    pick_ref_planes_all(
+        planes, half_size, camera, u, v, viewport_w, viewport_h, false,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Projects a 3D world point to viewport-relative pixel coordinates (returns `None` if behind camera).
@@ -526,7 +531,10 @@ mod tests {
             assert_eq!(hit.target, PlaneTarget::Standard(BasePlane::Front));
             // Ray outside plane half-size must miss
             let miss = pick_ref_plane(&out.resolved_planes, 20.0, &cam, 0.02, 0.02, 800.0, 600.0);
-            assert!(miss.is_none(), "corner ray far outside small plane should miss");
+            assert!(
+                miss.is_none(),
+                "corner ray far outside small plane should miss"
+            );
         }
     }
 
@@ -588,10 +596,7 @@ mod tests {
 
         // awaiting_sketch_plane=true temporarily displays Front, Top, Right + user RefPlane even when hidden
         let sketch_vis = effective_viewport_planes(&out.resolved_planes, false, true, None);
-        let targets: Vec<PlaneTarget> = sketch_vis
-            .iter()
-            .filter_map(plane_target_of)
-            .collect();
+        let targets: Vec<PlaneTarget> = sketch_vis.iter().filter_map(plane_target_of).collect();
         assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Front)));
         assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Top)));
         assert!(targets.contains(&PlaneTarget::Standard(BasePlane::Right)));
@@ -636,7 +641,9 @@ mod tests {
         let tri_center = out
             .mesh
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .find_map(|tri| {
                 let i0 = tri[0] as usize;
                 let i1 = tri[1] as usize;

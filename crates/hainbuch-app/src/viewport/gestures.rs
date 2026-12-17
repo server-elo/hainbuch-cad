@@ -198,9 +198,10 @@ pub fn draw_mouse_gesture_wheel(ui: &egui::Ui, state: &MouseGestureState) {
         return;
     }
 
-    let painter = ui
-        .ctx()
-        .layer_painter(LayerId::new(Order::Foreground, Id::new("sw_mouse_gesture_wheel")));
+    let painter = ui.ctx().layer_painter(LayerId::new(
+        Order::Foreground,
+        Id::new("sw_mouse_gesture_wheel"),
+    ));
     let center = state.origin;
     let n = state.mode.sector_count();
     let step = TAU / (n as f32);
@@ -260,7 +261,10 @@ pub fn draw_mouse_gesture_wheel(ui: &egui::Ui, state: &MouseGestureState) {
     for i in 0..n {
         let boundary_ang = (i as f32) * step - step * 0.5;
         let dir = Vec2::new(boundary_ang.sin(), -boundary_ang.cos());
-        painter.line_segment([center + dir * inner_r, center + dir * outer_r], spoke_stroke);
+        painter.line_segment(
+            [center + dir * inner_r, center + dir * outer_r],
+            spoke_stroke,
+        );
     }
 
     // Pointer guide line from center toward cursor

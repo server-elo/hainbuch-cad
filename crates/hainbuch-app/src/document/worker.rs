@@ -9,6 +9,7 @@ use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
+#[allow(clippy::enum_variant_names)]
 pub enum BackgroundResult {
     FemAnalysis {
         doc_name: String,
@@ -27,18 +28,10 @@ pub enum BackgroundResult {
     },
 }
 
+#[derive(Default)]
 pub struct BackgroundWorker {
     active_label: Option<String>,
     rx: Option<Receiver<BackgroundResult>>,
-}
-
-impl Default for BackgroundWorker {
-    fn default() -> Self {
-        Self {
-            active_label: None,
-            rx: None,
-        }
-    }
 }
 
 impl BackgroundWorker {

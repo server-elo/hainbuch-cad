@@ -59,6 +59,7 @@ impl IsoThreadSpec {
 ///
 /// Ordered with Metric Coarse first, Metric Fine second, and ISO 228 Pipe third so tie-breaking
 /// in diameter matchers naturally prefers standard metric coarse threads.
+#[allow(clippy::approx_constant)]
 pub const ISO_THREAD_SPECS: &[IsoThreadSpec] = &[
     // --- ISO 261 / DIN 13 Metric Coarse (Regelgewinde M2..M36) ---
     IsoThreadSpec {
@@ -1014,9 +1015,9 @@ pub fn cylinder_face_axial_interval(
     // Choose reliable axis reference point: OCCT populates `axis_origin` on the cylinder axis,
     // while minimal synthetic fixtures may leave `axis_origin = [0,0,0]`.
     let raw_origin = to_f64_3(face.axis_origin);
-    let axis_ref = if point_to_axis_dist(centroid, raw_origin, dir) <= r + 0.5 {
-        raw_origin
-    } else if has_bbox && point_to_axis_dist(bbox_center, raw_origin, dir) <= r + 0.5 {
+    let axis_ref = if point_to_axis_dist(centroid, raw_origin, dir) <= r + 0.5
+        || (has_bbox && point_to_axis_dist(bbox_center, raw_origin, dir) <= r + 0.5)
+    {
         raw_origin
     } else if has_bbox {
         bbox_center
@@ -1612,7 +1613,11 @@ fn detect_modeled_3d_helix_clusters(
         let matched_spec = match_helix_to_iso_spec(nom_dia, est_pitch);
         let (designation, pitch_mm, core_dia_mm) = if let Some(spec) = matched_spec {
             nom_dia = spec.nominal_dia_mm;
-            (spec.designation.to_string(), spec.pitch_mm, spec.core_drill_mm)
+            (
+                spec.designation.to_string(),
+                spec.pitch_mm,
+                spec.core_drill_mm,
+            )
         } else {
             // Round to plausible metric values
             let p = (est_pitch * 20.0).round() / 20.0;
@@ -1694,7 +1699,8 @@ fn match_helix_to_iso_spec(est_dia_mm: f64, est_pitch_mm: f64) -> Option<&'stati
             continue;
         }
         // Combined normalized score (prefer nominal diameter match & exact 1x pitch)
-        let score = (err_nom / dia_tol) * 0.7 + (dia_err / dia_tol) * 0.3 + (p_err / spec.pitch_mm) * 2.0;
+        let score =
+            (err_nom / dia_tol) * 0.7 + (dia_err / dia_tol) * 0.3 + (p_err / spec.pitch_mm) * 2.0;
         let replace = match best {
             None => true,
             Some((_, best_score, best_idx)) => {
@@ -1884,8 +1890,10 @@ pub fn recognize_threads_from_mesh(
                     }
                 }
             }
-            let near_start = (ft_max - g.t_min).abs() <= end_tol || (ft_min - g.t_min).abs() <= end_tol;
-            let near_end = (ft_min - g.t_max).abs() <= end_tol || (ft_max - g.t_max).abs() <= end_tol;
+            let near_start =
+                (ft_max - g.t_min).abs() <= end_tol || (ft_min - g.t_min).abs() <= end_tol;
+            let near_end =
+                (ft_min - g.t_max).abs() <= end_tol || (ft_max - g.t_max).abs() <= end_tol;
             if !near_start && !near_end {
                 return false;
             }
@@ -1893,7 +1901,8 @@ pub fn recognize_threads_from_mesh(
                 SurfaceKind::Cone => {
                     // Coaxial lead-in chamfer cone at shaft end
                     let fnrm = v3_normalize(to_f64_3(f.normal)).unwrap_or(g.axis_dir);
-                    v3_dot(fnrm, g.axis_dir).abs() > 0.5 || point_to_axis_dist(fc, g.axis_ref, g.axis_dir) <= radial_tol
+                    v3_dot(fnrm, g.axis_dir).abs() > 0.5
+                        || point_to_axis_dist(fc, g.axis_ref, g.axis_dir) <= radial_tol
                 }
                 SurfaceKind::Cylinder if !f.is_internal => {
                     // Coaxial DIN 76 thread undercut groove (smaller diameter neck beside shaft end)
@@ -2118,7 +2127,10 @@ mod tests {
         assert_eq!(lookup_thread_spec("M8 x 1,25").unwrap().designation, "M8");
         assert_eq!(lookup_thread_spec("M8x1.25 LH").unwrap().designation, "M8");
         assert_eq!(lookup_thread_spec("M8-6H LH").unwrap().designation, "M8");
-        assert_eq!(lookup_thread_spec("M12x1.5-6g-LH").unwrap().designation, "M12x1.5");
+        assert_eq!(
+            lookup_thread_spec("M12x1.5-6g-LH").unwrap().designation,
+            "M12x1.5"
+        );
         assert_eq!(lookup_thread_spec("m10").unwrap().designation, "M10");
         assert_eq!(lookup_thread_spec("M8x1").unwrap().designation, "M8x1.0");
         assert_eq!(lookup_thread_spec("M8×1.0").unwrap().designation, "M8x1.0");
@@ -2137,7 +2149,9 @@ mod tests {
             "M8x1.0"
         );
         assert_eq!(
-            match_internal_core_diameter(11.8, 0.12).unwrap().designation,
+            match_internal_core_diameter(11.8, 0.12)
+                .unwrap()
+                .designation,
             "G1/4"
         );
         assert_eq!(
@@ -2168,8 +2182,14 @@ mod tests {
         assert_eq!(KnurlPattern::LeftRBL.to_kernel_code(), 2);
         assert_eq!(KnurlPattern::RightRBR.to_kernel_code(), 3);
 
-        assert_eq!(KnurlPattern::DiamondRGE.din82_callout(0.8), "RGE 0,8 DIN 82");
-        assert_eq!(KnurlPattern::StraightRAA.din82_callout(1.0), "RAA 1,0 DIN 82");
+        assert_eq!(
+            KnurlPattern::DiamondRGE.din82_callout(0.8),
+            "RGE 0,8 DIN 82"
+        );
+        assert_eq!(
+            KnurlPattern::StraightRAA.din82_callout(1.0),
+            "RAA 1,0 DIN 82"
+        );
         assert_eq!(KnurlPattern::LeftRBL.din82_callout(1.2), "RBL 1,2 DIN 82");
         assert_eq!(KnurlPattern::RightRBR.din82_callout(1.6), "RBR 1,6 DIN 82");
         assert!(!KnurlPattern::DiamondRGE.label_de().is_empty());
@@ -2208,7 +2228,11 @@ mod tests {
             ));
 
             let found = recognize_threads_from_mesh(&mesh, &[]);
-            assert_eq!(found.len(), 1, "axis {ax:?} should detect exactly 1 M8 bore");
+            assert_eq!(
+                found.len(),
+                1,
+                "axis {ax:?} should detect exactly 1 M8 bore"
+            );
             let t = &found[0];
             assert_eq!(t.designation, "M8");
             assert!((t.nominal_dia_mm - 8.0).abs() < 1e-6);
@@ -2247,7 +2271,11 @@ mod tests {
         ));
 
         let found = recognize_threads_from_mesh(&mesh, &[]);
-        assert_eq!(found.len(), 1, "two half-cylinders must merge into one thread");
+        assert_eq!(
+            found.len(),
+            1,
+            "two half-cylinders must merge into one thread"
+        );
         assert_eq!(found[0].designation, "M10");
         assert_eq!(found[0].face_id, 10);
         assert!((found[0].length_mm - 25.0).abs() < 0.1);
@@ -2354,7 +2382,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].designation, "M12");
         assert!(!found[0].is_internal);
-        assert_eq!(found[0].source, ThreadDetectionSource::IsoExternalNominalMatch);
+        assert_eq!(
+            found[0].source,
+            ThreadDetectionSource::IsoExternalNominalMatch
+        );
         assert!((found[0].confidence - 0.65).abs() < 1e-6);
 
         // When explicit feature is present on the same shaft, no duplicate external match is emitted

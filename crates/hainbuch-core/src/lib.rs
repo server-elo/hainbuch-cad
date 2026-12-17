@@ -1443,10 +1443,13 @@ impl PartDocument {
                         | FeatureKind::RevolveBoss { sketch_id, .. }
                         | FeatureKind::RevolveCut { sketch_id, .. }
                         | FeatureKind::SweepProfile { sketch_id, .. } => *sketch_id == pid,
-                        FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.contains(&pid),
-                        FeatureKind::BooleanCombine { secondary_sketch_id, .. } => {
-                            *secondary_sketch_id == pid
+                        FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
+                            sketch_ids.contains(&pid)
                         }
+                        FeatureKind::BooleanCombine {
+                            secondary_sketch_id,
+                            ..
+                        } => *secondary_sketch_id == pid,
                         FeatureKind::CircularBodyPattern { axis_ref, .. } => *axis_ref == Some(pid),
                         _ => false,
                     };
@@ -1480,18 +1483,30 @@ impl PartDocument {
         }
     }
 
-    pub fn set_parameter(&mut self, name: impl Into<String>, expr: impl Into<String>, unit: impl Into<String>, comment: impl Into<String>) {
+    pub fn set_parameter(
+        &mut self,
+        name: impl Into<String>,
+        expr: impl Into<String>,
+        unit: impl Into<String>,
+        comment: impl Into<String>,
+    ) {
         let name = name.into();
         if let Some(p) = self.parameters.iter_mut().find(|p| p.name == name) {
             p.expr = expr.into();
             p.unit = unit.into();
             p.comment = comment.into();
         } else {
-            self.parameters.push(GlobalParameter::with_comment(name, expr, unit, comment));
+            self.parameters
+                .push(GlobalParameter::with_comment(name, expr, unit, comment));
         }
     }
 
-    pub fn bind_parameter(&mut self, feature_id: FeatureId, field: impl Into<String>, expr: impl Into<String>) {
+    pub fn bind_parameter(
+        &mut self,
+        feature_id: FeatureId,
+        field: impl Into<String>,
+        expr: impl Into<String>,
+    ) {
         let field = field.into();
         if let Some(b) = self
             .parameter_bindings
@@ -1515,7 +1530,12 @@ impl PartDocument {
         doc.set_parameter("Flansch_D", "110", "mm", "Aussendurchmesser Grundflansch");
         doc.set_parameter("Flansch_H", "18", "mm", "Flanschhoehe");
         doc.set_parameter("Nabe_H", "28", "mm", "Spannnabenhoehe");
-        doc.set_parameter("Lochkreis_D", "Flansch_D * 0.8", "mm", "Lochkreisdurchmesser 6x M10");
+        doc.set_parameter(
+            "Lochkreis_D",
+            "Flansch_D * 0.8",
+            "mm",
+            "Lochkreisdurchmesser 6x M10",
+        );
         doc.set_parameter("Verrundung_R", "1.0", "mm", "Kantenverrundung");
 
         // 1. Base Flange Sketch (Ø110 mm on Top Plane)
@@ -1633,7 +1653,11 @@ impl PartDocument {
         );
 
         // Live parametric bindings so editing any global flange parameter updates the 3D solid.
-        doc.bind_parameter(sk_base_id, format!("circle_radius:{base_circle_id}"), "Flansch_D * 0.5");
+        doc.bind_parameter(
+            sk_base_id,
+            format!("circle_radius:{base_circle_id}"),
+            "Flansch_D * 0.5",
+        );
         doc.bind_parameter(ext_base_id, "depth_mm", "Flansch_H");
         doc.bind_parameter(sk_hub_id, "offset_mm", "Flansch_H");
         doc.bind_parameter(ext_hub_id, "depth_mm", "Nabe_H");
@@ -1666,7 +1690,12 @@ impl PartDocument {
         let face_signatures = match mesh {
             Some(m) => face_ids
                 .iter()
-                .filter_map(|&fid| m.faces.iter().find(|f| f.id == fid).map(FaceSignature::from))
+                .filter_map(|&fid| {
+                    m.faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -1861,10 +1890,7 @@ impl PartDocument {
         }
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("part");
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("part");
         let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
         std::fs::write(&tmp_path, json)?;
         if let Err(e) = std::fs::rename(&tmp_path, path) {
@@ -1964,7 +1990,7 @@ impl PartDocument {
 
     fn rebuild_impl(
         &self,
-        mut cache: Option<&mut RebuildCache>,
+        cache: Option<&mut RebuildCache>,
         linear_deflection: f64,
     ) -> RebuildOutput {
         let t0 = Instant::now();
@@ -2026,115 +2052,115 @@ impl PartDocument {
             .unwrap_or(eval_features.len())
             .min(eval_features.len());
 
-        let (mut state, feature_timings, reused_features, evaluated_features) =
-            if let Some(c) = cache.as_deref_mut() {
-                let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
-                let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
-                for feat in &eval_features {
-                    let h = prev_hash.and_then(|ph| compute_feature_chain_hash(ph, feat));
-                    chain_hashes.push(h);
-                    prev_hash = h;
-                }
+        let (mut state, feature_timings, reused_features, evaluated_features) = if let Some(c) =
+            cache
+        {
+            let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
+            let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
+            for feat in &eval_features {
+                let h = prev_hash.and_then(|ph| compute_feature_chain_hash(ph, feat));
+                chain_hashes.push(h);
+                prev_hash = h;
+            }
 
-                let mut k = 0usize;
-                while k < c.entries.len()
-                    && k < chain_hashes.len()
-                    && chain_hashes[k] == Some(c.entries[k].chain_hash)
-                {
-                    k += 1;
-                }
-                c.entries.truncate(k);
+            let mut k = 0usize;
+            while k < c.entries.len()
+                && k < chain_hashes.len()
+                && chain_hashes[k] == Some(c.entries[k].chain_hash)
+            {
+                k += 1;
+            }
+            c.entries.truncate(k);
 
-                let mut start = k.min(limit);
-                let mut st = if start > 0 {
-                    match c.entries[start - 1].state.try_clone() {
-                        Ok(cloned) => cloned,
-                        Err(_) => {
-                            c.clear();
-                            start = 0;
-                            EvalState::new()
+            let mut start = k.min(limit);
+            let mut st = if start > 0 {
+                match c.entries[start - 1].state.try_clone() {
+                    Ok(cloned) => cloned,
+                    Err(_) => {
+                        c.clear();
+                        start = 0;
+                        EvalState::new()
+                    }
+                }
+            } else {
+                EvalState::new()
+            };
+
+            let mut timings = Vec::with_capacity(limit);
+            for i in 0..start {
+                let feat = &eval_features[i];
+                let entry_state = &c.entries[i].state;
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: 0.0,
+                    from_cache: true,
+                    face_count: entry_state.last_face_count,
+                    edge_count: entry_state.last_edge_count,
+                });
+            }
+
+            let mut snapshot_ok = true;
+            for i in start..limit {
+                let feat = &eval_features[i];
+                let prev_gen = st.solid_generation;
+                let ft0 = Instant::now();
+                st.apply_feature(feat);
+                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                if st.solid_generation != prev_gen {
+                    st.refresh_topology_counts();
+                }
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: felapsed,
+                    from_cache: false,
+                    face_count: st.last_face_count,
+                    edge_count: st.last_edge_count,
+                });
+                if let Some(ch) = chain_hashes[i] {
+                    if snapshot_ok && i == c.entries.len() && c.entries.len() < MAX_CACHE_ENTRIES {
+                        match st.try_clone() {
+                            Ok(cloned) => c.entries.push(CacheEntry {
+                                chain_hash: ch,
+                                state: cloned,
+                            }),
+                            Err(_) => {
+                                c.clear();
+                                snapshot_ok = false;
+                            }
                         }
                     }
                 } else {
-                    EvalState::new()
-                };
-
-                let mut timings = Vec::with_capacity(limit);
-                for i in 0..start {
-                    let feat = &eval_features[i];
-                    let entry_state = &c.entries[i].state;
-                    timings.push(FeatureTiming {
-                        feature_id: feat.id,
-                        name: feat.name.clone(),
-                        icon: feat.icon().to_string(),
-                        elapsed_ms: 0.0,
-                        from_cache: true,
-                        face_count: entry_state.last_face_count,
-                        edge_count: entry_state.last_edge_count,
-                    });
+                    snapshot_ok = false;
                 }
-
-                let mut snapshot_ok = true;
-                for i in start..limit {
-                    let feat = &eval_features[i];
-                    let prev_gen = st.solid_generation;
-                    let ft0 = Instant::now();
-                    st.apply_feature(feat);
-                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                    if st.solid_generation != prev_gen {
-                        st.refresh_topology_counts();
-                    }
-                    timings.push(FeatureTiming {
-                        feature_id: feat.id,
-                        name: feat.name.clone(),
-                        icon: feat.icon().to_string(),
-                        elapsed_ms: felapsed,
-                        from_cache: false,
-                        face_count: st.last_face_count,
-                        edge_count: st.last_edge_count,
-                    });
-                    if let Some(ch) = chain_hashes[i] {
-                        if snapshot_ok && i == c.entries.len() && c.entries.len() < MAX_CACHE_ENTRIES
-                        {
-                            match st.try_clone() {
-                                Ok(cloned) => c.entries.push(CacheEntry {
-                                    chain_hash: ch,
-                                    state: cloned,
-                                }),
-                                Err(_) => {
-                                    c.clear();
-                                    snapshot_ok = false;
-                                }
-                            }
-                        }
-                    } else {
-                        snapshot_ok = false;
-                    }
+            }
+            (st, timings, start, limit.saturating_sub(start))
+        } else {
+            let mut st = EvalState::new();
+            let mut timings = Vec::with_capacity(limit);
+            for feat in &eval_features[..limit] {
+                let prev_gen = st.solid_generation;
+                let ft0 = Instant::now();
+                st.apply_feature(feat);
+                let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
+                if st.solid_generation != prev_gen {
+                    st.refresh_topology_counts();
                 }
-                (st, timings, start, limit.saturating_sub(start))
-            } else {
-                let mut st = EvalState::new();
-                let mut timings = Vec::with_capacity(limit);
-                for feat in &eval_features[..limit] {
-                    let prev_gen = st.solid_generation;
-                    let ft0 = Instant::now();
-                    st.apply_feature(feat);
-                    let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
-                    if st.solid_generation != prev_gen {
-                        st.refresh_topology_counts();
-                    }
-                    timings.push(FeatureTiming {
-                        feature_id: feat.id,
-                        name: feat.name.clone(),
-                        icon: feat.icon().to_string(),
-                        elapsed_ms: felapsed,
-                        from_cache: false,
-                        face_count: st.last_face_count,
-                        edge_count: st.last_edge_count,
-                    });
-                }
-                (st, timings, 0, limit)
-            };
+                timings.push(FeatureTiming {
+                    feature_id: feat.id,
+                    name: feat.name.clone(),
+                    icon: feat.icon().to_string(),
+                    elapsed_ms: felapsed,
+                    from_cache: false,
+                    face_count: st.last_face_count,
+                    edge_count: st.last_edge_count,
+                });
+            }
+            (st, timings, 0, limit)
+        };
 
         if !pre_diagnostics.is_empty() {
             pre_diagnostics.extend(state.diagnostics);
@@ -2270,18 +2296,32 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::HoleWizard { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::HoleWizard { x_mm, .. }, "x_mm") => *x_mm = val,
         (FeatureKind::HoleWizard { y_mm, .. }, "y_mm") => *y_mm = val,
-        (FeatureKind::HoleWizard { counterbore_dia_mm, .. }, "counterbore_dia_mm") => {
-            *counterbore_dia_mm = val
-        }
-        (FeatureKind::HoleWizard { counterbore_depth_mm, .. }, "counterbore_depth_mm") => {
-            *counterbore_depth_mm = val
-        }
-        (FeatureKind::HoleWizard { countersink_dia_mm, .. }, "countersink_dia_mm") => {
-            *countersink_dia_mm = val
-        }
-        (FeatureKind::HoleWizard { countersink_angle_deg, .. }, "countersink_angle_deg") => {
-            *countersink_angle_deg = val
-        }
+        (
+            FeatureKind::HoleWizard {
+                counterbore_dia_mm, ..
+            },
+            "counterbore_dia_mm",
+        ) => *counterbore_dia_mm = val,
+        (
+            FeatureKind::HoleWizard {
+                counterbore_depth_mm,
+                ..
+            },
+            "counterbore_depth_mm",
+        ) => *counterbore_depth_mm = val,
+        (
+            FeatureKind::HoleWizard {
+                countersink_dia_mm, ..
+            },
+            "countersink_dia_mm",
+        ) => *countersink_dia_mm = val,
+        (
+            FeatureKind::HoleWizard {
+                countersink_angle_deg,
+                ..
+            },
+            "countersink_angle_deg",
+        ) => *countersink_angle_deg = val,
         (FeatureKind::Thread { nominal_dia_mm, .. }, "nominal_dia_mm") => *nominal_dia_mm = val,
         (FeatureKind::Thread { pitch_mm, .. }, "pitch_mm") => *pitch_mm = val,
         (FeatureKind::Thread { length_mm, .. }, "length_mm") => *length_mm = val,
@@ -2297,9 +2337,12 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = val,
         (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = val,
         (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = val,
-        (FeatureKind::CircularHolePattern { bolt_circle_dia_mm, .. }, "bolt_circle_dia_mm") => {
-            *bolt_circle_dia_mm = val
-        }
+        (
+            FeatureKind::CircularHolePattern {
+                bolt_circle_dia_mm, ..
+            },
+            "bolt_circle_dia_mm",
+        ) => *bolt_circle_dia_mm = val,
         (FeatureKind::CircularHolePattern { hole_dia_mm, .. }, "hole_dia_mm") => *hole_dia_mm = val,
         (FeatureKind::CircularHolePattern { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::RevolveBoss { angle_deg, .. }, "angle_deg") => *angle_deg = val,
@@ -2337,10 +2380,7 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
                 _ => {}
             }
         }
-        (
-            FeatureKind::RefPlane { definition, .. },
-            "angle_v_deg",
-        ) => {
+        (FeatureKind::RefPlane { definition, .. }, "angle_v_deg") => {
             if let Some(RefPlaneDef::OffsetAngle { angle_v_deg, .. }) = definition {
                 *angle_v_deg = val;
             }
@@ -2358,9 +2398,12 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::Draft { neutral_plane, .. }, "offset_mm") => neutral_plane.offset_mm = val,
         (FeatureKind::SweepPipe { outer_dia_mm, .. }, "outer_dia_mm") => *outer_dia_mm = val,
         (FeatureKind::SweepPipe { wall_mm, .. }, "wall_mm") => *wall_mm = val,
-        (FeatureKind::CircularBodyPattern { total_angle_deg, .. }, "total_angle_deg") => {
-            *total_angle_deg = val
-        }
+        (
+            FeatureKind::CircularBodyPattern {
+                total_angle_deg, ..
+            },
+            "total_angle_deg",
+        ) => *total_angle_deg = val,
         (FeatureKind::Rib { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::Rib { height_mm, .. }, "height_mm") => *height_mm = val,
         (FeatureKind::BooleanCombine { depth_mm, .. }, "depth_mm") => *depth_mm = val,
@@ -2487,8 +2530,7 @@ impl EvalState {
 
                 match status {
                     SolveStatus::Inconsistent => {
-                        let cids: Vec<String> =
-                            conflicts.iter().map(|c| format!("#{c}")).collect();
+                        let cids: Vec<String> = conflicts.iter().map(|c| format!("#{c}")).collect();
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::SketchInconsistent,
@@ -2570,7 +2612,8 @@ impl EvalState {
                         let (solids, errs) =
                             extrude_profiles_nested(frame, &profiles, depth, *symmetric);
                         for e in errs {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         for part in solids {
                             let next_solid = match self.take_solid() {
@@ -2638,7 +2681,8 @@ impl EvalState {
                         let mut acc = base;
                         let (tools, errs) = extrude_profiles_nested(frame, &profiles, depth, sym);
                         for e in errs {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         for tool in tools {
                             match acc.cut(&tool) {
@@ -2678,13 +2722,9 @@ impl EvalState {
                 countersink_angle_deg,
                 modeled_thread_3d,
             } => {
-                let thread_spec = thread_designation
-                    .as_deref()
-                    .and_then(lookup_thread_spec);
+                let thread_spec = thread_designation.as_deref().and_then(lookup_thread_spec);
                 let eff_dia = if let Some(spec) = thread_spec {
-                    if *diameter_mm <= 0.0
-                        || (*diameter_mm - spec.nominal_dia_mm).abs() < 0.05
-                    {
+                    if *diameter_mm <= 0.0 || (*diameter_mm - spec.nominal_dia_mm).abs() < 0.05 {
                         spec.core_drill_mm
                     } else {
                         *diameter_mm
@@ -2728,9 +2768,13 @@ impl EvalState {
                     match BrepSolid::extrude_circle(frame, [*x_mm, *y_mm], r, d, *through_all) {
                         Ok(hole) => match acc.cut(&hole) {
                             Ok(res) => acc = res,
-                            Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
                         },
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                     if *counterbore_dia_mm > eff_dia && *counterbore_depth_mm > 0.05 {
                         match BrepSolid::extrude_circle(
@@ -2742,11 +2786,13 @@ impl EvalState {
                         ) {
                             Ok(cb) => match acc.cut(&cb) {
                                 Ok(res) => acc = res,
-                                Err(e) => {
-                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
-                                }
+                                Err(e) => self
+                                    .diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             },
-                            Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     }
                     if *countersink_dia_mm > eff_dia + 0.05 {
@@ -2774,27 +2820,30 @@ impl EvalState {
                                         .diagnostics
                                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
                                 },
-                                Err(e) => {
-                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
-                                }
+                                Err(e) => self
+                                    .diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
                     }
 
-                    if let Some(raw_desig) =
-                        thread_designation.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    if let Some(raw_desig) = thread_designation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
-                        let (canon_desig, nom_dia, pitch, core_dia) = if let Some(spec) = thread_spec {
-                            (
-                                spec.designation.to_string(),
-                                spec.nominal_dia_mm,
-                                spec.pitch_mm,
-                                spec.core_drill_mm,
-                            )
-                        } else {
-                            let p = (eff_dia * 0.15).clamp(0.5, 4.0);
-                            (raw_desig.to_string(), eff_dia + p, p, eff_dia)
-                        };
+                        let (canon_desig, nom_dia, pitch, core_dia) =
+                            if let Some(spec) = thread_spec {
+                                (
+                                    spec.designation.to_string(),
+                                    spec.nominal_dia_mm,
+                                    spec.pitch_mm,
+                                    spec.core_drill_mm,
+                                )
+                            } else {
+                                let p = (eff_dia * 0.15).clamp(0.5, 4.0);
+                                (raw_desig.to_string(), eff_dia + p, p, eff_dia)
+                            };
 
                         let hole_world = frame.to_world(*x_mm, *y_mm).to_array();
                         let n = frame.normal;
@@ -2828,7 +2877,8 @@ impl EvalState {
                                 Ok(res) => acc = res,
                                 Err(e) => {
                                     thread_ok = false;
-                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    self.diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
                                 }
                             }
                         }
@@ -2900,18 +2950,19 @@ impl EvalState {
                     let n = *count;
                     let mut acc = base;
                     for i in 0..n {
-                        let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64))
-                            .to_radians();
+                        let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
                         let cx = bcr * ang.cos();
                         let cy = bcr * ang.sin();
                         match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
                             Ok(hole) => match acc.cut(&hole) {
                                 Ok(res) => acc = res,
-                                Err(e) => {
-                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e))
-                                }
+                                Err(e) => self
+                                    .diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             },
-                            Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     }
                     self.set_solid(Some(acc));
@@ -2974,7 +3025,9 @@ impl EvalState {
                         .fillet(&target_ids, *radius_mm);
                     match fillet_res {
                         Ok(res) => self.set_solid(Some(res)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3035,7 +3088,9 @@ impl EvalState {
                         .chamfer(&target_ids, *distance_mm);
                     match chamfer_res {
                         Ok(res) => self.set_solid(Some(res)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3102,7 +3157,9 @@ impl EvalState {
                         .shell(&target_ids, *thickness_mm);
                     match shell_res {
                         Ok(res) => self.set_solid(Some(res)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3147,14 +3204,17 @@ impl EvalState {
                             Some(prev) => match prev.fuse(&part) {
                                 Ok(fused) => Some(fused),
                                 Err(e) => {
-                                    self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    self.diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
                                     Some(prev)
                                 }
                             },
                         };
                         self.set_solid(next_solid);
                     }
-                    Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    Err(e) => self
+                        .diagnostics
+                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
                 }
             }
             FeatureKind::RevolveBoss {
@@ -3239,7 +3299,8 @@ impl EvalState {
                     match base.mirror(plane.to_frame(), *fuse) {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                             self.set_solid(Some(base));
                         }
                     }
@@ -3306,7 +3367,9 @@ impl EvalState {
                             };
                             self.set_solid(next_solid);
                         }
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -3324,7 +3387,8 @@ impl EvalState {
                     match base.draft(neutral_plane.to_frame(), *angle_deg) {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                             self.set_solid(Some(base));
                         }
                     }
@@ -3360,7 +3424,8 @@ impl EvalState {
                     match base.linear_pattern(*count_x, *spacing_x_mm, *count_z, *spacing_z_mm) {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                             self.set_solid(Some(base));
                         }
                     }
@@ -3410,7 +3475,8 @@ impl EvalState {
                         match base.circular_pattern(origin, dir, *count, *total_angle_deg) {
                             Ok(res) => self.set_solid(Some(res)),
                             Err(e) => {
-                                self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                self.diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
                                 self.set_solid(Some(base));
                             }
                         }
@@ -3482,7 +3548,9 @@ impl EvalState {
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
                                     DiagCode::MissingReference,
-                                    format!("Referenzierte Eltern-Bezugsebene #{pid} nicht gefunden"),
+                                    format!(
+                                        "Referenzierte Eltern-Bezugsebene #{pid} nicht gefunden"
+                                    ),
                                 ))
                             }
                         } else {
@@ -3846,7 +3914,9 @@ impl EvalState {
                             };
                             self.set_solid(next_solid);
                         }
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -3912,7 +3982,9 @@ impl EvalState {
                             };
                             self.set_solid(next_solid);
                         }
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3929,14 +4001,17 @@ impl EvalState {
                         Some(prev) => match prev.fuse(&imported) {
                             Ok(fused) => Some(fused),
                             Err(e) => {
-                                self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                                self.diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
                                 Some(prev)
                             }
                         },
                     };
                     self.set_solid(next_solid);
                 }
-                Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                Err(e) => self
+                    .diagnostics
+                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
             FeatureKind::SketchOnFace {
                 face_id,
@@ -3981,7 +4056,9 @@ impl EvalState {
                     self.diagnostics.push(FeatureDiagnostic::warning(
                         feat.id,
                         DiagCode::ReferenceUncertain,
-                        format!("Flächenreferenz #{idx} verschoben/unsicher (Abweichung {diff:.1})"),
+                        format!(
+                            "Flächenreferenz #{idx} verschoben/unsicher (Abweichung {diff:.1})"
+                        ),
                     ));
                 }
                 let resolved_id = res.ids[0];
@@ -4024,8 +4101,7 @@ impl EvalState {
                 self.sketch_reports.insert(feat.id, report);
                 match status {
                     SolveStatus::Inconsistent => {
-                        let cids: Vec<String> =
-                            conflicts.iter().map(|c| format!("#{c}")).collect();
+                        let cids: Vec<String> = conflicts.iter().map(|c| format!("#{c}")).collect();
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::SketchInconsistent,
@@ -4122,14 +4198,16 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let chamfer_res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .chamfer_two_dist(&target_ids, *dist1_mm, *dist2_mm);
+                    let chamfer_res = self.current_solid.as_ref().unwrap().chamfer_two_dist(
+                        &target_ids,
+                        *dist1_mm,
+                        *dist2_mm,
+                    );
                     match chamfer_res {
                         Ok(res) => self.set_solid(Some(res)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -4178,7 +4256,8 @@ impl EvalState {
                         let (sec_parts, errs) =
                             extrude_profiles_nested(frame, &profiles, *depth_mm, *symmetric);
                         for e in errs {
-                            self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e));
+                            self.diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         let mut sec_iter = sec_parts.into_iter();
                         if let Some(mut sec_solid) = sec_iter.next() {
@@ -4739,7 +4818,9 @@ impl EvalState {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::AmbiguousReference,
-                                format!("Flaechenreferenz #{idx} mehrdeutig – bitte neu auswaehlen"),
+                                format!(
+                                    "Flaechenreferenz #{idx} mehrdeutig – bitte neu auswaehlen"
+                                ),
                             ));
                             return;
                         }
@@ -4768,7 +4849,7 @@ impl EvalState {
                         }
                         res.ids
                     } else {
-                        if face_ids.iter().any(|&id| id == 0) {
+                        if face_ids.contains(&0) {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
                                 DiagCode::InvalidParameter,
@@ -4786,7 +4867,9 @@ impl EvalState {
                         .delete_faces(&target_ids);
                     match res {
                         Ok(healed) => self.set_solid(Some(healed)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -4795,10 +4878,7 @@ impl EvalState {
                 face_signature,
                 offset_mm,
             } => {
-                if !offset_mm.is_finite()
-                    || offset_mm.abs() < 1e-4
-                    || offset_mm.abs() > 1e5
-                {
+                if !offset_mm.is_finite() || offset_mm.abs() < 1e-4 || offset_mm.abs() > 1e5 {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
@@ -4857,7 +4937,9 @@ impl EvalState {
                         .move_face(target_id, *offset_mm);
                     match res {
                         Ok(moved) => self.set_solid(Some(moved)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -4950,7 +5032,9 @@ impl EvalState {
                         .split_face(target_id, &frame);
                     match res {
                         Ok(split) => self.set_solid(Some(split)),
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -4968,7 +5052,9 @@ impl EvalState {
                             self.last_heal_report = Some(report);
                             self.set_solid(Some(healed));
                         }
-                        Err(e) => self.diagnostics.push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                     }
                 }
             }
@@ -5017,9 +5103,7 @@ impl EvalState {
             self.diagnostics.push(FeatureDiagnostic::warning(
                 feat_id,
                 DiagCode::ReferenceUncertain,
-                format!(
-                    "Zylinderflächen-Referenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"
-                ),
+                format!("Zylinderflächen-Referenz #{idx} mit Abweichung ({diff:.1} mm) aufgelöst"),
             ));
         }
 
@@ -5126,8 +5210,8 @@ fn estimate_bbox_cross_dia(solid: &BrepSolid, axis_dir: [f64; 3]) -> f64 {
 }
 
 fn plane_frame_from_axis(origin: [f64; 3], axis_dir: [f64; 3]) -> Option<PlaneFrame> {
-    let len = (axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1] + axis_dir[2] * axis_dir[2])
-        .sqrt();
+    let len =
+        (axis_dir[0] * axis_dir[0] + axis_dir[1] * axis_dir[1] + axis_dir[2] * axis_dir[2]).sqrt();
     if !len.is_finite() || len < 1e-9 {
         return None;
     }
@@ -5263,8 +5347,8 @@ fn point_in_polygon_2d(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
         let yi = poly[i][1];
         let xj = poly[j][0];
         let yj = poly[j][1];
-        let intersects = ((yi > pt[1]) != (yj > pt[1]))
-            && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi);
+        let intersects =
+            ((yi > pt[1]) != (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
@@ -5273,7 +5357,11 @@ fn point_in_polygon_2d(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-fn point_in_profile_2d(pt: [f64; 2], container: &ClosedProfile2D, container_poly: &[[f64; 2]]) -> bool {
+fn point_in_profile_2d(
+    pt: [f64; 2],
+    container: &ClosedProfile2D,
+    container_poly: &[[f64; 2]],
+) -> bool {
     match container {
         ClosedProfile2D::Circle { cx, cy, radius, .. } => {
             (pt[0] - cx).hypot(pt[1] - cy) < *radius - 1e-5
@@ -5387,7 +5475,7 @@ fn extrude_profiles_nested(
     let mut solids = Vec::new();
     let mut errs = Vec::new();
     for i in 0..n {
-        if nesting_depth[i] % 2 != 0 {
+        if !nesting_depth[i].is_multiple_of(2) {
             continue;
         }
         let mut solid = match extrude_profile(frame, &profiles[i], depth, symmetric) {
@@ -5542,8 +5630,10 @@ fn resolve_edges(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[EdgeSignature]) -> 
             }
 
             if !sig.adjacent_surface_types.is_empty() && !e.adjacent_surface_types.is_empty() {
-                let mm =
-                    surface_kind_mismatch_count(&sig.adjacent_surface_types, &e.adjacent_surface_types);
+                let mm = surface_kind_mismatch_count(
+                    &sig.adjacent_surface_types,
+                    &e.adjacent_surface_types,
+                );
                 score += 12.0 * (mm as f64);
             }
 
@@ -5565,10 +5655,10 @@ fn resolve_edges(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[EdgeSignature]) -> 
                 missing.push(idx);
             }
             Some(id) => {
-                if second_score < f64::MAX && (second_score - best_score) < 1e-3 + 0.01 * best_score
+                if (second_score < f64::MAX
+                    && (second_score - best_score) < 1e-3 + 0.01 * best_score)
+                    || ids.contains(&id)
                 {
-                    ambiguous.push(idx);
-                } else if ids.contains(&id) {
                     ambiguous.push(idx);
                 } else {
                     if best_score > 10.0 {
@@ -5673,11 +5763,10 @@ fn resolve_faces(mesh: &RenderMesh, raw_ids: &[u32], sigs: &[FaceSignature]) -> 
                 missing.push(idx);
             }
             Some(id) => {
-                if second_score < f64::MAX
-                    && (second_score - best_score) < 1e-3 + 0.01 * best_score.max(0.0)
+                if (second_score < f64::MAX
+                    && (second_score - best_score) < 1e-3 + 0.01 * best_score.max(0.0))
+                    || ids.contains(&id)
                 {
-                    ambiguous.push(idx);
-                } else if ids.contains(&id) {
                     ambiguous.push(idx);
                 } else {
                     if best_score > 10.0 {
@@ -5857,7 +5946,8 @@ mod tests {
 
         // Edit plate width upstream (100 -> 120 mm) and verify targeted fillet still resolves cleanly!
         if let FeatureKind::Sketch { sketch, .. } = &mut doc.features[0].kind {
-            if let hainbuch_sketch::SketchEntity::Rectangle { width, .. } = &mut sketch.entities[0] {
+            if let hainbuch_sketch::SketchEntity::Rectangle { width, .. } = &mut sketch.entities[0]
+            {
                 *width = 120.0;
             }
         }
@@ -6281,8 +6371,8 @@ mod tests {
         let o2 = doc.rebuild_incremental(&mut cache, 0.18);
         assert_eq!(o2.reused_features, n);
         assert_eq!(o2.evaluated_features, 0);
-        let rel_diff = (o1.mass_props.volume_mm3 - o2.mass_props.volume_mm3).abs()
-            / o1.mass_props.volume_mm3;
+        let rel_diff =
+            (o1.mass_props.volume_mm3 - o2.mass_props.volume_mm3).abs() / o1.mass_props.volume_mm3;
         assert!(rel_diff < 1e-9);
 
         // Edit last feature via bound parameter (Fillet radius 1.0 -> 0.8)
@@ -6335,9 +6425,13 @@ mod tests {
         assert!((f.normal[1] - rad.cos()).abs() < 1e-9);
         assert!((f.normal[2] - rad.sin()).abs() < 1e-9);
         // Orthonormality check
-        let len_n = (f.normal[0] * f.normal[0] + f.normal[1] * f.normal[1] + f.normal[2] * f.normal[2]).sqrt();
-        let dot_un = f.u_axis[0] * f.normal[0] + f.u_axis[1] * f.normal[1] + f.u_axis[2] * f.normal[2];
-        let dot_vn = f.v_axis[0] * f.normal[0] + f.v_axis[1] * f.normal[1] + f.v_axis[2] * f.normal[2];
+        let len_n =
+            (f.normal[0] * f.normal[0] + f.normal[1] * f.normal[1] + f.normal[2] * f.normal[2])
+                .sqrt();
+        let dot_un =
+            f.u_axis[0] * f.normal[0] + f.u_axis[1] * f.normal[1] + f.u_axis[2] * f.normal[2];
+        let dot_vn =
+            f.v_axis[0] * f.normal[0] + f.v_axis[1] * f.normal[1] + f.v_axis[2] * f.normal[2];
         assert!((len_n - 1.0).abs() < 1e-9);
         assert!(dot_un.abs() < 1e-9);
         assert!(dot_vn.abs() < 1e-9);
@@ -6503,7 +6597,10 @@ mod tests {
 
         let fid = doc.features[4].id;
         assert!(doc.set_feature_folder(fid, Some("  Bohrungen  ".into())));
-        assert_eq!(doc.feature(fid).unwrap().folder.as_deref(), Some("Bohrungen"));
+        assert_eq!(
+            doc.feature(fid).unwrap().folder.as_deref(),
+            Some("Bohrungen")
+        );
         doc.features[4].name = "Umbenannt".into();
 
         let o2 = doc.rebuild_incremental(&mut cache, 0.18);
@@ -6606,11 +6703,17 @@ mod tests {
         assert!((out1.mass_props.bbox_max[1] - 35.0).abs() < 0.5);
 
         // Increase base block height from 20 -> 45 mm; top boss must ride along to Y=60 mm!
-        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(ext1_id).unwrap().kind {
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } =
+            &mut doc.feature_mut(ext1_id).unwrap().kind
+        {
             *depth_mm = 45.0;
         }
         let out2 = doc.rebuild(0.2);
-        assert!(!out2.has_errors(), "errors after height resize: {:?}", out2.diagnostics);
+        assert!(
+            !out2.has_errors(),
+            "errors after height resize: {:?}",
+            out2.diagnostics
+        );
         assert!(
             (out2.mass_props.bbox_max[1] - 60.0).abs() < 0.5,
             "expected boss to follow face to Y=60, got {}",
@@ -6746,8 +6849,14 @@ mod tests {
         let out = doc.rebuild(0.2);
         // Must report MissingReference errors for both the broken SketchOnFace and downstream ExtrudeBoss
         assert!(out.has_errors());
-        assert!(out.diagnostics.iter().any(|d| d.feature_id == sk2_id && d.code == DiagCode::MissingReference));
-        assert!(out.diagnostics.iter().any(|d| d.feature_id == ext2_id && d.code == DiagCode::MissingReference));
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == sk2_id && d.code == DiagCode::MissingReference));
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.feature_id == ext2_id && d.code == DiagCode::MissingReference));
         // AND last valid solid (20x20x20 = 8,000 mm^3) MUST remain intact — NOT silently extruded on fallback plane!
         assert!(out.solid.is_some());
         assert!(
@@ -6797,7 +6906,9 @@ mod tests {
         assert!(doc.move_feature_checked(f1, 1).is_err());
 
         // Suppressing Sk1 MUST cascade-suppress Boss1 and Fillet1 cleanly!
-        let cascaded = doc.set_feature_suppressed_checked(s1, true).expect("suppress cascade");
+        let cascaded = doc
+            .set_feature_suppressed_checked(s1, true)
+            .expect("suppress cascade");
         assert!(cascaded.contains(&e1));
         assert!(cascaded.contains(&f1));
         assert!(doc.feature(e1).unwrap().suppressed);
@@ -6815,7 +6926,8 @@ mod tests {
         let orig = PartDocument::sample_hainbuch_flange();
         let out_orig = orig.rebuild(0.25);
         let solid_orig = out_orig.solid.expect("flange solid");
-        let step_path = std::env::temp_dir().join(format!("hainbuch_step_rt_{}.step", std::process::id()));
+        let step_path =
+            std::env::temp_dir().join(format!("hainbuch_step_rt_{}.step", std::process::id()));
         solid_orig.export_step(&step_path).expect("export STEP");
 
         let mut reimp = PartDocument::empty("ReimportedFlange");
@@ -6826,14 +6938,25 @@ mod tests {
             },
         );
         let out_imp = reimp.rebuild(0.25);
-        assert!(!out_imp.has_errors(), "reimport errors: {:?}", out_imp.diagnostics);
+        assert!(
+            !out_imp.has_errors(),
+            "reimport errors: {:?}",
+            out_imp.diagnostics
+        );
         let vol_diff_pct = ((out_imp.mass_props.volume_mm3 - out_orig.mass_props.volume_mm3).abs()
             / out_orig.mass_props.volume_mm3)
             * 100.0;
-        assert!(vol_diff_pct < 0.05, "STEP round-trip volume drift {vol_diff_pct:.4}%");
+        assert!(
+            vol_diff_pct < 0.05,
+            "STEP round-trip volume drift {vol_diff_pct:.4}%"
+        );
         for k in 0..3 {
-            assert!((out_imp.mass_props.bbox_min[k] - out_orig.mass_props.bbox_min[k]).abs() < 0.05);
-            assert!((out_imp.mass_props.bbox_max[k] - out_orig.mass_props.bbox_max[k]).abs() < 0.05);
+            assert!(
+                (out_imp.mass_props.bbox_min[k] - out_orig.mass_props.bbox_min[k]).abs() < 0.05
+            );
+            assert!(
+                (out_imp.mass_props.bbox_max[k] - out_orig.mass_props.bbox_max[k]).abs() < 0.05
+            );
         }
 
         // Downstream boolean hole cut MUST succeed cleanly on the re-imported STEP B-Rep solid!
@@ -6855,7 +6978,11 @@ mod tests {
             },
         );
         let out_cut = reimp.rebuild(0.25);
-        assert!(!out_cut.has_errors(), "cut on imported STEP failed: {:?}", out_cut.diagnostics);
+        assert!(
+            !out_cut.has_errors(),
+            "cut on imported STEP failed: {:?}",
+            out_cut.diagnostics
+        );
         assert!(out_cut.mass_props.volume_mm3 < out_imp.mass_props.volume_mm3 - 300.0);
         let _ = std::fs::remove_file(&step_path);
     }
@@ -6961,7 +7088,11 @@ mod tests {
             *offset_mm = 35.0;
         }
         let out2 = doc.rebuild(0.2);
-        assert!(!out2.has_errors(), "errors after plane edit: {:?}", out2.diagnostics);
+        assert!(
+            !out2.has_errors(),
+            "errors after plane edit: {:?}",
+            out2.diagnostics
+        );
         assert!(
             (out2.mass_props.center_of_mass[2] - (-55.0)).abs() < 0.05,
             "expected CoM Z=-55 after RefPlane1 cascade, got {}",
@@ -6969,7 +7100,9 @@ mod tests {
         );
 
         // Suppressing rp1 must cascade-suppress rp2, sk_id, and boss_id!
-        let cascade = doc.set_feature_suppressed_checked(rp1, true).expect("cascade");
+        let cascade = doc
+            .set_feature_suppressed_checked(rp1, true)
+            .expect("cascade");
         assert!(cascade.contains(&rp2));
         assert!(cascade.contains(&sk_id));
         assert!(cascade.contains(&boss_id));
@@ -7045,12 +7178,17 @@ mod tests {
         assert!((o1.mass_props.bbox_max[1] - 42.0).abs() < 0.2);
 
         // Resize Block1 from 20 -> 45 mm: parallel plane shifts to Y=55 -> Zapfen2 top reaches Y=67!
-        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(ext1_id).unwrap().kind
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } =
+            &mut doc.feature_mut(ext1_id).unwrap().kind
         {
             *depth_mm = 45.0;
         }
         let o2 = doc.rebuild(0.2);
-        assert!(!o2.has_errors(), "errors after resize: {:?}", o2.diagnostics);
+        assert!(
+            !o2.has_errors(),
+            "errors after resize: {:?}",
+            o2.diagnostics
+        );
         assert!(
             (o2.mass_props.bbox_max[1] - 67.0).abs() < 0.2,
             "expected bbox_max Y=67 after ParallelToFace tracking, got {}",
@@ -7084,8 +7222,14 @@ mod tests {
             },
         );
         let o3 = doc3.rebuild(0.2);
-        assert!(o3.resolved_planes.iter().any(|p| p.feature_id == Some(good_rp)));
-        assert!(!o3.resolved_planes.iter().any(|p| p.feature_id == Some(bad_rp)));
+        assert!(o3
+            .resolved_planes
+            .iter()
+            .any(|p| p.feature_id == Some(good_rp)));
+        assert!(!o3
+            .resolved_planes
+            .iter()
+            .any(|p| p.feature_id == Some(bad_rp)));
         assert!(o3
             .diagnostics
             .iter()
@@ -7196,7 +7340,11 @@ mod tests {
             *depth_mm = 50.0;
         }
         let o2 = doc.rebuild(0.2);
-        assert!(!o2.has_errors(), "errors after resize: {:?}", o2.diagnostics);
+        assert!(
+            !o2.has_errors(),
+            "errors after resize: {:?}",
+            o2.diagnostics
+        );
         let m2 = o2
             .resolved_planes
             .iter()
@@ -7409,7 +7557,11 @@ mod tests {
     fn sample_flange_global_parameter_edit_updates_3d_volume() {
         let mut doc = PartDocument::sample_hainbuch_flange();
         let out0 = doc.rebuild(0.35);
-        assert!(!out0.has_errors(), "initial flange errors: {:?}", out0.diagnostics);
+        assert!(
+            !out0.has_errors(),
+            "initial flange errors: {:?}",
+            out0.diagnostics
+        );
         let vol0 = out0.mass_props.volume_mm3;
 
         // Increase Flansch_D (110 -> 130), Flansch_H (18 -> 24), Nabe_H (28 -> 34), Verrundung_R (1.0 -> 0.8)
@@ -7419,7 +7571,11 @@ mod tests {
         doc.set_parameter("Verrundung_R", "0.8", "mm", "Kleinere Verrundung");
 
         let out1 = doc.rebuild(0.35);
-        assert!(!out1.has_errors(), "edited flange errors: {:?}", out1.diagnostics);
+        assert!(
+            !out1.has_errors(),
+            "edited flange errors: {:?}",
+            out1.diagnostics
+        );
         let vol1 = out1.mass_props.volume_mm3;
         assert!(
             vol1 > vol0 * 1.45,
@@ -7428,8 +7584,14 @@ mod tests {
         // Verify outer diameter grew to ~130 mm (X/Z span) and total height grew to 24 + 34 = 58 mm
         let span_x = out1.mass_props.bbox_max[0] - out1.mass_props.bbox_min[0];
         let span_y = out1.mass_props.bbox_max[1] - out1.mass_props.bbox_min[1];
-        assert!((span_x - 130.0).abs() < 1.0, "expected OD ~130mm, got {span_x}");
-        assert!((span_y - 58.0).abs() < 1.0, "expected height ~58mm, got {span_y}");
+        assert!(
+            (span_x - 130.0).abs() < 1.0,
+            "expected OD ~130mm, got {span_x}"
+        );
+        assert!(
+            (span_y - 58.0).abs() < 1.0,
+            "expected height ~58mm, got {span_y}"
+        );
     }
 
     #[test]
@@ -7476,7 +7638,11 @@ mod tests {
             },
         );
         let out_rev = doc_rev.rebuild(0.35);
-        assert!(!out_rev.has_errors(), "revolve cut errors: {:?}", out_rev.diagnostics);
+        assert!(
+            !out_rev.has_errors(),
+            "revolve cut errors: {:?}",
+            out_rev.diagnostics
+        );
         // Groove volume = pi * (30^2 - 24^2) * 10 = pi * 324 * 10 ≈ 10178.8 mm^3
         let expected_cut = std::f64::consts::PI * (30.0_f64.powi(2) - 24.0_f64.powi(2)) * 10.0;
         let actual_cut = vol_before - out_rev.mass_props.volume_mm3;
@@ -7506,7 +7672,11 @@ mod tests {
             },
         );
         let out_sw = doc_sw.rebuild(0.35);
-        assert!(!out_sw.has_errors(), "sweep profile errors: {:?}", out_sw.diagnostics);
+        assert!(
+            !out_sw.has_errors(),
+            "sweep profile errors: {:?}",
+            out_sw.diagnostics
+        );
         let expected_sw_vol = 10.0 * 6.0 * 60.0;
         assert!(
             (out_sw.mass_props.volume_mm3 - expected_sw_vol).abs() < 50.0,
@@ -7600,13 +7770,15 @@ mod tests {
 
         // Trying to unsuppress EdgeFillet while BaseBoss is suppressed MUST be rejected!
         assert!(
-            doc.set_feature_suppressed_checked(fillet_id, false).is_err(),
+            doc.set_feature_suppressed_checked(fillet_id, false)
+                .is_err(),
             "unsuppressing body-modifying feature without active base body must fail"
         );
 
         // Unsuppress BaseBoss first, then EdgeFillet succeeds
         doc.set_feature_suppressed_checked(boss_id, false).unwrap();
-        doc.set_feature_suppressed_checked(fillet_id, false).unwrap();
+        doc.set_feature_suppressed_checked(fillet_id, false)
+            .unwrap();
         assert!(!doc.feature(fillet_id).unwrap().suppressed);
     }
 
@@ -7674,8 +7846,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_3d_external_and_internal_thread_knurl_groove_and_threaded_hole_wizard_build_cleanly()
-    {
+    fn explicit_3d_external_and_internal_thread_knurl_groove_and_threaded_hole_wizard_build_cleanly(
+    ) {
         // 1. External shaft (Ø20 mm × 40 mm) with DIN 82 DiamondRGE knurl + DIN 76 groove + stepped M8 external 3D thread
         let mut shaft_doc = PartDocument::empty("KnurlGrooveThreadShaft");
         let mut sk_main = Sketch2D::new();
@@ -8149,8 +8321,14 @@ mod tests {
             },
         );
         let cascade = DependencyGraph::suppression_cascade(&doc.features, b2);
-        assert!(cascade.contains(&sof), "SketchOnFace must cascade with Boss2: {cascade:?}");
-        assert!(cascade.contains(&cut), "ExtrudeCut must cascade with SketchOnFace: {cascade:?}");
+        assert!(
+            cascade.contains(&sof),
+            "SketchOnFace must cascade with Boss2: {cascade:?}"
+        );
+        assert!(
+            cascade.contains(&cut),
+            "ExtrudeCut must cascade with SketchOnFace: {cascade:?}"
+        );
 
         // 2. delete_feature_checked decrements rollback_count when deleting before bar
         let extra = doc.push_feature(
@@ -8224,7 +8402,11 @@ mod tests {
 
         // First cold incremental rebuild: all features evaluated live
         let out1 = doc.rebuild_incremental(&mut cache, 0.3);
-        assert!(!out1.has_errors(), "cold rebuild errors: {:?}", out1.diagnostics);
+        assert!(
+            !out1.has_errors(),
+            "cold rebuild errors: {:?}",
+            out1.diagnostics
+        );
         assert_eq!(out1.feature_timings.len(), doc.features.len());
         assert!(out1.feature_timings.iter().all(|t| !t.from_cache));
         assert!(out1.feature_timings.last().unwrap().face_count > 0);
@@ -8234,14 +8416,22 @@ mod tests {
             .geometry_audit
             .as_ref()
             .expect("rebuild must populate geometry_audit");
-        assert!(audit.is_valid, "sample flange audit failed: {:?}", audit.issues);
+        assert!(
+            audit.is_valid,
+            "sample flange audit failed: {:?}",
+            audit.issues
+        );
         assert_eq!(audit.solid_count, 1);
         assert_eq!(audit.open_shell_count, 0);
 
         // Modify only the final fillet radius -> prefix features must be reused from cache
         doc.set_parameter("Verrundung_R", "0.8", "mm", "Edited fillet");
         let out2 = doc.rebuild_incremental(&mut cache, 0.3);
-        assert!(!out2.has_errors(), "warm rebuild errors: {:?}", out2.diagnostics);
+        assert!(
+            !out2.has_errors(),
+            "warm rebuild errors: {:?}",
+            out2.diagnostics
+        );
         assert_eq!(out2.feature_timings.len(), doc.features.len());
         assert!(out2.reused_features >= doc.features.len() - 1);
         assert!(out2.feature_timings[0].from_cache);
@@ -8310,7 +8500,8 @@ mod tests {
             .iter()
             .find(|f| f.is_planar && f.normal[1] > 0.9 && f.centroid[1] > 19.0)
             .expect("top face must exist");
-        let move_id = doc.add_move_face("FlaecheVerschieben", top_face.id, 5.0, Some(&base_out.mesh));
+        let move_id =
+            doc.add_move_face("FlaecheVerschieben", top_face.id, 5.0, Some(&base_out.mesh));
         assert_eq!(
             doc.feature(move_id).unwrap().kind.kind_label(),
             "Flaeche verschieben"
@@ -8377,12 +8568,11 @@ mod tests {
             .filter(|f| f.is_cylindrical && f.is_internal)
             .map(|f| f.id)
             .collect();
-        assert!(!hole_cyl_ids.is_empty(), "internal hole cylinder face(s) must exist");
-        let del_id = doc.add_delete_face(
-            "BohrungEntfernen",
-            hole_cyl_ids,
-            Some(&after_split.mesh),
+        assert!(
+            !hole_cyl_ids.is_empty(),
+            "internal hole cylinder face(s) must exist"
         );
+        let del_id = doc.add_delete_face("BohrungEntfernen", hole_cyl_ids, Some(&after_split.mesh));
         assert_eq!(
             doc.feature(del_id).unwrap().kind.kind_label(),
             "Flaeche loeschen"
@@ -8560,9 +8750,7 @@ mod tests {
             let mut doc = PartDocument::empty(format!("Import_{label}"));
             doc.push_feature(
                 format!("Import_{label}"),
-                FeatureKind::ImportedStep {
-                    path: path.clone(),
-                },
+                FeatureKind::ImportedStep { path: path.clone() },
             );
             let mut cache = RebuildCache::default();
             let out1 = doc.rebuild_incremental(&mut cache, 0.25);

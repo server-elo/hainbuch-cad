@@ -10,7 +10,10 @@ fn main() {
             res.set_icon(ico.to_str().unwrap());
         }
         res.set("ProductName", "Hainbuch CAD");
-        res.set("FileDescription", "Hainbuch CAD - Parametric 3D Mechanical CAD");
+        res.set(
+            "FileDescription",
+            "Hainbuch CAD - Parametric 3D Mechanical CAD",
+        );
         res.set("CompanyName", "Hainbuch CAD");
         res.set("FileVersion", &win_ver);
         res.set("ProductVersion", &win_ver);

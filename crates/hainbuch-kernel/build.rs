@@ -77,10 +77,11 @@ fn find_occt() -> (PathBuf, PathBuf) {
 }
 
 fn lib_exists(lib_dir: &Path, name: &str) -> bool {
+    // Only probe dynamic libraries / DLL import libs (never `.a` static archives)
+    // to preserve pure dynamic linking compliance with OCCT's LGPL-2.1 license.
     let candidates = [
         format!("lib{name}.dylib"),
         format!("lib{name}.so"),
-        format!("lib{name}.a"),
         format!("lib{name}.dll.a"),
         format!("{name}.lib"),
     ];
@@ -134,38 +135,39 @@ fn main() {
         "TKOffset",
         "TKHLR",
     ];
+    // Link OCCT strictly dynamically (`dylib`) for LGPL-2.1 compliance.
     for lib in core_libs {
-        println!("cargo:rustc-link-lib={lib}");
+        println!("cargo:rustc-link-lib=dylib={lib}");
     }
 
     // OCCT 7.8+ renamed TKSTEP/TKSTL/TKIGES to TKDESTEP/TKDESTL/TKDEIGES (plus TKDE).
     if lib_exists(&lib_dir, "TKDESTEP") {
         if lib_exists(&lib_dir, "TKDE") {
-            println!("cargo:rustc-link-lib=TKDE");
+            println!("cargo:rustc-link-lib=dylib=TKDE");
         }
-        println!("cargo:rustc-link-lib=TKDESTEP");
-        println!("cargo:rustc-link-lib=TKDESTL");
+        println!("cargo:rustc-link-lib=dylib=TKDESTEP");
+        println!("cargo:rustc-link-lib=dylib=TKDESTL");
         if lib_exists(&lib_dir, "TKDEIGES") {
-            println!("cargo:rustc-link-lib=TKDEIGES");
+            println!("cargo:rustc-link-lib=dylib=TKDEIGES");
         }
     } else {
-        println!("cargo:rustc-link-lib=TKSTEP");
-        println!("cargo:rustc-link-lib=TKSTEPBase");
-        println!("cargo:rustc-link-lib=TKSTEPAttr");
-        println!("cargo:rustc-link-lib=TKSTEP209");
-        println!("cargo:rustc-link-lib=TKSTL");
+        println!("cargo:rustc-link-lib=dylib=TKSTEP");
+        println!("cargo:rustc-link-lib=dylib=TKSTEPBase");
+        println!("cargo:rustc-link-lib=dylib=TKSTEPAttr");
+        println!("cargo:rustc-link-lib=dylib=TKSTEP209");
+        println!("cargo:rustc-link-lib=dylib=TKSTL");
         if lib_exists(&lib_dir, "TKIGES") {
-            println!("cargo:rustc-link-lib=TKIGES");
+            println!("cargo:rustc-link-lib=dylib=TKIGES");
         }
         if lib_exists(&lib_dir, "TKXDESTEP") {
-            println!("cargo:rustc-link-lib=TKXDESTEP");
+            println!("cargo:rustc-link-lib=dylib=TKXDESTEP");
         }
     }
 
     // OCCT XDE / OCAF libraries for flat named + colored AP214 assembly STEP export (STEPCAFControl_Writer).
     for xde_lib in ["TKXCAF", "TKCAF", "TKLCAF", "TKCDF", "TKVCAF", "TKService"] {
         if lib_exists(&lib_dir, xde_lib) {
-            println!("cargo:rustc-link-lib={xde_lib}");
+            println!("cargo:rustc-link-lib=dylib={xde_lib}");
         }
     }
 }

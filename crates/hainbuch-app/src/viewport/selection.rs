@@ -2,8 +2,9 @@
 //! Supports Single Select, Ctrl+Multi-Select, Shift-Add, Window (enclosed) & Crossing (touching)
 //! Marquee selection, and Selection Filters (All, Faces, Edges, Body).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelectionFilter {
+    #[default]
     All,
     FacesOnly,
     EdgesOnly,
@@ -25,9 +26,9 @@ impl SelectionFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarqueeMode {
-    /// Left-to-right drag (SolidWorks Blue): entity must be completely inside the box.
+    /// Left-to-right drag (CAD Blue): entity must be completely inside the box.
     Window,
-    /// Right-to-left drag (SolidWorks Green): any entity intersecting the box is selected.
+    /// Right-to-left drag (CAD Green): any entity intersecting the box is selected.
     Crossing,
 }
 
@@ -39,12 +40,6 @@ pub struct SelectionEngine {
     pub selected_faces: Vec<u32>,
     pub selected_edges: Vec<u32>,
     pub body_selected: bool,
-}
-
-impl Default for SelectionFilter {
-    fn default() -> Self {
-        SelectionFilter::All
-    }
 }
 
 impl SelectionEngine {
@@ -176,14 +171,20 @@ impl SelectionEngine {
             self.clear();
         }
         let has_any = !faces.is_empty() || !edges.is_empty();
-        if matches!(self.filter, SelectionFilter::All | SelectionFilter::FacesOnly) {
+        if matches!(
+            self.filter,
+            SelectionFilter::All | SelectionFilter::FacesOnly
+        ) {
             for f in faces {
                 if f != 0 && !self.selected_faces.contains(&f) {
                     self.selected_faces.push(f);
                 }
             }
         }
-        if matches!(self.filter, SelectionFilter::All | SelectionFilter::EdgesOnly) {
+        if matches!(
+            self.filter,
+            SelectionFilter::All | SelectionFilter::EdgesOnly
+        ) {
             for e in edges {
                 if e != 0 && !self.selected_edges.contains(&e) {
                     self.selected_edges.push(e);

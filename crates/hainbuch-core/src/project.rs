@@ -11,11 +11,17 @@
 use crate::assembly::{AssemblyDocument, ComponentSource};
 use crate::drawing::{sha256_hex, DrawingDocument, DrawingRevisionEntry};
 use crate::{CoreError, FeatureKind, PartDocument};
+use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_PACKAGE_VERSION: u32 = 1;
+/// Maximum total uncompressed payload allowed across all entries in a `.hcproj` ZIP archive (128 MiB).
+pub const MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum uncompressed size allowed for a single entry in a `.hcproj` ZIP archive (128 MiB).
+pub const MAX_ENTRY_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -176,12 +182,19 @@ impl ProjectPackage {
     /// extracts embedded STEP imports into `extract_dir`, and remaps `ImportedStep` paths so the
     /// project rebuilds cleanly with zero dependency on the original author's filesystem.
     pub fn open_hcproj(path: &Path, extract_dir: &Path) -> Result<Self, CoreError> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > (MAX_TOTAL_UNCOMPRESSED_BYTES as u64).saturating_add(16 * 1024 * 1024) {
+            return Err(CoreError::InvalidDocument(format!(
+                ".hcproj Archiv ueberschreitet die zulaessige Dateigroesse ({} Bytes)",
+                meta.len()
+            )));
+        }
         let raw = std::fs::read(path)?;
-        let files = read_zip_store(&raw).map_err(CoreError::InvalidDocument)?;
+        let files = read_zip_archive(&raw).map_err(CoreError::InvalidDocument)?;
 
-        let manifest_bytes = files
-            .get("manifest.json")
-            .ok_or_else(|| CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into()))?;
+        let manifest_bytes = files.get("manifest.json").ok_or_else(|| {
+            CoreError::InvalidDocument("manifest.json fehlt im .hcproj Paket".into())
+        })?;
         let manifest: ProjectManifest = serde_json::from_slice(manifest_bytes)?;
         if manifest.schema_version > PROJECT_PACKAGE_VERSION {
             return Err(CoreError::UnsupportedVersion {
@@ -191,7 +204,10 @@ impl ProjectPackage {
         }
 
         // Require primary manifest entries to be covered by the SHA-256 inventory
-        if !manifest.sha256_inventory.contains_key(&manifest.active_part_entry) {
+        if !manifest
+            .sha256_inventory
+            .contains_key(&manifest.active_part_entry)
+        {
             return Err(CoreError::InvalidDocument(format!(
                 "Aktives Teil '{}' fehlt im SHA-256-Inventar",
                 manifest.active_part_entry
@@ -488,15 +504,13 @@ fn write_zip_store(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, CoreError> 
 
     for (name, data) in entries {
         let name_b = name.as_bytes();
-        let name_len = u16::try_from(name_b.len()).map_err(|_| {
-            CoreError::InvalidDocument(format!("ZIP-Dateiname zu lang: '{name}'"))
-        })?;
+        let name_len = u16::try_from(name_b.len())
+            .map_err(|_| CoreError::InvalidDocument(format!("ZIP-Dateiname zu lang: '{name}'")))?;
         let size = u32::try_from(data.len()).map_err(|_| {
             CoreError::InvalidDocument(format!("ZIP-Eintrag '{name}' ueberschreitet 4 GiB"))
         })?;
-        let local_offset = u32::try_from(out.len()).map_err(|_| {
-            CoreError::InvalidDocument("ZIP-Archiv ueberschreitet 4 GiB".into())
-        })?;
+        let local_offset = u32::try_from(out.len())
+            .map_err(|_| CoreError::InvalidDocument("ZIP-Archiv ueberschreitet 4 GiB".into()))?;
         let crc = crc32_ieee(data);
 
         // Local file header (PK\x03\x04)
@@ -575,7 +589,17 @@ fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+/// Reads a PKWARE ZIP archive supporting both STORE (method 0) and DEFLATE (method 8),
+/// enforcing strict ZIP-bomb total/per-entry uncompressed byte limits and CRC-32 verification.
+fn read_zip_archive(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    read_zip_archive_with_limits(raw, MAX_ENTRY_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES)
+}
+
+fn read_zip_archive_with_limits(
+    raw: &[u8],
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     const MAX_ZIP_ENTRIES: usize = 16_384;
     if raw.len() < 22 {
         return Err("Datei ist zu kurz fuer ein .hcproj ZIP-Archiv".into());
@@ -589,7 +613,8 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
             break;
         }
     }
-    let eocd = eocd_off.ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
+    let eocd =
+        eocd_off.ok_or_else(|| "Kein gueltiger ZIP EOCD-Header in .hcproj gefunden".to_string())?;
     let total_entries = read_u16_le(raw, eocd + 10)? as usize;
     if total_entries > MAX_ZIP_ENTRIES {
         return Err(format!(
@@ -606,6 +631,7 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     }
 
     let mut out = BTreeMap::new();
+    let mut total_uncompressed: usize = 0;
     let mut pos = cd_offset;
     for _ in 0..total_entries {
         if pos >= cd_end {
@@ -615,20 +641,38 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
             return Err("Ungueltige Central-Directory-Signatur".into());
         }
         let method = read_u16_le(raw, pos.checked_add(10).ok_or("Offset-Ueberlauf")?)?;
-        if method != 0 {
-            return Err(format!("Nicht unterstuetzte ZIP-Kompressionsmethode {method} (erwartet STORE=0)"));
+        if method != 0 && method != 8 {
+            return Err(format!(
+                "Nicht unterstuetzte ZIP-Kompressionsmethode {method} (unterstuetzt: STORE=0, DEFLATE=8)"
+            ));
         }
         let expected_crc = read_u32_le(raw, pos.checked_add(16).ok_or("Offset-Ueberlauf")?)?;
         let comp_size = read_u32_le(raw, pos.checked_add(20).ok_or("Offset-Ueberlauf")?)? as usize;
-        let uncomp_size = read_u32_le(raw, pos.checked_add(24).ok_or("Offset-Ueberlauf")?)? as usize;
-        if comp_size != uncomp_size {
+        let uncomp_size =
+            read_u32_le(raw, pos.checked_add(24).ok_or("Offset-Ueberlauf")?)? as usize;
+        if method == 0 && comp_size != uncomp_size {
             return Err(format!(
                 "STORE ZIP-Eintrag hat abweichende Groessen (comp={comp_size}, uncomp={uncomp_size})"
             ));
         }
+        if uncomp_size > max_entry_bytes {
+            return Err(format!(
+                "ZIP-Bomb-Schutz: Eintrag ueberschreitet maximale entpackte Groesse ({uncomp_size} > {max_entry_bytes} Bytes)"
+            ));
+        }
+        let projected_total = total_uncompressed.checked_add(uncomp_size).ok_or_else(|| {
+            "ZIP-Bomb-Schutz: Groessenueberlauf bei entpackter Gesamtgroesse".to_string()
+        })?;
+        if projected_total > max_total_bytes {
+            return Err(format!(
+                "ZIP-Bomb-Schutz: Entpackte Gesamtgroesse ueberschreitet Limit ({projected_total} > {max_total_bytes} Bytes)"
+            ));
+        }
+
         let name_len = read_u16_le(raw, pos.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
         let extra_len = read_u16_le(raw, pos.checked_add(30).ok_or("Offset-Ueberlauf")?)? as usize;
-        let comment_len = read_u16_le(raw, pos.checked_add(32).ok_or("Offset-Ueberlauf")?)? as usize;
+        let comment_len =
+            read_u16_le(raw, pos.checked_add(32).ok_or("Offset-Ueberlauf")?)? as usize;
         let local_off = read_u32_le(raw, pos.checked_add(42).ok_or("Offset-Ueberlauf")?)? as usize;
 
         let name_start = pos.checked_add(46).ok_or("Offset-Ueberlauf")?;
@@ -647,8 +691,16 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         if read_u32_le(raw, local_off)? != 0x0403_4B50 {
             return Err(format!("Ungueltiger Local-Header fuer '{name}'"));
         }
-        let l_name_len = read_u16_le(raw, local_off.checked_add(26).ok_or("Offset-Ueberlauf")?)? as usize;
-        let l_extra_len = read_u16_le(raw, local_off.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
+        let local_method = read_u16_le(raw, local_off.checked_add(8).ok_or("Offset-Ueberlauf")?)?;
+        if local_method != method {
+            return Err(format!(
+                "Abweichende Kompressionsmethode im Local-Header fuer '{name}' ({local_method} != {method})"
+            ));
+        }
+        let l_name_len =
+            read_u16_le(raw, local_off.checked_add(26).ok_or("Offset-Ueberlauf")?)? as usize;
+        let l_extra_len =
+            read_u16_le(raw, local_off.checked_add(28).ok_or("Offset-Ueberlauf")?)? as usize;
         let data_start = local_off
             .checked_add(30)
             .and_then(|v| v.checked_add(l_name_len))
@@ -660,11 +712,62 @@ fn read_zip_store(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let data = raw
             .get(data_start..data_end)
             .ok_or_else(|| format!("Abgeschnittene Daten fuer '{name}'"))?;
-        let actual_crc = crc32_ieee(data);
+
+        let remaining_budget = max_total_bytes.saturating_sub(total_uncompressed);
+        let entry_budget = max_entry_bytes.min(remaining_budget);
+
+        let uncompressed = match method {
+            0 => {
+                if data.len() > entry_budget {
+                    return Err(format!(
+                        "ZIP-Bomb-Schutz: STORE-Eintrag '{name}' ueberschreitet Limit ({} > {entry_budget} Bytes)",
+                        data.len()
+                    ));
+                }
+                data.to_vec()
+            }
+            8 => {
+                let mut decoder =
+                    DeflateDecoder::new(data).take((entry_budget as u64).saturating_add(1));
+                let mut buf = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                decoder.read_to_end(&mut buf).map_err(|e| {
+                    format!("DEFLATE-Dekompression fehlgeschlagen fuer '{name}': {e}")
+                })?;
+                if buf.len() > entry_budget {
+                    return Err(format!(
+                        "ZIP-Bomb-Schutz: DEFLATE-Eintrag '{name}' ueberschreitet Limit ({entry_budget} Bytes)"
+                    ));
+                }
+                if buf.len() != uncomp_size {
+                    return Err(format!(
+                        "DEFLATE-Eintrag '{name}' hat abweichende entpackte Groesse (erwartet {uncomp_size}, erhalten {})",
+                        buf.len()
+                    ));
+                }
+                buf
+            }
+            _ => unreachable!("method validated above"),
+        };
+
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed.len())
+            .ok_or_else(|| "ZIP-Bomb-Schutz: Ueberlauf bei entpackter Gesamtgroesse".to_string())?;
+        if total_uncompressed > max_total_bytes {
+            return Err(format!(
+                "ZIP-Bomb-Schutz: Entpackte Gesamtgroesse ueberschreitet Limit ({total_uncompressed} > {max_total_bytes} Bytes)"
+            ));
+        }
+
+        let actual_crc = crc32_ieee(&uncompressed);
         if actual_crc != expected_crc {
             return Err(format!("CRC-32 Fehler fuer '{name}'"));
         }
-        out.insert(name, data.to_vec());
+
+        // Skip empty directory records created by OS archive tools (e.g. "parts/", "imports/")
+        if !(name.ends_with('/') && uncompressed.is_empty()) {
+            out.insert(name, uncompressed);
+        }
+
         pos = name_end
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
@@ -704,7 +807,9 @@ mod tests {
         // 3. Save portable .hcproj archive
         let hcproj_path = tmp_root.join("Projekt_Spannflansch.hcproj");
         let manifest = pkg.save_hcproj(&hcproj_path).expect("save .hcproj");
-        assert!(manifest.sha256_inventory.contains_key("imports/lieferant_flansch.step"));
+        assert!(manifest
+            .sha256_inventory
+            .contains_key("imports/lieferant_flansch.step"));
         assert!(hcproj_path.exists());
 
         // 4. DELETE original external STEP file completely!
@@ -755,7 +860,9 @@ mod tests {
         let pkg = ProjectPackage::from_part(part, None, Some(asm));
         let hcproj_path = tmp_root.join("BoltAsm.hcproj");
         let manifest = pkg.save_hcproj(&hcproj_path).expect("save .hcproj");
-        assert!(manifest.sha256_inventory.contains_key("imports/normteil_bolzen.step"));
+        assert!(manifest
+            .sha256_inventory
+            .contains_key("imports/normteil_bolzen.step"));
 
         // Delete original external STEP file
         std::fs::remove_file(&asm_step).unwrap();
@@ -778,31 +885,32 @@ mod tests {
         std::fs::create_dir_all(&tmp_root).unwrap();
 
         // Helper to pack a crafted .hcproj with valid manifest SHA-256 for the part JSON
-        let write_crafted = |name: &str, part: &PartDocument, extra_entries: Vec<(String, Vec<u8>)>| -> PathBuf {
-            let part_entry = "parts/Evil.hcad".to_string();
-            let part_bytes = serde_json::to_vec_pretty(part).unwrap();
-            let mut inv = BTreeMap::new();
-            inv.insert(part_entry.clone(), sha256_hex(&part_bytes));
-            let manifest = ProjectManifest {
-                schema_version: PROJECT_PACKAGE_VERSION,
-                project_name: "Evil".into(),
-                created_utc_epoch_s: 0,
-                active_part_entry: part_entry.clone(),
-                drawing_entry: None,
-                assembly_entry: None,
-                sha256_inventory: inv,
+        let write_crafted =
+            |name: &str, part: &PartDocument, extra_entries: Vec<(String, Vec<u8>)>| -> PathBuf {
+                let part_entry = "parts/Evil.hcad".to_string();
+                let part_bytes = serde_json::to_vec_pretty(part).unwrap();
+                let mut inv = BTreeMap::new();
+                inv.insert(part_entry.clone(), sha256_hex(&part_bytes));
+                let manifest = ProjectManifest {
+                    schema_version: PROJECT_PACKAGE_VERSION,
+                    project_name: "Evil".into(),
+                    created_utc_epoch_s: 0,
+                    active_part_entry: part_entry.clone(),
+                    drawing_entry: None,
+                    assembly_entry: None,
+                    sha256_inventory: inv,
+                };
+                let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+                let mut entries = vec![
+                    ("manifest.json".to_string(), manifest_bytes),
+                    (part_entry, part_bytes),
+                ];
+                entries.extend(extra_entries);
+                let zip = write_zip_store(&entries).unwrap();
+                let p = tmp_root.join(name);
+                std::fs::write(&p, zip).unwrap();
+                p
             };
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
-            let mut entries = vec![
-                ("manifest.json".to_string(), manifest_bytes),
-                (part_entry, part_bytes),
-            ];
-            entries.extend(extra_entries);
-            let zip = write_zip_store(&entries).unwrap();
-            let p = tmp_root.join(name);
-            std::fs::write(&p, zip).unwrap();
-            p
-        };
 
         // Case 1: Zip-Slip traversal in PartDocument ImportedStep ("imports/../../etc/passwd")
         let mut p_trav = PartDocument::empty("EvilTrav");
@@ -853,10 +961,188 @@ mod tests {
             .unwrap();
         zip_bad[cd_pos + 24..cd_pos + 28].copy_from_slice(&999u32.to_le_bytes());
         assert!(
-            read_zip_store(&zip_bad).is_err(),
+            read_zip_archive(&zip_bad).is_err(),
             "must reject STORE entry with comp_size != uncomp_size"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    /// Helper to build a real DEFLATE-compressed (method 8) PKWARE ZIP archive for testing.
+    fn write_zip_deflate(
+        entries: &[(String, Vec<u8>)],
+        spoofed_uncomp_size: Option<u32>,
+    ) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let count = entries.len() as u16;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+
+        for (name, data) in entries {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(data).unwrap();
+            let compressed = encoder.finish().unwrap();
+
+            let name_b = name.as_bytes();
+            let name_len = name_b.len() as u16;
+            let comp_size = compressed.len() as u32;
+            let uncomp_size = spoofed_uncomp_size.unwrap_or(data.len() as u32);
+            let local_offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+
+            // Local file header (PK\x03\x04) with method 8 (DEFLATE)
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x5421u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(&compressed);
+
+            // Central directory header (PK\x01\x02) with method 8 (DEFLATE)
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&8u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x5421u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&comp_size.to_le_bytes());
+            central.extend_from_slice(&uncomp_size.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // End of central directory record (PK\x05\x06)
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn hcproj_roundtrips_deflate_compressed_archive() {
+        let tmp_root = std::env::temp_dir().join("hainbuch_hcproj_deflate_roundtrip_test");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let ext_step = tmp_root.join("repacked_flansch.step");
+        let solid = BrepSolid::make_box([40.0, 25.0, 30.0], [0.0, 0.0, 0.0]).unwrap();
+        solid.export_step(&ext_step).unwrap();
+        let orig_vol = solid.mass_properties().volume_mm3;
+
+        let mut doc = PartDocument::empty("Deflate_Flansch");
+        doc.push_feature(
+            "RepackedStep",
+            FeatureKind::ImportedStep {
+                path: ext_step.clone(),
+            },
+        );
+        let drw = DrawingDocument::for_part(&doc);
+        let pkg = ProjectPackage::from_part(doc, Some(drw), None);
+
+        // Save STORE .hcproj first, then re-pack every entry using real DEFLATE (method 8)
+        // plus OS-style directory entries ("parts/", "imports/") as 7-Zip/macOS Archive Utility do.
+        let store_path = tmp_root.join("orig_store.hcproj");
+        pkg.save_hcproj(&store_path).expect("save store .hcproj");
+        let orig_entries = read_zip_archive(&std::fs::read(&store_path).unwrap()).unwrap();
+        let mut deflate_entries: Vec<(String, Vec<u8>)> = vec![
+            ("parts/".to_string(), Vec::new()),
+            ("imports/".to_string(), Vec::new()),
+        ];
+        deflate_entries.extend(orig_entries);
+
+        let deflate_zip = write_zip_deflate(&deflate_entries, None);
+        let deflate_path = tmp_root.join("repacked_deflate.hcproj");
+        std::fs::write(&deflate_path, &deflate_zip).unwrap();
+
+        // Remove original STEP so rebuild proves DEFLATE extraction succeeded
+        std::fs::remove_file(&ext_step).unwrap();
+
+        let extract_dir = tmp_root.join("extracted_deflate");
+        let loaded =
+            ProjectPackage::open_hcproj(&deflate_path, &extract_dir).expect("open DEFLATE .hcproj");
+        assert_eq!(loaded.project_name, "Deflate_Flansch");
+        assert!(loaded.drawing.is_some());
+        let out = loaded.part.rebuild(0.2);
+        assert!(out.diagnostics.is_empty(), "diags: {:?}", out.diagnostics);
+        assert!(
+            (out.mass_props.volume_mm3 - orig_vol).abs() < 1.0,
+            "volume mismatch after DEFLATE roundtrip: {} vs {}",
+            out.mass_props.volume_mm3,
+            orig_vol
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn hcproj_rejects_oversized_uncompressed_zip_bomb_entries() {
+        // 1. Spoofed small header with DEFLATE payload expanding past per-entry limit (bounded `take()`)
+        let bomb_payload = vec![0u8; 512 * 1024]; // 512 KiB of zeros -> compresses to ~500 bytes
+        let spoofed_bomb = write_zip_deflate(
+            &[("bomb.txt".to_string(), bomb_payload)],
+            Some(1024), // lies in header claiming 1 KiB
+        );
+        let err = read_zip_archive_with_limits(&spoofed_bomb, 64 * 1024, 128 * 1024)
+            .expect_err("must reject spoofed DEFLATE zip bomb exceeding per-entry limit");
+        assert!(
+            err.contains("ZIP-Bomb-Schutz"),
+            "expected zip-bomb error, got: {err}"
+        );
+
+        // 2. Declared uncompressed size exceeding default 128 MiB limit is rejected before allocating
+        let declared_oversize = write_zip_deflate(
+            &[("huge.bin".to_string(), b"tiny".to_vec())],
+            Some((MAX_TOTAL_UNCOMPRESSED_BYTES + 1) as u32),
+        );
+        let err_declared = read_zip_archive(&declared_oversize)
+            .expect_err("must reject entry claiming > 128 MiB uncompressed");
+        assert!(
+            err_declared.contains("ZIP-Bomb-Schutz"),
+            "expected zip-bomb error, got: {err_declared}"
+        );
+
+        // 3. Multiple smaller entries whose aggregate exceeds total archive budget
+        let chunk = vec![b'A'; 40 * 1024];
+        let multi = write_zip_deflate(
+            &[
+                ("a.bin".to_string(), chunk.clone()),
+                ("b.bin".to_string(), chunk.clone()),
+                ("c.bin".to_string(), chunk),
+            ],
+            None,
+        );
+        let err_total = read_zip_archive_with_limits(&multi, 64 * 1024, 100 * 1024)
+            .expect_err("must reject archive whose total uncompressed bytes exceed limit");
+        assert!(
+            err_total.contains("ZIP-Bomb-Schutz"),
+            "expected zip-bomb total error, got: {err_total}"
+        );
     }
 }

@@ -12,6 +12,18 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    if let Some(requested) = params.get("protocolVersion").and_then(|v| v.as_str()) {
+        for &supported in MCP_SUPPORTED_PROTOCOL_VERSIONS {
+            if requested == supported {
+                return supported;
+            }
+        }
+    }
+    MCP_PROTOCOL_VERSION
+}
 
 const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
 
@@ -211,7 +223,7 @@ impl McpServer {
     }
 
     /// Processes a single JSON-RPC 2.0 request line.
-    /// Returns `None` for notifications (requests without `"id"`).
+    /// Returns `None` for valid notifications (requests without `"id"`).
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
         if !msg.is_object() {
             return Some(json!({
@@ -224,21 +236,55 @@ impl McpServer {
             }));
         }
         let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: 'jsonrpc' must be \"2.0\""
+                }
+            }));
+        }
+        let Some(method) = msg
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: missing or non-string 'method'"
+                }
+            }));
+        };
 
         // JSON-RPC notifications have no `id` and expect no reply
-        if id.is_none() {
-            return None;
-        }
-        let id_val = id.unwrap();
+        let id_val = id?;
+
+        let params = match msg.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid Params: 'params' must be a JSON object"
+                    }
+                }));
+            }
+        };
 
         match method {
             "initialize" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
                 "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiate_protocol_version(&params),
                     "capabilities": {
                         "tools": { "listChanged": false },
                         "resources": { "subscribe": false, "listChanged": false }
@@ -263,14 +309,44 @@ impl McpServer {
                 }
             })),
             "tools/call" => {
-                let tool_name = params
+                let Some(tool_name) = params
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32602,
+                            "message": "Invalid Params: missing or non-string tool 'name'"
+                        }
+                    }));
+                };
+                if !AgentSession::is_known_tool(tool_name) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32602,
+                            "message": format!("Invalid Params: unknown tool '{tool_name}'")
+                        }
+                    }));
+                }
+                let arguments = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": {
+                                "code": -32602,
+                                "message": "Invalid Params: 'arguments' must be a JSON object"
+                            }
+                        }));
+                    }
+                };
                 let skip_live_pull = matches!(tool_name, "cad_new_part" | "cad_open")
                     || (tool_name == "cad_assembly_run"
                         && matches!(
@@ -1009,8 +1085,13 @@ mod tests {
         assert_eq!(r_ext["result"]["isError"], false);
         let ext_payload: Value =
             serde_json::from_str(r_ext["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        let vol = ext_payload["mass_properties"]["volume_mm3"].as_f64().unwrap();
-        assert!((vol - 48_000.0).abs() < 10.0, "expected 48000 mm^3, got {vol}");
+        let vol = ext_payload["mass_properties"]["volume_mm3"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (vol - 48_000.0).abs() < 10.0,
+            "expected 48000 mm^3, got {vol}"
+        );
 
         // 5. Inspect topology: find top planar face (+Y normal)
         let r_topo = srv
@@ -1069,7 +1150,11 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(r_dry["result"]["isError"], false);
-        assert_eq!(srv.session.doc.features.len(), feat_count_before, "dry_run must not mutate doc");
+        assert_eq!(
+            srv.session.doc.features.len(),
+            feat_count_before,
+            "dry_run must not mutate doc"
+        );
 
         // 8. Auto-rollback safety: attempt invalid negative depth extrude -> must roll back & preserve solid!
         let r_bad = srv
@@ -1110,10 +1195,17 @@ mod tests {
             .unwrap();
         assert_eq!(r_img["result"]["isError"], false);
         let content_arr = r_img["result"]["content"].as_array().unwrap();
-        assert_eq!(content_arr.len(), 2, "render must return text JSON + inline PNG image block");
+        assert_eq!(
+            content_arr.len(),
+            2,
+            "render must return text JSON + inline PNG image block"
+        );
         assert_eq!(content_arr[1]["type"], "image");
         assert_eq!(content_arr[1]["mimeType"], "image/png");
-        assert!(content_arr[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        assert!(content_arr[1]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo"));
 
         // 10. Export STEP file
         let step_path = std::env::temp_dir().join("hainbuch_mcp_e2e_bracket.step");
@@ -1147,7 +1239,9 @@ mod tests {
                 "params": { "name": name, "arguments": arguments }
             }))
             .expect("tool reply");
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}");
         let payload: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
         (resp, payload)
     }
@@ -1167,10 +1261,8 @@ mod tests {
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 26);
-        let names: std::collections::HashSet<&str> = tools
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
+        let names: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), 26, "all 26 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
@@ -1245,7 +1337,9 @@ mod tests {
             }),
         );
         assert_eq!(r["result"]["isError"], false);
-        assert!((edit_p["mass_properties"]["volume_mm3"].as_f64().unwrap() - 64_000.0).abs() < 10.0);
+        assert!(
+            (edit_p["mass_properties"]["volume_mm3"].as_f64().unwrap() - 64_000.0).abs() < 10.0
+        );
 
         // 2c. Invalid sketch edit (negative radius) -> must auto-rollback & preserve 64,000 mm^3 solid
         let (r, _) = call_json(
@@ -1390,7 +1484,10 @@ mod tests {
         );
         let content_arr = r["result"]["content"].as_array().unwrap();
         assert_eq!(content_arr.len(), 2);
-        assert!(content_arr[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        assert!(content_arr[1]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo"));
 
         // 4d. cad_cam_generate (Siemens 840D + write to file)
         let nc_path = std::env::temp_dir().join("hainbuch_mcp_e2e_flange.mpf");
@@ -1446,7 +1543,10 @@ mod tests {
         assert_eq!(ann_p["datum_tags_count"], 1);
         assert_eq!(ann_p["gdt_callouts_count"], 1);
         assert_eq!(ann_p["is_draft_unapproved"], true);
-        assert_eq!(ann_p["drawing_fingerprint_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            ann_p["drawing_fingerprint_sha256"].as_str().unwrap().len(),
+            64
+        );
 
         let svg_path = std::env::temp_dir().join("hainbuch_mcp_e2e_annotated.svg");
         let _ = std::fs::remove_file(&svg_path);
@@ -1608,7 +1708,10 @@ mod tests {
                 "fields": { "angle_deg": 180.0 }
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "edit revolve_cut failed: {rc_edit}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "edit revolve_cut failed: {rc_edit}"
+        );
         let vol_after_180 = rc_edit["mass_properties"]["volume_mm3"].as_f64().unwrap();
         assert!(
             vol_after_180 > vol_after_360 + 500.0 && vol_after_180 < vol_before_cut - 500.0,
@@ -1649,10 +1752,16 @@ mod tests {
                 "cut": false
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "sweep_profile failed: {sw_p}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "sweep_profile failed: {sw_p}"
+        );
         let sw_fid = sw_p["feature_id"].as_u64().unwrap();
         let sw_vol = sw_p["mass_properties"]["volume_mm3"].as_f64().unwrap();
-        assert!(sw_vol > 5000.0, "expected solid sweep volume > 5000 mm^3, got {sw_vol}");
+        assert!(
+            sw_vol > 5000.0,
+            "expected solid sweep volume > 5000 mm^3, got {sw_vol}"
+        );
 
         // Edit sweep_profile spine_points to make it longer
         let (r, sw_edit) = call_json(
@@ -1667,9 +1776,15 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "edit sweep_profile failed: {sw_edit}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "edit sweep_profile failed: {sw_edit}"
+        );
         let sw_vol2 = sw_edit["mass_properties"]["volume_mm3"].as_f64().unwrap();
-        assert!(sw_vol2 > sw_vol + 1000.0, "longer spine must increase volume ({sw_vol2} vs {sw_vol})");
+        assert!(
+            sw_vol2 > sw_vol + 1000.0,
+            "longer spine must increase volume ({sw_vol2} vs {sw_vol})"
+        );
 
         // 3. FEM with explicit B-Rep face BCs (fixed_face_ids & load_face_ids) + Tet10 mesher routing
         let (r, _) = call_json(
@@ -1886,7 +2001,9 @@ mod tests {
 
         // Verify cad_get_state, cad_inspect_topology, and cad_dfm_check all report M8!
         let (_, st) = call_json(&mut srv, 5, "cad_get_state", json!({}));
-        let threads = st["detected_threads"].as_array().expect("detected_threads array");
+        let threads = st["detected_threads"]
+            .as_array()
+            .expect("detected_threads array");
         let m8 = threads
             .iter()
             .find(|t| t["designation"] == "M8" && t["is_internal"] == true)
@@ -1929,7 +2046,10 @@ mod tests {
                 "modeled_3d": true
             }),
         );
-        assert_eq!(r_ith["result"]["isError"], false, "internal 3D thread failed: {ith}");
+        assert_eq!(
+            r_ith["result"]["isError"], false,
+            "internal 3D thread failed: {ith}"
+        );
         assert_eq!(ith["mass_properties"]["has_solid"], true);
 
         // Part B: External Ø8 mm stud with explicit 3D external M8 thread
@@ -1976,11 +2096,19 @@ mod tests {
                 "modeled_3d": true
             }),
         );
-        assert_eq!(r_eth["result"]["isError"], false, "external 3D thread failed: {eth}");
+        assert_eq!(
+            r_eth["result"]["isError"], false,
+            "external 3D thread failed: {eth}"
+        );
         assert_eq!(eth["mass_properties"]["has_solid"], true);
 
         // Part C: Ø20 mm shaft with DIN 82 RGE 3D knurl + revolved groove
-        let (r, _) = call_json(&mut srv, 14, "cad_new_part", json!({ "name": "KnurlGrooveShaft" }));
+        let (r, _) = call_json(
+            &mut srv,
+            14,
+            "cad_new_part",
+            json!({ "name": "KnurlGrooveShaft" }),
+        );
         assert_eq!(r["result"]["isError"], false);
         let (_, sk_sh) = call_json(
             &mut srv,
@@ -2060,7 +2188,9 @@ mod tests {
         assert_eq!(gr["mass_properties"]["has_solid"], true);
 
         let (_, st_sh) = call_json(&mut srv, 21, "cad_get_state", json!({}));
-        let knurls = st_sh["detected_knurls"].as_array().expect("detected_knurls array");
+        let knurls = st_sh["detected_knurls"]
+            .as_array()
+            .expect("detected_knurls array");
         assert_eq!(knurls.len(), 1);
         assert_eq!(knurls[0]["callout"], "RGE 1,0 DIN 82");
     }
@@ -2330,7 +2460,10 @@ DN140_Big,140,24,Aluminum6061
                 "plane": "top"
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "library_item failed: {lib_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "library_item failed: {lib_res}"
+        );
         let v_after_lib = lib_res["mass_properties"]["volume_mm3"].as_f64().unwrap();
         assert!(v_after_lib < v_before_lib - 5_000.0);
 
@@ -2363,7 +2496,10 @@ DN140_Big,140,24,Aluminum6061
                 "convert_face_id": top_fid
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "convert_face_id failed: {conv_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "convert_face_id failed: {conv_res}"
+        );
         assert!(
             conv_res["extra"]["converted_entity_ids"]
                 .as_array()
@@ -2392,7 +2528,10 @@ DN140_Big,140,24,Aluminum6061
                 ]
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "overdefined sketch failed: {sk_over}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "overdefined sketch failed: {sk_over}"
+        );
         assert_eq!(sk_over["solve_report"]["status"], "OverDefined");
 
         let (r, repaired) = call_json(
@@ -2404,7 +2543,10 @@ DN140_Big,140,24,Aluminum6061
                 "auto_repair": true
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "auto_repair failed: {repaired}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "auto_repair failed: {repaired}"
+        );
         assert_eq!(repaired["solve_report"]["status"], "FullyDefined");
         assert!(
             !repaired["extra"]["applied_repair"].is_null(),
@@ -2451,7 +2593,10 @@ DN140_Big,140,24,Aluminum6061
                 "fixed_side": "left"
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "modal analysis failed: {modal}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "modal analysis failed: {modal}"
+        );
         assert_eq!(modal["ok"], true, "modal analysis not ok: {modal}");
         assert_eq!(modal["status"], "Valid");
         let modes = modal["modes"].as_array().unwrap();
@@ -2482,7 +2627,10 @@ DN140_Big,140,24,Aluminum6061
                 "steps": 5
             }),
         );
-        assert_eq!(r["result"]["isError"], false, "motion study failed: {motion}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "motion study failed: {motion}"
+        );
         assert_eq!(motion["ok"], true);
         assert_eq!(motion["frames"].as_array().unwrap().len(), 5);
         assert_eq!(motion["any_collision"], true);
@@ -2571,8 +2719,7 @@ DN140_Big,140,24,Aluminum6061
                 f["normal"][1].as_f64().unwrap_or(0.0) > 0.9
                     && f["centroid_mm"][1].as_f64().unwrap_or(0.0) > 19.0
             })
-            .expect("top face")
-            ["id"]
+            .expect("top face")["id"]
             .as_u64()
             .unwrap();
 
@@ -2614,8 +2761,7 @@ DN140_Big,140,24,Aluminum6061
                 f["normal"][1].as_f64().unwrap_or(0.0) > 0.9
                     && f["centroid_mm"][1].as_f64().unwrap_or(0.0) > 24.0
             })
-            .expect("moved top face")
-            ["id"]
+            .expect("moved top face")["id"]
             .as_u64()
             .unwrap();
 
@@ -2710,7 +2856,10 @@ DN140_Big,140,24,Aluminum6061
             "cad_export",
             json!({ "format": "obj", "output_path": obj_path.to_string_lossy() }),
         );
-        assert_eq!(r["result"]["isError"], false, "obj export failed: {obj_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "obj export failed: {obj_res}"
+        );
         assert_eq!(obj_res["ok"], true);
         assert!(obj_res["bytes_written"].as_u64().unwrap() > 100);
         let obj_text = std::fs::read_to_string(&obj_path).expect("read obj");
@@ -2722,7 +2871,10 @@ DN140_Big,140,24,Aluminum6061
             "cad_export",
             json!({ "format": "gltf", "output_path": gltf_path.to_string_lossy() }),
         );
-        assert_eq!(r["result"]["isError"], false, "gltf export failed: {gltf_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "gltf export failed: {gltf_res}"
+        );
         assert_eq!(gltf_res["ok"], true);
         assert!(gltf_res["bytes_written"].as_u64().unwrap() > 200);
         let gltf_val: Value =
@@ -2736,7 +2888,10 @@ DN140_Big,140,24,Aluminum6061
             "cad_export",
             json!({ "format": "brep", "output_path": brep_path.to_string_lossy() }),
         );
-        assert_eq!(r["result"]["isError"], false, "brep export failed: {brep_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "brep export failed: {brep_res}"
+        );
         assert_eq!(brep_res["ok"], true);
         assert!(brep_res["bytes_written"].as_u64().unwrap() > 100);
 
@@ -2747,11 +2902,182 @@ DN140_Big,140,24,Aluminum6061
             "cad_open",
             json!({ "path": brep_path.to_string_lossy() }),
         );
-        assert_eq!(r["result"]["isError"], false, "brep open failed: {open_res}");
+        assert_eq!(
+            r["result"]["isError"], false,
+            "brep open failed: {open_res}"
+        );
         assert!(open_res["mass_properties"]["volume_mm3"].as_f64().unwrap() > 10_000.0);
 
         let _ = std::fs::remove_file(&obj_path);
         let _ = std::fs::remove_file(&gltf_path);
         let _ = std::fs::remove_file(&brep_path);
+    }
+
+    #[test]
+    fn mcp_initialize_negotiates_supported_protocol_versions_and_falls_back() {
+        let mut srv = McpServer::default();
+
+        // Supported version 2025-03-26 is echoed back
+        let r1 = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .expect("initialize response");
+        assert_eq!(r1["result"]["protocolVersion"], "2025-03-26");
+
+        // Supported version 2025-06-18 is echoed back
+        let r2 = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }))
+            .expect("initialize response");
+        assert_eq!(r2["result"]["protocolVersion"], "2025-06-18");
+
+        // Unknown / future version falls back to 2024-11-05
+        let r3 = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "protocolVersion": "2099-01-01" }
+            }))
+            .expect("initialize response");
+        assert_eq!(r3["result"]["protocolVersion"], "2024-11-05");
+
+        // Missing protocolVersion falls back to 2024-11-05
+        let r4 = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {}
+            }))
+            .expect("initialize response");
+        assert_eq!(r4["result"]["protocolVersion"], "2024-11-05");
+    }
+
+    #[test]
+    fn mcp_strict_jsonrpc_validation_returns_32600_and_32602() {
+        let mut srv = McpServer::default();
+
+        // Invalid jsonrpc version -> -32600
+        let bad_ver = srv
+            .handle_message(&json!({
+                "jsonrpc": "1.0",
+                "id": 10,
+                "method": "ping"
+            }))
+            .expect("error response");
+        assert_eq!(bad_ver["error"]["code"], -32600);
+        assert_eq!(bad_ver["id"], 10);
+
+        // Missing jsonrpc field -> -32600
+        let no_ver = srv
+            .handle_message(&json!({
+                "id": 11,
+                "method": "ping"
+            }))
+            .expect("error response");
+        assert_eq!(no_ver["error"]["code"], -32600);
+
+        // Missing method -> -32600
+        let no_method = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 12
+            }))
+            .expect("error response");
+        assert_eq!(no_method["error"]["code"], -32600);
+
+        // Non-string method -> -32600
+        let bad_method = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": 42
+            }))
+            .expect("error response");
+        assert_eq!(bad_method["error"]["code"], -32600);
+
+        // Unknown tool name -> -32602
+        let unknown_tool = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "cad_does_not_exist", "arguments": {} }
+            }))
+            .expect("error response");
+        assert_eq!(unknown_tool["error"]["code"], -32602);
+        assert_eq!(unknown_tool["id"], 14);
+
+        // Non-object arguments (array) -> -32602
+        let bad_args = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": { "name": "cad_get_state", "arguments": ["bad"] }
+            }))
+            .expect("error response");
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        // Null or omitted arguments are allowed on tools/call
+        let null_args = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": { "name": "cad_get_state", "arguments": Value::Null }
+            }))
+            .expect("ok response");
+        assert_eq!(null_args["result"]["isError"], false);
+
+        // Valid JSON-RPC 2.0 notification returns None
+        let notif = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+        assert!(notif.is_none());
+    }
+
+    #[test]
+    fn mcp_workspace_root_rejects_path_traversal() {
+        let ws = std::env::temp_dir().join(format!("hainbuch_mcp_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+        let mut srv = McpServer::new(sess);
+
+        let (r_bad, payload_bad) = call_json(
+            &mut srv,
+            1,
+            "cad_export",
+            json!({ "format": "step", "output_path": "../escaped.step" }),
+        );
+        assert_eq!(r_bad["result"]["isError"], true);
+        assert!(
+            payload_bad["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("workspace root")),
+            "expected workspace root error, got {payload_bad}"
+        );
+
+        let (r_ok, payload_ok) =
+            call_json(&mut srv, 2, "cad_save", json!({ "path": "inside.hcad" }));
+        assert_eq!(
+            r_ok["result"]["isError"], false,
+            "in-workspace save failed: {payload_ok}"
+        );
+        assert!(ws.join("inside.hcad").is_file());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

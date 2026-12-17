@@ -172,9 +172,15 @@ fn draw_instant3d_ruler(
             let (tick_len, stroke) = if is_major {
                 (12.5_f32, Stroke::new(1.3_f32, CAD_NAVY))
             } else if is_medium {
-                (8.5_f32, Stroke::new(1.1_f32, Color32::from_rgb(76, 92, 112)))
+                (
+                    8.5_f32,
+                    Stroke::new(1.1_f32, Color32::from_rgb(76, 92, 112)),
+                )
             } else {
-                (5.0_f32, Stroke::new(0.8_f32, Color32::from_rgb(138, 150, 168)))
+                (
+                    5.0_f32,
+                    Stroke::new(0.8_f32, Color32::from_rgb(138, 150, 168)),
+                )
             };
             painter.line_segment([base_pt, base_pt + perp * tick_len], stroke);
 
@@ -317,7 +323,8 @@ pub fn draw_drag_gizmo(
     let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().data_mut(|d| d.insert_temp(raw_state_id, spec.value_mm));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(raw_state_id, spec.value_mm));
     }
 
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -337,7 +344,8 @@ pub fn draw_drag_gizmo(
                 glam::Vec2::new(d.x, d.y),
             ) {
                 raw_mm += delta_raw;
-                ui.ctx().data_mut(|data| data.insert_temp(raw_state_id, raw_mm));
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(raw_state_id, raw_mm));
             }
         }
 
@@ -391,7 +399,11 @@ pub fn draw_drag_gizmo(
         (viewport_rect.bottom() - sz.y - 8.0).max(viewport_rect.top() + 8.0),
     );
     let pill = Rect::from_min_size(Pos2::new(lx, ly), sz);
-    painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(255, 252, 244, 242));
+    painter.rect_filled(
+        pill,
+        4.0,
+        Color32::from_rgba_unmultiplied(255, 252, 244, 242),
+    );
     painter.rect_stroke(
         pill,
         4.0_f32,
@@ -514,7 +526,12 @@ pub fn draw_triad_gizmo(
     spec: &TriadGizmoSpec,
     id_salt: &str,
 ) -> Option<TriadDelta> {
-    let proj = project_triad_axes(view_proj, viewport_rect, spec.origin_world, spec.axis_length_mm)?;
+    let proj = project_triad_axes(
+        view_proj,
+        viewport_rect,
+        spec.origin_world,
+        spec.axis_length_mm,
+    )?;
     if !viewport_rect.expand(48.0).contains(proj.origin_px) {
         return None;
     }
@@ -531,7 +548,16 @@ pub fn draw_triad_gizmo(
     let mut result: Option<TriadDelta> = None;
 
     // 1. Planar XY / XZ / YZ arc cues between pairs of visible axes
-    let plane_specs: [(TriadAxis, Option<Pos2>, Option<Pos2>, Vec3, Vec3, Color32, &str); 3] = [
+    type PlaneSpec<'a> = (
+        TriadAxis,
+        Option<Pos2>,
+        Option<Pos2>,
+        Vec3,
+        Vec3,
+        Color32,
+        &'a str,
+    );
+    let plane_specs: [PlaneSpec<'_>; 3] = [
         (
             TriadAxis::PlaneXY,
             proj.x_tip_px,
@@ -606,7 +632,8 @@ pub fn draw_triad_gizmo(
 
         let accum_id = Id::new((id_salt, suffix, "accum"));
         if plane_resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().data_mut(|d| d.insert_temp(accum_id, (0.0_f64, 0.0_f64)));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(accum_id, (0.0_f64, 0.0_f64)));
         }
         if plane_resp.dragged_by(egui::PointerButton::Primary) {
             let dpx = plane_resp.drag_delta();
@@ -866,14 +893,21 @@ mod tests {
         assert!((x_tip.y - proj.origin_px.y).abs() < 2.0);
         assert!(y_tip.y < proj.origin_px.y - 35.0, "+Y should point up");
         assert!((y_tip.x - proj.origin_px.x).abs() < 2.0);
-        assert!(proj.z_tip_px.is_none(), "+Z head-on at center should be omitted");
+        assert!(
+            proj.z_tip_px.is_none(),
+            "+Z head-on at center should be omitted"
+        );
 
         // Isometric view: all 3 axes X, Y, Z are clearly visible with normalized screen lengths
         cam.set_standard_view(StandardView::Isometric);
         let vp_iso = cam.view_proj(aspect);
         let iso = project_triad_axes(vp_iso, viewport_rect, Vec3::ZERO, 30.0)
             .expect("isometric origin must project");
-        for (name, tip) in [("X", iso.x_tip_px), ("Y", iso.y_tip_px), ("Z", iso.z_tip_px)] {
+        for (name, tip) in [
+            ("X", iso.x_tip_px),
+            ("Y", iso.y_tip_px),
+            ("Z", iso.z_tip_px),
+        ] {
             let t = tip.unwrap_or_else(|| panic!("{name} axis must be visible in Isometric view"));
             let len = (t - iso.origin_px).length();
             assert!(

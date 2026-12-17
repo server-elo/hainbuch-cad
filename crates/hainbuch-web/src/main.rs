@@ -1,10 +1,15 @@
 use hainbuch_core::{
-    assembly::{bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem, ComponentRenderData},
+    assembly::{
+        bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem,
+        ComponentRenderData,
+    },
     cam::{generate_cam_program, CamConfig, CamResult},
-    drawing::{export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput},
+    drawing::{
+        export_drawing_dxf, export_drawing_pdf, generate_drawing, DrawingDocument, DrawingOutput,
+    },
     fem::{run_fem_analysis, FemConfig},
-    BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId, FeatureKind,
-    MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
+    import_cad_file, BasePlane, CoreError, CurveKind, EdgeSignature, FeatureDiagnostic, FeatureId,
+    FeatureKind, MaterialKind, PartDocument, PlaneRef, RebuildCache, RebuildOutput, RefGeometry,
 };
 use hainbuch_kernel::{BrepSolid, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SolveReport};
@@ -12,10 +17,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -25,6 +31,8 @@ const ORBIT_CONTROLS_JS: &str =
 const ROOM_ENVIRONMENT_JS: &str =
     include_str!("../web/vendor/three/addons/environments/RoomEnvironment.js");
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const BODY_READ_CHUNK_BYTES: usize = 16 * 1024;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE_BYTES: u64 = 8192;
 const MAX_HEADERS: usize = 100;
 const MAX_ACTIVE_CONNS: usize = 64;
@@ -33,6 +41,153 @@ const MAX_ACTIVE_FEM: usize = 2;
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_FEM: AtomicUsize = AtomicUsize::new(0);
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// RAII private (`0o700` on Unix) temporary directory removed automatically on drop.
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("hainbuch_{prefix}_{pid}_{seq}_{nanos:09}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Ok(Self { path: candidate }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Konnte kein eindeutiges privates Temp-Verzeichnis anlegen",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sanitize_ascii_filename(raw: &str, fallback: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(96).collect()
+    }
+}
+
+/// Validates HTTP `Host` headers to prevent DNS-rebinding attacks against loopback servers.
+/// Allows only `localhost`, `127.0.0.1`, or `[::1]` with an optional valid `:port`.
+fn is_allowed_local_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            return true;
+        }
+        return rest.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
+    }
+    if trimmed.starts_with('[') {
+        return false;
+    }
+    let (hostname, port_opt) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    let host_ok = hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1";
+    if !host_ok {
+        return false;
+    }
+    match port_opt {
+        None => true,
+        Some(p) => {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        }
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.is_empty() || !filtered.len().is_multiple_of(4) {
+        return Err("Ungültige Base64-Länge");
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == filtered.len() / 4;
+        let a = val(chunk[0]).ok_or("Ungültiges Base64-Zeichen")?;
+        let b = val(chunk[1]).ok_or("Ungültiges Base64-Zeichen")?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if (pad_c || pad_d) && !is_last {
+            return Err("Base64-Padding nur am Ende zulässig");
+        }
+        if pad_c && !pad_d {
+            return Err("Ungültiges Base64-Padding");
+        }
+        out.push((a << 2) | (b >> 4));
+        if !pad_c {
+            let c = val(chunk[2]).ok_or("Ungültiges Base64-Zeichen")?;
+            out.push((b << 4) | (c >> 2));
+            if !pad_d {
+                let d = val(chunk[3]).ok_or("Ungültiges Base64-Zeichen")?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
 
 struct FemGuard;
 
@@ -125,6 +280,7 @@ struct ServerState {
     last_assembly: Option<AssemblyBuildOutput>,
     last_drawing: Option<DrawingOutput>,
     last_cam: Option<CamResult>,
+    import_temp_dirs: Vec<PrivateTempDir>,
 }
 
 #[derive(Serialize)]
@@ -166,10 +322,17 @@ fn ensure_assembly_built(state: &Arc<Mutex<ServerState>>) -> Vec<u8> {
     json
 }
 
-fn ensure_drawing_built(state: &Arc<Mutex<ServerState>>, custom_cfg: Option<DrawingDocument>) -> Result<DrawingOutput, String> {
+fn ensure_drawing_built(
+    state: &Arc<Mutex<ServerState>>,
+    custom_cfg: Option<DrawingDocument>,
+) -> Result<DrawingOutput, String> {
     let (doc, solid_opt, mesh, mp, mass_g) = {
         let guard = lock_state(state);
-        let copy = guard.last_build.solid.as_ref().and_then(|s| s.deep_copy().ok());
+        let copy = guard
+            .last_build
+            .solid
+            .as_ref()
+            .and_then(|s| s.deep_copy().ok());
         (
             guard.doc.clone(),
             copy,
@@ -311,14 +474,9 @@ fn sample_hainbuch_bracket() -> PartDocument {
         },
     );
 
-    for (idx, (hx, hy)) in [
-        (-44.0, 22.0),
-        (44.0, 22.0),
-        (-44.0, -8.0),
-        (44.0, -8.0),
-    ]
-    .into_iter()
-    .enumerate()
+    for (idx, (hx, hy)) in [(-44.0, 22.0), (44.0, 22.0), (-44.0, -8.0), (44.0, -8.0)]
+        .into_iter()
+        .enumerate()
     {
         doc.push_feature(
             format!("Befestigungsbohrung{} (M8)", idx + 1),
@@ -400,7 +558,10 @@ fn json_error(stream: &mut TcpStream, cors_origin: &str, status: &str, code: &st
     send_response(stream, cors_origin, status, "application/json", "", &bytes);
 }
 
-fn reserve_build_slot(state: &Mutex<ServerState>, take_cache: bool) -> (u64, SectionConfig, RebuildCache) {
+fn reserve_build_slot(
+    state: &Mutex<ServerState>,
+    take_cache: bool,
+) -> (u64, SectionConfig, RebuildCache) {
     let mut guard = lock_state(state);
     guard.request_seq += 1;
     let cache = if take_cache {
@@ -438,17 +599,33 @@ fn apply_build(
             // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
             guard.last_drawing = None;
             guard.last_cam = None;
+            // Drop any private import temp dirs no longer referenced by active ImportedStep features
+            let doc_ref = &guard.doc;
+            let referenced: Vec<PathBuf> = doc_ref
+                .features
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FeatureKind::ImportedStep { path } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            guard
+                .import_temp_dirs
+                .retain(|dir| referenced.iter().any(|p| p.starts_with(dir.path())));
         } else if guard.cache.is_empty() {
             guard.cache = cache;
         }
         (serialize_state(&guard), stale)
     };
-    let extra = if stale {
-        "X-Hainbuch-Stale: 1\r\n"
-    } else {
-        ""
-    };
-    send_response(stream, cors_origin, "200 OK", "application/json", extra, &json);
+    let extra = if stale { "X-Hainbuch-Stale: 1\r\n" } else { "" };
+    send_response(
+        stream,
+        cors_origin,
+        "200 OK",
+        "application/json",
+        extra,
+        &json,
+    );
 }
 
 fn preset_collet() -> PartDocument {
@@ -558,37 +735,39 @@ fn preset_manifold() -> PartDocument {
     doc
 }
 
-fn handle_export(stream: &mut TcpStream, cors_origin: &str, state: &Mutex<ServerState>, kind: &str) {
+fn handle_export(
+    stream: &mut TcpStream,
+    cors_origin: &str,
+    state: &Mutex<ServerState>,
+    kind: &str,
+) {
     let (solid_copy, safe_name) = {
         let guard = lock_state(state);
-        let safe_name: String = guard
-            .doc
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let copy = guard
-            .last_build
-            .solid
-            .as_ref()
-            .map(|s| s.deep_copy());
+        let safe_name = sanitize_ascii_filename(&guard.doc.name, "hainbuch_part");
+        let copy = guard.last_build.solid.as_ref().map(|s| s.deep_copy());
         (copy, safe_name)
     };
 
     let solid = match solid_copy {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
-            json_error(stream, cors_origin, "500 Internal Server Error", "export_copy_failed", &e.to_string());
+            json_error(
+                stream,
+                cors_origin,
+                "500 Internal Server Error",
+                "export_copy_failed",
+                &e.to_string(),
+            );
             return;
         }
         None => {
-            json_error(stream, cors_origin, "400 Bad Request", "no_solid", "Kein Volumenkörper für Export vorhanden");
+            json_error(
+                stream,
+                cors_origin,
+                "400 Bad Request",
+                "no_solid",
+                "Kein Volumenkörper für Export vorhanden",
+            );
             return;
         }
     };
@@ -598,49 +777,241 @@ fn handle_export(stream: &mut TcpStream, cors_origin: &str, state: &Mutex<Server
         "stl" => ("stl", "model/stl"),
         "iges" => ("igs", "application/iges"),
         "brep" => ("brep", "application/octet-stream"),
+        "obj" => ("obj", "text/plain; charset=utf-8"),
+        "gltf" => ("gltf", "model/gltf+json"),
         _ => {
-            json_error(stream, cors_origin, "404 Not Found", "unknown_export", "Unbekanntes Exportformat");
+            json_error(
+                stream,
+                cors_origin,
+                "404 Not Found",
+                "unknown_export",
+                "Unbekanntes Exportformat",
+            );
             return;
         }
     };
 
-    let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = std::env::temp_dir().join(format!("{safe_name}_{pid}_{seq}.{ext}"));
+    let tmp_dir = match PrivateTempDir::new("export") {
+        Ok(d) => d,
+        Err(e) => {
+            json_error(
+                stream,
+                cors_origin,
+                "500 Internal Server Error",
+                "temp_dir_failed",
+                &format!("Privates Temp-Verzeichnis konnte nicht erstellt werden: {e}"),
+            );
+            return;
+        }
+    };
+    let tmp = tmp_dir.path().join(format!("{safe_name}.{ext}"));
 
     let res = match kind {
         "step" => solid.export_step(&tmp),
         "stl" => solid.export_stl(&tmp, 0.1),
         "iges" => solid.export_iges(&tmp),
         "brep" => solid.export_brep(&tmp),
+        "obj" => solid.export_obj(&tmp),
+        "gltf" => solid.export_gltf(&tmp),
         _ => unreachable!(),
     };
 
     match res {
-        Ok(()) => {
-            let read_res = std::fs::read(&tmp);
-            let _ = std::fs::remove_file(&tmp);
-            match read_res {
-                Ok(bytes) => {
-                    let disp = format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
-                    send_response(stream, cors_origin, "200 OK", mime, &disp, &bytes);
-                }
-                Err(e) => {
-                    json_error(
-                        stream,
-                        cors_origin,
-                        "500 Internal Server Error",
-                        "export_read_failed",
-                        &format!("Exportdatei konnte nicht gelesen werden: {e}"),
-                    );
-                }
+        Ok(()) => match std::fs::read(&tmp) {
+            Ok(bytes) => {
+                let disp =
+                    format!("Content-Disposition: attachment; filename=\"{safe_name}.{ext}\"\r\n");
+                send_response(stream, cors_origin, "200 OK", mime, &disp, &bytes);
             }
-        }
+            Err(e) => {
+                json_error(
+                    stream,
+                    cors_origin,
+                    "500 Internal Server Error",
+                    "export_read_failed",
+                    &format!("Exportdatei konnte nicht gelesen werden: {e}"),
+                );
+            }
+        },
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            json_error(stream, cors_origin, "500 Internal Server Error", "export_failed", &e.to_string());
+            json_error(
+                stream,
+                cors_origin,
+                "500 Internal Server Error",
+                "export_failed",
+                &e.to_string(),
+            );
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ImportJsonRequest {
+    filename: String,
+    content_base64: String,
+}
+
+fn handle_import(
+    stream: &mut TcpStream,
+    cors_origin: &str,
+    state: &Mutex<ServerState>,
+    content_type: Option<&str>,
+    x_filename: Option<&str>,
+    body: &[u8],
+) {
+    let is_json_ct = content_type
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+
+    let (raw_filename, payload_bytes) = if let (Some(fname), false) = (x_filename, is_json_ct) {
+        (fname.to_string(), body.to_vec())
+    } else if let Ok(req) = serde_json::from_slice::<ImportJsonRequest>(body) {
+        match decode_base64(&req.content_base64) {
+            Ok(decoded) => (req.filename, decoded),
+            Err(msg) => {
+                json_error(
+                    stream,
+                    cors_origin,
+                    "400 Bad Request",
+                    "invalid_base64",
+                    msg,
+                );
+                return;
+            }
+        }
+    } else if let Some(fname) = x_filename {
+        (fname.to_string(), body.to_vec())
+    } else {
+        json_error(
+            stream,
+            cors_origin,
+            "400 Bad Request",
+            "invalid_import_request",
+            "Erwartet JSON {filename, content_base64} oder Rohdaten mit X-Filename-Header",
+        );
+        return;
+    };
+
+    if payload_bytes.is_empty() {
+        json_error(
+            stream,
+            cors_origin,
+            "400 Bad Request",
+            "empty_import",
+            "Importdatei ist leer",
+        );
+        return;
+    }
+    if payload_bytes.len() > MAX_BODY_BYTES {
+        json_error(
+            stream,
+            cors_origin,
+            "413 Payload Too Large",
+            "payload_too_large",
+            "Importdatei überschreitet das 4-MiB-Limit",
+        );
+        return;
+    }
+
+    let base_name = Path::new(&raw_filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let ext = Path::new(base_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl"
+    ) {
+        json_error(
+            stream,
+            cors_origin,
+            "400 Bad Request",
+            "unsupported_import_format",
+            "Unterstützte Importformate: .step, .stp, .iges, .igs, .brep, .brp, .stl",
+        );
+        return;
+    }
+
+    let raw_stem = Path::new(base_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported_part");
+    let safe_stem = sanitize_ascii_filename(raw_stem, "imported_part");
+
+    let tmp_dir = match PrivateTempDir::new("import") {
+        Ok(d) => d,
+        Err(e) => {
+            json_error(
+                stream,
+                cors_origin,
+                "500 Internal Server Error",
+                "temp_dir_failed",
+                &format!("Privates Temp-Verzeichnis konnte nicht erstellt werden: {e}"),
+            );
+            return;
+        }
+    };
+    let tmp_file = tmp_dir.path().join(format!("{safe_stem}.{ext}"));
+    if let Err(e) = std::fs::write(&tmp_file, &payload_bytes) {
+        json_error(
+            stream,
+            cors_origin,
+            "500 Internal Server Error",
+            "import_write_failed",
+            &format!("Temporäre Importdatei konnte nicht geschrieben werden: {e}"),
+        );
+        return;
+    }
+
+    // Validate CAD payload via import_cad_file before mutating document state
+    if let Err(e) = import_cad_file(&tmp_file) {
+        json_error(
+            stream,
+            cors_origin,
+            "400 Bad Request",
+            "import_failed",
+            &e.to_string(),
+        );
+        return;
+    }
+
+    let (seq, sec, mut cache) = reserve_build_slot(state, false);
+    let mut doc = PartDocument::empty(&safe_stem);
+    doc.push_feature(
+        format!("CAD_Import_{safe_stem}"),
+        FeatureKind::ImportedStep { path: tmp_file },
+    );
+    let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
+    if rebuilt.solid.is_none() {
+        json_error(
+            stream,
+            cors_origin,
+            "400 Bad Request",
+            "import_failed",
+            "Importierte CAD-Datei ergab keinen gültigen Volumenkörper",
+        );
+        return;
+    }
+    let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
+    {
+        let mut guard = lock_state(state);
+        guard.import_temp_dirs.push(tmp_dir);
+    }
+    apply_build(
+        stream,
+        cors_origin,
+        state,
+        seq,
+        doc,
+        rebuilt,
+        cache,
+        sec_mesh,
+        None,
+    );
 }
 
 fn send_response(
@@ -685,26 +1056,102 @@ fn send_response(
     }
 }
 
-fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> Result<usize, &'static str> {
-    out.clear();
-    let n = reader
-        .by_ref()
-        .take(MAX_LINE_BYTES + 1)
-        .read_line(out)
-        .map_err(|_| "read_error")?;
-    if out.len() as u64 > MAX_LINE_BYTES {
-        return Err("line_too_long");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadErr {
+    Timeout,
+    LineTooLong,
+    UnexpectedEof,
+    Io,
+}
+
+fn remaining_read_timeout(deadline: Instant) -> Result<Duration, ReadErr> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(ReadErr::Timeout),
     }
-    Ok(n)
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut String,
+    deadline: Instant,
+) -> Result<usize, ReadErr> {
+    out.clear();
+    loop {
+        let rem = remaining_read_timeout(deadline)?;
+        let _ = reader.get_ref().set_read_timeout(Some(rem));
+        match reader.by_ref().take(MAX_LINE_BYTES + 1).read_line(out) {
+            Ok(n) => {
+                if out.len() as u64 > MAX_LINE_BYTES {
+                    return Err(ReadErr::LineTooLong);
+                }
+                return Ok(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(ReadErr::Timeout);
+            }
+            Err(_) => return Err(ReadErr::Io),
+        }
+    }
+}
+
+fn read_bounded_body(
+    reader: &mut BufReader<TcpStream>,
+    content_length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ReadErr> {
+    let mut body = Vec::with_capacity(content_length.min(BODY_READ_CHUNK_BYTES));
+    let mut chunk = [0u8; BODY_READ_CHUNK_BYTES];
+    let mut remaining_bytes = content_length;
+    while remaining_bytes > 0 {
+        let rem_time = remaining_read_timeout(deadline)?;
+        let _ = reader.get_ref().set_read_timeout(Some(rem_time));
+        let to_read = remaining_bytes.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Err(ReadErr::UnexpectedEof),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                remaining_bytes -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(ReadErr::Timeout);
+            }
+            Err(_) => return Err(ReadErr::Io),
+        }
+    }
+    Ok(body)
 }
 
 fn handle_client(
+    stream: TcpStream,
+    state: Arc<Mutex<ServerState>>,
+    port: u16,
+    conn_guard: ConnGuard,
+) {
+    handle_client_with_timeout(stream, state, port, conn_guard, REQUEST_READ_TIMEOUT);
+}
+
+fn handle_client_with_timeout(
     mut stream: TcpStream,
     state: Arc<Mutex<ServerState>>,
     port: u16,
     _conn_guard: ConnGuard,
+    read_timeout: Duration,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let deadline = Instant::now() + read_timeout;
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let default_origin = format!("http://127.0.0.1:{port}");
 
@@ -714,11 +1161,27 @@ fn handle_client(
     });
 
     let mut req_line = String::new();
-    match read_bounded_line(&mut reader, &mut req_line) {
+    match read_bounded_line(&mut reader, &mut req_line, deadline) {
         Ok(0) => return,
         Ok(_) => {}
-        Err("line_too_long") => {
-            json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "line_too_long", "Anfragezeile zu lang");
+        Err(ReadErr::LineTooLong) => {
+            json_error(
+                &mut stream,
+                &default_origin,
+                "431 Request Header Fields Too Large",
+                "line_too_long",
+                "Anfragezeile zu lang",
+            );
+            return;
+        }
+        Err(ReadErr::Timeout) => {
+            json_error(
+                &mut stream,
+                "",
+                "408 Request Timeout",
+                "request_timeout",
+                "Zeitüberschreitung beim Lesen der HTTP-Anfrage",
+            );
             return;
         }
         Err(_) => return,
@@ -733,14 +1196,34 @@ fn handle_client(
     let mut saw_content_length = false;
     let mut is_chunked = false;
     let mut req_origin: Option<String> = None;
+    let mut req_host: Option<String> = None;
+    let mut duplicate_host = false;
+    let mut req_content_type: Option<String> = None;
+    let mut req_x_filename: Option<String> = None;
     let mut header_count: usize = 0;
     loop {
         let mut line = String::new();
-        match read_bounded_line(&mut reader, &mut line) {
+        match read_bounded_line(&mut reader, &mut line, deadline) {
             Ok(0) => break,
             Ok(_) => {}
-            Err("line_too_long") => {
-                json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "header_too_long", "HTTP-Headerzeile zu lang");
+            Err(ReadErr::LineTooLong) => {
+                json_error(
+                    &mut stream,
+                    &default_origin,
+                    "431 Request Header Fields Too Large",
+                    "header_too_long",
+                    "HTTP-Headerzeile zu lang",
+                );
+                return;
+            }
+            Err(ReadErr::Timeout) => {
+                json_error(
+                    &mut stream,
+                    "",
+                    "408 Request Timeout",
+                    "request_timeout",
+                    "Zeitüberschreitung beim Lesen der HTTP-Header",
+                );
                 return;
             }
             Err(_) => return,
@@ -751,20 +1234,38 @@ fn handle_client(
         }
         header_count += 1;
         if header_count > MAX_HEADERS {
-            json_error(&mut stream, &default_origin, "431 Request Header Fields Too Large", "too_many_headers", "Zu viele HTTP-Header");
+            json_error(
+                &mut stream,
+                &default_origin,
+                "431 Request Header Fields Too Large",
+                "too_many_headers",
+                "Zu viele HTTP-Header",
+            );
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
                 if saw_content_length {
-                    json_error(&mut stream, &default_origin, "400 Bad Request", "duplicate_content_length", "Doppelter Content-Length-Header");
+                    json_error(
+                        &mut stream,
+                        &default_origin,
+                        "400 Bad Request",
+                        "duplicate_content_length",
+                        "Doppelter Content-Length-Header",
+                    );
                     return;
                 }
                 saw_content_length = true;
                 match v.trim().parse::<usize>() {
                     Ok(len) => content_length = len,
                     Err(_) => {
-                        json_error(&mut stream, &default_origin, "400 Bad Request", "invalid_content_length", "Ungültige Content-Length");
+                        json_error(
+                            &mut stream,
+                            &default_origin,
+                            "400 Bad Request",
+                            "invalid_content_length",
+                            "Ungültige Content-Length",
+                        );
                         return;
                     }
                 }
@@ -774,8 +1275,30 @@ fn handle_client(
                 is_chunked = true;
             } else if k.eq_ignore_ascii_case("Origin") {
                 req_origin = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("Host") {
+                if req_host.is_some() {
+                    duplicate_host = true;
+                } else {
+                    req_host = Some(v.trim().to_string());
+                }
+            } else if k.eq_ignore_ascii_case("Content-Type") {
+                req_content_type = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("X-Filename") {
+                req_x_filename = Some(v.trim().to_string());
             }
         }
+    }
+
+    // DNS-rebinding protection: require a single valid loopback Host header
+    if duplicate_host || !req_host.as_deref().is_some_and(is_allowed_local_host) {
+        json_error(
+            &mut stream,
+            "",
+            "403 Forbidden",
+            "forbidden_host",
+            "Ungültiger Host-Header (nur localhost, 127.0.0.1 oder [::1] erlaubt)",
+        );
+        return;
     }
 
     // Enforce strict localhost-only CORS: reject cross-origin POST / preflight from non-local origins
@@ -819,17 +1342,33 @@ fn handle_client(
         return;
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        json_error(
-            &mut stream,
-            &cors_origin,
-            "400 Bad Request",
-            "incomplete_body",
-            "Anfragekörper konnte nicht vollständig gelesen werden",
-        );
-        return;
-    }
+    let body = if content_length > 0 {
+        match read_bounded_body(&mut reader, content_length, deadline) {
+            Ok(b) => b,
+            Err(ReadErr::Timeout) => {
+                json_error(
+                    &mut stream,
+                    &cors_origin,
+                    "408 Request Timeout",
+                    "request_timeout",
+                    "Zeitüberschreitung beim Lesen des Anfragekörpers",
+                );
+                return;
+            }
+            Err(_) => {
+                json_error(
+                    &mut stream,
+                    &cors_origin,
+                    "400 Bad Request",
+                    "incomplete_body",
+                    "Anfragekörper konnte nicht vollständig gelesen werden",
+                );
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let co = cors_origin.as_str();
     match (method.as_str(), path) {
@@ -893,7 +1432,10 @@ fn handle_client(
         ("GET", "/api/mesh") => {
             let json = {
                 let guard = lock_state(&state);
-                let active_mesh = guard.section_mesh.as_ref().unwrap_or(&guard.last_build.mesh);
+                let active_mesh = guard
+                    .section_mesh
+                    .as_ref()
+                    .unwrap_or(&guard.last_build.mesh);
                 let payload = ApiMesh {
                     positions: &active_mesh.positions,
                     normals: &active_mesh.normals,
@@ -916,14 +1458,24 @@ fn handle_client(
                 send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_sketch", &e.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_sketch",
+                    &e.to_string(),
+                );
             }
         },
         ("POST", "/api/sketch/op") => match serde_json::from_slice::<SketchOpRequest>(&body) {
             Ok(mut req) => {
                 match req.op.as_str() {
                     "offset" => {
-                        let d = if req.value.abs() < 1e-4 { 5.0 } else { req.value };
+                        let d = if req.value.abs() < 1e-4 {
+                            5.0
+                        } else {
+                            req.value
+                        };
                         req.sketch.offset_all(d);
                     }
                     "mirror_y" => {
@@ -952,7 +1504,13 @@ fn handle_client(
                 send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_sketch_op", &e.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_sketch_op",
+                    &e.to_string(),
+                );
             }
         },
         ("POST", "/api/section") => match serde_json::from_slice::<SectionConfig>(&body) {
@@ -982,7 +1540,13 @@ fn handle_client(
                 send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_section", &e.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_section",
+                    &e.to_string(),
+                );
             }
         },
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
@@ -990,13 +1554,35 @@ fn handle_client(
                 let (seq, sec, mut cache) = reserve_build_slot(&state, true);
                 let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-                apply_build(&mut stream, co, &state, seq, new_doc, rebuilt, cache, sec_mesh, None);
+                apply_build(
+                    &mut stream,
+                    co,
+                    &state,
+                    seq,
+                    new_doc,
+                    rebuilt,
+                    cache,
+                    sec_mesh,
+                    None,
+                );
             }
             Err(err @ CoreError::UnsupportedVersion { .. }) => {
-                json_error(&mut stream, co, "400 Bad Request", "unsupported_version", &err.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "unsupported_version",
+                    &err.to_string(),
+                );
             }
             Err(e) => {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_document", &e.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_document",
+                    &e.to_string(),
+                );
             }
         },
         ("POST", "/api/preset/empty") => {
@@ -1004,40 +1590,100 @@ fn handle_client(
             sec.enabled = false;
             let doc = PartDocument::empty("Neues_Bauteil");
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
-            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, None, Some(sec));
+            apply_build(
+                &mut stream,
+                co,
+                &state,
+                seq,
+                doc,
+                rebuilt,
+                cache,
+                None,
+                Some(sec),
+            );
         }
         ("POST", "/api/preset/flange") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = PartDocument::sample_hainbuch_flange();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(
+                &mut stream,
+                co,
+                &state,
+                seq,
+                doc,
+                rebuilt,
+                cache,
+                sec_mesh,
+                None,
+            );
         }
         ("POST", "/api/preset/collet") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_collet();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(
+                &mut stream,
+                co,
+                &state,
+                seq,
+                doc,
+                rebuilt,
+                cache,
+                sec_mesh,
+                None,
+            );
         }
         ("POST", "/api/preset/manifold") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = preset_manifold();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(
+                &mut stream,
+                co,
+                &state,
+                seq,
+                doc,
+                rebuilt,
+                cache,
+                sec_mesh,
+                None,
+            );
         }
         ("POST", "/api/preset/bracket") => {
             let (seq, sec, mut cache) = reserve_build_slot(&state, false);
             let doc = sample_hainbuch_bracket();
             let rebuilt = doc.rebuild_incremental(&mut cache, 0.18);
             let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
-            apply_build(&mut stream, co, &state, seq, doc, rebuilt, cache, sec_mesh, None);
+            apply_build(
+                &mut stream,
+                co,
+                &state,
+                seq,
+                doc,
+                rebuilt,
+                cache,
+                sec_mesh,
+                None,
+            );
         }
         ("GET", "/api/export/step") => handle_export(&mut stream, co, &state, "step"),
         ("GET", "/api/export/stl") => handle_export(&mut stream, co, &state, "stl"),
         ("GET", "/api/export/iges") => handle_export(&mut stream, co, &state, "iges"),
         ("GET", "/api/export/brep") => handle_export(&mut stream, co, &state, "brep"),
+        ("GET", "/api/export/obj") => handle_export(&mut stream, co, &state, "obj"),
+        ("GET", "/api/export/gltf") => handle_export(&mut stream, co, &state, "gltf"),
+        ("POST", "/api/import") => handle_import(
+            &mut stream,
+            co,
+            &state,
+            req_content_type.as_deref(),
+            req_x_filename.as_deref(),
+            &body,
+        ),
         // ===== Phase 4: Assembly (Baugruppen .hcasm) =====
         ("GET", "/api/assembly") => {
             let json = ensure_assembly_built(&state);
@@ -1064,7 +1710,13 @@ fn handle_client(
                 send_response(&mut stream, co, "200 OK", "application/json", "", &json);
             }
             Err(e) => {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_assembly", &e.to_string());
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_assembly",
+                    &e.to_string(),
+                );
             }
         },
         ("POST", "/api/assembly/preset/chuck") => {
@@ -1097,7 +1749,15 @@ fn handle_client(
                 let nm = part.name.clone();
                 let pn = format!("HB-PART-{}", a.components.len() + 1);
                 let col = part.material.base_color();
-                a.add_part_component(nm, pn, part, [offset_x, 0.0, 0.0], [0.0, 0.0, 0.0], false, col);
+                a.add_part_component(
+                    nm,
+                    pn,
+                    part,
+                    [offset_x, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    false,
+                    col,
+                );
                 (guard.asm_seq, a)
             };
             asm.exploded_factor = asm.exploded_factor.clamp(0.0, 2.5);
@@ -1143,12 +1803,30 @@ fn handle_client(
                 (guard.assembly.name.clone(), parts, s)
             };
             if copied_parts.is_empty() && fallback_solid.is_none() {
-                json_error(&mut stream, co, "400 Bad Request", "empty_assembly", "Keine Baugruppen-Geometrie vorhanden");
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "empty_assembly",
+                    "Keine Baugruppen-Geometrie vorhanden",
+                );
                 return;
             }
-            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-            let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = std::env::temp_dir().join(format!("{safe}_asm_{}_{seq}.step", std::process::id()));
+            let safe = sanitize_ascii_filename(&name, "hainbuch_assembly");
+            let tmp_dir = match PrivateTempDir::new("asm_export") {
+                Ok(d) => d,
+                Err(e) => {
+                    json_error(
+                        &mut stream,
+                        co,
+                        "500 Internal Server Error",
+                        "temp_dir_failed",
+                        &format!("Privates Temp-Verzeichnis konnte nicht erstellt werden: {e}"),
+                    );
+                    return;
+                }
+            };
+            let tmp = tmp_dir.path().join(format!("{safe}.step"));
             let export_res = if !copied_parts.is_empty() {
                 let step_parts: Vec<hainbuch_kernel::AssemblyStepPart<'_>> = copied_parts
                     .iter()
@@ -1163,28 +1841,31 @@ fn handle_client(
                 fallback_solid.as_ref().unwrap().export_step(&tmp)
             };
             match export_res {
-                Ok(()) => {
-                    let read_res = std::fs::read(&tmp);
-                    let _ = std::fs::remove_file(&tmp);
-                    match read_res {
-                        Ok(bytes) => {
-                            let disp = format!("Content-Disposition: attachment; filename=\"{safe}.step\"\r\n");
-                            send_response(&mut stream, co, "200 OK", "application/step", &disp, &bytes);
-                        }
-                        Err(e) => {
-                            json_error(
-                                &mut stream,
-                                co,
-                                "500 Internal Server Error",
-                                "export_read_failed",
-                                &format!("Assembly-STEP konnte nicht gelesen werden: {e}"),
-                            );
-                        }
+                Ok(()) => match std::fs::read(&tmp) {
+                    Ok(bytes) => {
+                        let disp = format!(
+                            "Content-Disposition: attachment; filename=\"{safe}.step\"\r\n"
+                        );
+                        send_response(&mut stream, co, "200 OK", "application/step", &disp, &bytes);
                     }
-                }
+                    Err(e) => {
+                        json_error(
+                            &mut stream,
+                            co,
+                            "500 Internal Server Error",
+                            "export_read_failed",
+                            &format!("Assembly-STEP konnte nicht gelesen werden: {e}"),
+                        );
+                    }
+                },
                 Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    json_error(&mut stream, co, "500 Internal Server Error", "export_failed", &e.to_string());
+                    json_error(
+                        &mut stream,
+                        co,
+                        "500 Internal Server Error",
+                        "export_failed",
+                        &e.to_string(),
+                    );
                 }
             }
         }
@@ -1192,19 +1873,33 @@ fn handle_client(
             let _ = ensure_assembly_built(&state);
             let (name, csv) = {
                 let guard = lock_state(&state);
-                let bom = guard.last_assembly.as_ref().map(|a| a.bom.as_slice()).unwrap_or(&[]);
+                let bom = guard
+                    .last_assembly
+                    .as_ref()
+                    .map(|a| a.bom.as_slice())
+                    .unwrap_or(&[]);
                 (guard.assembly.name.clone(), bom_to_csv(bom))
             };
-            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let safe = sanitize_ascii_filename(&name, "hainbuch_assembly");
             let disp = format!("Content-Disposition: attachment; filename=\"{safe}_BOM.csv\"\r\n");
-            send_response(&mut stream, co, "200 OK", "text/csv; charset=utf-8", &disp, csv.as_bytes());
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "text/csv; charset=utf-8",
+                &disp,
+                csv.as_bytes(),
+            );
         }
         ("GET", "/api/assembly/export/hcasm") => {
             let (name, bytes) = {
                 let guard = lock_state(&state);
-                (guard.assembly.name.clone(), serde_json::to_vec_pretty(&guard.assembly).unwrap_or_default())
+                (
+                    guard.assembly.name.clone(),
+                    serde_json::to_vec_pretty(&guard.assembly).unwrap_or_default(),
+                )
             };
-            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let safe = sanitize_ascii_filename(&name, "hainbuch_assembly");
             let disp = format!("Content-Disposition: attachment; filename=\"{safe}.hcasm\"\r\n");
             send_response(&mut stream, co, "200 OK", "application/json", &disp, &bytes);
         }
@@ -1216,7 +1911,13 @@ fn handle_client(
                 match serde_json::from_slice::<DrawingDocument>(&body) {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        json_error(&mut stream, co, "400 Bad Request", "invalid_drawing", &e.to_string());
+                        json_error(
+                            &mut stream,
+                            co,
+                            "400 Bad Request",
+                            "invalid_drawing",
+                            &e.to_string(),
+                        );
                         return;
                     }
                 }
@@ -1238,11 +1939,21 @@ fn handle_client(
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg);
+                        return;
+                    }
                 },
             };
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.svg\"\r\n";
-            send_response(&mut stream, co, "200 OK", "image/svg+xml; charset=utf-8", disp, drw.svg.as_bytes());
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "image/svg+xml; charset=utf-8",
+                disp,
+                drw.svg.as_bytes(),
+            );
         }
         ("GET", "/api/drawing/export/pdf") => {
             let drw_res = {
@@ -1253,7 +1964,10 @@ fn handle_client(
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg);
+                        return;
+                    }
                 },
             };
             let pdf = export_drawing_pdf(&drw);
@@ -1269,12 +1983,22 @@ fn handle_client(
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg);
+                        return;
+                    }
                 },
             };
             let dxf = export_drawing_dxf(&drw);
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_zeichnung.dxf\"\r\n";
-            send_response(&mut stream, co, "200 OK", "application/dxf", disp, dxf.as_bytes());
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "application/dxf",
+                disp,
+                dxf.as_bytes(),
+            );
         }
         ("GET", "/api/drawing/export/hcdrw") => {
             let drw_res = {
@@ -1285,7 +2009,10 @@ fn handle_client(
                 Some(d) => d,
                 None => match ensure_drawing_built(&state, None) {
                     Ok(d) => d,
-                    Err(msg) => { json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg); return; }
+                    Err(msg) => {
+                        json_error(&mut stream, co, "400 Bad Request", "drawing_failed", &msg);
+                        return;
+                    }
                 },
             };
             let bytes = serde_json::to_vec_pretty(&drw.config).unwrap_or_default();
@@ -1310,25 +2037,47 @@ fn handle_client(
                 match serde_json::from_slice(&body) {
                     Ok(c) => c,
                     Err(e) => {
-                        json_error(&mut stream, co, "400 Bad Request", "invalid_fem_config", &e.to_string());
+                        json_error(
+                            &mut stream,
+                            co,
+                            "400 Bad Request",
+                            "invalid_fem_config",
+                            &e.to_string(),
+                        );
                         return;
                     }
                 }
             };
             if let Err(msg) = sanitize_fem_config(&mut cfg) {
-                json_error(&mut stream, co, "400 Bad Request", "invalid_fem_config", msg);
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "invalid_fem_config",
+                    msg,
+                );
                 return;
             }
             let (solid_opt, mesh, mp) = {
                 let guard = lock_state(&state);
                 (
-                    guard.last_build.solid.as_ref().and_then(|s| s.deep_copy().ok()),
+                    guard
+                        .last_build
+                        .solid
+                        .as_ref()
+                        .and_then(|s| s.deep_copy().ok()),
                     guard.last_build.mesh.clone(),
                     guard.last_build.mass_props,
                 )
             };
             let Some(solid) = solid_opt else {
-                json_error(&mut stream, co, "400 Bad Request", "empty_solid", "Kein 3D-Bauteil für FEM-Analyse vorhanden");
+                json_error(
+                    &mut stream,
+                    co,
+                    "400 Bad Request",
+                    "empty_solid",
+                    "Kein 3D-Bauteil für FEM-Analyse vorhanden",
+                );
                 return;
             };
             let res = run_fem_analysis(&solid, &mesh, &mp, &cfg);
@@ -1343,14 +2092,24 @@ fn handle_client(
                 match serde_json::from_slice(&body) {
                     Ok(c) => c,
                     Err(e) => {
-                        json_error(&mut stream, co, "400 Bad Request", "invalid_cam_config", &e.to_string());
+                        json_error(
+                            &mut stream,
+                            co,
+                            "400 Bad Request",
+                            "invalid_cam_config",
+                            &e.to_string(),
+                        );
                         return;
                     }
                 }
             };
             let (doc, mesh, mp) = {
                 let guard = lock_state(&state);
-                (guard.doc.clone(), guard.last_build.mesh.clone(), guard.last_build.mass_props)
+                (
+                    guard.doc.clone(),
+                    guard.last_build.mesh.clone(),
+                    guard.last_build.mass_props,
+                )
             };
             let res = generate_cam_program(&doc, &mesh, &mp, &cfg);
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
@@ -1368,7 +2127,11 @@ fn handle_client(
                 None => {
                     let (doc, mesh, mp) = {
                         let guard = lock_state(&state);
-                        (guard.doc.clone(), guard.last_build.mesh.clone(), guard.last_build.mass_props)
+                        (
+                            guard.doc.clone(),
+                            guard.last_build.mesh.clone(),
+                            guard.last_build.mass_props,
+                        )
                     };
                     let res = generate_cam_program(&doc, &mesh, &mp, &CamConfig::default());
                     let mut guard = lock_state(&state);
@@ -1377,7 +2140,14 @@ fn handle_client(
                 }
             };
             let disp = "Content-Disposition: attachment; filename=\"hainbuch_cnc.nc\"\r\n";
-            send_response(&mut stream, co, "200 OK", "text/plain; charset=utf-8", disp, cam.gcode.as_bytes());
+            send_response(
+                &mut stream,
+                co,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                disp,
+                cam.gcode.as_bytes(),
+            );
         }
         ("OPTIONS", _) => {
             send_response(
@@ -1385,12 +2155,18 @@ fn handle_client(
                 co,
                 "204 No Content",
                 "text/plain",
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Filename\r\n",
                 b"",
             );
         }
         _ => {
-            json_error(&mut stream, co, "404 Not Found", "not_found", "Endpunkt nicht gefunden");
+            json_error(
+                &mut stream,
+                co,
+                "404 Not Found",
+                "not_found",
+                "Endpunkt nicht gefunden",
+            );
         }
     }
 }
@@ -1413,6 +2189,7 @@ fn build_initial_state() -> ServerState {
         last_assembly: None,
         last_drawing: None,
         last_cam: None,
+        import_temp_dirs: Vec::new(),
     }
 }
 
@@ -1546,7 +2323,10 @@ mod tests {
         assert!(is_allowed_local_origin("http://[::1]:8095", 8095));
         assert!(!is_allowed_local_origin("https://evil.example", 8095));
         assert!(!is_allowed_local_origin("http://127.0.0.1:9999", 8095));
-        assert!(!is_allowed_local_origin("http://localhost.evil.com:8095", 8095));
+        assert!(!is_allowed_local_origin(
+            "http://localhost.evil.com:8095",
+            8095
+        ));
     }
 
     #[test]
@@ -1582,7 +2362,10 @@ mod tests {
             resp.headers.get("content-type")
         );
         let html = String::from_utf8(resp.body).expect("valid utf-8 html");
-        assert!(html.contains("Hainbuch CAD"), "missing Hainbuch CAD branding");
+        assert!(
+            html.contains("Hainbuch CAD"),
+            "missing Hainbuch CAD branding"
+        );
         assert!(
             html.contains("/vendor/three/three.module.js"),
             "missing local vendored three.module.js importmap"
@@ -1614,7 +2397,10 @@ mod tests {
         let js = String::from_utf8(resp.body).expect("valid utf-8 js");
         assert!(js.len() > 100_000, "three.module.js unexpectedly small");
         assert!(js.contains("REVISION = '168'"), "expected Three.js r168");
-        assert!(js.contains("WebGLRenderer"), "expected WebGLRenderer export");
+        assert!(
+            js.contains("WebGLRenderer"),
+            "expected WebGLRenderer export"
+        );
     }
 
     #[test]
@@ -1629,7 +2415,10 @@ mod tests {
             resp.headers.get("content-type")
         );
         let js = String::from_utf8(resp.body).expect("valid utf-8 js");
-        assert!(js.contains("class OrbitControls"), "expected OrbitControls class");
+        assert!(
+            js.contains("class OrbitControls"),
+            "expected OrbitControls class"
+        );
     }
 
     #[test]
@@ -1644,7 +2433,10 @@ mod tests {
             resp.headers.get("content-type")
         );
         let js = String::from_utf8(resp.body).expect("valid utf-8 js");
-        assert!(js.contains("class RoomEnvironment"), "expected RoomEnvironment class");
+        assert!(
+            js.contains("class RoomEnvironment"),
+            "expected RoomEnvironment class"
+        );
     }
 
     #[test]
@@ -1660,7 +2452,9 @@ mod tests {
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["offline"], true);
         assert!(
-            v["engine"].as_str().is_some_and(|e| e.contains("Hainbuch CAD")),
+            v["engine"]
+                .as_str()
+                .is_some_and(|e| e.contains("Hainbuch CAD")),
             "expected Hainbuch CAD in engine field"
         );
     }
@@ -1680,7 +2474,9 @@ mod tests {
         let features = v["doc"]["features"].as_array().expect("doc.features array");
         assert!(!features.is_empty(), "default part should have features");
         assert!(
-            v["mesh"]["positions"].as_array().is_some_and(|a| !a.is_empty()),
+            v["mesh"]["positions"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
             "state mesh should include vertices"
         );
     }
@@ -1793,5 +2589,291 @@ mod tests {
                 .is_some_and(|o| o.starts_with("http://127.0.0.1:")),
             "expected matching localhost CORS header"
         );
+    }
+
+    fn send_raw_http_with_timeout(
+        state: &Arc<Mutex<ServerState>>,
+        raw_request: &[u8],
+        timeout: Duration,
+    ) -> TestHttpResponse {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+        let port = listener.local_addr().expect("local_addr").port();
+        let st = Arc::clone(state);
+
+        let handle = thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept test connection");
+            let guard = ConnGuard::try_enter().expect("test connection guard");
+            handle_client_with_timeout(conn, st, port, guard, timeout);
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
+        if !raw_request.is_empty() {
+            client.write_all(raw_request).expect("write raw request");
+            client.flush().expect("flush raw request");
+        }
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {
+                    break;
+                }
+                Err(e) => panic!("read response: {e:?}"),
+            }
+        }
+        handle.join().expect("server thread finished cleanly");
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response must contain header/body separator");
+        let head_str = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let resp_body = raw[split + 4..].to_vec();
+        TestHttpResponse {
+            status_line,
+            headers,
+            body: resp_body,
+        }
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn host_validation_allows_only_loopback_hosts() {
+        assert!(is_allowed_local_host("localhost"));
+        assert!(is_allowed_local_host("LOCALHOST:8095"));
+        assert!(is_allowed_local_host("127.0.0.1"));
+        assert!(is_allowed_local_host("127.0.0.1:8095"));
+        assert!(is_allowed_local_host("[::1]"));
+        assert!(is_allowed_local_host("[::1]:8095"));
+
+        assert!(!is_allowed_local_host(""));
+        assert!(!is_allowed_local_host("evil.example"));
+        assert!(!is_allowed_local_host("evil.example:8095"));
+        assert!(!is_allowed_local_host("localhost.evil.example:8095"));
+        assert!(!is_allowed_local_host("127.0.0.1.evil.example:8095"));
+        assert!(!is_allowed_local_host("127.0.0.2:8095"));
+        assert!(!is_allowed_local_host("localhost:notaport"));
+        assert!(!is_allowed_local_host("[::1]:99999"));
+        assert!(!is_allowed_local_host("[::2]:8095"));
+    }
+
+    #[test]
+    fn http_rejects_dns_rebinding_host_with_403() {
+        let st = shared_test_state();
+        let resp = send_raw_http_with_timeout(
+            &st,
+            b"GET /api/health HTTP/1.1\r\nHost: attacker.example:8095\r\n\r\n",
+            REQUEST_READ_TIMEOUT,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 403 Forbidden");
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid error json");
+        assert_eq!(v["code"], "forbidden_host");
+
+        // Missing Host header must also be rejected
+        let missing = send_raw_http_with_timeout(
+            &st,
+            b"GET /api/health HTTP/1.1\r\n\r\n",
+            REQUEST_READ_TIMEOUT,
+        );
+        assert_eq!(missing.status_line, "HTTP/1.1 403 Forbidden");
+        let vm: serde_json::Value =
+            serde_json::from_slice(&missing.body).expect("valid error json");
+        assert_eq!(vm["code"], "forbidden_host");
+    }
+
+    #[test]
+    fn http_enforces_slowloris_deadline_with_408() {
+        let st = shared_test_state();
+        // Send incomplete body (promises 1024 bytes, sends only 4) and wait for deadline
+        let resp = send_raw_http_with_timeout(
+            &st,
+            b"POST /api/section HTTP/1.1\r\nHost: 127.0.0.1:8095\r\nContent-Length: 1024\r\n\r\n{\"a\"",
+            Duration::from_millis(120),
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 408 Request Timeout");
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid timeout json");
+        assert_eq!(v["code"], "request_timeout");
+    }
+
+    #[test]
+    fn http_get_api_export_obj_returns_valid_wavefront_obj() {
+        let resp = http_get("/api/export/obj");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("text/plain; charset=utf-8")
+        );
+        assert!(
+            resp.headers
+                .get("content-disposition")
+                .is_some_and(|d| d.contains(".obj")),
+            "expected .obj Content-Disposition, got {:?}",
+            resp.headers.get("content-disposition")
+        );
+        let text = String::from_utf8(resp.body).expect("valid utf-8 obj");
+        assert!(
+            text.contains("# Hainbuch CAD OBJ Export"),
+            "missing OBJ header"
+        );
+        assert!(text.contains("\nv "), "missing OBJ vertices");
+        assert!(text.contains("\nf "), "missing OBJ faces");
+    }
+
+    #[test]
+    fn http_get_api_export_gltf_returns_valid_gltf2_json() {
+        let resp = http_get("/api/export/gltf");
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("model/gltf+json")
+        );
+        assert!(
+            resp.headers
+                .get("content-disposition")
+                .is_some_and(|d| d.contains(".gltf")),
+            "expected .gltf Content-Disposition, got {:?}",
+            resp.headers.get("content-disposition")
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid glTF JSON");
+        assert_eq!(v["asset"]["version"], "2.0");
+        assert!(
+            v["meshes"].as_array().is_some_and(|m| !m.is_empty()),
+            "glTF must contain at least one mesh"
+        );
+    }
+
+    #[test]
+    fn http_post_api_import_accepts_base64_json_and_raw_x_filename() {
+        // Use a dedicated isolated state so we don't mutate shared_test_state()
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // Export valid BREP and STEP payloads from the server itself
+        let brep_resp = send_http(&isolated, "GET", "/api/export/brep", |_| String::new(), b"");
+        assert_eq!(brep_resp.status_line, "HTTP/1.1 200 OK");
+        assert!(!brep_resp.body.is_empty());
+
+        let step_resp = send_http(&isolated, "GET", "/api/export/step", |_| String::new(), b"");
+        assert_eq!(step_resp.status_line, "HTTP/1.1 200 OK");
+        assert!(!step_resp.body.is_empty());
+
+        // 1. JSON { filename, content_base64 } with .brep payload (also verifies path traversal stripped)
+        let json_payload = serde_json::json!({
+            "filename": "../../Spannflansch_Test.brep",
+            "content_base64": encode_base64_for_test(&brep_resp.body),
+        });
+        let json_bytes = serde_json::to_vec(&json_payload).unwrap();
+        let imp1 = send_http(
+            &isolated,
+            "POST",
+            "/api/import",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &json_bytes,
+        );
+        assert_eq!(imp1.status_line, "HTTP/1.1 200 OK");
+        let st1: serde_json::Value = serde_json::from_slice(&imp1.body).expect("valid state json");
+        assert_eq!(st1["doc"]["name"], "Spannflansch_Test");
+        assert!(
+            st1["mass_props"]["volume_mm3"].as_f64().unwrap_or(0.0) > 10_000.0,
+            "imported BREP must have positive solid volume"
+        );
+        assert!(
+            st1["mesh"]["positions"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "imported BREP must produce render mesh"
+        );
+
+        // 2. Raw binary body with X-Filename header for .step payload
+        let imp2 = send_http(
+            &isolated,
+            "POST",
+            "/api/import",
+            |_| {
+                "Content-Type: application/octet-stream\r\nX-Filename: raw_upload.step\r\n"
+                    .to_string()
+            },
+            &step_resp.body,
+        );
+        assert_eq!(imp2.status_line, "HTTP/1.1 200 OK");
+        let st2: serde_json::Value = serde_json::from_slice(&imp2.body).expect("valid state json");
+        assert_eq!(st2["doc"]["name"], "raw_upload");
+        assert!(
+            st2["mass_props"]["volume_mm3"].as_f64().unwrap_or(0.0) > 10_000.0,
+            "imported STEP must have positive solid volume"
+        );
+
+        // Verify previous import temp dir was cleaned up when replaced by imp2
+        let active_dirs = {
+            let guard = lock_state(&isolated);
+            assert_eq!(guard.import_temp_dirs.len(), 1);
+            guard.import_temp_dirs[0].path().to_path_buf()
+        };
+        assert!(active_dirs.exists());
+        drop(isolated);
+        assert!(
+            !active_dirs.exists(),
+            "RAII PrivateTempDir must clean up on drop"
+        );
+    }
+
+    #[test]
+    fn private_temp_dir_sets_0700_permissions_and_cleans_up_on_drop() {
+        let dir_path = {
+            let tmp = PrivateTempDir::new("unit").expect("create private temp dir");
+            let p = tmp.path().to_path_buf();
+            assert!(p.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "expected private 0o700 temp dir permissions");
+            }
+            p
+        };
+        assert!(!dir_path.exists(), "PrivateTempDir must remove dir on Drop");
+    }
+
+    #[test]
+    fn index_html_includes_xss_escaping_and_svg_sanitization() {
+        assert!(INDEX_HTML.contains("function escapeHtmlGlobal("));
+        assert!(INDEX_HTML.contains("function sanitizeSvgPreview("));
+        assert!(INDEX_HTML.contains("/api/export/obj"));
+        assert!(INDEX_HTML.contains("/api/export/gltf"));
+        assert!(INDEX_HTML.contains("/api/import"));
     }
 }

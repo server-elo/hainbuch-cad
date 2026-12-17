@@ -136,7 +136,13 @@ impl SketchEditorState {
     }
 
     /// Intelligent CAD Snap Engine: Origin > Existing Point/Center > Line Midpoint > H/V Inference > Grid.
-    pub fn find_snap(&self, sk: &Sketch2D, raw_x: f64, raw_y: f64, snap_radius_mm: f64) -> SnapResult {
+    pub fn find_snap(
+        &self,
+        sk: &Sketch2D,
+        raw_x: f64,
+        raw_y: f64,
+        snap_radius_mm: f64,
+    ) -> SnapResult {
         // 1. Origin snap (0, 0)
         if raw_x.hypot(raw_y) <= snap_radius_mm {
             // Reuse an existing point at (0,0) if present
@@ -247,7 +253,10 @@ impl SketchEditorState {
         // Points first
         let mut best_pt: Option<(f64, EntityId)> = None;
         for e in &sk.entities {
-            if let SketchEntity::Point { id, x: px, y: py, .. } = *e {
+            if let SketchEntity::Point {
+                id, x: px, y: py, ..
+            } = *e
+            {
                 let d = (px - x).hypot(py - y);
                 if d <= tol_mm * 1.15 && best_pt.map(|b| d < b.0).unwrap_or(true) {
                     best_pt = Some((d, id));
@@ -281,7 +290,13 @@ impl SketchEditorState {
                         _ => f64::INFINITY,
                     }
                 }
-                SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+                SketchEntity::Rectangle {
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    ..
+                } => {
                     let hw = width * 0.5;
                     let hh = height * 0.5;
                     let corners = [
@@ -294,7 +309,14 @@ impl SketchEditorState {
                         .map(|k| dist_pt_seg([x, y], corners[k], corners[(k + 1) % 4]))
                         .fold(f64::INFINITY, f64::min)
                 }
-                SketchEntity::Slot { x1, y1, x2, y2, width, .. } => {
+                SketchEntity::Slot {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    ..
+                } => {
                     let d_axis = dist_pt_seg([x, y], [x1, y1], [x2, y2]);
                     (d_axis - width * 0.5).abs()
                 }
@@ -397,10 +419,26 @@ impl SketchEditorState {
                         sk.add_line(pc, pd, false);
                         sk.add_line(pd, pa, false);
                         if self.auto_relations {
-                            sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: pa, b: pb });
-                            sk.add_constraint(SketchConstraint::Vertical { id: 0, a: pb, b: pc });
-                            sk.add_constraint(SketchConstraint::Horizontal { id: 0, a: pc, b: pd });
-                            sk.add_constraint(SketchConstraint::Vertical { id: 0, a: pd, b: pa });
+                            sk.add_constraint(SketchConstraint::Horizontal {
+                                id: 0,
+                                a: pa,
+                                b: pb,
+                            });
+                            sk.add_constraint(SketchConstraint::Vertical {
+                                id: 0,
+                                a: pb,
+                                b: pc,
+                            });
+                            sk.add_constraint(SketchConstraint::Horizontal {
+                                id: 0,
+                                a: pc,
+                                b: pd,
+                            });
+                            sk.add_constraint(SketchConstraint::Vertical {
+                                id: 0,
+                                a: pd,
+                                b: pa,
+                            });
                         }
                         self.selected_entities = vec![l0];
                         self.draft_pts.clear();
@@ -446,7 +484,9 @@ impl SketchEditorState {
                     let p2 = self.draft_pts[1].0;
                     let pm = [snap.x, snap.y];
                     self.draft_pts.clear();
-                    if let Some(aid) = sk.add_arc_3pt(p1[0], p1[1], pm[0], pm[1], p2[0], p2[1], false) {
+                    if let Some(aid) =
+                        sk.add_arc_3pt(p1[0], p1[1], pm[0], pm[1], p2[0], p2[1], false)
+                    {
                         self.selected_entities = vec![aid];
                         true
                     } else {

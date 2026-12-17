@@ -330,33 +330,25 @@ pub fn ui_sketch_canvas(
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Ecke verrunden").small())
             .clicked()
+            && sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some()
         {
-            if sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some() {
-                changed = true;
-            }
+            changed = true;
         }
         if ui
             .add_enabled(sel.len() >= 2, egui::Button::new("Ecke fasen").small())
             .clicked()
+            && sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some()
         {
-            if sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some() {
-                changed = true;
-            }
+            changed = true;
         }
-        if ui.small_button("Auto-Relationen").clicked() {
-            if sk.infer_relations(1.0, 3.0) > 0 {
-                changed = true;
-            }
+        if ui.small_button("Auto-Relationen").clicked() && sk.infer_relations(1.0, 3.0) > 0 {
+            changed = true;
         }
-        if ui.small_button("Spiegeln Y").clicked() {
-            if sk.mirror_all(true) > 0 {
-                changed = true;
-            }
+        if ui.small_button("Spiegeln Y").clicked() && sk.mirror_all(true) > 0 {
+            changed = true;
         }
-        if ui.small_button("Offset +2mm").clicked() {
-            if sk.offset_all(state.offset_mm) > 0 {
-                changed = true;
-            }
+        if ui.small_button("Offset +2mm").clicked() && sk.offset_all(state.offset_mm) > 0 {
+            changed = true;
         }
         if ui.small_button("+ Sechskant").clicked() {
             sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
@@ -378,13 +370,11 @@ pub fn ui_sketch_canvas(
                     "Projiziert 3D-Flaechenkontur oder gewaehlte 3D-Kanten exakt in die aktive Skizze (Convert Entities)",
                 )
                 .clicked()
-            {
-                if convert_entities_into_sketch(sk, s, convert_frame, convert_face_id, selected_edges)
+                && convert_entities_into_sketch(sk, s, convert_frame, convert_face_id, selected_edges)
                     > 0
-                {
-                    sk.solve();
-                    changed = true;
-                }
+            {
+                sk.solve();
+                changed = true;
             }
         }
         if ui
@@ -481,7 +471,9 @@ pub fn ui_sketch_canvas(
                                 .suffix(" mm"),
                         );
                     }
-                    if ui.button(RichText::new("[OK] Uebernehmen").color(CAD_GREEN)).clicked()
+                    if ui
+                        .button(RichText::new("[OK] Uebernehmen").color(CAD_GREEN))
+                        .clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         commit_dim = true;
@@ -522,7 +514,11 @@ pub fn ui_sketch_canvas(
                         if r.changed() {
                             upd_dim = Some((id, v));
                         }
-                        if ui.small_button("×").on_hover_text("Constraint entfernen").clicked() {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Constraint entfernen")
+                            .clicked()
+                        {
                             rm_cid = Some(id);
                         }
                     }
@@ -584,8 +580,14 @@ pub fn ui_sketch_canvas(
 
     let origin = rect.center() + state.pan;
     let z = state.zoom;
-    let to_scr = |x: f64, y: f64| -> Pos2 { Pos2::new(origin.x + x as f32 * z, origin.y - y as f32 * z) };
-    let to_mm = |p: Pos2| -> (f64, f64) { ((p.x - origin.x) as f64 / z as f64, (origin.y - p.y) as f64 / z as f64) };
+    let to_scr =
+        |x: f64, y: f64| -> Pos2 { Pos2::new(origin.x + x as f32 * z, origin.y - y as f32 * z) };
+    let to_mm = |p: Pos2| -> (f64, f64) {
+        (
+            (p.x - origin.x) as f64 / z as f64,
+            (origin.y - p.y) as f64 / z as f64,
+        )
+    };
     let hit_tol_mm = (10.0 / z).clamp(0.4, 8.0) as f64;
 
     // Hover & Snap calculation
@@ -629,7 +631,8 @@ pub fn ui_sketch_canvas(
 
     if resp.clicked_by(egui::PointerButton::Primary) {
         if let Some((mx, my)) = resp.interact_pointer_pos().map(to_mm) {
-            let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+            let additive =
+                ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
             if state.handle_click(sk, mx, my, hit_tol_mm, additive) {
                 sk.solve();
                 changed = true;
@@ -652,8 +655,14 @@ pub fn ui_sketch_canvas(
         let is_major = (g / major_step).round() * major_step == g;
         let col = if is_major { major_col } else { minor_col };
         let w = if is_major { 0.9_f32 } else { 0.5_f32 };
-        painter.line_segment([to_scr(g, -grid_extent), to_scr(g, grid_extent)], Stroke::new(w, col));
-        painter.line_segment([to_scr(-grid_extent, g), to_scr(grid_extent, g)], Stroke::new(w, col));
+        painter.line_segment(
+            [to_scr(g, -grid_extent), to_scr(g, grid_extent)],
+            Stroke::new(w, col),
+        );
+        painter.line_segment(
+            [to_scr(-grid_extent, g), to_scr(grid_extent, g)],
+            Stroke::new(w, col),
+        );
         g += minor_step;
     }
 
@@ -666,7 +675,11 @@ pub fn ui_sketch_canvas(
         [to_scr(0.0, -grid_extent), to_scr(0.0, grid_extent)],
         Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(24, 136, 72, 140)),
     );
-    painter.circle_stroke(to_scr(0.0, 0.0), 4.5_f32, Stroke::new(1.3_f32, HAINBUCH_RED));
+    painter.circle_stroke(
+        to_scr(0.0, 0.0),
+        4.5_f32,
+        Stroke::new(1.3_f32, HAINBUCH_RED),
+    );
 
     // Recompute solver status after any interactive drag/click for accurate SolidWorks coloring
     let live_rep = sk.solve();
@@ -683,12 +696,17 @@ pub fn ui_sketch_canvas(
         } else if ent.is_construction() {
             Color32::from_rgb(130, 142, 160)
         } else {
-            match live_rep.entity_status.get(&eid).copied().unwrap_or(live_rep.status) {
+            match live_rep
+                .entity_status
+                .get(&eid)
+                .copied()
+                .unwrap_or(live_rep.status)
+            {
                 SolveStatus::FullyDefined => Color32::from_rgb(16, 22, 32), // Crisp Black
                 SolveStatus::UnderDefined => CAD_BLUE,                      // CAD Blue
                 SolveStatus::OverDefined
                 | SolveStatus::Inconsistent
-                | SolveStatus::NotConverged => HAINBUCH_RED,                // Alert Red
+                | SolveStatus::NotConverged => HAINBUCH_RED, // Alert Red
             }
         };
         let stroke_w: f32 = if is_sel || is_hov {
@@ -720,7 +738,12 @@ pub fn ui_sketch_canvas(
                     );
                 }
             }
-            SketchEntity::Line { start, end, construction, .. } => {
+            SketchEntity::Line {
+                start,
+                end,
+                construction,
+                ..
+            } => {
                 if let (Some(a), Some(b)) = (sk.point_coords(start), sk.point_coords(end)) {
                     let pa = to_scr(a[0], a[1]);
                     let pb = to_scr(b[0], b[1]);
@@ -736,12 +759,30 @@ pub fn ui_sketch_canvas(
                     painter.circle_stroke(to_scr(c[0], c[1]), radius as f32 * z, stroke);
                 }
             }
-            SketchEntity::Rectangle { cx, cy, width, height, .. } => {
+            SketchEntity::Rectangle {
+                cx,
+                cy,
+                width,
+                height,
+                ..
+            } => {
                 let p0 = to_scr(cx - width * 0.5, cy + height * 0.5);
                 let p1 = to_scr(cx + width * 0.5, cy - height * 0.5);
-                painter.rect_stroke(Rect::from_min_max(p0, p1), 0.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(
+                    Rect::from_min_max(p0, p1),
+                    0.0,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
             }
-            SketchEntity::Slot { x1, y1, x2, y2, width, .. } => {
+            SketchEntity::Slot {
+                x1,
+                y1,
+                x2,
+                y2,
+                width,
+                ..
+            } => {
                 let r = (width * 0.5) as f32 * z;
                 let pa = to_scr(x1, y1);
                 let pb = to_scr(x2, y2);
@@ -749,7 +790,13 @@ pub fn ui_sketch_canvas(
                 painter.circle_stroke(pa, r, stroke);
                 painter.circle_stroke(pb, r, stroke);
             }
-            SketchEntity::Arc { center, start, end, ccw, .. } => {
+            SketchEntity::Arc {
+                center,
+                start,
+                end,
+                ccw,
+                ..
+            } => {
                 if let (Some(c), Some(a), Some(b)) = (
                     sk.point_coords(center),
                     sk.point_coords(start),
@@ -811,24 +858,44 @@ pub fn ui_sketch_canvas(
         match *c {
             SketchConstraint::Fixed { point, .. } => {
                 if let Some(p) = sk.point_coords(point) {
-                    draw_rel_badge(&painter, to_scr(p[0], p[1]) + Vec2::new(14.0, -10.0), "FIX", badge_col(CAD_NAVY));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(p[0], p[1]) + Vec2::new(14.0, -10.0),
+                        "FIX",
+                        badge_col(CAD_NAVY),
+                    );
                 }
             }
             SketchConstraint::Coincident { a, .. } => {
                 if let Some(pa) = sk.point_coords(a) {
-                    draw_rel_badge(&painter, to_scr(pa[0], pa[1]) + Vec2::new(-14.0, -10.0), "COI", badge_col(CAD_GREEN));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(pa[0], pa[1]) + Vec2::new(-14.0, -10.0),
+                        "COI",
+                        badge_col(CAD_GREEN),
+                    );
                 }
             }
             SketchConstraint::Horizontal { a, b, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(0.0, -10.0), "H", badge_col(CAD_GREEN));
+                    draw_rel_badge(
+                        &painter,
+                        mid + Vec2::new(0.0, -10.0),
+                        "H",
+                        badge_col(CAD_GREEN),
+                    );
                 }
             }
             SketchConstraint::Vertical { a, b, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(11.0, 0.0), "V", badge_col(CAD_GREEN));
+                    draw_rel_badge(
+                        &painter,
+                        mid + Vec2::new(11.0, 0.0),
+                        "V",
+                        badge_col(CAD_GREEN),
+                    );
                 }
             }
             SketchConstraint::Distance { a, b, value, .. }
@@ -836,7 +903,12 @@ pub fn ui_sketch_canvas(
             | SketchConstraint::VerticalDistance { a, b, value, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(-24.0, -14.0), "D", badge_col(CAD_BLUE));
+                    draw_rel_badge(
+                        &painter,
+                        mid + Vec2::new(-24.0, -14.0),
+                        "D",
+                        badge_col(CAD_BLUE),
+                    );
                     painter.text(
                         mid + Vec2::new(6.0, -14.0),
                         egui::Align2::CENTER_CENTER,
@@ -862,45 +934,87 @@ pub fn ui_sketch_canvas(
             SketchConstraint::Parallel { line_a, line_b, .. } => {
                 for lid in [line_a, line_b] {
                     if let Some(m) = line_mid_mm(lid) {
-                        draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(0.0, 12.0), "||", badge_col(CAD_BLUE));
+                        draw_rel_badge(
+                            &painter,
+                            to_scr(m[0], m[1]) + Vec2::new(0.0, 12.0),
+                            "||",
+                            badge_col(CAD_BLUE),
+                        );
                     }
                 }
             }
             SketchConstraint::Perpendicular { line_a, .. } => {
                 if let Some(m) = line_mid_mm(line_a) {
-                    draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(16.0, 12.0), "_|_", badge_col(CAD_BLUE));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(m[0], m[1]) + Vec2::new(16.0, 12.0),
+                        "_|_",
+                        badge_col(CAD_BLUE),
+                    );
                 }
             }
             SketchConstraint::EqualLength { line_a, line_b, .. } => {
                 for lid in [line_a, line_b] {
                     if let Some(m) = line_mid_mm(lid) {
-                        draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(-14.0, 12.0), "=", badge_col(CAD_AMBER));
+                        draw_rel_badge(
+                            &painter,
+                            to_scr(m[0], m[1]) + Vec2::new(-14.0, 12.0),
+                            "=",
+                            badge_col(CAD_AMBER),
+                        );
                     }
                 }
             }
-            SketchConstraint::EqualRadius { circle_a, circle_b, .. } => {
+            SketchConstraint::EqualRadius {
+                circle_a, circle_b, ..
+            } => {
                 for cid_e in [circle_a, circle_b] {
                     if let Some((c_xy, r)) = circle_center_rad(cid_e) {
-                        draw_rel_badge(&painter, to_scr(c_xy[0] - r * 0.7, c_xy[1] + r * 0.7), "=", badge_col(CAD_AMBER));
+                        draw_rel_badge(
+                            &painter,
+                            to_scr(c_xy[0] - r * 0.7, c_xy[1] + r * 0.7),
+                            "=",
+                            badge_col(CAD_AMBER),
+                        );
                     }
                 }
             }
             SketchConstraint::Concentric { circle_a, .. } => {
                 if let Some((c_xy, _)) = circle_center_rad(circle_a) {
-                    draw_rel_badge(&painter, to_scr(c_xy[0], c_xy[1]) + Vec2::new(12.0, 10.0), "O", badge_col(CAD_BLUE));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(c_xy[0], c_xy[1]) + Vec2::new(12.0, 10.0),
+                        "O",
+                        badge_col(CAD_BLUE),
+                    );
                 }
             }
             SketchConstraint::TangentLineCircle { line, circle, .. } => {
                 if let Some(m) = line_mid_mm(line) {
-                    draw_rel_badge(&painter, to_scr(m[0], m[1]) + Vec2::new(0.0, -12.0), "T", badge_col(CAD_GREEN));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(m[0], m[1]) + Vec2::new(0.0, -12.0),
+                        "T",
+                        badge_col(CAD_GREEN),
+                    );
                 } else if let Some((c_xy, r)) = circle_center_rad(circle) {
-                    draw_rel_badge(&painter, to_scr(c_xy[0], c_xy[1] + r), "T", badge_col(CAD_GREEN));
+                    draw_rel_badge(
+                        &painter,
+                        to_scr(c_xy[0], c_xy[1] + r),
+                        "T",
+                        badge_col(CAD_GREEN),
+                    );
                 }
             }
             SketchConstraint::Symmetric { a, b, .. } => {
                 if let (Some(pa), Some(pb)) = (sk.point_coords(a), sk.point_coords(b)) {
                     let mid = to_scr(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(0.0, 12.0), "SYM", badge_col(CAD_BLUE));
+                    draw_rel_badge(
+                        &painter,
+                        mid + Vec2::new(0.0, 12.0),
+                        "SYM",
+                        badge_col(CAD_BLUE),
+                    );
                 }
             }
             SketchConstraint::Angle {
@@ -911,7 +1025,12 @@ pub fn ui_sketch_canvas(
             } => {
                 if let (Some(ma), Some(mb)) = (line_mid_mm(line_a), line_mid_mm(line_b)) {
                     let mid = to_scr(0.5 * (ma[0] + mb[0]), 0.5 * (ma[1] + mb[1]));
-                    draw_rel_badge(&painter, mid + Vec2::new(-16.0, 0.0), "<", badge_col(CAD_AMBER));
+                    draw_rel_badge(
+                        &painter,
+                        mid + Vec2::new(-16.0, 0.0),
+                        "<",
+                        badge_col(CAD_AMBER),
+                    );
                     painter.text(
                         mid + Vec2::new(10.0, 0.0),
                         egui::Align2::LEFT_CENTER,
@@ -1063,7 +1182,12 @@ fn draw_rel_badge(painter: &egui::Painter, center: Pos2, txt: &str, col: Color32
     let w = ((txt.len() as f32) * 6.5 + 8.0).max(18.0);
     let r = Rect::from_center_size(center, Vec2::new(w, 13.5));
     painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
-    painter.rect_stroke(r, 2.0_f32, Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        r,
+        2.0_f32,
+        Stroke::new(1.0_f32, col),
+        egui::StrokeKind::Inside,
+    );
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
@@ -1071,6 +1195,28 @@ fn draw_rel_badge(painter: &egui::Painter, center: Pos2, txt: &str, col: Color32
         FontId::proportional(9.5),
         col,
     );
+}
+
+fn draw_dashed_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = d / len;
+    let mut t = 0.0_f32;
+    while t < len {
+        let t_end = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
+        t += dash + gap;
+    }
 }
 
 #[cfg(test)]
@@ -1097,27 +1243,5 @@ mod tests {
             1,
             "converted 3D face boundary must immediately form 1 closed loop"
         );
-    }
-}
-
-fn draw_dashed_line(
-    painter: &egui::Painter,
-    a: Pos2,
-    b: Pos2,
-    stroke: Stroke,
-    dash: f32,
-    gap: f32,
-) {
-    let d = b - a;
-    let len = d.length();
-    if len < 1e-3 {
-        return;
-    }
-    let dir = d / len;
-    let mut t = 0.0_f32;
-    while t < len {
-        let t_end = (t + dash).min(len);
-        painter.line_segment([a + dir * t, a + dir * t_end], stroke);
-        t += dash + gap;
     }
 }

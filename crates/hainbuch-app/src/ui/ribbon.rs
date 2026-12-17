@@ -51,12 +51,10 @@ impl RibbonContext {
                     FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
                 )
         });
-        let selected_planar_face = selection.selected_faces.iter().any(|&fid| {
-            ctrl.mesh
-                .faces
-                .iter()
-                .any(|f| f.id == fid && f.is_planar)
-        });
+        let selected_planar_face = selection
+            .selected_faces
+            .iter()
+            .any(|&fid| ctrl.mesh.faces.iter().any(|f| f.id == fid && f.is_planar));
         let selected_cylindrical_face = selection.selected_faces.iter().any(|&fid| {
             ctrl.mesh
                 .faces

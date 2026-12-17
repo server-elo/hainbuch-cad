@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.5.0"
+  !define PRODUCT_VERSION "4.6.0"
 !endif
 
 Name "Hainbuch CAD ${PRODUCT_VERSION}"
@@ -14,8 +14,6 @@ Unicode True
 !define MUI_ICON "..\assets\HainbuchCAD.ico"
 !define MUI_UNICON "..\assets\HainbuchCAD.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\HainbuchCAD.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Hainbuch CAD jetzt starten"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE-MIT"
@@ -31,10 +29,13 @@ Unicode True
 
 Section "Hainbuch CAD (Kernprogramm)" SecMain
   SectionIn RO
+  SetShellVarContext all
   SetOutPath "$INSTDIR"
   File /r "..\dist\HainbuchCAD\*.*"
   File "..\LICENSE-MIT"
   File "..\LICENSE-APACHE"
+  File "..\LICENSE-LGPL-2.1"
+  File "..\LICENSE-GPL-2.0"
   File "..\THIRD_PARTY_NOTICES.md"
 
   WriteRegStr HKLM "Software\Hainbuch CAD" "InstallDir" "$INSTDIR"
@@ -65,9 +66,19 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext all
   Delete "$DESKTOP\Hainbuch CAD.lnk"
-  RMDir /r "$SMPROGRAMS\Hainbuch CAD"
-  RMDir /r "$INSTDIR"
+  Delete "$SMPROGRAMS\Hainbuch CAD\Hainbuch CAD.lnk"
+  Delete "$SMPROGRAMS\Hainbuch CAD\Hainbuch CAD deinstallieren.lnk"
+  RMDir "$SMPROGRAMS\Hainbuch CAD"
+
+  ; Safe explicit removal so user files in a shared folder are never wiped
+  Delete "$INSTDIR\*.exe"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\*.ico"
+  Delete "$INSTDIR\LICENSE-*"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\Classes\.hcad"
   DeleteRegKey HKLM "Software\Classes\.hcasm"

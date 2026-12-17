@@ -348,7 +348,11 @@ mod tests {
         )
         .expect("insert M10 cbore");
         let out_cb = cb_doc.rebuild(0.3);
-        assert!(!out_cb.has_errors(), "M10 cbore errors: {:?}", out_cb.diagnostics);
+        assert!(
+            !out_cb.has_errors(),
+            "M10 cbore errors: {:?}",
+            out_cb.diagnostics
+        );
         assert!(out_cb.mass_props.volume_mm3 < v_before_cb - 2_000.0);
 
         // Test cylindrical shaft features: DIN 3771 O-ring groove + DIN 76 undercut + DIN 82 knurl
@@ -394,7 +398,11 @@ mod tests {
         )
         .expect("insert DIN 82 knurl");
         let out_grip = grip.rebuild(0.3);
-        assert!(!out_grip.has_errors(), "knurl errors: {:?}", out_grip.diagnostics);
+        assert!(
+            !out_grip.has_errors(),
+            "knurl errors: {:?}",
+            out_grip.diagnostics
+        );
         assert!(!out_grip.detected_knurls.is_empty());
         assert!(out_grip.mass_props.volume_mm3 < grip_base.mass_props.volume_mm3 - 20.0);
 

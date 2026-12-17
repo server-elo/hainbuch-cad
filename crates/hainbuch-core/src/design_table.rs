@@ -108,8 +108,9 @@ fn parse_suppress_cell(raw: &str) -> Option<bool> {
         "" | "U" | "UNSUPPRESSED" | "0" | "FALSE" | "NO" | "NEIN" | "ACTIVE" | "AKTIV" => {
             Some(false)
         }
-        "S" | "SUPPRESSED" | "1" | "TRUE" | "YES" | "JA" | "X" | "UNTERDRUECKT"
-        | "UNTERDRÜCKT" => Some(true),
+        "S" | "SUPPRESSED" | "1" | "TRUE" | "YES" | "JA" | "X" | "UNTERDRUECKT" | "UNTERDRÜCKT" => {
+            Some(true)
+        }
         _ => None,
     }
 }
@@ -165,10 +166,7 @@ pub fn export_configurations_csv(doc: &PartDocument) -> String {
         }
         row.push(csv_escape(material_csv_token(doc.material)));
         for (fid, _) in &suppress_cols {
-            let is_sup = doc
-                .feature(*fid)
-                .map(|f| f.suppressed)
-                .unwrap_or(false);
+            let is_sup = doc.feature(*fid).map(|f| f.suppressed).unwrap_or(false);
             row.push(if is_sup { "S" } else { "U" }.to_string());
         }
         lines.push(row.join(","));
@@ -226,7 +224,9 @@ pub fn import_configurations_csv(
         return Err("Konfigurationstabelle (CSV) ist leer".to_string());
     }
     if raw_lines.len() < 2 {
-        return Err("Konfigurationstabelle benötigt mindestens Kopfzeile und eine Datenzeile".to_string());
+        return Err(
+            "Konfigurationstabelle benötigt mindestens Kopfzeile und eine Datenzeile".to_string(),
+        );
     }
 
     let delim = detect_delimiter(raw_lines[0]);
@@ -327,7 +327,9 @@ pub fn import_configurations_csv(
             .unwrap_or("")
             .to_string();
         if config_name.is_empty() {
-            warnings.push(format!("Zeile {row_num} übersprungen: leerer Konfigurationsname"));
+            warnings.push(format!(
+                "Zeile {row_num} übersprungen: leerer Konfigurationsname"
+            ));
             continue;
         }
 
@@ -455,7 +457,8 @@ DN140_Heavy,140,24,34,Aluminum6061,S
 
         // Re-import the exported CSV cleanly
         let mut doc_rt = PartDocument::sample_hainbuch_flange();
-        let rt_report = import_configurations_csv(&mut doc_rt, &exported).expect("roundtrip import");
+        let rt_report =
+            import_configurations_csv(&mut doc_rt, &exported).expect("roundtrip import");
         assert_eq!(rt_report.configs_imported, 2);
         assert!(rt_report.warnings.is_empty());
 
@@ -463,7 +466,11 @@ DN140_Heavy,140,24,34,Aluminum6061,S
         assert!(doc_rt.activate_configuration("DN110_Standard"));
         assert_eq!(doc_rt.material, MaterialKind::AlloySteel42CrMo4);
         let out_small = doc_rt.rebuild(0.3);
-        assert!(!out_small.has_errors(), "DN110 errors: {:?}", out_small.diagnostics);
+        assert!(
+            !out_small.has_errors(),
+            "DN110 errors: {:?}",
+            out_small.diagnostics
+        );
         let vol_small = out_small.mass_props.volume_mm3;
 
         assert!(doc_rt.activate_configuration("DN140_Heavy"));
@@ -477,7 +484,11 @@ DN140_Heavy,140,24,34,Aluminum6061,S
         assert!(fillet_suppressed, "DN140_Heavy should suppress Verrundung1");
 
         let out_large = doc_rt.rebuild(0.3);
-        assert!(!out_large.has_errors(), "DN140 errors: {:?}", out_large.diagnostics);
+        assert!(
+            !out_large.has_errors(),
+            "DN140 errors: {:?}",
+            out_large.diagnostics
+        );
         let vol_large = out_large.mass_props.volume_mm3;
         assert!(
             vol_large > vol_small * 1.5,

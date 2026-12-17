@@ -434,9 +434,11 @@ pub fn draw_dialogs(
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Parametrische Norm-Features mit 1 Klick in das aktive Bauteil einfuegen:")
-                        .small()
-                        .color(CAD_MUTED),
+                    RichText::new(
+                        "Parametrische Norm-Features mit 1 Klick in das aktive Bauteil einfuegen:",
+                    )
+                    .small()
+                    .color(CAD_MUTED),
                 );
                 ui.separator();
                 egui::ScrollArea::vertical()

@@ -96,12 +96,75 @@ pub struct HainbuchCadApp {
     show_recovery_prompt: bool,
     show_unsaved_close_confirm: bool,
     allow_close_without_save: bool,
+    active_project_temp_dir: Option<std::path::PathBuf>,
     status_toast: String,
     gpu_backend_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupFileKind {
+    Part,
+    Project,
+    Assembly,
+    ExternalCad,
+    Unsupported,
+}
+
+impl StartupFileKind {
+    fn from_path(path: &std::path::Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("hcad" | "hcpart" | "json") => Self::Part,
+            Some("hcproj") => Self::Project,
+            Some("hcasm") => Self::Assembly,
+            Some("step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl") => Self::ExternalCad,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+fn create_unique_project_extract_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hainbuch_proj_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+impl Drop for HainbuchCadApp {
+    fn drop(&mut self) {
+        self.cleanup_project_temp_dir();
+    }
+}
+
 impl HainbuchCadApp {
+    #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_file(cc, None)
+    }
+
+    pub fn new_with_file(
+        cc: &eframe::CreationContext<'_>,
+        initial_file: Option<std::path::PathBuf>,
+    ) -> Self {
         let mut gpu_backend_name = "wgpu".to_string();
         if let Some(wgpu_state) = cc.wgpu_render_state.as_ref() {
             gpu_backend_name = format!("{:?}", wgpu_state.adapter.get_info().backend);
@@ -120,7 +183,8 @@ impl HainbuchCadApp {
         let sync_path = hainbuch_core::live_sync::live_sync_path();
         let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
             if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
-                let age_ms = hainbuch_core::live_sync::now_unix_ms().saturating_sub(env.timestamp_ms);
+                let age_ms =
+                    hainbuch_core::live_sync::now_unix_ms().saturating_sub(env.timestamp_ms);
                 if env.source == hainbuch_core::live_sync::LiveSyncSource::Mcp
                     && age_ms < 10 * 60 * 1000
                 {
@@ -184,7 +248,7 @@ impl HainbuchCadApp {
             live_sync.publish_gui("gui_init", &ctrl.doc);
         }
 
-        Self {
+        let mut app = Self {
             ctrl,
             camera,
             bvh,
@@ -238,8 +302,98 @@ impl HainbuchCadApp {
             show_recovery_prompt: autosave::has_recovery_autosave(),
             show_unsaved_close_confirm: false,
             allow_close_without_save: false,
+            active_project_temp_dir: None,
             status_toast: initial_toast,
             gpu_backend_name,
+        };
+        if let Some(path) = initial_file {
+            app.open_startup_file(path);
+        }
+        app
+    }
+
+    fn cleanup_project_temp_dir(&mut self) {
+        if let Some(dir) = self.active_project_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn set_project_temp_dir(&mut self, dir: std::path::PathBuf) {
+        self.cleanup_project_temp_dir();
+        self.active_project_temp_dir = Some(dir);
+    }
+
+    fn open_assembly_path(&mut self, p: std::path::PathBuf) {
+        match hainbuch_core::assembly::AssemblyDocument::load_from_file(&p) {
+            Ok(asm) => {
+                self.cleanup_project_temp_dir();
+                self.awaiting_sketch_plane = false;
+                self.banner_hover_plane = None;
+                self.pending_cmd = None;
+                self.active_sketch_id = None;
+                self.active_sketch_is_new = false;
+                self.selection.clear();
+                let name = asm.name.clone();
+                let n_comp = asm.components.len();
+                self.workspaces.assembly.load_assembly(asm);
+                self.last_published_asm_rev = self.workspaces.assembly.revision;
+                self.ribbon_tab = RibbonTab::Assembly;
+                self.center_mode = CenterMode::Assembly;
+                self.status_toast = format!(
+                    "Baugruppe '{}' ({n_comp} Komp.) geoeffnet: {}",
+                    name,
+                    p.display()
+                );
+            }
+            Err(e) => {
+                self.status_toast = format!("Baugruppe oeffnen fehlgeschlagen: {e}");
+            }
+        }
+    }
+
+    fn open_startup_file(&mut self, p: std::path::PathBuf) {
+        match StartupFileKind::from_path(&p) {
+            StartupFileKind::Part | StartupFileKind::Project => {
+                self.open_part_or_project_path(p);
+            }
+            StartupFileKind::Assembly => {
+                self.open_assembly_path(p);
+            }
+            StartupFileKind::ExternalCad => {
+                self.cleanup_project_temp_dir();
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Import")
+                    .to_string();
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Import.step".into());
+                let mut doc = PartDocument::empty(&stem);
+                let id = doc.push_feature(fname.clone(), FeatureKind::ImportedStep { path: p });
+                self.awaiting_sketch_plane = false;
+                self.banner_hover_plane = None;
+                self.pending_cmd = None;
+                self.active_sketch_id = None;
+                self.active_sketch_is_new = false;
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.tree_state.selected_feature = Some(id);
+                self.selection.clear();
+                self.appearance_override_rgb = None;
+                self.ctrl.replace_document(doc, None, None, true);
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                self.status_toast = format!(
+                    "CAD-Modell '{fname}' beim Start importiert (Tipp: als .hcproj speichern)"
+                );
+            }
+            StartupFileKind::Unsupported => {
+                self.status_toast =
+                    format!("Nicht unterstuetztes Start-Dateiformat: {}", p.display());
+            }
         }
     }
 
@@ -265,7 +419,8 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
         self.pending_cmd = None;
-        self.ctrl.begin_transaction(format!("Skizze bearbeiten: {name}"), Some(fid));
+        self.ctrl
+            .begin_transaction(format!("Skizze bearbeiten: {name}"), Some(fid));
         self.tree_state.selected_feature = Some(fid);
         self.active_sketch_id = Some(fid);
         self.active_sketch_is_new = false;
@@ -332,7 +487,9 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.workspaces
+            .sketch
+            .set_tool(crate::commands::SketchTool::Line);
         self.ctrl.rebuild();
         self.status_toast = format!(
             "Neue Skizze{n} auf {} geoeffnet (bestehende Skizzen bleiben unveraendert)",
@@ -380,7 +537,9 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.workspaces
+            .sketch
+            .set_tool(crate::commands::SketchTool::Line);
         self.ctrl.rebuild();
         self.status_toast = format!(
             "Neue parametrische Skizze{n} an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden"
@@ -546,9 +705,8 @@ impl HainbuchCadApp {
                     &lbl,
                     25.0,
                 ));
-                self.status_toast = format!(
-                    "Abhaengige Versatz-Ebene auf '{lbl}' geoeffnet - mit OK bestaetigen"
-                );
+                self.status_toast =
+                    format!("Abhaengige Versatz-Ebene auf '{lbl}' geoeffnet - mit OK bestaetigen");
             }
         }
     }
@@ -674,7 +832,9 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces.sketch.set_tool(crate::commands::SketchTool::Line);
+        self.workspaces
+            .sketch
+            .set_tool(crate::commands::SketchTool::Line);
         self.ctrl.rebuild();
         self.status_toast = format!("Neue Skizze auf planarer Flaeche #{fid_num} erstellt");
     }
@@ -791,10 +951,8 @@ impl HainbuchCadApp {
                             hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
                         );
                     } else {
-                        self.status_toast = format!(
-                            "Geometrie geheilt (#{fid}, {:.1} ms)",
-                            self.ctrl.rebuild_ms
-                        );
+                        self.status_toast =
+                            format!("Geometrie geheilt (#{fid}, {:.1} ms)", self.ctrl.rebuild_ms);
                     }
                 } else {
                     self.status_toast = format!(
@@ -947,15 +1105,10 @@ impl HainbuchCadApp {
             .map(|e| e.eq_ignore_ascii_case("hcproj"))
             .unwrap_or(false);
         if is_proj {
-            let extract_dir = std::env::temp_dir().join(format!(
-                "hainbuch_proj_{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            ));
+            let extract_dir = create_unique_project_extract_dir();
             match ProjectPackage::open_hcproj(&p, &extract_dir) {
                 Ok(pkg) => {
+                    self.set_project_temp_dir(extract_dir);
                     self.awaiting_sketch_plane = false;
                     self.banner_hover_plane = None;
                     self.pending_cmd = None;
@@ -981,12 +1134,14 @@ impl HainbuchCadApp {
                         format!("Projektpaket '{}' (SHA-256 geprueft) geladen", p.display());
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_dir_all(&extract_dir);
                     self.status_toast = format!("Projektpaket-Fehler: {e}");
                 }
             }
         } else {
             match PartDocument::load_from_file(&p) {
                 Ok(loaded) => {
+                    self.cleanup_project_temp_dir();
                     self.awaiting_sketch_plane = false;
                     self.banner_hover_plane = None;
                     self.pending_cmd = None;
@@ -1150,6 +1305,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
+                self.cleanup_project_temp_dir();
                 self.awaiting_sketch_plane = false;
                 self.banner_hover_plane = None;
                 self.pending_cmd = None;
@@ -1166,6 +1322,7 @@ impl HainbuchCadApp {
                     "Neues Teil bereit - Ebene anklicken und '+ Neue Skizze' starten".into();
             }
             RibbonAction::LoadSampleFlange => {
+                self.cleanup_project_temp_dir();
                 self.awaiting_sketch_plane = false;
                 self.banner_hover_plane = None;
                 self.pending_cmd = None;
@@ -1186,29 +1343,10 @@ impl HainbuchCadApp {
             }
             RibbonAction::OpenHcad => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Hainbuch CAD", &["hcad", "json"])
+                    .add_filter("Hainbuch CAD", &["hcad", "hcpart", "json"])
                     .pick_file()
                 {
-                    match PartDocument::load_from_file(&p) {
-                        Ok(loaded) => {
-                            self.awaiting_sketch_plane = false;
-                            self.banner_hover_plane = None;
-                            self.pending_cmd = None;
-                            self.active_sketch_id = None;
-                            self.active_sketch_is_new = false;
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.tree_state.selected_feature = None;
-                            self.selection.clear();
-                            self.ctrl
-                                .replace_document(loaded, Some(p.clone()), None, true);
-                            self.camera.fit_bbox(
-                                self.ctrl.mass_props.bbox_min,
-                                self.ctrl.mass_props.bbox_max,
-                            );
-                            self.status_toast = format!("Geoeffnet: {}", p.display());
-                        }
-                        Err(e) => self.status_toast = format!("Oeffnen fehlgeschlagen: {e}"),
-                    }
+                    self.open_part_or_project_path(p);
                 }
             }
             RibbonAction::SaveHcad => {
@@ -1254,44 +1392,7 @@ impl HainbuchCadApp {
                     .add_filter("Hainbuch Projektpaket", &["hcproj"])
                     .pick_file()
                 {
-                    let extract_dir = std::env::temp_dir().join(format!(
-                        "hainbuch_proj_{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    ));
-                    match ProjectPackage::open_hcproj(&p, &extract_dir) {
-                        Ok(pkg) => {
-                            self.awaiting_sketch_plane = false;
-                            self.banner_hover_plane = None;
-                            self.pending_cmd = None;
-                            self.active_sketch_id = None;
-                            self.active_sketch_is_new = false;
-                            self.center_mode = CenterMode::Viewport3D;
-                            self.tree_state.selected_feature = None;
-                            self.selection.clear();
-                            if let Some(drw) = pkg.drawing {
-                                self.workspaces.drawing.drawing_cfg = drw;
-                                self.workspaces.drawing.drawing_out = None;
-                            }
-                            if let Some(asm) = pkg.assembly {
-                                self.workspaces.assembly.load_assembly(asm);
-                                self.last_published_asm_rev = self.workspaces.assembly.revision;
-                            }
-                            self.ctrl
-                                .replace_document(pkg.part, None, Some(p.clone()), true);
-                            self.camera.fit_bbox(
-                                self.ctrl.mass_props.bbox_min,
-                                self.ctrl.mass_props.bbox_max,
-                            );
-                            self.status_toast =
-                                format!("Projektpaket '{}' (SHA-256 geprueft) geladen", p.display());
-                        }
-                        Err(e) => {
-                            self.status_toast = format!("Projektpaket-Fehler: {e}");
-                        }
-                    }
+                    self.open_part_or_project_path(p);
                 }
             }
             RibbonAction::SaveProjectPackage => {
@@ -1415,13 +1516,16 @@ impl HainbuchCadApp {
                         .save_file(),
                 ) {
                     match solid.export_gltf(&p) {
-                        Ok(()) => self.status_toast = format!("glTF 2.0 exportiert: {}", p.display()),
+                        Ok(()) => {
+                            self.status_toast = format!("glTF 2.0 exportiert: {}", p.display())
+                        }
                         Err(e) => self.status_toast = format!("glTF-Export fehlgeschlagen: {e}"),
                     }
                 }
             }
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
+                    self.cleanup_project_temp_dir();
                     self.awaiting_sketch_plane = false;
                     self.banner_hover_plane = None;
                     self.pending_cmd = None;
@@ -1455,10 +1559,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::ToggleProjection => {
                 self.camera.projection = self.camera.projection.toggle();
-                self.status_toast = format!(
-                    "Projektion: {}",
-                    self.camera.projection.short_label()
-                );
+                self.status_toast = format!("Projektion: {}", self.camera.projection.short_label());
             }
             RibbonAction::SetDisplayMode(m) => {
                 self.display_mode = m;
@@ -1501,7 +1602,8 @@ impl HainbuchCadApp {
                 self.status_toast = format!("Konfiguration '{cname}' gespeichert");
             }
             RibbonAction::ActivateConfiguration(cname) => {
-                self.ctrl.push_undo_labeled(format!("Konfiguration: {cname}"));
+                self.ctrl
+                    .push_undo_labeled(format!("Konfiguration: {cname}"));
                 if self.ctrl.doc.activate_configuration(&cname) {
                     self.ctrl.rebuild();
                     self.featureworks_report = None;
@@ -1764,10 +1866,10 @@ impl HainbuchCadApp {
                         self.marquee_start = response.interact_pointer_pos();
                         self.marquee_current = self.marquee_start;
                     }
-                    if response.dragged_by(egui::PointerButton::Primary) {
-                        if self.marquee_start.is_some() {
-                            self.marquee_current = response.interact_pointer_pos();
-                        }
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        && self.marquee_start.is_some()
+                    {
+                        self.marquee_current = response.interact_pointer_pos();
                     }
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
                         if let (Some(p0), Some(p1)) = (self.marquee_start.take(), self.marquee_current.take()) {
@@ -3613,7 +3715,8 @@ impl HainbuchCadApp {
                 self.camera.transition_to_standard_view(StandardView::Top);
             }
             if i.key_pressed(egui::Key::Num4) {
-                self.camera.transition_to_standard_view(StandardView::Bottom);
+                self.camera
+                    .transition_to_standard_view(StandardView::Bottom);
             }
             if i.key_pressed(egui::Key::Num5) {
                 self.camera.transition_to_standard_view(StandardView::Right);
@@ -3622,7 +3725,8 @@ impl HainbuchCadApp {
                 self.camera.transition_to_standard_view(StandardView::Left);
             }
             if i.key_pressed(egui::Key::Num7) {
-                self.camera.transition_to_standard_view(StandardView::Isometric);
+                self.camera
+                    .transition_to_standard_view(StandardView::Isometric);
             }
             if i.key_pressed(egui::Key::Escape) {
                 do_esc = true;
@@ -3743,7 +3847,10 @@ impl eframe::App for HainbuchCadApp {
                 );
             } else {
                 let had_solid = self.ctrl.solid.is_some();
-                if matches!(self.center_mode, CenterMode::Sketch2D | CenterMode::Assembly) {
+                if matches!(
+                    self.center_mode,
+                    CenterMode::Sketch2D | CenterMode::Assembly
+                ) {
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
                 }
@@ -3883,9 +3990,7 @@ impl eframe::App for HainbuchCadApp {
         }
 
         // 2. Bottom SOLIDWORKS Status Bar
-        let selected_plane_label = self
-            .selected_plane
-            .map(|pt| self.plane_display_name(pt));
+        let selected_plane_label = self.selected_plane.map(|pt| self.plane_display_name(pt));
         draw_status_bar(
             ctx,
             &self.ctrl,
@@ -4028,7 +4133,10 @@ impl eframe::App for HainbuchCadApp {
 
         // Classic Right PropertyManager only when split mode is active
         if !self.panels.unified_left_tabs
-            && matches!(self.center_mode, CenterMode::Viewport3D | CenterMode::Sketch2D)
+            && matches!(
+                self.center_mode,
+                CenterMode::Viewport3D | CenterMode::Sketch2D
+            )
         {
             let prop_act = draw_property_manager_panel(
                 ctx,
@@ -4166,7 +4274,8 @@ impl eframe::App for HainbuchCadApp {
                             ) {
                                 Ok(()) => {
                                     self.status_toast =
-                                        "Netzkonvergenz (6/9/12) im Hintergrund gestartet...".into();
+                                        "Netzkonvergenz (6/9/12) im Hintergrund gestartet..."
+                                            .into();
                                 }
                                 Err(e) => self.status_toast = format!("FEM-Startfehler: {e}"),
                             }
@@ -4275,7 +4384,8 @@ impl eframe::App for HainbuchCadApp {
                 self.selection.clear();
                 self.selected_plane = None;
                 self.selection.selected_faces.push(fid);
-                self.status_toast = format!("Feature-Erkennung: Flaeche #{fid} im 3D-Viewport markiert");
+                self.status_toast =
+                    format!("Feature-Erkennung: Flaeche #{fid} im 3D-Viewport markiert");
             }
             DialogAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);
@@ -4302,10 +4412,8 @@ impl eframe::App for HainbuchCadApp {
                             hr.before_faces, hr.after_faces, hr.before_edges, hr.after_edges
                         );
                     } else {
-                        self.status_toast = format!(
-                            "Geometrie geheilt (#{fid}, {:.1} ms)",
-                            self.ctrl.rebuild_ms
-                        );
+                        self.status_toast =
+                            format!("Geometrie geheilt (#{fid}, {:.1} ms)", self.ctrl.rebuild_ms);
                     }
                 }
             }
@@ -4402,9 +4510,14 @@ mod tests {
         assert!((ctrl.mass_props.volume_mm3 - 80_000.0).abs() < 10.0);
 
         // 4. Interactive PropertyManager HoleWizard at center (40, 25) -> Preview -> OK!
-        let mut hole_cmd =
-            PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
-        if let FeatureKind::HoleWizard { x_mm, y_mm, counterbore_dia_mm, .. } = &mut hole_cmd.kind {
+        let mut hole_cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
+        if let FeatureKind::HoleWizard {
+            x_mm,
+            y_mm,
+            counterbore_dia_mm,
+            ..
+        } = &mut hole_cmd.kind
+        {
             *x_mm = 40.0;
             *y_mm = 25.0;
             *counterbore_dia_mm = 0.0;
@@ -4522,5 +4635,51 @@ mod tests {
         assert_eq!(fem_ws.selected_modal_mode, 0);
         fem_ws.select_modal_mode_overlay(1);
         assert_eq!(fem_ws.selected_modal_mode, 1);
+    }
+
+    #[test]
+    fn startup_file_kind_classifies_all_supported_cad_formats() {
+        use std::path::Path;
+        assert_eq!(
+            StartupFileKind::from_path(Path::new("part.hcad")),
+            StartupFileKind::Part
+        );
+        assert_eq!(
+            StartupFileKind::from_path(Path::new("PART.HCPART")),
+            StartupFileKind::Part
+        );
+        assert_eq!(
+            StartupFileKind::from_path(Path::new("proj.hcproj")),
+            StartupFileKind::Project
+        );
+        assert_eq!(
+            StartupFileKind::from_path(Path::new("chuck.hcasm")),
+            StartupFileKind::Assembly
+        );
+        for ext in ["step", "STP", "iges", "igs", "brep", "brp", "STL"] {
+            let fname = format!("model.{ext}");
+            assert_eq!(
+                StartupFileKind::from_path(Path::new(&fname)),
+                StartupFileKind::ExternalCad,
+                "extension .{ext} should classify as ExternalCad"
+            );
+        }
+        assert_eq!(
+            StartupFileKind::from_path(Path::new("notes.txt")),
+            StartupFileKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn unique_project_extract_dir_is_created_and_distinct() {
+        let d1 = create_unique_project_extract_dir();
+        let d2 = create_unique_project_extract_dir();
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir());
+        assert!(d2.is_dir());
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+        assert!(!d1.exists());
+        assert!(!d2.exists());
     }
 }

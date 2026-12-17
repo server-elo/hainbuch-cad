@@ -5,7 +5,9 @@
 //! - Interactive 3D projected viewport of solved assembly components + Explosion lines + Collision highlight + BOM
 
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
-use crate::viewport::{CadViewportCallback, DisplayMode, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP};
+use crate::viewport::{
+    CadViewportCallback, DisplayMode, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+};
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::Vec4;
 use hainbuch_core::assembly::{
@@ -138,7 +140,8 @@ impl AssemblyWorkspaceState {
             self.gpu_selected_comp = self.selected_comp;
             return;
         };
-        let (merged, colors) = build_merged_colored_assembly_mesh(out, &self.assembly, self.selected_comp);
+        let (merged, colors) =
+            build_merged_colored_assembly_mesh(out, &self.assembly, self.selected_comp);
         self.gpu_mesh = Arc::new(merged);
         self.gpu_vertex_colors = Arc::new(colors);
         self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
@@ -155,7 +158,10 @@ pub fn ui_assembly(
     let mut need_solve = state.assembly_out.is_none();
     let mut user_mutated = false;
 
-    ui.heading(RichText::new("Interaktive Baugruppe (6-DOF SE(3) Solver & 3D-Ansicht)").color(HAINBUCH_RED));
+    ui.heading(
+        RichText::new("Interaktive Baugruppe (6-DOF SE(3) Solver & 3D-Ansicht)")
+            .color(HAINBUCH_RED),
+    );
 
     // Top Assembly Action Bar
     ui.horizontal_wrapped(|ui| {
@@ -181,7 +187,10 @@ pub fn ui_assembly(
         }
         if ui.button("+ Datei (.hcad / .step) einfuegen").clicked() {
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter("CAD Teil / STEP", &["hcad", "json", "step", "stp", "STEP", "STP"])
+                .add_filter(
+                    "CAD Teil / STEP",
+                    &["hcad", "json", "step", "stp", "STEP", "STP"],
+                )
                 .pick_file()
             {
                 let ext = p
@@ -234,7 +243,10 @@ pub fn ui_assembly(
         if ui.button("Neu loesen").clicked() {
             need_solve = true;
         }
-        if ui.button(format!("Ansicht: {}", state.display_mode.label())).clicked() {
+        if ui
+            .button(format!("Ansicht: {}", state.display_mode.label()))
+            .clicked()
+        {
             state.display_mode = state.display_mode.next();
         }
         if ui.button("Einpassen").clicked() {
@@ -247,7 +259,10 @@ pub fn ui_assembly(
         ui.separator();
         ui.label("Explosion:");
         if ui
-            .add(egui::Slider::new(&mut state.assembly.exploded_factor, 0.0..=2.0))
+            .add(egui::Slider::new(
+                &mut state.assembly.exploded_factor,
+                0.0..=2.0,
+            ))
             .changed()
         {
             need_solve = true;
@@ -264,16 +279,16 @@ pub fn ui_assembly(
                     *status_toast = format!("BOM exportiert: {}", p.display());
                 }
             }
-            if out.compound_solid.is_some() || !out.component_parts.is_empty() {
-                if ui.button("Export .STEP").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name("hainbuch_assembly.step")
-                        .add_filter("STEP", &["step", "stp"])
-                        .save_file()
-                    {
-                        if out.export_assembly_step(&p, &state.assembly.name).is_ok() {
-                            *status_toast = format!("Assembly STEP exportiert: {}", p.display());
-                        }
+            if (out.compound_solid.is_some() || !out.component_parts.is_empty())
+                && ui.button("Export .STEP").clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("hainbuch_assembly.step")
+                    .add_filter("STEP", &["step", "stp"])
+                    .save_file()
+                {
+                    if out.export_assembly_step(&p, &state.assembly.name).is_ok() {
+                        *status_toast = format!("Assembly STEP exportiert: {}", p.display());
                     }
                 }
             }
@@ -297,7 +312,11 @@ pub fn ui_assembly(
     // Live Hardware-Accelerated wgpu 3D Colored Shaded Assembly Viewport (PBR + depth + explosion lines)
     if let Some(ref out) = state.assembly_out {
         ui.separator();
-        let hits = out.collisions.iter().filter(|c| c.report.interferes).count();
+        let hits = out
+            .collisions
+            .iter()
+            .filter(|c| c.report.interferes)
+            .count();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("Gesamtmasse: {:.1} g", out.total_mass_grams)).strong());
             ui.separator();
@@ -314,14 +333,20 @@ pub fn ui_assembly(
             ));
             ui.separator();
             let (st_txt, st_col) = match out.solve_status {
-                AssemblySolveStatus::FullyConstrained => ("Voll bestimmt (0 DOF)".to_string(), CAD_GREEN),
-                AssemblySolveStatus::UnderConstrained => {
-                    (format!("Unterbestimmt ({} DOF)", out.total_remaining_dof), CAD_AMBER)
+                AssemblySolveStatus::FullyConstrained => {
+                    ("Voll bestimmt (0 DOF)".to_string(), CAD_GREEN)
                 }
-                AssemblySolveStatus::OverConstrained => {
-                    (format!("Ueberbestimmt ({} DOF)", out.total_remaining_dof), CAD_AMBER)
+                AssemblySolveStatus::UnderConstrained => (
+                    format!("Unterbestimmt ({} DOF)", out.total_remaining_dof),
+                    CAD_AMBER,
+                ),
+                AssemblySolveStatus::OverConstrained => (
+                    format!("Ueberbestimmt ({} DOF)", out.total_remaining_dof),
+                    CAD_AMBER,
+                ),
+                AssemblySolveStatus::Inconsistent => {
+                    ("INKONSISTENT / KONFLIKT!".to_string(), HAINBUCH_RED)
                 }
-                AssemblySolveStatus::Inconsistent => ("INKONSISTENT / KONFLIKT!".to_string(), HAINBUCH_RED),
             };
             ui.colored_label(st_col, st_txt);
             ui.separator();
@@ -792,7 +817,10 @@ pub fn ui_assembly(
 
     if let Some(cid) = remove_comp_id {
         state.assembly.components.retain(|c| c.id != cid);
-        state.assembly.mates.retain(|m| m.comp_a != cid && m.comp_b != cid);
+        state
+            .assembly
+            .mates
+            .retain(|m| m.comp_a != cid && m.comp_b != cid);
         if state.selected_comp == Some(cid) {
             state.selected_comp = None;
         }
@@ -828,7 +856,11 @@ fn build_merged_colored_assembly_mesh(
 
     let total_verts: usize = out.components.iter().map(|c| c.mesh.positions.len()).sum();
     let total_indices: usize = out.components.iter().map(|c| c.mesh.indices.len()).sum();
-    let total_edge_verts: usize = out.components.iter().map(|c| c.mesh.edge_positions.len()).sum();
+    let total_edge_verts: usize = out
+        .components
+        .iter()
+        .map(|c| c.mesh.edge_positions.len())
+        .sum();
 
     let mut merged = RenderMesh {
         positions: Vec::with_capacity(total_verts),
@@ -966,7 +998,11 @@ fn draw_assembly_3d_preview(
     // Clean SOLIDWORKS studio backdrop gradient behind the wgpu 3D assembly pass
     let mut bg = egui::Mesh::default();
     let top_col = Color32::from_rgb(STUDIO_BG_TOP[0], STUDIO_BG_TOP[1], STUDIO_BG_TOP[2]);
-    let bot_col = Color32::from_rgb(STUDIO_BG_BOTTOM[0], STUDIO_BG_BOTTOM[1], STUDIO_BG_BOTTOM[2]);
+    let bot_col = Color32::from_rgb(
+        STUDIO_BG_BOTTOM[0],
+        STUDIO_BG_BOTTOM[1],
+        STUDIO_BG_BOTTOM[2],
+    );
     bg.colored_vertex(rect.left_top(), top_col);
     bg.colored_vertex(rect.right_top(), top_col);
     bg.colored_vertex(rect.right_bottom(), bot_col);

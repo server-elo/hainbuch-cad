@@ -227,8 +227,9 @@ impl SectionViewManager {
                 continue;
             }
             for &(n, off) in &active_planes {
-                let dot_n =
-                    f.normal[0] as f64 * n[0] + f.normal[1] as f64 * n[1] + f.normal[2] as f64 * n[2];
+                let dot_n = f.normal[0] as f64 * n[0]
+                    + f.normal[1] as f64 * n[1]
+                    + f.normal[2] as f64 * n[2];
                 let dist = (f.centroid[0] as f64 * n[0]
                     + f.centroid[1] as f64 * n[1]
                     + f.centroid[2] as f64 * n[2]

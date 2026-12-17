@@ -27,10 +27,21 @@ struct ShapeHandle {
     TopoDS_Shape shape;
     ShapeHandle() = default;
     explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
+    ~ShapeHandle();
+    ShapeHandle(const ShapeHandle&) = delete;
+    ShapeHandle& operator=(const ShapeHandle&) = delete;
+    ShapeHandle(ShapeHandle&&) = delete;
+    ShapeHandle& operator=(ShapeHandle&&) = delete;
 };
 
 struct ShapeBatchBuilder {
     TopTools_ListOfShape shapes;
+    ShapeBatchBuilder() = default;
+    ~ShapeBatchBuilder();
+    ShapeBatchBuilder(const ShapeBatchBuilder&) = delete;
+    ShapeBatchBuilder& operator=(const ShapeBatchBuilder&) = delete;
+    ShapeBatchBuilder(ShapeBatchBuilder&&) = delete;
+    ShapeBatchBuilder& operator=(ShapeBatchBuilder&&) = delete;
 };
 
 std::unique_ptr<ShapeHandle> make_box(
@@ -303,6 +314,12 @@ struct AssemblyStepPartEntry {
 struct AssemblyStepBuilder {
     std::string assembly_name;
     std::vector<AssemblyStepPartEntry> parts;
+    AssemblyStepBuilder() = default;
+    ~AssemblyStepBuilder();
+    AssemblyStepBuilder(const AssemblyStepBuilder&) = delete;
+    AssemblyStepBuilder& operator=(const AssemblyStepBuilder&) = delete;
+    AssemblyStepBuilder(AssemblyStepBuilder&&) = delete;
+    AssemblyStepBuilder& operator=(AssemblyStepBuilder&&) = delete;
 };
 
 void export_step_file(const ShapeHandle& shape, rust::Str path);
@@ -320,6 +337,7 @@ std::unique_ptr<ShapeHandle> import_step_file(rust::Str path);
 std::unique_ptr<ShapeHandle> import_iges_shape(rust::Str path);
 std::unique_ptr<ShapeHandle> import_brep_shape(rust::Str path);
 std::unique_ptr<ShapeHandle> import_stl_shape(rust::Str path);
+std::unique_ptr<ShapeHandle> import_stl_shape_scaled(rust::Str path, double scale_factor);
 void export_stl_file(const ShapeHandle& shape, rust::Str path, double deflection);
 void export_iges_file(const ShapeHandle& shape, rust::Str path);
 void export_brep_file(const ShapeHandle& shape, rust::Str path);

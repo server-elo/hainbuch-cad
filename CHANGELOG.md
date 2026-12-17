@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v4.6.0] - 2026-12-17
+
+### Security
+- **Web CAD Hardening (`hainbuch-web`):**
+  - Enforced strict loopback `Host` header validation (`localhost`, `127.0.0.1`, `[::1]`) rejecting DNS-rebinding requests with `403 Forbidden`.
+  - Added Slowloris protection (15-second total request read deadline with `408 Request Timeout`) and bounded incremental request-body chunk reading.
+  - Hardened frontend dynamic HTML escaping and SVG preview sanitization (stripping `<script>` and `on*` event attributes), plus private `0o700` RAII temporary directories for import/export.
+- **MCP Server Sandboxing & Protocol Validation (`hainbuch-agent`):**
+  - Added optional `--workspace-root <dir>` / `HAINBUCH_WORKSPACE_ROOT` path sandboxing rejecting NUL bytes, `..` traversal, and symlinks escaping the canonical workspace root.
+  - Enforced strict JSON-RPC 2.0 validation (`-32600` Invalid Request / `-32602` Invalid Params) and dynamic MCP `initialize` protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`).
+- **Archive, Subprocess & Expression Safety (`hainbuch-core`):**
+  - Enforced strict `.hcproj` ZIP-bomb protection (`128 MiB` total uncompressed cap + bounded per-entry decompression) while adding full DEFLATE (method `8`) ZIP compatibility alongside STORE (method `0`).
+  - Added configurable Gmsh subprocess timeout (`HAINBUCH_GMSH_TIMEOUT_SECS`, default `120s`) with deadlock-free stdout/stderr draining, `.geo` path escaping, and private `0o700` temp directories.
+  - Added expression recursion depth guard (`MAX_EXPR_DEPTH = 64`), explicit live-sync lock timeout errors, deterministic `BTreeMap` drawing fingerprint hashing, and strict CAM gouge failure reporting.
+- **NSIS Windows Installer Hardening (`installer/hainbuch-cad.nsi`):**
+  - Added `SetShellVarContext all` across install and uninstall sections for consistent per-machine admin installs.
+  - Removed `MUI_FINISHPAGE_RUN` so `HainbuchCAD.exe` is never launched elevated as Administrator from the installer finish page.
+  - Replaced recursive `RMDir /r "$INSTDIR"` on uninstall with safe explicit file removal plus non-recursive `RMDir "$INSTDIR"` so user files in a shared folder can never be deleted.
+
+### Added
+- **Desktop CLI Startup File Opening (`hainbuch-app`):**
+  - Launching `HainbuchCAD <file>` now opens `.hcad`, `.hcpart`, `.hcproj`, `.hcasm`, `.step`/`.stp`, `.iges`/`.igs`, `.brep`/`.brp`, and `.stl` directly on startup (completing end-to-end Windows file associations and macOS `CFBundleDocumentTypes`), while ignoring platform launcher flags such as `-psn_*`.
+- **Web CAD Format Parity (`hainbuch-web`):**
+  - Added `GET /api/export/obj`, `GET /api/export/gltf`, and `POST /api/import` (JSON base64 or raw body with `X-Filename`) for `.step`/`.stp`, `.iges`/`.igs`, `.brep`/`.brp`, and `.stl`.
+- **Full Third-Party License Texts & Distribution Compliance:**
+  - Added verbatim `LICENSE-LGPL-2.1` (GNU LGPL v2.1 + Open CASCADE Exception version 1.0) and `LICENSE-GPL-2.0` (GNU GPL v2.0 + Gmsh exception), explicitly referenced in `THIRD_PARTY_NOTICES.md` and bundled across Windows, macOS, and Linux release packages.
+- **STL Scaling & Guards (`hainbuch-kernel`):**
+  - Added `BrepSolid::import_stl_scaled(path, scale_factor)` (e.g., `25.4` for inch-to-mm), file-size (`<= 50 MiB`) and triangle-count (`<= 100,000`) DoS guards, and post-sewing `BRepCheck_Analyzer` validation.
+
+### Fixed
+- **OCCT C++ Bridge & glTF 2.0 Compliance (`hainbuch-kernel`, `hainbuch-sketch`):**
+  - Moved `OcctShape`, `ShapeBatchBuilder`, and `AssemblyStepBuilder` destructors out-of-line under `g_occt_kernel_mutex` to prevent `TopoDS_TShape` ref-count races, added null-safe `occt_err_msg()` guards and try/catch wrappers, and added German umlaut ASCII transliteration for STEP AP214 entity names.
+  - Fixed glTF 2.0 `POSITION` accessor `min`/`max` exact `f32` precision and added node `"scale": [0.001, 0.001, 0.001]` (mm to meters).
+  - Hardened 2D sketch `Concentric` arc handling, non-singular `TangentLineCircle` derivatives, and finite/positive dimension validation.
+- **WGSL Shader Safety & Temp Cleanup (`hainbuch-app`, `hainbuch-agent`):**
+  - Guarded WGSL `normalize(...)` calls against zero-length normals/vectors (`select(vec3<f32>(0.0, 0.0, 1.0), normalize(n), dot(n, n) > 1e-12)`) so degenerate triangles never produce NaN pixels.
+  - Added RAII / `Drop` and file-switch cleanup for extracted `.hcproj` temporary directories in both desktop app and MCP sessions.
+
+### Changed
+- **Zero-Clippy & CI/Release Pipeline Hardening (`.github/workflows/`):**
+  - Resolved all `cargo clippy --workspace --all-targets -- -D warnings` warnings across every crate in the workspace.
+  - Enforced both `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` in `.github/workflows/ci.yml`.
+  - Upgraded `.github/workflows/build-windows.yml` with `timeout-minutes: 60` on build jobs, bundled `hainbuch-web` and all 5 license/notice files across Windows, macOS, and Linux, bundled `gmsh` + recursive dylib relocation into macOS `Hainbuch CAD.app`, and made Linux `.tar.gz` self-contained with bundled OCCT/TBB/Gmsh `.so` libraries in `lib/`, launcher wrapper scripts, PNG icon generation, and `README-INSTALL.txt`.
+
+---
+
 ## [v4.5.0] - 2026-12-17
 
 ### Added

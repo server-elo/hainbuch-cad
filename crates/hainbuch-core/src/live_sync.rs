@@ -126,7 +126,7 @@ pub fn publish_assembly_to(
     )
 }
 
-fn acquire_sync_lock(path: &Path) -> Option<PathBuf> {
+fn acquire_sync_lock(path: &Path) -> Result<PathBuf, String> {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -138,16 +138,12 @@ fn acquire_sync_lock(path: &Path) -> Option<PathBuf> {
             .create_new(true)
             .open(&lock_path)
         {
-            Ok(_) => return Some(lock_path),
+            Ok(_) => return Ok(lock_path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Reclaim stale lock older than 5 seconds (crashed writer)
                 if let Ok(meta) = std::fs::metadata(&lock_path) {
                     if let Ok(mtime) = meta.modified() {
-                        if mtime
-                            .elapsed()
-                            .map(|d| d.as_secs() >= 5)
-                            .unwrap_or(false)
-                        {
+                        if mtime.elapsed().map(|d| d.as_secs() >= 5).unwrap_or(false) {
                             let _ = std::fs::remove_file(&lock_path);
                             continue;
                         }
@@ -155,10 +151,18 @@ fn acquire_sync_lock(path: &Path) -> Option<PathBuf> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
-            Err(_) => return None,
+            Err(e) => {
+                return Err(format!(
+                    "Live-Sync-Lock '{}' konnte nicht erstellt werden: {e}",
+                    lock_path.display()
+                ));
+            }
         }
     }
-    None
+    Err(format!(
+        "Timeout beim Erwerb des Live-Sync-Locks '{}'",
+        lock_path.display()
+    ))
 }
 
 fn publish_envelope_to(
@@ -176,7 +180,7 @@ fn publish_envelope_to(
         }
     }
 
-    let lock_path = acquire_sync_lock(path);
+    let lock_path = acquire_sync_lock(path)?;
     let result = (|| {
         let existing_seq = read_from(path).map(|e| e.seq).unwrap_or(0);
         let next_seq = existing_seq.max(min_seq).saturating_add(1);
@@ -208,9 +212,7 @@ fn publish_envelope_to(
         }
         Ok(next_seq)
     })();
-    if let Some(lp) = lock_path {
-        let _ = std::fs::remove_file(lp);
-    }
+    let _ = std::fs::remove_file(lock_path);
     result
 }
 
@@ -338,6 +340,33 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["live_sync.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_sync_returns_error_on_lock_timeout_without_lockless_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_live_sync_lock_timeout_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live_sync.json");
+        let lock_path = dir.join(".live_sync.json.lock");
+        std::fs::write(&lock_path, b"held").unwrap();
+
+        let doc = PartDocument::empty("BlockedPart");
+        let err = publish_to(&path, LiveSyncSource::Mcp, "blocked", false, &doc, 0)
+            .expect_err("must fail with lock timeout error instead of lockless write");
+        assert!(
+            err.contains("Timeout"),
+            "expected lock timeout error, got: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "live_sync.json must NOT be written when lock acquisition times out"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,9 @@
 
 #![allow(dead_code)]
 
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER};
+use crate::ui::theme::{
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
+};
 use crate::viewport::picking::PlaneTarget;
 use egui::{Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::FeatureId;
@@ -263,7 +265,10 @@ mod tests {
         assert_eq!(items[1].kind, BreadcrumbKind::Solid);
         assert_eq!(items[1].label, "Volumenkoerper");
         assert!(items[1].is_active);
-        assert_eq!(action_for_breadcrumb(&items[1].kind), BreadcrumbAction::SelectBody);
+        assert_eq!(
+            action_for_breadcrumb(&items[1].kind),
+            BreadcrumbAction::SelectBody
+        );
     }
 
     #[test]

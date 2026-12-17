@@ -2,12 +2,15 @@ use crate::MaterialKind;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static GMSH_COUNTER: AtomicU64 = AtomicU64::new(1);
+const DEFAULT_GMSH_TIMEOUT_SECS: u64 = 120;
+const MAX_GMSH_PIPE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoundarySide {
@@ -19,9 +22,10 @@ pub enum BoundarySide {
     FrontZ,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FemMesherKind {
     /// Prefers conformal 3D tetrahedral meshing via Gmsh when available; falls back to Voxel Hex8 with warning.
+    #[default]
     AutoConformalTet4,
     /// Requires conformal 3D linear tetrahedral meshing via Gmsh (fails safely if Gmsh is unavailable).
     ConformalTet4Gmsh,
@@ -29,12 +33,6 @@ pub enum FemMesherKind {
     ConformalTet10Gmsh,
     /// Built-in axis-aligned Hex8 voxel discretization (fast approximation).
     VoxelHex8,
-}
-
-impl Default for FemMesherKind {
-    fn default() -> Self {
-        FemMesherKind::AutoConformalTet4
-    }
 }
 
 impl FemMesherKind {
@@ -259,7 +257,13 @@ fn hex8_stiffness(hx: f64, hy: f64, hz: f64, dmat: &[[f64; 6]; 6]) -> [[f64; 24]
     ke
 }
 
-fn side_matches(side: BoundarySide, p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3], tol: [f64; 3]) -> bool {
+fn side_matches(
+    side: BoundarySide,
+    p: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    tol: [f64; 3],
+) -> bool {
     match side {
         BoundarySide::BottomY => p[1] <= bmin[1] + tol[1],
         BoundarySide::TopY => p[1] >= bmax[1] - tol[1],
@@ -346,14 +350,18 @@ fn select_nodes_on_brep_faces(
     tol_mm: f64,
 ) -> Vec<bool> {
     let mut selected = vec![false; node_coords.len()];
-    if face_ids.is_empty() || mesh.indices.is_empty() || mesh.vert_face_ids.len() != mesh.positions.len() {
+    if face_ids.is_empty()
+        || mesh.indices.is_empty()
+        || mesh.vert_face_ids.len() != mesh.positions.len()
+    {
         return selected;
     }
     let tol2 = tol_mm * tol_mm;
-    let mut tris: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3])> = Vec::new();
+    type FaceTriBounds = ([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3]);
+    let mut tris: Vec<FaceTriBounds> = Vec::new();
     let mut g_min = [f64::INFINITY; 3];
     let mut g_max = [f64::NEG_INFINITY; 3];
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -361,9 +369,21 @@ fn select_nodes_on_brep_faces(
         if !face_ids.contains(&fid) {
             continue;
         }
-        let pa = [mesh.positions[i0][0] as f64, mesh.positions[i0][1] as f64, mesh.positions[i0][2] as f64];
-        let pb = [mesh.positions[i1][0] as f64, mesh.positions[i1][1] as f64, mesh.positions[i1][2] as f64];
-        let pc = [mesh.positions[i2][0] as f64, mesh.positions[i2][1] as f64, mesh.positions[i2][2] as f64];
+        let pa = [
+            mesh.positions[i0][0] as f64,
+            mesh.positions[i0][1] as f64,
+            mesh.positions[i0][2] as f64,
+        ];
+        let pb = [
+            mesh.positions[i1][0] as f64,
+            mesh.positions[i1][1] as f64,
+            mesh.positions[i1][2] as f64,
+        ];
+        let pc = [
+            mesh.positions[i2][0] as f64,
+            mesh.positions[i2][1] as f64,
+            mesh.positions[i2][2] as f64,
+        ];
         let tmin = [
             pa[0].min(pb[0]).min(pc[0]) - tol_mm,
             pa[1].min(pb[1]).min(pc[1]) - tol_mm,
@@ -384,11 +404,23 @@ fn select_nodes_on_brep_faces(
         return selected;
     }
     for (nid, &p) in node_coords.iter().enumerate() {
-        if p[0] < g_min[0] || p[0] > g_max[0] || p[1] < g_min[1] || p[1] > g_max[1] || p[2] < g_min[2] || p[2] > g_max[2] {
+        if p[0] < g_min[0]
+            || p[0] > g_max[0]
+            || p[1] < g_min[1]
+            || p[1] > g_max[1]
+            || p[2] < g_min[2]
+            || p[2] > g_max[2]
+        {
             continue;
         }
         for &(a, b, c, tmin, tmax) in &tris {
-            if p[0] < tmin[0] || p[0] > tmax[0] || p[1] < tmin[1] || p[1] > tmax[1] || p[2] < tmin[2] || p[2] > tmax[2] {
+            if p[0] < tmin[0]
+                || p[0] > tmax[0]
+                || p[1] < tmin[1]
+                || p[1] > tmax[1]
+                || p[2] < tmin[2]
+                || p[2] > tmax[2]
+            {
                 continue;
             }
             if point_triangle_dist_sq(p, a, b, c) <= tol2 {
@@ -404,7 +436,8 @@ fn select_nodes_on_brep_faces(
 /// Shared interior faces between two adjacent tetrahedra have count == 2 and are strictly excluded.
 fn extract_exterior_tet4_faces(tets: &[[usize; 4]]) -> Vec<[usize; 3]> {
     const TET_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]];
-    let mut face_counts: HashMap<[usize; 3], (usize, [usize; 3])> = HashMap::with_capacity(tets.len() * 2);
+    let mut face_counts: HashMap<[usize; 3], (usize, [usize; 3])> =
+        HashMap::with_capacity(tets.len() * 2);
     for tet in tets {
         for f in TET_FACES {
             let tri = [tet[f[0]], tet[f[1]], tet[f[2]]];
@@ -646,9 +679,14 @@ fn map_nodes_to_render_mesh(
             u[3 * chosen + 2] as f32,
         ]);
     }
-    (vertex_von_mises_mpa, vertex_displacements, fallback_vertex_count)
+    (
+        vertex_von_mises_mpa,
+        vertex_displacements,
+        fallback_vertex_count,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fail_fem(
     status: FemStatus,
     mesher_used: impl Into<String>,
@@ -714,25 +752,208 @@ pub fn find_gmsh_binary() -> Option<PathBuf> {
         }
     }
     for name in ["gmsh", "gmsh.exe"] {
-        if Command::new(name).arg("--version").output().is_ok() {
+        let mut cmd = Command::new(name);
+        cmd.arg("--version");
+        if run_command_with_timeout(cmd, Duration::from_secs(10)).is_ok() {
             return Some(PathBuf::from(name));
         }
     }
     None
 }
 
+/// Returns the configured Gmsh subprocess timeout (`HAINBUCH_GMSH_TIMEOUT_SECS`, default 120s).
+fn gmsh_timeout() -> Duration {
+    let secs = std::env::var("HAINBUCH_GMSH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_GMSH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Escapes a filesystem path for safe embedding inside a double-quoted Gmsh `.geo` string literal.
+fn escape_gmsh_geo_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push('/'),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// RAII private temporary directory (`0o700` on Unix) that cleans itself up on drop.
+struct PrivateTempDir {
+    path: PathBuf,
+}
+
+impl PrivateTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("{prefix}_{pid}_{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let perms = std::fs::Permissions::from_mode(0o700);
+                        std::fs::set_permissions(&dir, perms).map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            format!("Temp-Verzeichnis-Berechtigungen (0700) fehlgeschlagen: {e}")
+                        })?;
+                    }
+                    return Ok(Self { path: dir });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Privates Temp-Verzeichnis '{}' konnte nicht erstellt werden: {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Err("Konnte nach 16 Versuchen kein eindeutiges privates Temp-Verzeichnis erstellen".into())
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Runs a subprocess with non-blocking stdout/stderr drain threads and a hard timeout.
+/// Kills and reaps the child process if the timeout expires so pipes never deadlock and
+/// hung processes cannot stall FEM workers.
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Gmsh-Subprozess konnte nicht gestartet werden: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_GMSH_PIPE_BYTES)
+                .read_to_end(&mut buf);
+            // Drain any remaining bytes so the child never blocks on a full pipe
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .by_ref()
+                .take(MAX_GMSH_PIPE_BYTES)
+                .read_to_end(&mut buf);
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "Gmsh-Timeout nach {}s: Subprozess wurde abgebrochen",
+                        timeout.as_secs()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Fehler beim Warten auf Gmsh-Subprozess: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+type Tet4StiffnessData = ([[f64; 12]; 12], [[f64; 12]; 6], f64);
+
 /// Computes exact 12x12 constant-strain linear tetrahedral (C3D4 / Tet4) stiffness matrix `Ke = V * B^T * D * B`
 /// and returns `(Ke, B_matrix, volume)`.
-fn tet4_stiffness_and_b(
-    pts: &[[f64; 3]; 4],
-    dmat: &[[f64; 6]; 6],
-) -> Option<([[f64; 12]; 12], [[f64; 12]; 6], f64)> {
+fn tet4_stiffness_and_b(pts: &[[f64; 3]; 4], dmat: &[[f64; 6]; 6]) -> Option<Tet4StiffnessData> {
     // Edge vectors from node 0
-    let a = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]];
-    let b = [pts[2][0] - pts[0][0], pts[2][1] - pts[0][1], pts[2][2] - pts[0][2]];
-    let c = [pts[3][0] - pts[0][0], pts[3][1] - pts[0][1], pts[3][2] - pts[0][2]];
-    let det6 = a[0] * (b[1] * c[2] - b[2] * c[1])
-        - a[1] * (b[0] * c[2] - b[2] * c[0])
+    let a = [
+        pts[1][0] - pts[0][0],
+        pts[1][1] - pts[0][1],
+        pts[1][2] - pts[0][2],
+    ];
+    let b = [
+        pts[2][0] - pts[0][0],
+        pts[2][1] - pts[0][1],
+        pts[2][2] - pts[0][2],
+    ];
+    let c = [
+        pts[3][0] - pts[0][0],
+        pts[3][1] - pts[0][1],
+        pts[3][2] - pts[0][2],
+    ];
+    let det6 = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0]);
     let vol = det6.abs() / 6.0;
     if !vol.is_finite() || vol < 1e-12 {
@@ -770,9 +991,8 @@ fn tet4_stiffness_and_b(
     }
 
     let mut bmat = [[0.0_f64; 12]; 6];
-    for i in 0..4 {
+    for (i, &[bx, by, bz]) in grad.iter().enumerate() {
         let col = 3 * i;
-        let [bx, by, bz] = grad[i];
         bmat[0][col] = bx;
         bmat[1][col + 1] = by;
         bmat[2][col + 2] = bz;
@@ -881,7 +1101,7 @@ pub fn build_gmsh_healing_geo(
         GmshStrategy::Stage4FineDelaunayRecovery => 0.10,
     };
     let min_size = (eff_clmax * min_ratio).max(1e-4);
-    let escaped_step = step_path.to_string_lossy().replace('\\', "/");
+    let escaped_step = escape_gmsh_geo_path(step_path);
     let (occ_sew_faces, occ_make_solids, curvature_pts, strategy_opts) = match strategy {
         GmshStrategy::Stage1DelaunayOccAutoFix => (
             0,
@@ -990,15 +1210,14 @@ fn msh2_has_volume_elements(msh_txt: &str, expected_etype: usize) -> bool {
 /// (`Stage1 -> Stage2 -> Stage3 -> Stage4`).
 /// Returns `(msh2_text, winning_strategy, effective_clmax, diagnostic_warnings)`.
 fn run_gmsh_with_retry(
-    gmsh_bin: &PathBuf,
+    gmsh_bin: &Path,
     solid: &BrepSolid,
     base_clmax: f64,
     order: u8,
     tag: &str,
 ) -> Result<(String, GmshStrategy, f64, Vec<String>), String> {
-    let seq = GMSH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let step_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}.step"));
+    let tmp_dir = PrivateTempDir::new(&format!("hainbuch_{tag}"))?;
+    let step_path = tmp_dir.path.join("model.step");
     solid
         .export_step(&step_path)
         .map_err(|e| format!("STEP-Export für Gmsh fehlgeschlagen: {e}"))?;
@@ -1010,12 +1229,13 @@ fn run_gmsh_with_retry(
         GmshStrategy::Stage3DelaunayFine,
         GmshStrategy::Stage4FineDelaunayRecovery,
     ];
+    let timeout = gmsh_timeout();
     let mut stage_failures: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     for (idx, &stage) in stages.iter().enumerate() {
-        let geo_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}_s{idx}.geo"));
-        let msh_path = std::env::temp_dir().join(format!("hainbuch_{tag}_{pid}_{seq}_s{idx}.msh"));
+        let geo_path = tmp_dir.path.join(format!("stage_{idx}.geo"));
+        let msh_path = tmp_dir.path.join(format!("stage_{idx}.msh"));
         let geo_src = build_gmsh_healing_geo(&step_path, base_clmax, stage);
         if let Err(e) = std::fs::write(&geo_path, geo_src) {
             stage_failures.push(format!("{}: .geo write failed ({e})", stage.label()));
@@ -1034,7 +1254,7 @@ fn run_gmsh_with_retry(
             .arg("-o")
             .arg(&msh_path);
 
-        let output = cmd.output();
+        let output = run_command_with_timeout(cmd, timeout);
         let _ = std::fs::remove_file(&geo_path);
 
         match output {
@@ -1051,10 +1271,10 @@ fn run_gmsh_with_retry(
                                     stage_failures.join(" | ")
                                 ));
                             }
-                            let _ = std::fs::remove_file(&step_path);
                             return Ok((msh_txt, stage, eff_clmax, warnings));
                         }
-                        let stderr_snippet = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let stderr_snippet =
+                            String::from_utf8_lossy(&out.stderr).trim().to_string();
                         let reason = if stderr_snippet.is_empty() {
                             "0 Volumenelemente erzeugt".to_string()
                         } else {
@@ -1080,13 +1300,11 @@ fn run_gmsh_with_retry(
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&msh_path);
-                let _ = std::fs::remove_file(&step_path);
                 return Err(format!("Gmsh-Aufruf fehlgeschlagen: {e}"));
             }
         }
     }
 
-    let _ = std::fs::remove_file(&step_path);
     Err(format!(
         "Alle {} Gmsh-OCC-Heilungsstufen fehlgeschlagen: {}",
         stages.len(),
@@ -1120,7 +1338,9 @@ pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [us
     let h_iso = max_span / res_f;
     let h_target = if is_slender {
         let thin_target = (MIN_THIN_CELLS as f64) + 0.25 * (res_f - 4.0);
-        h_iso.min(min_span / thin_target).max(max_span / axis_cap as f64)
+        h_iso
+            .min(min_span / thin_target)
+            .max(max_span / axis_cap as f64)
     } else {
         h_iso
     };
@@ -1133,9 +1353,9 @@ pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [us
     while dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_TOTAL_CELLS {
         let mut best_axis = None;
         let mut best_val = axis_floor;
-        for k in 0..3 {
-            if dims[k] > best_val {
-                best_val = dims[k];
+        for (k, &dim) in dims.iter().enumerate() {
+            if dim > best_val {
+                best_val = dim;
                 best_axis = Some(k);
             }
         }
@@ -1148,7 +1368,7 @@ pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: usize) -> [us
 }
 
 fn run_conformal_tet4_gmsh(
-    gmsh_bin: &PathBuf,
+    gmsh_bin: &Path,
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -1207,7 +1427,8 @@ fn run_conformal_tet4_gmsh(
         } else if section == "elems" {
             let parts: Vec<&str> = t.split_whitespace().collect();
             if parts.len() >= 7 {
-                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
                 {
                     if etype == 4 && parts.len() >= 3 + ntags + 4 {
                         let base = 3 + ntags;
@@ -1295,10 +1516,9 @@ fn run_conformal_tet4_gmsh(
             warnings,
         ));
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         let msg = if fixed_node_count < 3 {
             format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3 für statische Bestimmtheit).")
@@ -1568,7 +1788,9 @@ fn run_conformal_tet4_gmsh(
     let mut max_elem_vm = 0.0_f64;
     let mut reaction_force_n = [0.0_f64; 3];
     for (ti, tet) in tets.iter().enumerate() {
-        let Some((bmat, vol)) = elem_b[ti] else { continue };
+        let Some((bmat, vol)) = elem_b[ti] else {
+            continue;
+        };
         let mut ue = [0.0_f64; 12];
         for a in 0..4 {
             ue[3 * a] = u[3 * tet[a]];
@@ -1592,16 +1814,15 @@ fn run_conformal_tet4_gmsh(
             sig[r_i] = s;
         }
         // Global static equilibrium: integrate element internal nodal forces f_int = V * B^T * sigma at fixed supports
-        for a in 0..4 {
-            let nid = tet[a];
+        for (a, &nid) in tet.iter().enumerate() {
             if fixed_dof[3 * nid] {
-                for d in 0..3 {
+                for (d, rf) in reaction_force_n.iter_mut().enumerate() {
                     let col = 3 * a + d;
                     let mut fi = 0.0;
                     for r_i in 0..6 {
                         fi += bmat[r_i][col] * sig[r_i];
                     }
-                    reaction_force_n[d] += fi * vol;
+                    *rf += fi * vol;
                 }
             }
         }
@@ -1616,9 +1837,10 @@ fn run_conformal_tet4_gmsh(
             node_sig_w[nid] += vol;
         }
     }
-    let f_app_norm = (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
-        .sqrt()
-        .max(1e-12);
+    let f_app_norm =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
+            .sqrt()
+            .max(1e-12);
     let eq_err_abs = ((reaction_force_n[0] + config.force_n[0]).powi(2)
         + (reaction_force_n[1] + config.force_n[1]).powi(2)
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
@@ -1643,7 +1865,11 @@ fn run_conformal_tet4_gmsh(
         })
         .collect();
     let max_node_vm = node_vm.iter().copied().fold(0.0_f64, f64::max);
-    let max_vm = if max_node_vm > 1e-9 { max_node_vm } else { max_elem_vm };
+    let max_vm = if max_node_vm > 1e-9 {
+        max_node_vm
+    } else {
+        max_elem_vm
+    };
 
     let mut max_disp = 0.0_f64;
     for nid in 0..num_nodes {
@@ -1702,13 +1928,16 @@ fn run_conformal_tet4_gmsh(
 /// node 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3).
 const TET10_EDGE_PAIRS: [(usize, usize); 6] = [(0, 1), (1, 2), (0, 2), (0, 3), (2, 3), (1, 3)];
 
+type Tet10GaussPoints = [([[f64; 30]; 6], f64); 4];
+type Tet10StiffnessData = ([[f64; 30]; 30], Tet10GaussPoints);
+
 /// Computes the 30x30 quadratic 10-node tetrahedral (C3D10 / Tet10) stiffness matrix `Ke` via
 /// 4-point Gauss quadrature (exact for quadratic elements, eliminating Tet4 shear locking)
 /// and returns `(Ke, gp_b_and_w)` where each of the 4 Gauss points carries `(B_6x30, weight_vol)`.
 fn tet10_stiffness_and_gp(
     pts: &[[f64; 3]; 10],
     dmat: &[[f64; 6]; 6],
-) -> Option<([[f64; 30]; 30], [([[f64; 30]; 6], f64); 4])> {
+) -> Option<Tet10StiffnessData> {
     let sqrt5 = 5.0_f64.sqrt();
     let alpha = (5.0 + 3.0 * sqrt5) / 20.0;
     let beta = (5.0 - sqrt5) / 20.0;
@@ -1789,10 +2018,10 @@ fn tet10_stiffness_and_gp(
 
         // Physical shape function gradients: grad_x(N_i) = J^{-1} * grad_xi(N_i)
         let mut bmat = [[0.0_f64; 30]; 6];
-        for i in 0..10 {
-            let bx = j_inv[0][0] * dn_nat[i][0] + j_inv[0][1] * dn_nat[i][1] + j_inv[0][2] * dn_nat[i][2];
-            let by = j_inv[1][0] * dn_nat[i][0] + j_inv[1][1] * dn_nat[i][1] + j_inv[1][2] * dn_nat[i][2];
-            let bz = j_inv[2][0] * dn_nat[i][0] + j_inv[2][1] * dn_nat[i][1] + j_inv[2][2] * dn_nat[i][2];
+        for (i, dn) in dn_nat.iter().enumerate() {
+            let bx = j_inv[0][0] * dn[0] + j_inv[0][1] * dn[1] + j_inv[0][2] * dn[2];
+            let by = j_inv[1][0] * dn[0] + j_inv[1][1] * dn[1] + j_inv[1][2] * dn[2];
+            let bz = j_inv[2][0] * dn[0] + j_inv[2][1] * dn[1] + j_inv[2][2] * dn[2];
             let col = 3 * i;
             bmat[0][col] = bx;
             bmat[1][col + 1] = by;
@@ -1837,7 +2066,7 @@ fn tet10_stiffness_and_gp(
 }
 
 fn run_conformal_tet10_gmsh(
-    gmsh_bin: &PathBuf,
+    gmsh_bin: &Path,
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -1897,7 +2126,9 @@ fn run_conformal_tet10_gmsh(
         } else if section == "elems" {
             let parts: Vec<&str> = t.split_whitespace().collect();
             if parts.len() >= 13 {
-                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                {
                     if etype == 11 && parts.len() >= 3 + ntags + 10 {
                         let base = 3 + ntags;
                         let mut conn = [0usize; 10];
@@ -1987,10 +2218,9 @@ fn run_conformal_tet10_gmsh(
             warnings,
         ));
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         let msg = if fixed_node_count < 3 {
             format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} Knoten < 3).")
@@ -2086,7 +2316,8 @@ fn run_conformal_tet10_gmsh(
         [1, 2, 3, 5, 8, 9],
         [0, 2, 3, 6, 8, 7],
     ];
-    let mut face_counts: HashMap<[usize; 3], (usize, [usize; 6])> = HashMap::with_capacity(tets.len() * 2);
+    let mut face_counts: HashMap<[usize; 3], (usize, [usize; 6])> =
+        HashMap::with_capacity(tets.len() * 2);
     for tet in &tets {
         for f in TET10_FACES {
             let tri6 = [
@@ -2177,7 +2408,7 @@ fn run_conformal_tet10_gmsh(
 
     let dmat = elasticity_matrix(e_mpa, nu);
     let mut rows: Vec<HashMap<usize, f64>> = vec![HashMap::new(); ndof];
-    let mut elem_gp: Vec<Option<[([[f64; 30]; 6], f64); 4]>> = Vec::with_capacity(tets.len());
+    let mut elem_gp: Vec<Option<Tet10GaussPoints>> = Vec::with_capacity(tets.len());
     let mut valid_tets = 0usize;
 
     for tet in &tets {
@@ -2323,7 +2554,9 @@ fn run_conformal_tet10_gmsh(
     let mut reaction_force_n = [0.0_f64; 3];
 
     for (ti, tet) in tets.iter().enumerate() {
-        let Some(ref gp_data) = elem_gp[ti] else { continue };
+        let Some(ref gp_data) = elem_gp[ti] else {
+            continue;
+        };
         let mut ue = [0.0_f64; 30];
         for a in 0..10 {
             ue[3 * a] = u[3 * tet[a]];
@@ -2354,16 +2587,15 @@ fn run_conformal_tet10_gmsh(
             gp_sig[g_idx] = sig;
 
             // Internal nodal reactions at fixed DOFs: f_int = sum_gp (w_vol * B^T * sigma)
-            for a in 0..10 {
-                let nid = tet[a];
+            for (a, &nid) in tet.iter().enumerate() {
                 if fixed_dof[3 * nid] {
-                    for d in 0..3 {
+                    for (d, rf) in reaction_force_n.iter_mut().enumerate() {
                         let col = 3 * a + d;
                         let mut fi = 0.0;
                         for r_i in 0..6 {
                             fi += bmat[r_i][col] * sig[r_i];
                         }
-                        reaction_force_n[d] += fi * (*w_vol);
+                        *rf += fi * (*w_vol);
                     }
                 }
             }
@@ -2371,9 +2603,9 @@ fn run_conformal_tet10_gmsh(
 
         // Exact linear extrapolation from 4 Gauss points to the 4 corner nodes & 6 mid-edge nodes
         let mut sig_sum_gp = [0.0_f64; 6];
-        for g in 0..4 {
+        for gp in &gp_sig {
             for k in 0..6 {
-                sig_sum_gp[k] += gp_sig[g][k];
+                sig_sum_gp[k] += gp[k];
             }
         }
         let mut corner_sig = [[0.0_f64; 6]; 4];
@@ -2396,9 +2628,10 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
-    let f_app_norm = (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
-        .sqrt()
-        .max(1e-12);
+    let f_app_norm =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2))
+            .sqrt()
+            .max(1e-12);
     let eq_err_abs = ((reaction_force_n[0] + config.force_n[0]).powi(2)
         + (reaction_force_n[1] + config.force_n[1]).powi(2)
         + (reaction_force_n[2] + config.force_n[2]).powi(2))
@@ -2489,7 +2722,8 @@ pub fn run_fem_analysis(
     let mut warnings = Vec::new();
 
     // Fail-safe pre-check: force magnitude must be strictly non-zero
-    let f_mag = (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    let f_mag =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
     if !f_mag.is_finite() || f_mag < 1e-6 {
         return fail_fem(
             FemStatus::InvalidZeroForce,
@@ -2521,22 +2755,24 @@ pub fn run_fem_analysis(
     // Try conformal 3D tetrahedral meshing via Gmsh when configured
     match config.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
-            Some(bin) => match run_conformal_tet10_gmsh(&bin, solid, mesh, mass_props, config, t0) {
-                Ok(res) => return res,
-                Err(e) => {
-                    return fail_fem(
-                        FemStatus::MeshingFailed,
-                        "Conformal Tet10 (Gmsh)",
-                        e_mpa,
-                        nu,
-                        sy_mpa,
-                        mesh.positions.len(),
-                        t0,
-                        e,
-                        warnings,
-                    );
+            Some(bin) => {
+                match run_conformal_tet10_gmsh(&bin, solid, mesh, mass_props, config, t0) {
+                    Ok(res) => return res,
+                    Err(e) => {
+                        return fail_fem(
+                            FemStatus::MeshingFailed,
+                            "Conformal Tet10 (Gmsh)",
+                            e_mpa,
+                            nu,
+                            sy_mpa,
+                            mesh.positions.len(),
+                            t0,
+                            e,
+                            warnings,
+                        );
+                    }
                 }
-            },
+            }
             None => {
                 return fail_fem(
                     FemStatus::MeshingFailed,
@@ -2587,7 +2823,9 @@ pub fn run_fem_analysis(
                 match run_conformal_tet4_gmsh(&bin, solid, mesh, mass_props, config, t0) {
                     Ok(res) => return res,
                     Err(e) => {
-                        warnings.push(format!("Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."));
+                        warnings.push(format!(
+                            "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
+                        ));
                     }
                 }
             } else {
@@ -2695,7 +2933,15 @@ pub fn run_fem_analysis(
     } else {
         raw_centers
             .iter()
-            .map(|&c| side_matches(config.fixed_side, c, amin, amax, [hx * 1.05, hy * 1.05, hz * 1.05]))
+            .map(|&c| {
+                side_matches(
+                    config.fixed_side,
+                    c,
+                    amin,
+                    amax,
+                    [hx * 1.05, hy * 1.05, hz * 1.05],
+                )
+            })
             .collect()
     };
     for (idx_e, &[ix, iy, iz]) in raw_elems.iter().enumerate() {
@@ -2804,10 +3050,9 @@ pub fn run_fem_analysis(
             warnings,
         );
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         let msg = if fixed_node_count < 3 {
             format!("Abbruch: Unzureichende Lagerung ({fixed_node_count} < 3 Lagerknoten).")
@@ -3061,10 +3306,8 @@ pub fn run_fem_analysis(
     let mut extrap = [[0.0_f64; 8]; 8];
     for (a, &[cx, cy, cz]) in HEX_CORNERS.iter().enumerate() {
         for (g, &[gx, gy, gz]) in HEX_CORNERS.iter().enumerate() {
-            extrap[a][g] = 0.125
-                * (1.0 + sqrt3 * cx * gx)
-                * (1.0 + sqrt3 * cy * gy)
-                * (1.0 + sqrt3 * cz * gz);
+            extrap[a][g] =
+                0.125 * (1.0 + sqrt3 * cx * gx) * (1.0 + sqrt3 * cy * gy) * (1.0 + sqrt3 * cz * gz);
         }
     }
 
@@ -3201,16 +3444,15 @@ pub fn run_fem_analysis(
             ue[3 * a + 1] = u[3 * nid + 1];
             ue[3 * a + 2] = u[3 * nid + 2];
         }
-        for a in 0..8 {
-            let nid = en[a];
+        for (a, &nid) in en.iter().enumerate() {
             if fixed_dof[3 * nid] {
-                for d in 0..3 {
+                for (d, rf) in reaction_force_n.iter_mut().enumerate() {
                     let row = 3 * a + d;
                     let mut fi = 0.0;
                     for col in 0..24 {
                         fi += ke[row][col] * ue[col];
                     }
-                    reaction_force_n[d] += fi;
+                    *rf += fi;
                 }
             }
         }
@@ -3364,7 +3606,9 @@ pub fn run_mesh_convergence_with_tol(
     let has_enough_levels = levels.len() >= 3;
     let all_valid = failed_levels.is_empty() && levels.iter().all(|l| l.converged);
     let strictly_refined = has_enough_levels
-        && levels.windows(2).all(|w| w[1].num_elements > w[0].num_elements);
+        && levels
+            .windows(2)
+            .all(|w| w[1].num_elements > w[0].num_elements);
     if has_enough_levels && all_valid && !strictly_refined {
         warnings.push("Elementanzahl stieg zwischen zwei Stufen nicht streng monoton an.".into());
     }
@@ -3373,7 +3617,8 @@ pub fn run_mesh_convergence_with_tol(
         let prev = &levels[levels.len() - 2];
         let last = &levels[levels.len() - 1];
         let ds = if last.max_von_mises_mpa.abs() > 1e-6 {
-            ((last.max_von_mises_mpa - prev.max_von_mises_mpa).abs() / last.max_von_mises_mpa) * 100.0
+            ((last.max_von_mises_mpa - prev.max_von_mises_mpa).abs() / last.max_von_mises_mpa)
+                * 100.0
         } else {
             f64::INFINITY
         };
@@ -3600,17 +3845,20 @@ fn jacobi_symmetric_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
     (vals, vecs)
 }
 
+type ModalCsrMatrix = (Vec<Vec<(usize, f64)>>, Vec<f64>, Vec<usize>);
+
 fn finalize_modal_csr(
     ndof: usize,
     mut rows: Vec<HashMap<usize, f64>>,
     fixed_dof: &[bool],
     mass_diag: &mut [f64],
-) -> (Vec<Vec<(usize, f64)>>, Vec<f64>, Vec<usize>) {
+) -> ModalCsrMatrix {
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     let mut free_dofs = Vec::new();
     for i in 0..ndof {
-        if fixed_dof[i] || rows[i].is_empty() || !mass_diag[i].is_finite() || mass_diag[i] <= 1e-24 {
+        if fixed_dof[i] || rows[i].is_empty() || !mass_diag[i].is_finite() || mass_diag[i] <= 1e-24
+        {
             csr_cols.push(vec![(i, 1.0)]);
             inv_diag[i] = 1.0;
             mass_diag[i] = 0.0;
@@ -3627,7 +3875,7 @@ fn finalize_modal_csr(
 }
 
 fn assemble_modal_tet10(
-    gmsh_bin: &PathBuf,
+    gmsh_bin: &Path,
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -3636,7 +3884,11 @@ fn assemble_modal_tet10(
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
     let nu = cfg.material.poissons_ratio();
-    let base_clmax = compute_gmsh_clmax(mass_props.bbox_min, mass_props.bbox_max, cfg.grid_resolution);
+    let base_clmax = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        cfg.grid_resolution,
+    );
     let (msh_txt, strategy_used, clmax, mut warnings) =
         run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 2, "modal10")
             .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
@@ -3681,7 +3933,8 @@ fn assemble_modal_tet10(
         } else if section == "elems" {
             let parts: Vec<&str> = t.split_whitespace().collect();
             if parts.len() >= 13 {
-                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
                 {
                     if etype == 11 && parts.len() >= 3 + ntags + 10 {
                         let base = 3 + ntags;
@@ -3759,10 +4012,9 @@ fn assemble_modal_tet10(
             warnings,
         ));
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         return Err((
             FemStatus::InvalidInsufficientSupports,
@@ -3889,7 +4141,7 @@ fn assemble_modal_tet10(
 }
 
 fn assemble_modal_tet4(
-    gmsh_bin: &PathBuf,
+    gmsh_bin: &Path,
     solid: &BrepSolid,
     mesh: &RenderMesh,
     mass_props: &MassProperties,
@@ -3898,7 +4150,11 @@ fn assemble_modal_tet4(
 ) -> Result<ModalAssembly, (FemStatus, String, Vec<String>)> {
     let e_mpa = cfg.material.youngs_modulus_mpa();
     let nu = cfg.material.poissons_ratio();
-    let base_clmax = compute_gmsh_clmax(mass_props.bbox_min, mass_props.bbox_max, cfg.grid_resolution);
+    let base_clmax = compute_gmsh_clmax(
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        cfg.grid_resolution,
+    );
     let (msh_txt, strategy_used, clmax, mut warnings) =
         run_gmsh_with_retry(gmsh_bin, solid, base_clmax, 1, "modal4")
             .map_err(|e| (FemStatus::MeshingFailed, e, Vec::new()))?;
@@ -3943,7 +4199,8 @@ fn assemble_modal_tet4(
         } else if section == "elems" {
             let parts: Vec<&str> = t.split_whitespace().collect();
             if parts.len() >= 7 {
-                if let (Ok(etype), Ok(ntags)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
                 {
                     if etype == 4 && parts.len() >= 3 + ntags + 4 {
                         let base = 3 + ntags;
@@ -4018,10 +4275,9 @@ fn assemble_modal_tet4(
             warnings,
         ));
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         return Err((
             FemStatus::InvalidInsufficientSupports,
@@ -4234,7 +4490,8 @@ fn assemble_modal_hex8(
                 });
             }
         }
-        let raw_fix = select_nodes_on_brep_faces(&raw_node_coords, mesh, &cfg.fixed_face_ids, face_tol);
+        let raw_fix =
+            select_nodes_on_brep_faces(&raw_node_coords, mesh, &cfg.fixed_face_ids, face_tol);
         for &[ix, iy, iz] in &raw_elems {
             let touches = HEX_OFFSETS
                 .iter()
@@ -4281,7 +4538,13 @@ fn assemble_modal_hex8(
             let jx = ix as isize + dx;
             let jy = iy as isize + dy;
             let jz = iz as isize + dz;
-            if jx >= 0 && (jx as usize) < nx && jy >= 0 && (jy as usize) < ny && jz >= 0 && (jz as usize) < nz {
+            if jx >= 0
+                && (jx as usize) < nx
+                && jy >= 0
+                && (jy as usize) < ny
+                && jz >= 0
+                && (jz as usize) < nz
+            {
                 let g = elem_grid_idx(jx as usize, jy as usize, jz as usize);
                 if elem_present[g] && !visited[g] {
                     visited[g] = true;
@@ -4352,10 +4615,9 @@ fn assemble_modal_hex8(
             warnings,
         ));
     }
-    let bbox_diag = ((amax[0] - amin[0]).powi(2)
-        + (amax[1] - amin[1]).powi(2)
-        + (amax[2] - amin[2]).powi(2))
-    .sqrt();
+    let bbox_diag =
+        ((amax[0] - amin[0]).powi(2) + (amax[1] - amin[1]).powi(2) + (amax[2] - amin[2]).powi(2))
+            .sqrt();
     if fixed_node_count < 3 || !fixed_nodes_are_non_collinear(&node_coords, &fixed_dof, bbox_diag) {
         return Err((
             FemStatus::InvalidInsufficientSupports,
@@ -4444,7 +4706,9 @@ pub fn run_modal_analysis(
 
     let asm_res: Result<ModalAssembly, (FemStatus, String, Vec<String>)> = match cfg.mesher {
         FemMesherKind::ConformalTet10Gmsh => match find_gmsh_binary() {
-            Some(bin) => assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3),
+            Some(bin) => {
+                assemble_modal_tet10(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3)
+            }
             None => Err((
                 FemStatus::MeshingFailed,
                 "Gmsh nicht gefunden — Tet10-Modalanalyse nicht verfuegbar.".into(),
@@ -4464,12 +4728,16 @@ pub fn run_modal_analysis(
                 match assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3) {
                     Ok(a) => Ok(a),
                     Err((_, e, mut w)) => {
-                        w.push(format!("Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."));
+                        w.push(format!(
+                            "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
+                        ));
                         assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, w)
                     }
                 }
             } else {
-                warnings.push("Hinweis: Gmsh nicht installiert — Modalanalyse nutzt Voxel-Hex8.".into());
+                warnings.push(
+                    "Hinweis: Gmsh nicht installiert — Modalanalyse nutzt Voxel-Hex8.".into(),
+                );
                 assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, warnings)
             }
         }
@@ -4559,18 +4827,73 @@ pub fn run_modal_analysis(
             let sy = (p[1] - mid[1]) * inv_span[1];
             let sz = (p[2] - mid[2]) * inv_span[2];
             // Deterministic hash perturbation prevents accidental symmetry orthogonality
-            let h = ((dof as u64).wrapping_mul(6364136223846793005).wrapping_add((j as u64 + 1) * 1442695040888963407) >> 33) as f64
+            let h = ((dof as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((j as u64 + 1) * 1442695040888963407)
+                >> 33) as f64
                 / ((1u64 << 31) as f64)
                 - 0.5;
             let smooth = match j % 9 {
-                0 => if comp == 1 { 1.0 + sx } else { 0.05 * h },
-                1 => if comp == 2 { 1.0 + sx } else { 0.05 * h },
-                2 => if comp == 0 { 1.0 + sy + sz } else { 0.05 * h },
-                3 => if comp == 1 { sx * sx + 0.3 * sz } else if comp == 2 { -sy } else { 0.05 * h },
-                4 => if comp == 2 { sx * sx - 0.3 * sy } else if comp == 1 { sz } else { 0.05 * h },
-                5 => if comp == 0 { sx + sy * sz } else { 0.1 * h },
-                6 => if comp == 1 { (3.0 * sx).sin() } else { 0.05 * h },
-                7 => if comp == 2 { (3.0 * sx).cos() } else { 0.05 * h },
+                0 => {
+                    if comp == 1 {
+                        1.0 + sx
+                    } else {
+                        0.05 * h
+                    }
+                }
+                1 => {
+                    if comp == 2 {
+                        1.0 + sx
+                    } else {
+                        0.05 * h
+                    }
+                }
+                2 => {
+                    if comp == 0 {
+                        1.0 + sy + sz
+                    } else {
+                        0.05 * h
+                    }
+                }
+                3 => {
+                    if comp == 1 {
+                        sx * sx + 0.3 * sz
+                    } else if comp == 2 {
+                        -sy
+                    } else {
+                        0.05 * h
+                    }
+                }
+                4 => {
+                    if comp == 2 {
+                        sx * sx - 0.3 * sy
+                    } else if comp == 1 {
+                        sz
+                    } else {
+                        0.05 * h
+                    }
+                }
+                5 => {
+                    if comp == 0 {
+                        sx + sy * sz
+                    } else {
+                        0.1 * h
+                    }
+                }
+                6 => {
+                    if comp == 1 {
+                        (3.0 * sx).sin()
+                    } else {
+                        0.05 * h
+                    }
+                }
+                7 => {
+                    if comp == 2 {
+                        (3.0 * sx).cos()
+                    } else {
+                        0.05 * h
+                    }
+                }
                 _ => (sx + 2.0 * sy - sz) + 0.25 * h,
             };
             v[dof] = smooth + 1e-2 * h;
@@ -4604,7 +4927,8 @@ pub fn run_modal_analysis(
             for &i in &asm.free_dofs {
                 rhs[i] = asm.mass_diag[i] * v[i];
             }
-            let Some(y) = solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters) else {
+            let Some(y) = solve_pcg_modal(&asm.csr_cols, &asm.inv_diag, &rhs, 1e-8, max_pcg_iters)
+            else {
                 return fail_modal(
                     FemStatus::NotConverged,
                     asm.mesher_used,
@@ -4860,7 +5184,10 @@ mod tests {
     fn conformal_tet4_gmsh_solves_hooke_bar_when_available() {
         let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
             return;
         }
         let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
@@ -4891,7 +5218,10 @@ mod tests {
     fn conformal_tet4_gmsh_solves_hainbuch_flange() {
         let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
             return;
         }
         let doc = crate::PartDocument::sample_hainbuch_flange();
@@ -4921,11 +5251,17 @@ mod tests {
         // Verify scale-invariant clmax never panics across 0.5 mm, 2 mm, 5 mm, and 100 mm
         for span in [0.5_f64, 2.0, 5.0, 100.0] {
             let cl = compute_gmsh_clmax([0.0; 3], [span, span, span], 8);
-            assert!(cl.is_finite() && cl > 0.0 && cl < span, "bad clmax {cl} for span {span}");
+            assert!(
+                cl.is_finite() && cl > 0.0 && cl < span,
+                "bad clmax {cl} for span {span}"
+            );
         }
         let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
             return;
         }
         for &span in &[0.5_f64, 2.0, 5.0, 100.0] {
@@ -4944,11 +5280,17 @@ mod tests {
                 ..Default::default()
             };
             let res = run_fem_analysis(&cube, &mesh, &mp, &cfg);
-            assert_eq!(res.status, FemStatus::Valid, "failed for span={span}mm: {:?}", res.errors);
+            assert_eq!(
+                res.status,
+                FemStatus::Valid,
+                "failed for span={span}mm: {:?}",
+                res.errors
+            );
             assert!(res.converged && res.num_elements >= 5);
             let expected_u = 100.0 * span / 210_000.0;
             assert!(
-                res.max_displacement_mm > expected_u * 0.55 && res.max_displacement_mm < expected_u * 1.45,
+                res.max_displacement_mm > expected_u * 0.55
+                    && res.max_displacement_mm < expected_u * 1.45,
                 "span={span}mm: expected u ~ {expected_u:.6} mm, got {:.6} mm",
                 res.max_displacement_mm
             );
@@ -5012,9 +5354,13 @@ mod tests {
                     sig[r] += dmat[r][k] * eps[k];
                 }
             }
-            assert!((sig[0] - 210.0).abs() < 1e-6, "sigma_xx mismatch: {}", sig[0]);
-            for k in 1..6 {
-                assert!(sig[k].abs() < 1e-6, "non-zero stress component {k}: {}", sig[k]);
+            assert!(
+                (sig[0] - 210.0).abs() < 1e-6,
+                "sigma_xx mismatch: {}",
+                sig[0]
+            );
+            for (k, &s_k) in sig.iter().enumerate().skip(1) {
+                assert!(s_k.abs() < 1e-6, "non-zero stress component {k}: {s_k}");
             }
             // Verify nodal internal force balance (sum of forces on every element = 0)
             for i in 0..12 {
@@ -5026,7 +5372,9 @@ mod tests {
             }
         }
         assert!((total_vol - 1000.0).abs() < 1e-9);
-        assert!(net_force[0].abs() < 1e-6 && net_force[1].abs() < 1e-6 && net_force[2].abs() < 1e-6);
+        assert!(
+            net_force[0].abs() < 1e-6 && net_force[1].abs() < 1e-6 && net_force[2].abs() < 1e-6
+        );
     }
 
     #[test]
@@ -5122,9 +5470,18 @@ mod tests {
                     sig[r] += dmat[r][k] * eps[k];
                 }
             }
-            assert!((sig[3] - expected_tau_xy).abs() < 1e-6, "tau_xy mismatch: {} vs {}", sig[3], expected_tau_xy);
+            assert!(
+                (sig[3] - expected_tau_xy).abs() < 1e-6,
+                "tau_xy mismatch: {} vs {}",
+                sig[3],
+                expected_tau_xy
+            );
             for k in [0, 1, 2, 4, 5] {
-                assert!(sig[k].abs() < 1e-6, "non-zero spurious stress component {k}: {}", sig[k]);
+                assert!(
+                    sig[k].abs() < 1e-6,
+                    "non-zero spurious stress component {k}: {}",
+                    sig[k]
+                );
             }
         }
 
@@ -5163,7 +5520,10 @@ mod tests {
                 r_t4.reaction_force_n
             );
         } else {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
         }
     }
 
@@ -5171,7 +5531,10 @@ mod tests {
     fn fem_kirsch_stress_concentration_thin_wall_and_disconnected_body_benchmarks() {
         let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
             return;
         }
 
@@ -5200,8 +5563,17 @@ mod tests {
             ..Default::default()
         };
         let r_p = run_fem_analysis(&holed_plate, &mesh_p, &mp_p, &cfg_p);
-        assert_eq!(r_p.status, FemStatus::Valid, "plate-with-hole errors: {:?}", r_p.errors);
-        assert!(r_p.equilibrium_error_rel < 1e-4, "plate equilibrium error: {}", r_p.equilibrium_error_rel);
+        assert_eq!(
+            r_p.status,
+            FemStatus::Valid,
+            "plate-with-hole errors: {:?}",
+            r_p.errors
+        );
+        assert!(
+            r_p.equilibrium_error_rel < 1e-4,
+            "plate equilibrium error: {}",
+            r_p.equilibrium_error_rel
+        );
         let sigma_nom = 36_000.0 / (60.0 * 6.0); // 100 MPa
         assert!(
             r_p.max_von_mises_mpa > sigma_nom * 1.75,
@@ -5210,8 +5582,22 @@ mod tests {
         );
 
         // 2. THIN-WALLED HOLLOW STEEL SLEEVE (OD 50, ID 42 -> 4 mm wall, H=30 mm) axial compression
-        let outer = BrepSolid::extrude_circle(hainbuch_kernel::PlaneFrame::top(), [0.0, 0.0], 25.0, 30.0, false).unwrap();
-        let inner = BrepSolid::extrude_circle(hainbuch_kernel::PlaneFrame::top(), [0.0, 0.0], 21.0, 80.0, true).unwrap();
+        let outer = BrepSolid::extrude_circle(
+            hainbuch_kernel::PlaneFrame::top(),
+            [0.0, 0.0],
+            25.0,
+            30.0,
+            false,
+        )
+        .unwrap();
+        let inner = BrepSolid::extrude_circle(
+            hainbuch_kernel::PlaneFrame::top(),
+            [0.0, 0.0],
+            21.0,
+            80.0,
+            true,
+        )
+        .unwrap();
         let sleeve = outer.cut(&inner).unwrap();
         let mesh_s = sleeve.tessellate(0.4, 0.25);
         let mp_s = sleeve.mass_properties();
@@ -5228,10 +5614,16 @@ mod tests {
             ..Default::default()
         };
         let r_s = run_fem_analysis(&sleeve, &mesh_s, &mp_s, &cfg_s);
-        assert_eq!(r_s.status, FemStatus::Valid, "thin sleeve errors: {:?}", r_s.errors);
+        assert_eq!(
+            r_s.status,
+            FemStatus::Valid,
+            "thin sleeve errors: {:?}",
+            r_s.errors
+        );
         assert!(r_s.equilibrium_error_rel < 1e-4);
         assert!(
-            r_s.max_displacement_mm > expected_u * 0.65 && r_s.max_displacement_mm < expected_u * 1.35,
+            r_s.max_displacement_mm > expected_u * 0.65
+                && r_s.max_displacement_mm < expected_u * 1.35,
             "thin-wall sleeve displacement: expected ~{expected_u:.5} mm, got {:.5} mm",
             r_s.max_displacement_mm
         );
@@ -5253,10 +5645,17 @@ mod tests {
             ..Default::default()
         };
         let r_d = run_fem_analysis(&disconnected, &mesh_d, &mp_d, &cfg_d);
-        assert_eq!(r_d.status, FemStatus::Valid, "disconnected body should isolate anchored body: {:?}", r_d.errors);
+        assert_eq!(
+            r_d.status,
+            FemStatus::Valid,
+            "disconnected body should isolate anchored body: {:?}",
+            r_d.errors
+        );
         assert!(r_d.converged && r_d.equilibrium_error_rel < 1e-4);
         assert!(
-            r_d.warnings.iter().any(|w| w.contains("unverbundene Tet4-Elemente")),
+            r_d.warnings
+                .iter()
+                .any(|w| w.contains("unverbundene Tet4-Elemente")),
             "expected explicit warning about removed floating body elements: {:?}",
             r_d.warnings
         );
@@ -5346,7 +5745,8 @@ mod tests {
             [1, 3, 4, 6],
         ];
         let top_mask: Vec<bool> = cube_nodes.iter().map(|p| (p[1] - l).abs() < 1e-6).collect();
-        let (_cw, cube_top_area) = compute_tet4_exterior_load_weights(&cube_tets, &cube_nodes, &top_mask);
+        let (_cw, cube_top_area) =
+            compute_tet4_exterior_load_weights(&cube_tets, &cube_nodes, &top_mask);
         assert!(
             (cube_top_area - 100.0).abs() < 1e-6,
             "expected exact 100.0 mm² top exterior area on cube, got {cube_top_area}"
@@ -5357,7 +5757,10 @@ mod tests {
     fn tet10_cantilever_beam_matches_timoshenko_analytical_within_10_pct() {
         let require_gmsh = std::env::var("HAINBUCH_REQUIRE_GMSH").as_deref() == Ok("1");
         if find_gmsh_binary().is_none() {
-            assert!(!require_gmsh, "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!");
+            assert!(
+                !require_gmsh,
+                "HAINBUCH_REQUIRE_GMSH=1 set, but gmsh binary not found!"
+            );
             return;
         }
         // 60 x 12 x 12 mm 42CrMo4 steel cantilever beam, F = -500 N at free end (RightX), fixed at LeftX
@@ -5407,7 +5810,12 @@ mod tests {
             mesher: FemMesherKind::ConformalTet10Gmsh,
         };
         let res = run_fem_analysis(&beam, &mesh, &mp, &cfg);
-        assert_eq!(res.status, FemStatus::Valid, "Tet10 cantilever failed: {:?}", res.errors);
+        assert_eq!(
+            res.status,
+            FemStatus::Valid,
+            "Tet10 cantilever failed: {:?}",
+            res.errors
+        );
         assert!(res.converged, "Tet10 PCG must converge");
         assert!(res.mesher_used.contains("Conformal Tet10"));
         assert!(
@@ -5557,7 +5965,12 @@ mod tests {
             ..Default::default()
         };
         let res = run_fem_analysis(&thin_beam, &mesh, &mp, &cfg);
-        assert_eq!(res.status, FemStatus::Valid, "thin beam Hex8 failed: {:?}", res.errors);
+        assert_eq!(
+            res.status,
+            FemStatus::Valid,
+            "thin beam Hex8 failed: {:?}",
+            res.errors
+        );
         assert!(res.converged);
         assert!(
             res.equilibrium_error_rel < 1e-4,
@@ -5575,7 +5988,12 @@ mod tests {
     #[test]
     fn wave1_fem_collinearity_check_tet10_inversion_and_hex8_8gp_bending_stress() {
         // 1. Collinear fixed nodes must be rejected while non-collinear triangle passes
-        let collinear_pts = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
+        let collinear_pts = [
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+        ];
         let all_fixed = vec![true; collinear_pts.len() * 3];
         assert!(
             !fixed_nodes_are_non_collinear(&collinear_pts, &all_fixed, 20.0),
@@ -5628,7 +6046,10 @@ mod tests {
         // Center point (0,0,0) sees ZERO bending strain
         let b0 = b_matrix_hex8(0.0, 0.0, 0.0, hx, hy, hz);
         let eps_center: f64 = (0..24).map(|c| b0[0][c] * ue[c]).sum();
-        assert!(eps_center.abs() < 1e-12, "center eps_xx must be 0 in pure bending");
+        assert!(
+            eps_center.abs() < 1e-12,
+            "center eps_xx must be 0 in pure bending"
+        );
 
         // 8-GP evaluation + trilinear extrapolation recovers exact outer-fiber strain ±kappa*(hy/2)
         let mut gp_eps = [0.0_f64; 8];
@@ -5639,10 +6060,8 @@ mod tests {
         let mut corner_eps_top = 0.0_f64;
         let [cx, cy, cz] = HEX_CORNERS[2]; // (+1, +1, -1) top fiber y = +hy/2
         for (g, &[gx, gy, gz]) in HEX_CORNERS.iter().enumerate() {
-            let w = 0.125
-                * (1.0 + sqrt3 * cx * gx)
-                * (1.0 + sqrt3 * cy * gy)
-                * (1.0 + sqrt3 * cz * gz);
+            let w =
+                0.125 * (1.0 + sqrt3 * cx * gx) * (1.0 + sqrt3 * cy * gy) * (1.0 + sqrt3 * cz * gz);
             corner_eps_top += w * gp_eps[g];
         }
         let expected_top_eps = kappa * (hy * 0.5);
@@ -5671,7 +6090,8 @@ mod tests {
         let area = b_mm * h_mm;
         let inertia = b_mm * h_mm.powi(3) / 12.0;
         let beta1_l = 1.87510407_f64;
-        let omega1_eb = (beta1_l * beta1_l) * (e_mpa * inertia / (rho_tonne_mm3 * area * l_mm.powi(4))).sqrt();
+        let omega1_eb =
+            (beta1_l * beta1_l) * (e_mpa * inertia / (rho_tonne_mm3 * area * l_mm.powi(4))).sqrt();
         let f1_eb = omega1_eb / std::f64::consts::TAU;
 
         let mesher = if find_gmsh_binary().is_some() {
@@ -5691,7 +6111,12 @@ mod tests {
         };
 
         let res = run_modal_analysis(&beam, &mesh, &mp, &cfg, 3);
-        assert_eq!(res.status, FemStatus::Valid, "modal failed: {:?}", res.warnings);
+        assert_eq!(
+            res.status,
+            FemStatus::Valid,
+            "modal failed: {:?}",
+            res.warnings
+        );
         assert_eq!(res.modes.len(), 3);
         assert!(res.num_elements > 0 && res.num_nodes > 0);
 
@@ -5716,7 +6141,61 @@ mod tests {
             assert!((m.omega_rad_s - m.frequency_hz * std::f64::consts::TAU).abs() < 1e-6);
             assert_eq!(m.vertex_amplitudes.len(), mesh.positions.len());
             let max_v = m.vertex_amplitudes.iter().copied().fold(0.0_f32, f32::max);
-            assert!(max_v > 0.5 && max_v <= 1.001, "normalized amplitude out of range: {max_v}");
+            assert!(
+                max_v > 0.5 && max_v <= 1.001,
+                "normalized amplitude out of range: {max_v}"
+            );
+        }
+    }
+
+    #[test]
+    fn gmsh_geo_escaping_private_temp_dir_and_subprocess_timeout() {
+        // 1. .geo path escaping neutralizes quotes, backslashes and newlines
+        let tricky = Path::new("/tmp/dir\"quote\\sub\ninject/part.step");
+        let geo = build_gmsh_healing_geo(tricky, 10.0, GmshStrategy::Stage1DelaunayOccAutoFix);
+        assert!(
+            geo.contains("Merge \"/tmp/dir\\\"quote/subinject/part.step\";"),
+            "unexpected escaped Merge line in geo:\n{geo}"
+        );
+
+        // 2. Private temp dir has 0o700 permissions on Unix and cleans up on drop
+        let saved_path = {
+            let td = PrivateTempDir::new("hainbuch_priv_test").expect("create private temp dir");
+            assert!(td.path.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&td.path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o700,
+                    "private temp dir must be 0o700, got {:o}",
+                    mode
+                );
+            }
+            td.path.clone()
+        };
+        assert!(
+            !saved_path.exists(),
+            "PrivateTempDir must remove directory on drop"
+        );
+
+        // 3. Subprocess timeout kills hung child cleanly on Unix
+        #[cfg(unix)]
+        {
+            let mut slow_cmd = Command::new("/bin/sleep");
+            slow_cmd.arg("10");
+            let t0 = Instant::now();
+            let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
+                .expect_err("sleeping subprocess must time out and be killed");
+            assert!(
+                err.contains("Timeout"),
+                "expected timeout error message, got: {err}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "timeout took too long: {:?}",
+                t0.elapsed()
+            );
         }
     }
 }

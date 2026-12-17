@@ -148,11 +148,8 @@ pub fn draw_status_bar(
                 ui.separator();
 
                 // 2. Always-visible Selection Summary
-                let sel_txt = format_selection_summary(
-                    selection,
-                    selected_plane,
-                    selected_plane_label,
-                );
+                let sel_txt =
+                    format_selection_summary(selection, selected_plane, selected_plane_label);
                 let has_sel = selection.total_count() > 0 || selected_plane.is_some();
                 ui.label(
                     RichText::new(format!("Auswahl: {sel_txt}"))
@@ -181,26 +178,18 @@ pub fn draw_status_bar(
                 // Units (MMGS (mm)) | Live 3D Cursor XYZ | Mass/Vol | BVH | GPU | MCP
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Always-visible Units readout at far right (classic SOLIDWORKS position!)
-                    ui.label(
-                        RichText::new("MMGS (mm)")
-                            .strong()
-                            .small()
-                            .color(CAD_NAVY),
-                    );
+                    ui.label(RichText::new("MMGS (mm)").strong().small().color(CAD_NAVY));
                     ui.separator();
 
                     // Always-visible Live 3D Cursor World Coordinates
                     let coord_txt = format_cursor_coords(cursor_world_pos);
-                    ui.label(
-                        RichText::new(coord_txt)
-                            .monospace()
-                            .small()
-                            .color(if cursor_world_pos.is_some() {
-                                CAD_BLUE
-                            } else {
-                                CAD_MUTED
-                            }),
-                    );
+                    ui.label(RichText::new(coord_txt).monospace().small().color(
+                        if cursor_world_pos.is_some() {
+                            CAD_BLUE
+                        } else {
+                            CAD_MUTED
+                        },
+                    ));
                     ui.separator();
 
                     let mcp_lbl = if mcp_sync_count > 0 {
@@ -208,12 +197,7 @@ pub fn draw_status_bar(
                     } else {
                         "MCP".to_string()
                     };
-                    ui.label(
-                        RichText::new(mcp_lbl)
-                            .small()
-                            .strong()
-                            .color(CAD_GREEN),
-                    );
+                    ui.label(RichText::new(mcp_lbl).small().strong().color(CAD_GREEN));
                     ui.separator();
 
                     ui.label(
@@ -275,15 +259,25 @@ mod tests {
 
         sel.selected_edges.clear();
         sel.body_selected = true;
-        assert_eq!(format_selection_summary(&sel, None, None), "Volumenkoerper (1)");
+        assert_eq!(
+            format_selection_summary(&sel, None, None),
+            "Volumenkoerper (1)"
+        );
     }
 
     #[test]
     fn cursor_coords_formatter_handles_some_and_none() {
         let s = format_cursor_coords(Some([12.5, -3.2, 40.0]));
-        assert!(s.contains("12.5") && s.contains("-3.2") && s.contains("40.0") && s.ends_with("mm"));
+        assert!(
+            s.contains("12.5") && s.contains("-3.2") && s.contains("40.0") && s.ends_with("mm")
+        );
         let empty = format_cursor_coords(None);
-        assert!(empty.contains("X:") && empty.contains("Y:") && empty.contains("Z:") && empty.ends_with("mm"));
+        assert!(
+            empty.contains("X:")
+                && empty.contains("Y:")
+                && empty.contains("Z:")
+                && empty.ends_with("mm")
+        );
     }
 
     #[test]

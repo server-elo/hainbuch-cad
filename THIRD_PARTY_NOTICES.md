@@ -8,26 +8,26 @@ Hainbuch CAD integrates or redistributes the following third-party software comp
 
 ## 1. OpenCASCADE Technology (OCCT)
 
-- **License:** GNU Lesser General Public License, Version 2.1 (LGPL-2.1) with the Open CASCADE Exception
+- **License:** GNU Lesser General Public License, Version 2.1 (LGPL-2.1) with the Open CASCADE Exception version 1.0 (full text included in `LICENSE-LGPL-2.1`)
 - **Upstream Project & Source Code:** <https://dev.opencascade.org/>
 - **Copyright:** Open CASCADE SAS and contributors
 - **Integration & Dynamic Linking Notice:**
   - Hainbuch CAD links **dynamically** against unmodified OpenCASCADE Technology shared libraries (`.dll` on Windows, `.dylib` on macOS, `.so` on Linux) through the C++ FFI bridge in `crates/hainbuch-kernel`.
-  - Users may replace the bundled OpenCASCADE shared libraries with a binary-compatible version built from upstream or modified OCCT source code in accordance with LGPL-2.1 and the Open CASCADE Exception.
-  - Full OCCT source code and license text are available upstream at <https://dev.opencascade.org/> and <https://github.com/Open-Cascade-SAS/OCCT>.
+  - Users may replace the bundled OpenCASCADE shared libraries with a binary-compatible version built from upstream or modified OCCT source code in accordance with LGPL-2.1 and the Open CASCADE Exception (`LICENSE-LGPL-2.1`).
+  - Full OCCT source code and license text are available in `LICENSE-LGPL-2.1` and upstream at <https://dev.opencascade.org/> and <https://github.com/Open-Cascade-SAS/OCCT>.
 
 ---
 
 ## 2. Gmsh
 
-- **License:** GNU General Public License, Version 2.0 or later (GPL-2.0-or-later)
+- **License:** GNU General Public License, Version 2.0 or later (GPL-2.0-or-later) with the Gmsh linking exception (full text included in `LICENSE-GPL-2.0`)
 - **Upstream Project & Source Code:** <https://gmsh.info/>
 - **Copyright:** Christophe Geuzaine, Jean-Francois Remacle, and Gmsh contributors
 - **Standalone Process Boundary:**
   - Hainbuch CAD does **not** link against `libgmsh`. Instead, `crates/hainbuch-core` invokes the standalone `gmsh` command-line executable as an independent external subprocess (exchanging `.brep` / `.msh` files on disk) for optional conformal Tet4/Tet10 FEM meshing.
   - If `gmsh` is not present, Hainbuch CAD falls back to its built-in pure-Rust Hex8 voxel mesher.
 - **GPL-2.0 Written Offer for Corresponding Source Code:**
-  - Where prebuilt Hainbuch CAD release packages (such as Windows Setup or Portable archives) bundle an unmodified `gmsh` binary alongside Hainbuch CAD, you may obtain the exact corresponding source code for the bundled Gmsh version directly from <https://gmsh.info/src/> or <https://gitlab.onelab.info/gmsh/gmsh>, or request a copy of the corresponding source code by opening an issue at <https://github.com/server-elo/hainbuch-cad/issues> for a period of at least three (3) years from the date of distribution, for a charge no more than the cost of physically performing source distribution.
+  - Where prebuilt Hainbuch CAD release packages (Windows Setup/Portable, macOS `.app`/`.dmg`, Linux `.tar.gz`) bundle an unmodified `gmsh` binary alongside Hainbuch CAD, a verbatim copy of the GNU GPL v2.0 license is included in `LICENSE-GPL-2.0`, and you may obtain the exact corresponding source code for the bundled Gmsh version directly from <https://gmsh.info/src/> or <https://gitlab.onelab.info/gmsh/gmsh>, or request a copy of the corresponding source code by opening an issue at <https://github.com/server-elo/hainbuch-cad/issues> for a period of at least three (3) years from the date of distribution, for a charge no more than the cost of physically performing source distribution.
 
 ---
 

@@ -42,6 +42,7 @@ pub struct CamTool {
 }
 
 impl CamTool {
+    #[allow(clippy::too_many_arguments)]
     pub fn with_material(
         number: u32,
         name: impl Into<String>,
@@ -94,25 +95,65 @@ impl CamTool {
 
 pub fn default_tool_library(mat: MaterialKind) -> Vec<CamTool> {
     vec![
-        CamTool::with_material(1, "Planfräser Ø50 Z5", ToolType::FaceMill, 50.0, 5, 180.0, 0.12, mat),
-        CamTool::with_material(2, "Schaftfräser Ø10 Z4", ToolType::EndMill, 10.0, 4, 140.0, 0.06, mat),
-        CamTool::with_material(3, "Kugelfräser Ø6 Z2", ToolType::BallMill, 6.0, 2, 160.0, 0.05, mat),
-        CamTool::with_material(4, "VHM-Spiralbohrer Ø6,6", ToolType::Drill, 6.6, 2, 95.0, 0.08, mat),
-        CamTool::with_material(5, "5-Achs Schaftfräser Ø8 Z4", ToolType::EndMill, 8.0, 4, 150.0, 0.05, mat),
+        CamTool::with_material(
+            1,
+            "Planfräser Ø50 Z5",
+            ToolType::FaceMill,
+            50.0,
+            5,
+            180.0,
+            0.12,
+            mat,
+        ),
+        CamTool::with_material(
+            2,
+            "Schaftfräser Ø10 Z4",
+            ToolType::EndMill,
+            10.0,
+            4,
+            140.0,
+            0.06,
+            mat,
+        ),
+        CamTool::with_material(
+            3,
+            "Kugelfräser Ø6 Z2",
+            ToolType::BallMill,
+            6.0,
+            2,
+            160.0,
+            0.05,
+            mat,
+        ),
+        CamTool::with_material(
+            4,
+            "VHM-Spiralbohrer Ø6,6",
+            ToolType::Drill,
+            6.6,
+            2,
+            95.0,
+            0.08,
+            mat,
+        ),
+        CamTool::with_material(
+            5,
+            "5-Achs Schaftfräser Ø8 Z4",
+            ToolType::EndMill,
+            8.0,
+            4,
+            150.0,
+            0.05,
+            mat,
+        ),
     ]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PostProcessor {
+    #[default]
     IsoFanuc,
     Siemens840D,
     HeidenhainTnc,
-}
-
-impl Default for PostProcessor {
-    fn default() -> Self {
-        PostProcessor::IsoFanuc
-    }
 }
 
 impl PostProcessor {
@@ -186,6 +227,16 @@ pub struct CamSafetyReport {
     pub envelope_checks_passed: bool,
     pub verification_status: CamVerificationStatus,
     pub disclaimer: String,
+}
+
+impl CamSafetyReport {
+    /// Attaches detected gouge warnings and fails the safety check if any gouge was found.
+    pub fn apply_gouge_warnings(&mut self, warnings: Vec<String>) {
+        self.gouge_warnings = warnings;
+        if !self.gouge_warnings.is_empty() {
+            self.envelope_checks_passed = false;
+        }
+    }
 }
 
 pub const CAM_DRAFT_DISCLAIMER: &str =
@@ -287,7 +338,11 @@ fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
         _ => 1,
     };
     if let Some(t) = tools.get(idx) {
-        (t.diameter_mm * 0.5, t.holder_diameter_mm * 0.5, t.stickout_mm)
+        (
+            t.diameter_mm * 0.5,
+            t.holder_diameter_mm * 0.5,
+            t.stickout_mm,
+        )
     } else {
         (5.0, 23.0, 65.0)
     }
@@ -406,10 +461,14 @@ pub fn validate_toolpath_safety(
             continue;
         }
 
-        let ix0 = (((seg_min_x - stock_min[0]) / dx).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
-        let ix1 = (((seg_max_x - stock_min[0]) / dx).ceil() as isize).clamp(0, (NX - 1) as isize) as usize;
-        let iz0 = (((seg_min_z - stock_min[2]) / dz).floor() as isize).clamp(0, (NZ - 1) as isize) as usize;
-        let iz1 = (((seg_max_z - stock_min[2]) / dz).ceil() as isize).clamp(0, (NZ - 1) as isize) as usize;
+        let ix0 = (((seg_min_x - stock_min[0]) / dx).floor() as isize).clamp(0, (NX - 1) as isize)
+            as usize;
+        let ix1 = (((seg_max_x - stock_min[0]) / dx).ceil() as isize).clamp(0, (NX - 1) as isize)
+            as usize;
+        let iz0 = (((seg_min_z - stock_min[2]) / dz).floor() as isize).clamp(0, (NZ - 1) as isize)
+            as usize;
+        let iz1 = (((seg_max_z - stock_min[2]) / dz).ceil() as isize).clamp(0, (NZ - 1) as isize)
+            as usize;
 
         let mut seg_rapid_hit = false;
         let mut seg_holder_hit = false;
@@ -502,7 +561,10 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             }
         }
         PostProcessor::HeidenhainTnc => {
-            if !gcode.contains("BEGIN PGM ") || !gcode.contains("END PGM ") || !gcode.contains("BLK FORM 0.1") {
+            if !gcode.contains("BEGIN PGM ")
+                || !gcode.contains("END PGM ")
+                || !gcode.contains("BLK FORM 0.1")
+            {
                 warnings.push("Heidenhain TNC: BEGIN PGM, BLK FORM oder END PGM fehlt".into());
             }
             if gcode.lines().any(|l| {
@@ -515,7 +577,8 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
                         || rest.starts_with("G84 ")
                         || rest.starts_with("G74 "))
             }) {
-                warnings.push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden".into());
+                warnings
+                    .push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden".into());
             }
         }
     }
@@ -622,11 +685,16 @@ pub struct CamResult {
 
 /// Exact Möller–Trumbore ray intersection straight down (-Y) from (rx, y_start, rz),
 /// returning `(hit_y, upward_unit_normal)`.
-fn raycast_top_surface(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Option<(f64, [f64; 3])> {
+fn raycast_top_surface(
+    mesh: &RenderMesh,
+    rx: f64,
+    rz: f64,
+    y_start: f64,
+) -> Option<(f64, [f64; 3])> {
     let mut best: Option<(f64, [f64; 3])> = None;
     let pos = &mesh.positions;
     let idxs = &mesh.indices;
-    for tri in idxs.chunks_exact(3) {
+    for tri in idxs.as_chunks::<3>().0 {
         let a = pos[tri[0] as usize];
         let b = pos[tri[1] as usize];
         let c = pos[tri[2] as usize];
@@ -658,7 +726,7 @@ fn raycast_top_surface(mesh: &RenderMesh, rx: f64, rz: f64, y_start: f64) -> Opt
         let w = 1.0 - u - v;
         if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
             let y = w * a[1] as f64 + u * b[1] as f64 + v * c[1] as f64;
-            if y <= y_start + 1e-3 && best.map_or(true, |(by, _)| y > by) {
+            if y <= y_start + 1e-3 && best.is_none_or(|(by, _)| y > by) {
                 let e1 = [
                     (b[0] - a[0]) as f64,
                     (b[1] - a[1]) as f64,
@@ -751,14 +819,20 @@ fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) ->
 /// Exact spherical drop-cutter minimum safe tool-tip Y for a ball-endmill of radius `r_ball`
 /// centered at `(rx, _, rz)` over `mesh`, testing triangle interiors, triangle edges, and vertices
 /// so long extruded triangles without nearby vertices are never gouged.
-fn ball_mill_safe_tip_y(mesh: &RenderMesh, rx: f64, rz: f64, r_ball: f64, y_start: f64) -> Option<f64> {
+fn ball_mill_safe_tip_y(
+    mesh: &RenderMesh,
+    rx: f64,
+    rz: f64,
+    r_ball: f64,
+    y_start: f64,
+) -> Option<f64> {
     let (hy, normal) = raycast_top_surface(mesh, rx, rz, y_start)?;
     let ny_clamped = normal[1].clamp(0.25, 1.0);
     let mut tip_y = hy + r_ball * (1.0 / ny_clamped - 1.0);
 
     let r2 = r_ball * r_ball;
     let pos = &mesh.positions;
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let pa = pos[tri[0] as usize];
         let pb = pos[tri[1] as usize];
         let pc = pos[tri[2] as usize];
@@ -812,7 +886,8 @@ fn ball_mill_safe_tip_y(mesh: &RenderMesh, rx: f64, rz: f64, r_ball: f64, y_star
                 if d_min2 < r2 {
                     // Exact peak of f(t) = p0.y + t*ey + sqrt(R^2 - (d_min2 + (t - t_mid)^2 * len_xz2))
                     let t_mid = -(fx * ex + fz * ez) / len_xz2;
-                    let half_span = ((r2 - (fx + t_mid * ex).powi(2) - (fz + t_mid * ez).powi(2)).max(0.0)
+                    let half_span = ((r2 - (fx + t_mid * ex).powi(2) - (fz + t_mid * ez).powi(2))
+                        .max(0.0)
                         / len_xz2)
                         .sqrt();
                     let denom = (len_xz2 + ey * ey).sqrt();
@@ -902,7 +977,7 @@ fn check_ball_mill_gouges(
             let tip_y = seg.from_cad[1] as f64 + t * (seg.to_cad[1] - seg.from_cad[1]) as f64;
             let cz = seg.from_cad[2] as f64 + t * (seg.to_cad[2] - seg.from_cad[2]) as f64;
             let ball_c = [cx, tip_y + r_ball, cz];
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let pa = pos[tri[0] as usize];
                 let pb = pos[tri[1] as usize];
                 let pc = pos[tri[2] as usize];
@@ -1088,7 +1163,11 @@ fn collect_explicit_threads_for_cam(
                     )
                 } else {
                     let pf = plane.to_frame();
-                    (pf.to_world(*x_mm, *y_mm).to_array(), pf.normal, *is_internal)
+                    (
+                        pf.to_world(*x_mm, *y_mm).to_array(),
+                        pf.normal,
+                        *is_internal,
+                    )
                 };
                 let core_dia = lookup_thread_spec(designation)
                     .map(|s| s.core_drill_mm)
@@ -1198,8 +1277,16 @@ pub fn generate_cam_program(
         );
     }
     let allow = config.stock_allowance_mm.clamp(0.0, 15.0);
-    let stock_min = [mp.bbox_min[0] - allow, mp.bbox_min[1], mp.bbox_min[2] - allow];
-    let stock_max = [mp.bbox_max[0] + allow, mp.bbox_max[1] + allow, mp.bbox_max[2] + allow];
+    let stock_min = [
+        mp.bbox_min[0] - allow,
+        mp.bbox_min[1],
+        mp.bbox_min[2] - allow,
+    ];
+    let stock_max = [
+        mp.bbox_max[0] + allow,
+        mp.bbox_max[1] + allow,
+        mp.bbox_max[2] + allow,
+    ];
     let safe_y = stock_max[1] + config.safe_z_mm.max(5.0);
 
     struct CamEmitter {
@@ -1254,7 +1341,14 @@ pub fn generate_cam_program(
         /// Emits a motion in local tilted-plane coordinates `(local_xyz)` while `G68.2` / `CYCLE800` /
         /// `PLANE SPATIAL` is active, while recording the exact world CAD coordinates in `segments`
         /// for 3D visualization and envelope validation (prevents CNC double-transformation crashes).
-        fn move_tilted(&mut self, to_cad: [f64; 3], local_xyz: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
+        fn move_tilted(
+            &mut self,
+            to_cad: [f64; 3],
+            local_xyz: [f64; 3],
+            rapid: bool,
+            feed: f64,
+            op_idx: u8,
+        ) {
             let d = ((to_cad[0] - self.cur_cad[0]).powi(2)
                 + (to_cad[1] - self.cur_cad[1]).powi(2)
                 + (to_cad[2] - self.cur_cad[2]).powi(2))
@@ -1302,7 +1396,11 @@ pub fn generate_cam_program(
     };
 
     let _ = writeln!(em.gcode, "%");
-    let _ = writeln!(em.gcode, "O1001 ({} - HAINBUCH CAM)", part_doc.name.to_uppercase());
+    let _ = writeln!(
+        em.gcode,
+        "O1001 ({} - HAINBUCH CAM)",
+        part_doc.name.to_uppercase()
+    );
     let _ = writeln!(
         em.gcode,
         "(*** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***)"
@@ -1492,7 +1590,12 @@ pub fn generate_cam_program(
             );
             // Rapid above bore start point on helix perimeter
             em.move_to([h.cx + r_helix, safe_y, h.cz], true, t2.feed_mm_min, 2);
-            em.move_to([h.cx + r_helix, y_top, h.cz], false, t2.feed_mm_min * 0.5, 2);
+            em.move_to(
+                [h.cx + r_helix, y_top, h.cz],
+                false,
+                t2.feed_mm_min * 0.5,
+                2,
+            );
             // Helical descent
             for s in 1..=total_steps {
                 let frac = (s as f64) / (total_steps as f64);
@@ -1525,7 +1628,11 @@ pub fn generate_cam_program(
             let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2))
                 .sqrt()
                 .max(1e-9);
-            let mut u = [th.axis_dir[0] / len, th.axis_dir[1] / len, th.axis_dir[2] / len];
+            let mut u = [
+                th.axis_dir[0] / len,
+                th.axis_dir[1] / len,
+                th.axis_dir[2] / len,
+            ];
             if u[1] < -0.5 {
                 u = [-u[0], -u[1], -u[2]];
             }
@@ -1834,7 +1941,9 @@ pub fn generate_cam_program(
             let ux_raw = ref_v[1] * nz - ref_v[2] * ny;
             let uy_raw = ref_v[2] * nx - ref_v[0] * nz;
             let uz_raw = ref_v[0] * ny - ref_v[1] * nx;
-            let ulen = (ux_raw * ux_raw + uy_raw * uy_raw + uz_raw * uz_raw).sqrt().max(1e-9);
+            let ulen = (ux_raw * ux_raw + uy_raw * uy_raw + uz_raw * uz_raw)
+                .sqrt()
+                .max(1e-9);
             let u = [ux_raw / ulen, uy_raw / ulen, uz_raw / ulen];
             let v = [
                 ny * u[2] - nz * u[1],
@@ -1906,7 +2015,12 @@ pub fn generate_cam_program(
         config.machine_envelope,
         &config.fixtures,
     );
-    safety.gouge_warnings = check_ball_mill_gouges(&em.segments, mesh, tools[2].diameter_mm * 0.5, 0.25);
+    safety.apply_gouge_warnings(check_ball_mill_gouges(
+        &em.segments,
+        mesh,
+        tools[2].diameter_mm * 0.5,
+        0.25,
+    ));
 
     let final_gcode = postprocess_gcode(
         &em.gcode,
@@ -1920,7 +2034,8 @@ pub fn generate_cam_program(
         stock_max,
         config.post_processor,
     );
-    safety.postprocessor_warnings = validate_postprocessor_output(&final_gcode, config.post_processor);
+    safety.postprocessor_warnings =
+        validate_postprocessor_output(&final_gcode, config.post_processor);
     if !safety.postprocessor_warnings.is_empty() {
         safety.envelope_checks_passed = false;
     }
@@ -1999,7 +2114,13 @@ fn postprocess_gcode(
                         let (tx, ty, rtp, rfp, dp) = if tap.is_tilted {
                             (0.0, 0.0, 10.0, 0.0, -tap.depth_mm)
                         } else {
-                            (tap.mc_x, tap.mc_y, safe_y, tap.top_z_mc, tap.top_z_mc - tap.depth_mm)
+                            (
+                                tap.mc_x,
+                                tap.mc_y,
+                                safe_y,
+                                tap.top_z_mc,
+                                tap.top_z_mc - tap.depth_mm,
+                            )
                         };
                         let sdir = if tap.left_hand { 4 } else { 3 };
                         let _ = writeln!(out, "G00 X{tx:.3} Y{ty:.3}");
@@ -2046,7 +2167,11 @@ fn postprocess_gcode(
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .take(16)
                 .collect();
-            let pgm = if pgm.is_empty() { "HAINBUCH".to_string() } else { pgm.to_uppercase() };
+            let pgm = if pgm.is_empty() {
+                "HAINBUCH".to_string()
+            } else {
+                pgm.to_uppercase()
+            };
             let mut out = String::with_capacity(iso.len() + 512);
             let mut n = 0usize;
             let mut emit = |s: &str| {
@@ -2054,7 +2179,9 @@ fn postprocess_gcode(
                 n += 1;
             };
             emit(&format!("BEGIN PGM {pgm} MM"));
-            emit("; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***");
+            emit(
+                "; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***",
+            );
             emit(&format!(
                 "BLK FORM 0.1 Z X{:.2} Y{:.2} Z{:.2}",
                 stock_min[0], -stock_max[2], stock_min[1]
@@ -2170,9 +2297,18 @@ fn postprocess_gcode(
                         let (tx, ty, rfp, retract) = if tap.is_tilted {
                             (0.0, 0.0, 0.0, 10.0)
                         } else {
-                            (tap.mc_x, tap.mc_y, tap.top_z_mc, (safe_y - tap.top_z_mc).max(5.0))
+                            (
+                                tap.mc_x,
+                                tap.mc_y,
+                                tap.top_z_mc,
+                                (safe_y - tap.top_z_mc).max(5.0),
+                            )
                         };
-                        let q239 = if tap.left_hand { -tap.pitch_mm } else { tap.pitch_mm };
+                        let q239 = if tap.left_hand {
+                            -tap.pitch_mm
+                        } else {
+                            tap.pitch_mm
+                        };
                         emit("CYCL DEF 207 GEWINDEBOHREN GS ~");
                         emit("  Q200=+2.00 ;SICHERHEITS-ABST. ~");
                         emit(&format!("  Q201=-{:.2} ;GEWINDETIEFE ~", tap.depth_mm));
@@ -2211,29 +2347,41 @@ mod tests {
         assert_eq!(cam.tools.len(), 5);
         assert!(!cam.segments.is_empty());
         assert!(cam.total_cut_length_mm > 200.0);
-        assert!(!cam.detected_holes.is_empty(), "expected bolt circle holes detected");
+        assert!(
+            !cam.detected_holes.is_empty(),
+            "expected bolt circle holes detected"
+        );
         assert!(cam.gcode.contains("G90 G17"));
         assert!(cam.gcode.contains("G83 "));
         assert!(cam.gcode.contains("M30"));
         assert!(cam.gcode.contains("NICHT MASCHINENGEPRUEFT"));
-        assert_eq!(cam.safety.verification_status, CamVerificationStatus::UnverifiedDraft);
+        assert_eq!(
+            cam.safety.verification_status,
+            CamVerificationStatus::UnverifiedDraft
+        );
         assert!(
             cam.safety.envelope_checks_passed,
             "expected safe DMU50 envelope: {:?}",
             cam.safety
         );
-        assert!(cam.safety.removed_volume_cm3 > 10.0, "expected real stock removal volume");
+        assert!(
+            cam.safety.removed_volume_cm3 > 10.0,
+            "expected real stock removal volume"
+        );
         assert!(cam.safety.postprocessor_warnings.is_empty());
     }
 
     #[test]
-    fn siemens_and_heidenhain_postprocessors_use_real_hole_depths_and_detect_swept_and_holder_collisions() {
+    fn siemens_and_heidenhain_postprocessors_use_real_hole_depths_and_detect_swept_and_holder_collisions(
+    ) {
         let doc = PartDocument::sample_hainbuch_flange();
         let out = doc.rebuild(0.25);
         let tools = default_tool_library(doc.material);
 
-        let mut cfg_hh = CamConfig::default();
-        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cfg_hh = CamConfig {
+            post_processor: PostProcessor::HeidenhainTnc,
+            ..CamConfig::default()
+        };
         let cam_hh = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_hh);
         assert!(cam_hh.gcode.contains("BEGIN PGM "));
         assert!(cam_hh.gcode.contains("NICHT MASCHINENGEPRUEFT"));
@@ -2241,8 +2389,15 @@ mod tests {
         assert!(cam_hh.gcode.contains("TOOL CALL "));
         assert!(cam_hh.gcode.contains("CYCL DEF 200 BOHREN"));
         assert!(cam_hh.gcode.contains("R0 FMAX M99"));
-        assert!(!cam_hh.gcode.contains("Q4.0"), "Heidenhain must not leak ISO G83 Q4.0 tokens");
-        assert!(cam_hh.safety.postprocessor_warnings.is_empty(), "{:?}", cam_hh.safety.postprocessor_warnings);
+        assert!(
+            !cam_hh.gcode.contains("Q4.0"),
+            "Heidenhain must not leak ISO G83 Q4.0 tokens"
+        );
+        assert!(
+            cam_hh.safety.postprocessor_warnings.is_empty(),
+            "{:?}",
+            cam_hh.safety.postprocessor_warnings
+        );
         // Must emit the ACTUAL detected hole depth in Q201 (not a hardcoded constant!)
         let expected_q201 = format!("Q201=-{:.2}", cam_hh.detected_holes[0].depth_mm);
         assert!(
@@ -2252,15 +2407,17 @@ mod tests {
         );
         assert!(cam_hh.gcode.contains("END PGM "));
 
-        let mut cfg_s = CamConfig::default();
-        cfg_s.post_processor = PostProcessor::Siemens840D;
-        cfg_s.machine_envelope = MachineEnvelope {
-            x_min: -10.0,
-            x_max: 10.0,
-            y_min: -10.0,
-            y_max: 10.0,
-            z_min: -10.0,
-            z_max: 10.0,
+        let cfg_s = CamConfig {
+            post_processor: PostProcessor::Siemens840D,
+            machine_envelope: MachineEnvelope {
+                x_min: -10.0,
+                x_max: 10.0,
+                y_min: -10.0,
+                y_max: 10.0,
+                z_min: -10.0,
+                z_max: 10.0,
+            },
+            ..CamConfig::default()
         };
         let cam_s = generate_cam_program(&doc, &out.mesh, &out.mass_props, &cfg_s);
         assert!(cam_s.gcode.contains("SINUMERIK 840D"));
@@ -2354,7 +2511,10 @@ mod tests {
             MachineEnvelope::default(),
             &[],
         );
-        assert!(!diag_rep.rapid_collisions.is_empty(), "diagonal rapid plunge MUST be caught!");
+        assert!(
+            !diag_rep.rapid_collisions.is_empty(),
+            "diagonal rapid plunge MUST be caught!"
+        );
 
         // 3. SWEPT CUTTER EDGE-GRAZE: tool centerline is outside stock (X=52 > 50),
         //    but Ø10 mm cutter (R=5) overlaps stock by 3 mm!
@@ -2372,7 +2532,10 @@ mod tests {
             MachineEnvelope::default(),
             &[],
         );
-        assert!(!graze_rep.rapid_collisions.is_empty(), "swept cutter edge graze MUST be caught!");
+        assert!(
+            !graze_rep.rapid_collisions.is_empty(),
+            "swept cutter edge graze MUST be caught!"
+        );
 
         // 4. LONG 1500 mm RAPID MOVE OVER A NARROW 4 mm STOCK PILLAR (zero max-step miss!)
         let long_move = vec![ToolpathSegment {
@@ -2459,7 +2622,8 @@ mod tests {
     }
 
     #[test]
-    fn flange_detects_exact_7_internal_holes_and_3plus2_tilted_postprocessors_emit_nonzero_angles() {
+    fn flange_detects_exact_7_internal_holes_and_3plus2_tilted_postprocessors_emit_nonzero_angles()
+    {
         // 1. Verify sample_hainbuch_flange detects EXACTLY 7 internal holes (6x Ø10.5 + 1x Ø34, 0x Ø64 outer hub)
         let flange = PartDocument::sample_hainbuch_flange();
         let out = flange.rebuild(0.25);
@@ -2488,7 +2652,10 @@ mod tests {
             .count();
         assert_eq!(bolt_holes, 6, "expected 6x Ø10.5 bolt holes");
         assert_eq!(central_bores, 1, "expected 1x Ø34 central bore");
-        assert_eq!(false_hub, 0, "convex Ø64 outer hub must NEVER be classified as a hole!");
+        assert_eq!(
+            false_hub, 0,
+            "convex Ø64 outer hub must NEVER be classified as a hole!"
+        );
         assert!(
             cam.gcode.contains("HELIX-ZIRKULARFRAESEN"),
             "large Ø34 bore must use helical circular interpolation"
@@ -2506,10 +2673,15 @@ mod tests {
         let cmesh = chamfered.tessellate(0.25, 0.25);
         let cmp = chamfered.mass_properties();
 
-        let mut cfg_s = CamConfig::default();
-        cfg_s.post_processor = PostProcessor::Siemens840D;
+        let cfg_s = CamConfig {
+            post_processor: PostProcessor::Siemens840D,
+            ..CamConfig::default()
+        };
         let cam_s = generate_cam_program(&flange, &cmesh, &cmp, &cfg_s);
-        assert!(cam_s.detected_tilted_faces > 0, "expected 45-deg chamfer tilted faces");
+        assert!(
+            cam_s.detected_tilted_faces > 0,
+            "expected 45-deg chamfer tilted faces"
+        );
         let cyc800_line = cam_s
             .gcode
             .lines()
@@ -2525,8 +2697,10 @@ mod tests {
         );
         assert!(cam_s.safety.postprocessor_warnings.is_empty());
 
-        let mut cfg_hh = CamConfig::default();
-        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cfg_hh = CamConfig {
+            post_processor: PostProcessor::HeidenhainTnc,
+            ..CamConfig::default()
+        };
         let cam_hh = generate_cam_program(&flange, &cmesh, &cmp, &cfg_hh);
         let plane_line = cam_hh
             .gcode
@@ -2573,7 +2747,10 @@ mod tests {
             .filter(|s| s.op_index == 5 && !s.rapid)
             .take(4)
             .collect();
-        assert!(op5_cuts.len() >= 3, "expected OP5 cutting passes on tilted face");
+        assert!(
+            op5_cuts.len() >= 3,
+            "expected OP5 cutting passes on tilted face"
+        );
         for seg in &op5_cuts[1..] {
             let dist = ((seg.to_cad[0] as f64 - c[0]) * n[0]
                 + (seg.to_cad[1] as f64 - c[1]) * n[1]
@@ -2604,19 +2781,29 @@ mod tests {
         let doc = PartDocument::empty("M8HorizontalCamBlock");
 
         // 1) ISO / Fanuc: G68.2 + G84 with exact synchronized feed F = S * 1.25
-        let mut cfg_iso = CamConfig::default();
-        cfg_iso.post_processor = PostProcessor::IsoFanuc;
+        let cfg_iso = CamConfig {
+            post_processor: PostProcessor::IsoFanuc,
+            ..CamConfig::default()
+        };
         let cam_iso = generate_cam_program(&doc, &mesh, &mp, &cfg_iso);
         assert!(
             cam_iso
                 .detected_threads
                 .iter()
-                .any(|t| t.designation == "M8" && t.is_internal && (t.pitch_mm - 1.25).abs() < 1e-3),
+                .any(|t| t.designation == "M8"
+                    && t.is_internal
+                    && (t.pitch_mm - 1.25).abs() < 1e-3),
             "CAM must auto-recognize horizontal M8 thread, got: {:?}",
             cam_iso.detected_threads
         );
-        assert!(cam_iso.gcode.contains("OP3C: GEWINDEBOHREN"), "Fanuc missing OP3C header");
-        assert!(cam_iso.gcode.contains("G68.2 "), "Fanuc missing 3+2 tilt for horizontal M8 bore");
+        assert!(
+            cam_iso.gcode.contains("OP3C: GEWINDEBOHREN"),
+            "Fanuc missing OP3C header"
+        );
+        assert!(
+            cam_iso.gcode.contains("G68.2 "),
+            "Fanuc missing 3+2 tilt for horizontal M8 bore"
+        );
         let g84_line = cam_iso
             .gcode
             .lines()
@@ -2634,14 +2821,28 @@ mod tests {
         );
 
         // 2) Siemens 840D: CYCLE800 tilt + CYCLE84 rigid tapping + CYCLE800() reset
-        let mut cfg_s = CamConfig::default();
-        cfg_s.post_processor = PostProcessor::Siemens840D;
+        let cfg_s = CamConfig {
+            post_processor: PostProcessor::Siemens840D,
+            ..CamConfig::default()
+        };
         let cam_s = generate_cam_program(&doc, &mesh, &mp, &cfg_s);
         assert!(cam_s.gcode.contains("OP3C: GEWINDEBOHREN"));
-        assert!(cam_s.gcode.contains("CYCLE800(1,"), "Siemens 840D must emit CYCLE800 tilt before horizontal CYCLE84");
-        assert!(cam_s.gcode.contains("CYCLE84("), "Siemens 840D must emit CYCLE84 rigid tapping");
-        assert!(cam_s.gcode.contains(",1.250,"), "Siemens CYCLE84 must carry exact 1.250 mm pitch");
-        assert!(cam_s.gcode.contains("CYCLE800()"), "Siemens 840D must reset CYCLE800()");
+        assert!(
+            cam_s.gcode.contains("CYCLE800(1,"),
+            "Siemens 840D must emit CYCLE800 tilt before horizontal CYCLE84"
+        );
+        assert!(
+            cam_s.gcode.contains("CYCLE84("),
+            "Siemens 840D must emit CYCLE84 rigid tapping"
+        );
+        assert!(
+            cam_s.gcode.contains(",1.250,"),
+            "Siemens CYCLE84 must carry exact 1.250 mm pitch"
+        );
+        assert!(
+            cam_s.gcode.contains("CYCLE800()"),
+            "Siemens 840D must reset CYCLE800()"
+        );
         assert!(
             cam_s.safety.postprocessor_warnings.is_empty(),
             "{:?}",
@@ -2649,8 +2850,10 @@ mod tests {
         );
 
         // 3) Heidenhain TNC: PLANE SPATIAL + CYCL DEF 207 GEWINDEBOHREN GS + PLANE RESET
-        let mut cfg_hh = CamConfig::default();
-        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cfg_hh = CamConfig {
+            post_processor: PostProcessor::HeidenhainTnc,
+            ..CamConfig::default()
+        };
         let cam_hh = generate_cam_program(&doc, &mesh, &mp, &cfg_hh);
         assert!(cam_hh.gcode.contains("OP3C: GEWINDEBOHREN"));
         assert!(
@@ -2676,7 +2879,8 @@ mod tests {
     #[test]
     fn wave1_cam_g682_local_coords_g43_lh_tapping_and_triangle_drop_cutter() {
         // 1. G43 tool length compensation after every T.. M06 + G68.2 local tilted-plane coords + Heidenhain R0 F.. order
-        let bx = hainbuch_kernel::BrepSolid::make_box([60.0, 30.0, 60.0], [-30.0, 0.0, -30.0]).expect("box");
+        let bx = hainbuch_kernel::BrepSolid::make_box([60.0, 30.0, 60.0], [-30.0, 0.0, -30.0])
+            .expect("box");
         let chamfered = bx.chamfer(&[], 8.0).expect("chamfer 8mm");
         let cmesh = chamfered.tessellate(0.25, 0.25);
         let cmp = chamfered.mass_properties();
@@ -2691,23 +2895,34 @@ mod tests {
             if l.starts_with('T') && l.contains("M06") {
                 tool_changes += 1;
                 let next = lines.get(i + 1).copied().unwrap_or("");
-                assert!(next.starts_with("G43 H"), "missing G43 after {l}, got: {next}");
+                assert!(
+                    next.starts_with("G43 H"),
+                    "missing G43 after {l}, got: {next}"
+                );
             }
             if l.starts_with("G68.2 ") {
                 in_g682 = true;
             } else if l.starts_with("G69") {
                 in_g682 = false;
             } else if in_g682 && l.starts_with("G01 ") {
-                assert!(l.contains("Z0.000"), "G68.2 cut must be in local Z0.000 plane, got: {l}");
+                assert!(
+                    l.contains("Z0.000"),
+                    "G68.2 cut must be in local Z0.000 plane, got: {l}"
+                );
                 g682_local_z0_seen = true;
             }
         }
         assert!(tool_changes >= 3);
-        assert!(g682_local_z0_seen, "expected local tilted-plane cutting moves inside G68.2");
+        assert!(
+            g682_local_z0_seen,
+            "expected local tilted-plane cutting moves inside G68.2"
+        );
 
         // Heidenhain Klartext: R0 must always precede F{feed}, and T100+ must parse cleanly
-        let mut cfg_hh = CamConfig::default();
-        cfg_hh.post_processor = PostProcessor::HeidenhainTnc;
+        let cfg_hh = CamConfig {
+            post_processor: PostProcessor::HeidenhainTnc,
+            ..CamConfig::default()
+        };
         let cam_hh = generate_cam_program(&doc, &cmesh, &cmp, &cfg_hh);
         for l in cam_hh.gcode.lines() {
             if let Some(pos_r0) = l.find(" R0") {
@@ -2728,8 +2943,14 @@ mod tests {
             [50.0; 3],
             PostProcessor::HeidenhainTnc,
         );
-        assert!(hh_t105.contains("TOOL CALL 105 Z"), "T105 parsing failed: {hh_t105}");
-        assert!(hh_t105.contains("L X1.000 Y2.000 Z3.000 R0 F450"), "R0/F order failed: {hh_t105}");
+        assert!(
+            hh_t105.contains("TOOL CALL 105 Z"),
+            "T105 parsing failed: {hh_t105}"
+        );
+        assert!(
+            hh_t105.contains("L X1.000 Y2.000 Z3.000 R0 F450"),
+            "R0/F order failed: {hh_t105}"
+        );
 
         // 2. Left-hand thread tapping must emit G74 + M04 in Fanuc and negative Q239 in Heidenhain
         let mut lh_doc = PartDocument::empty("LeftHandTapPart");
@@ -2772,9 +2993,20 @@ mod tests {
             },
         );
         let lh_out = lh_doc.rebuild(0.25);
-        let lh_iso = generate_cam_program(&lh_doc, &lh_out.mesh, &lh_out.mass_props, &CamConfig::default());
-        assert!(lh_iso.gcode.contains("M04"), "LH thread must use M04 CCW spindle");
-        assert!(lh_iso.gcode.contains("G74 "), "LH thread must use G74 left-hand tapping cycle");
+        let lh_iso = generate_cam_program(
+            &lh_doc,
+            &lh_out.mesh,
+            &lh_out.mass_props,
+            &CamConfig::default(),
+        );
+        assert!(
+            lh_iso.gcode.contains("M04"),
+            "LH thread must use M04 CCW spindle"
+        );
+        assert!(
+            lh_iso.gcode.contains("G74 "),
+            "LH thread must use G74 left-hand tapping cycle"
+        );
 
         // 3. Exact sphere-vs-triangle drop-cutter catches a tall flat triangle edge with NO nearby vertices
         let synth_mesh = RenderMesh {
@@ -2787,10 +3019,7 @@ mod tests {
                 [0.0, 20.0, 50.0],
             ],
             normals: vec![[0.0, 1.0, 0.0]; 6],
-            indices: vec![
-                0, 1, 2, 0, 2, 3,
-                0, 4, 5, 0, 5, 3,
-            ],
+            indices: vec![0, 1, 2, 0, 2, 3, 0, 4, 5, 0, 5, 3],
             faces: Vec::new(),
             edges: Vec::new(),
             edge_positions: Vec::new(),
@@ -2810,7 +3039,10 @@ mod tests {
             op_index: 4,
         }];
         let gouges = check_ball_mill_gouges(&gouging_seg, &synth_mesh, 3.0, 0.25);
-        assert!(!gouges.is_empty(), "sphere-vs-triangle gouge checker must detect edge gouge");
+        assert!(
+            !gouges.is_empty(),
+            "sphere-vs-triangle gouge checker must detect edge gouge"
+        );
         let safe_seg = vec![ToolpathSegment {
             from_cad: [1.5, (tip + 0.1) as f32, -5.0],
             to_cad: [1.5, (tip + 0.1) as f32, 5.0],
@@ -2818,6 +3050,35 @@ mod tests {
             op_index: 4,
         }];
         let safe_gouges = check_ball_mill_gouges(&safe_seg, &synth_mesh, 3.0, 0.25);
-        assert!(safe_gouges.is_empty(), "cleared drop-cutter tip must have zero gouges: {:?}", safe_gouges);
+        assert!(
+            safe_gouges.is_empty(),
+            "cleared drop-cutter tip must have zero gouges: {:?}",
+            safe_gouges
+        );
+
+        // Verify gouge violation forces envelope_checks_passed = false (never passes silently)
+        let mut rep = validate_toolpath_safety(
+            &gouging_seg,
+            &[CamTool::with_material(
+                3,
+                "Kugelfraeser",
+                ToolType::BallMill,
+                6.0,
+                2,
+                160.0,
+                0.05,
+                MaterialKind::Aluminum6061,
+            )],
+            [-60.0, 0.0, -60.0],
+            [60.0, 30.0, 60.0],
+            MachineEnvelope::default(),
+            &[],
+        );
+        assert!(rep.envelope_checks_passed);
+        rep.apply_gouge_warnings(gouges);
+        assert!(
+            !rep.envelope_checks_passed,
+            "detected gouge violations must fail safety check"
+        );
     }
 }

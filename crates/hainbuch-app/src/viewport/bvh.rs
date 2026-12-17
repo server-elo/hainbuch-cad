@@ -205,8 +205,22 @@ impl MeshBvh {
         nodes[node_idx].first = left_child as u32;
         nodes[node_idx].count = 0;
 
-        Self::subdivide(left_child, depth + 1, nodes, tri_order, tri_aabbs, centroids);
-        Self::subdivide(left_child + 1, depth + 1, nodes, tri_order, tri_aabbs, centroids);
+        Self::subdivide(
+            left_child,
+            depth + 1,
+            nodes,
+            tri_order,
+            tri_aabbs,
+            centroids,
+        );
+        Self::subdivide(
+            left_child + 1,
+            depth + 1,
+            nodes,
+            tri_order,
+            tri_aabbs,
+            centroids,
+        );
     }
 
     /// Exact ray-triangle hit returning `(t_hit, face_id)` using front-to-back BVH traversal.
@@ -219,9 +233,7 @@ impl MeshBvh {
         let mut best_face: Option<u32> = None;
 
         let mut stack: Vec<usize> = Vec::with_capacity(64);
-        if self.nodes[0].bounds.intersect_ray(origin, dir, best_t).is_none() {
-            return None;
-        }
+        self.nodes[0].bounds.intersect_ray(origin, dir, best_t)?;
         stack.push(0);
 
         while let Some(node_id) = stack.pop() {
@@ -319,7 +331,7 @@ mod tests {
                 // Brute force reference
                 let mut bf_t = f32::INFINITY;
                 let mut bf_face = None;
-                for tri in mesh.indices.chunks_exact(3) {
+                for tri in mesh.indices.as_chunks::<3>().0 {
                     let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                     if let Some(t) = ray_triangle(
                         origin,

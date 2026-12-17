@@ -151,11 +151,7 @@ impl DocumentController {
     }
 
     /// Pushes a pre-captured `PartDocument` snapshot as ONE atomic Undo step with a label.
-    pub fn push_undo_snapshot_labeled(
-        &mut self,
-        snapshot: PartDocument,
-        label: impl Into<String>,
-    ) {
+    pub fn push_undo_snapshot_labeled(&mut self, snapshot: PartDocument, label: impl Into<String>) {
         if self.active_tx.is_some() {
             self.commit_transaction();
         }
@@ -386,7 +382,10 @@ mod tests {
             ctrl.mark_tx_modified_and_rebuild();
         }
         ctrl.rollback_transaction();
-        assert!(!ctrl.undo.can_undo(), "rollback must not pollute undo stack");
+        assert!(
+            !ctrl.undo.can_undo(),
+            "rollback must not pollute undo stack"
+        );
         let after_cancel = match ctrl.doc.feature(boss_id).unwrap().kind {
             FeatureKind::ExtrudeBoss { depth_mm, .. } => depth_mm,
             _ => unreachable!(),

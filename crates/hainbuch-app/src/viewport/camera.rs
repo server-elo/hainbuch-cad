@@ -535,21 +535,35 @@ mod tests {
             let vp = cam.view_proj(aspect);
             let clip = vp * Vec4::new(cam.target.x, cam.target.y, cam.target.z, 1.0);
             let ndc = clip.truncate() / clip.w;
-            assert!(ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4, "target must map to center in {mode:?}");
-            assert!(ndc.z > 0.0 && ndc.z < 1.0, "target depth must be in (0, 1) in {mode:?}, got {}", ndc.z);
+            assert!(
+                ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
+                "target must map to center in {mode:?}"
+            );
+            assert!(
+                ndc.z > 0.0 && ndc.z < 1.0,
+                "target depth must be in (0, 1) in {mode:?}, got {}",
+                ndc.z
+            );
 
             let (ro, rd) = cam.screen_ray(0.5, 0.5, aspect);
             // Center ray must pass right through target
             let to_target = cam.target - ro;
             let perp = to_target - rd * to_target.dot(rd);
-            assert!(perp.length() < 1e-3, "center ray missed target in {mode:?}: {}", perp.length());
+            assert!(
+                perp.length() < 1e-3,
+                "center ray missed target in {mode:?}: {}",
+                perp.length()
+            );
         }
 
         // In orthographic mode, off-center rays MUST be strictly parallel and span 2*hw
         cam.projection = ProjectionMode::Orthographic;
         let (o1, d1) = cam.screen_ray(0.2, 0.5, aspect);
         let (o2, d2) = cam.screen_ray(0.8, 0.5, aspect);
-        assert!((d1.dot(d2) - 1.0).abs() < 1e-5, "ortho rays must be parallel");
+        assert!(
+            (d1.dot(d2) - 1.0).abs() < 1e-5,
+            "ortho rays must be parallel"
+        );
         let expected_dx = 0.6 * 2.0 * cam.ortho_half_height() * aspect;
         assert!(((o2 - o1).length() - expected_dx).abs() < 0.05);
 
@@ -592,11 +606,13 @@ mod tests {
         ];
 
         for (label, frame) in frames {
-            let mut cam = OrbitCamera::default();
             // Start from an arbitrary skewed orientation to ensure stale yaw/pitch never leak
-            cam.yaw = 2.37;
-            cam.pitch = -0.88;
-            cam.distance = 220.0;
+            let mut cam = OrbitCamera {
+                yaw: 2.37,
+                pitch: -0.88,
+                distance: 220.0,
+                ..Default::default()
+            };
 
             cam.align_normal_to_frame(&frame);
 
@@ -640,12 +656,7 @@ mod tests {
 
             // Frame origin must project right onto viewport center
             let vp = cam.view_proj(1.6);
-            let clip = vp * Vec4::new(
-                expected_origin.x,
-                expected_origin.y,
-                expected_origin.z,
-                1.0,
-            );
+            let clip = vp * Vec4::new(expected_origin.x, expected_origin.y, expected_origin.z, 1.0);
             let ndc = clip.truncate() / clip.w;
             assert!(
                 ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4,
@@ -654,8 +665,10 @@ mod tests {
         }
 
         // Verify Top / Bottom yaw aligns camera screen-right with +U rather than keeping stale yaw
-        let mut cam_top = OrbitCamera::default();
-        cam_top.yaw = 2.5;
+        let mut cam_top = OrbitCamera {
+            yaw: 2.5,
+            ..Default::default()
+        };
         cam_top.align_normal_to_frame(&PlaneFrame::top());
         assert!(cam_top.yaw.abs() < 1e-4, "Top yaw should reset to 0");
 
@@ -688,11 +701,13 @@ mod tests {
 
     #[test]
     fn smooth_camera_transition_interpolates_shortest_yaw_and_completes_cleanly() {
-        let mut cam = OrbitCamera::default();
-        cam.target = Vec3::ZERO;
-        cam.yaw = 3.0; // ~172 deg
-        cam.pitch = 0.0;
-        cam.distance = 200.0;
+        let mut cam = OrbitCamera {
+            target: Vec3::ZERO,
+            yaw: 3.0, // ~172 deg
+            pitch: 0.0,
+            distance: 200.0,
+            ..Default::default()
+        };
 
         // Transition across the +/-PI seam to -3.0 (~-172 deg): shortest arc is +0.283 rad, NOT -6.0 rad!
         cam.start_transition_to(Vec3::new(20.0, 10.0, 0.0), -3.0, 0.8, 120.0, 0.25);

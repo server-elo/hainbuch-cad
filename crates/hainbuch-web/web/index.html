@@ -1215,6 +1215,30 @@
         </svg>
         <span>OCCT BREP</span>
       </a>
+      <a class="tool-btn" href="/api/export/obj" style="text-decoration:none">
+        <svg viewBox="0 0 24 24">
+          <path class="ic-solid" d="M5 3h9l5 5v13H5z"/>
+          <rect x="3.5" y="12.5" width="17" height="7" rx="1.5" fill="#7c3aed"/>
+          <text class="ic-badge" x="12" y="18.3">OBJ</text>
+        </svg>
+        <span>Wavefront OBJ</span>
+      </a>
+      <a class="tool-btn" href="/api/export/gltf" style="text-decoration:none">
+        <svg viewBox="0 0 24 24">
+          <path class="ic-solid" d="M5 3h9l5 5v13H5z"/>
+          <rect x="3.5" y="12.5" width="17" height="7" rx="1.5" fill="#0369a1"/>
+          <text class="ic-badge" x="12" y="18.3">glTF</text>
+        </svg>
+        <span>glTF 2.0</span>
+      </a>
+      <button class="tool-btn" id="btn-cad-import" type="button" title="STEP, IGES, BREP oder STL importieren">
+        <svg viewBox="0 0 24 24">
+          <path class="ic-solid" d="M5 3h9l5 5v13H5z"/>
+          <path class="ic-accent" d="M12 17V10M9 13l3-3 3 3"/>
+        </svg>
+        <span>CAD Import</span>
+      </button>
+      <input type="file" id="cad-import-input" accept=".step,.stp,.iges,.igs,.brep,.brp,.stl" style="display:none" />
     </div>
   </div>
 
@@ -1437,6 +1461,53 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+function escapeHtmlGlobal(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+window.escapeHtmlGlobal = escapeHtmlGlobal;
+
+function sanitizeSvgPreview(rawSvg) {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(String(rawSvg || ''), 'image/svg+xml');
+  if (parsed.querySelector('parsererror')) {
+    return null;
+  }
+  const svgEl = parsed.documentElement;
+  if (!svgEl || svgEl.tagName.toLowerCase() !== 'svg') {
+    return null;
+  }
+  const forbiddenTags = ['script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta'];
+  for (const tag of forbiddenTags) {
+    for (const el of Array.from(svgEl.getElementsByTagName(tag))) {
+      el.remove();
+    }
+    for (const el of Array.from(svgEl.getElementsByTagNameNS('*', tag))) {
+      el.remove();
+    }
+  }
+  const allNodes = [svgEl, ...Array.from(svgEl.querySelectorAll('*'))];
+  for (const node of allNodes) {
+    for (const attr of Array.from(node.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim().toLowerCase();
+      if (name.startsWith('on')) {
+        node.removeAttribute(attr.name);
+      } else if (
+        (name === 'href' || name === 'xlink:href' || name === 'src') &&
+        (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html'))
+      ) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  }
+  return document.importNode(svgEl, true);
+}
 
 const vp = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -2917,7 +2988,7 @@ function renderUI() {
   document.getElementById('st-left').textContent = `${doc.name}`;
   document.getElementById('st-right').textContent = `MMGS | ${volCm3} cm³ | ${mp.num_faces}F ${mp.num_edges}E | Cache ${currentState.reused_features ?? 0}/${doc.features.length} | ${Math.round(currentState.rebuild_ms)} ms`;
   document.getElementById('eval-mass-summary').innerHTML =
-    `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${volCm3} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${areaCm2} cm²</b> &nbsp;·&nbsp; ${mp.num_faces} Flächen / ${mp.num_edges} Kanten</span>`;
+    `<span class="tnum" style="font-size:11.5px;font-weight:600">Volumen: <b>${escapeHtmlGlobal(volCm3)} cm³</b> &nbsp;·&nbsp; Oberfläche: <b>${escapeHtmlGlobal(areaCm2)} cm²</b> &nbsp;·&nbsp; ${escapeHtmlGlobal(mp.num_faces)} Flächen / ${escapeHtmlGlobal(mp.num_edges)} Kanten</span>`;
 
   highlightSelectedPlane();
   updateRefGeometry(currentState.reference_geometry || []);
@@ -3956,9 +4027,9 @@ function renderAssemblyDrawer(asm) {
   (asm.collisions || []).forEach(c => {
     const tr = document.createElement('tr');
     const st = c.report.interferes
-      ? `<b style="color:var(--red)">Kollision (${fmtDe(c.report.interference_volume_mm3, 0)} mm³)</b>`
+      ? `<b style="color:var(--red)">Kollision (${escapeHtmlGlobal(fmtDe(c.report.interference_volume_mm3, 0))} mm³)</b>`
       : '<span style="color:#15803d">Frei</span>';
-    tr.innerHTML = `<td>${c.comp_a_name} / ${c.comp_b_name}</td><td>${fmtDe(c.report.min_distance_mm, 2)} mm</td><td>${st}</td>`;
+    tr.innerHTML = `<td>${escapeHtmlGlobal(c.comp_a_name)} / ${escapeHtmlGlobal(c.comp_b_name)}</td><td>${escapeHtmlGlobal(fmtDe(c.report.min_distance_mm, 2))} mm</td><td>${st}</td>`;
     ctb.appendChild(tr);
   });
   ctbl.appendChild(ctb); body.appendChild(ctbl);
@@ -3970,7 +4041,7 @@ function renderAssemblyDrawer(asm) {
   const btb = document.createElement('tbody');
   (asm.bom || []).forEach(row => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${row.item_no}</td><td>${row.part_number}</td><td>${row.name}</td><td>${row.quantity}</td><td>${fmtDe(row.total_mass_grams, 0)} g</td>`;
+    tr.innerHTML = `<td>${escapeHtmlGlobal(row.item_no)}</td><td>${escapeHtmlGlobal(row.part_number)}</td><td>${escapeHtmlGlobal(row.name)}</td><td>${escapeHtmlGlobal(row.quantity)}</td><td>${escapeHtmlGlobal(fmtDe(row.total_mass_grams, 0))} g</td>`;
     btb.appendChild(tr);
   });
   btbl.appendChild(btb); body.appendChild(btbl);
@@ -4011,7 +4082,13 @@ async function generateDrawingLive() {
     return;
   }
   const drw = await r.json();
-  host.innerHTML = drw.svg;
+  host.textContent = '';
+  const safeSvg = sanitizeSvgPreview(drw.svg);
+  if (safeSvg) {
+    host.appendChild(safeSvg);
+  } else {
+    host.innerHTML = '<div style="padding:28px;color:#c8102e">Zeichnungs-SVG konnte nicht sicher dargestellt werden.</div>';
+  }
   document.getElementById('drw-bar-title').textContent = `${drw.config.title} · Maßstab ${drw.scale_label} · ${drw.views.length} Ansichten`;
   document.getElementById('drw-dims-inline').textContent = (drw.dimensions || []).map(d => `${d.label}: ${fmtDe(d.value_mm, 1)} mm`).join('  |  ');
 }
@@ -4076,15 +4153,15 @@ document.getElementById('btn-fem-run').onclick = async () => {
   if (currentFem.status && currentFem.status !== 'Valid') {
     clearFemOverlay();
     const errMsg = (currentFem.errors && currentFem.errors[0]) || currentFem.status;
-    sumEl.innerHTML = `<span style="font-size:11px;font-weight:700;color:var(--red)">FEM-Abbruch: ${errMsg}</span>`;
+    sumEl.innerHTML = `<span style="font-size:11px;font-weight:700;color:var(--red)">FEM-Abbruch: ${escapeHtmlGlobal(errMsg)}</span>`;
     return;
   }
   applyFemOverlay();
   const sfColor = currentFem.min_safety_factor < 1.5 ? 'var(--red)' : '#15803d';
-  sumEl.innerHTML = `<span class="tnum" style="font-size:11px;font-weight:600">Max σ<sub>vM</sub>: <b>${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa</b> · Max u: <b>${fmtDe(currentFem.max_displacement_mm, 4)} mm</b> · SF: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b> (${Math.round(currentFem.elapsed_ms)} ms)</span>`;
+  sumEl.innerHTML = `<span class="tnum" style="font-size:11px;font-weight:600">Max σ<sub>vM</sub>: <b>${escapeHtmlGlobal(fmtDe(currentFem.max_von_mises_mpa, 1))} MPa</b> · Max u: <b>${escapeHtmlGlobal(fmtDe(currentFem.max_displacement_mm, 4))} mm</b> · SF: <b style="color:${sfColor}">${escapeHtmlGlobal(fmtDe(currentFem.min_safety_factor, 2))}</b> (${escapeHtmlGlobal(Math.round(currentFem.elapsed_ms))} ms)</span>`;
   document.getElementById('fem-max-lbl').textContent = `${fmtDe(currentFem.max_von_mises_mpa, 1)} MPa`;
   document.getElementById('fem-legend-stats').innerHTML =
-    `Netz: <b>${currentFem.mesher_used || 'FEM'}</b><br>Elemente: <b>${currentFem.num_elements}</b><br>Freiheitsgrade: <b>${currentFem.num_dofs}</b><br>Streckgrenze R<sub>p0,2</sub>: <b>${fmtDe(currentFem.yield_strength_mpa, 0)} MPa</b><br>Sicherheit: <b style="color:${sfColor}">${fmtDe(currentFem.min_safety_factor, 2)}</b>`;
+    `Netz: <b>${escapeHtmlGlobal(currentFem.mesher_used || 'FEM')}</b><br>Elemente: <b>${escapeHtmlGlobal(currentFem.num_elements)}</b><br>Freiheitsgrade: <b>${escapeHtmlGlobal(currentFem.num_dofs)}</b><br>Streckgrenze R<sub>p0,2</sub>: <b>${escapeHtmlGlobal(fmtDe(currentFem.yield_strength_mpa, 0))} MPa</b><br>Sicherheit: <b style="color:${sfColor}">${escapeHtmlGlobal(fmtDe(currentFem.min_safety_factor, 2))}</b>`;
   document.getElementById('fem-legend').classList.add('visible');
 };
 document.getElementById('btn-fem-clear').onclick = clearFemOverlay;
@@ -4167,12 +4244,12 @@ document.getElementById('btn-cam-gen').onclick = async () => {
   camPlaySeg = 0; camPlayT = 0;
   renderCam3D(currentCam);
   document.getElementById('cam-summary').innerHTML =
-    `<span class="tnum" style="font-size:11px;font-weight:600">Laufzeit: <b>${fmtDe(currentCam.estimated_time_min, 1)} min</b> · Weg: <b>${fmtDe(currentCam.total_cut_length_mm, 0)} mm</b> · Bohrungen: <b>${currentCam.detected_holes.length}</b> · 5-Achs: <b>${currentCam.detected_tilted_faces}</b></span>`;
+    `<span class="tnum" style="font-size:11px;font-weight:600">Laufzeit: <b>${escapeHtmlGlobal(fmtDe(currentCam.estimated_time_min, 1))} min</b> · Weg: <b>${escapeHtmlGlobal(fmtDe(currentCam.total_cut_length_mm, 0))} mm</b> · Bohrungen: <b>${escapeHtmlGlobal(currentCam.detected_holes.length)}</b> · 5-Achs: <b>${escapeHtmlGlobal(currentCam.detected_tilted_faces)}</b></span>`;
   const drawer = document.getElementById('cam-drawer-body');
-  const tRows = (currentCam.tools || []).map(t => `<tr><td>T${String(t.number).padStart(2,'0')}</td><td>${t.name}</td><td>${t.rpm}</td><td>${Math.round(t.feed_mm_min)}</td></tr>`).join('');
+  const tRows = (currentCam.tools || []).map(t => `<tr><td>T${escapeHtmlGlobal(String(t.number).padStart(2,'0'))}</td><td>${escapeHtmlGlobal(t.name)}</td><td>${escapeHtmlGlobal(t.rpm)}</td><td>${escapeHtmlGlobal(Math.round(t.feed_mm_min))}</td></tr>`).join('');
   const gLines = currentCam.gcode.split('\n');
   const gPreview = gLines.slice(0, 140).join('\n') + (gLines.length > 140 ? `\n... (${gLines.length} Zeilen gesamt — G-Code exportieren)` : '');
-  drawer.innerHTML = `<div class="eng-sec">Werkzeugbibliothek</div><table class="eng-table"><thead><tr><th>Nr</th><th>Werkzeug</th><th>n (1/min)</th><th>F (mm/min)</th></tr></thead><tbody>${tRows}</tbody></table><div class="eng-sec">DIN/ISO G-Code (${gLines.length} Zeilen)</div><pre class="gcode-pre">${gPreview.replace(/</g,'&lt;')}</pre>`;
+  drawer.innerHTML = `<div class="eng-sec">Werkzeugbibliothek</div><table class="eng-table"><thead><tr><th>Nr</th><th>Werkzeug</th><th>n (1/min)</th><th>F (mm/min)</th></tr></thead><tbody>${tRows}</tbody></table><div class="eng-sec">DIN/ISO G-Code (${escapeHtmlGlobal(gLines.length)} Zeilen)</div><pre class="gcode-pre">${escapeHtmlGlobal(gPreview)}</pre>`;
   document.getElementById('cam-drawer').classList.add('visible');
 };
 document.getElementById('btn-cam-play').onclick = () => {
@@ -4182,6 +4259,29 @@ document.getElementById('btn-cam-play').onclick = () => {
 };
 document.getElementById('btn-cam-clear').onclick = clearCamOverlay;
 document.getElementById('btn-cam-drawer-close').onclick = () => document.getElementById('cam-drawer').classList.remove('visible');
+
+const btnCadImport = document.getElementById('btn-cad-import');
+const inputCadImport = document.getElementById('cad-import-input');
+if (btnCadImport && inputCadImport) {
+  btnCadImport.onclick = () => inputCadImport.click();
+  inputCadImport.onchange = async () => {
+    const file = inputCadImport.files && inputCadImport.files[0];
+    inputCadImport.value = '';
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const r = await fetch('/api/import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': file.name,
+      },
+      body: buf,
+    });
+    if (r.ok) {
+      updateScene(await r.json(), true);
+    }
+  };
+}
 
 fetchState(true);
 </script>

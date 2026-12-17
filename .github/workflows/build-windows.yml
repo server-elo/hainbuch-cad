@@ -12,6 +12,7 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,7 +41,7 @@ jobs:
           $occtRoot = Join-Path $env:MAMBA_ROOT_PREFIX "envs\occt-env\Library"
           Write-Host "Using OCCT_ROOT = $occtRoot"
           $env:OCCT_ROOT = $occtRoot
-          cargo build --release -p hainbuch-app -p hainbuch-agent --target x86_64-pc-windows-msvc
+          cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web --target x86_64-pc-windows-msvc
 
       - name: Collect binaries, licenses, Gmsh, OCCT & official VC++ Redist DLLs
         shell: pwsh
@@ -54,9 +55,12 @@ jobs:
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-cad.exe" "$outDir\HainbuchCAD.exe"
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-mcp.exe" "$outDir\hainbuch-mcp.exe"
           Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-cli.exe" "$outDir\hainbuch-cli.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\hainbuch-web.exe" "$outDir\hainbuch-web.exe"
           Copy-Item "assets\HainbuchCAD.ico" "$outDir\HainbuchCAD.ico"
           Copy-Item "LICENSE-MIT" "$outDir\LICENSE-MIT"
           Copy-Item "LICENSE-APACHE" "$outDir\LICENSE-APACHE"
+          Copy-Item "LICENSE-LGPL-2.1" "$outDir\LICENSE-LGPL-2.1"
+          Copy-Item "LICENSE-GPL-2.0" "$outDir\LICENSE-GPL-2.0"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$outDir\THIRD_PARTY_NOTICES.md"
 
           # Bundle Gmsh binary next to HainbuchCAD.exe for conformal Tet4/Tet10 FEM meshing
@@ -90,6 +94,7 @@ jobs:
               os.path.join(out_dir, 'HainbuchCAD.exe'),
               os.path.join(out_dir, 'hainbuch-mcp.exe'),
               os.path.join(out_dir, 'hainbuch-cli.exe'),
+              os.path.join(out_dir, 'hainbuch-web.exe'),
           ]
           gmsh_dst = os.path.join(out_dir, 'gmsh.exe')
           if os.path.isfile(gmsh_dst):
@@ -146,7 +151,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "4.5.0"
+              $ver = "4.6.0"
             }
           }
           Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
@@ -163,6 +168,7 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -177,9 +183,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Hainbuch CAD macOS binaries
-        run: cargo build --release -p hainbuch-app -p hainbuch-agent
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web
 
-      - name: Assemble portable Hainbuch CAD.app with bundled OCCT dylibs & DMG
+      - name: Assemble portable Hainbuch CAD.app with bundled OCCT & Gmsh dylibs & DMG
         shell: bash
         run: |
           set -euo pipefail
@@ -189,7 +195,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.5.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.6.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -200,11 +206,28 @@ jobs:
           cp target/release/hainbuch-cad "$APP_DIR/Contents/MacOS/HainbuchCAD"
           cp target/release/hainbuch-mcp "$APP_DIR/Contents/MacOS/hainbuch-mcp"
           cp target/release/hainbuch-cli "$APP_DIR/Contents/MacOS/hainbuch-cli"
-          chmod +x "$APP_DIR/Contents/MacOS/HainbuchCAD" "$APP_DIR/Contents/MacOS/hainbuch-mcp" "$APP_DIR/Contents/MacOS/hainbuch-cli"
+          cp target/release/hainbuch-web "$APP_DIR/Contents/MacOS/hainbuch-web"
+          chmod +x \
+            "$APP_DIR/Contents/MacOS/HainbuchCAD" \
+            "$APP_DIR/Contents/MacOS/hainbuch-mcp" \
+            "$APP_DIR/Contents/MacOS/hainbuch-cli" \
+            "$APP_DIR/Contents/MacOS/hainbuch-web"
+
+          BREW_PREFIX="$(brew --prefix)"
+          GMSH_SRC="$BREW_PREFIX/bin/gmsh"
+          if [[ -f "$GMSH_SRC" ]]; then
+            cp -L "$GMSH_SRC" "$APP_DIR/Contents/MacOS/gmsh"
+            chmod +x "$APP_DIR/Contents/MacOS/gmsh"
+            echo "Bundled Gmsh from $GMSH_SRC"
+          else
+            echo "::warning::gmsh not found at $GMSH_SRC"
+          fi
 
           cp assets/HainbuchCAD.icns "$APP_DIR/Contents/Resources/HainbuchCAD.icns"
           cp LICENSE-MIT "$APP_DIR/Contents/Resources/LICENSE-MIT"
           cp LICENSE-APACHE "$APP_DIR/Contents/Resources/LICENSE-APACHE"
+          cp LICENSE-LGPL-2.1 "$APP_DIR/Contents/Resources/LICENSE-LGPL-2.1"
+          cp LICENSE-GPL-2.0 "$APP_DIR/Contents/Resources/LICENSE-GPL-2.0"
           cp THIRD_PARTY_NOTICES.md "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -264,11 +287,15 @@ jobs:
           fw_dir = os.path.join(app_dir, "Contents", "Frameworks")
 
           brew_prefix = subprocess.check_output(["brew", "--prefix"], text=True).strip()
-          search_dirs = [
-              os.path.join(brew_prefix, "lib"),
-              "/opt/homebrew/lib",
-              "/usr/local/lib",
-          ] + glob.glob(os.path.join(brew_prefix, "opt", "*", "lib"))
+          search_dirs = (
+              [
+                  os.path.join(brew_prefix, "lib"),
+                  "/opt/homebrew/lib",
+                  "/usr/local/lib",
+              ]
+              + glob.glob(os.path.join(brew_prefix, "opt", "*", "lib"))
+              + glob.glob(os.path.join(brew_prefix, "Cellar", "*", "*", "lib"))
+          )
 
           def is_system_lib(dep: str) -> bool:
               return dep.startswith("/usr/lib/") or dep.startswith("/System/Library/")
@@ -280,6 +307,12 @@ jobs:
                   cand = os.path.normpath(os.path.join(origin_dir, dep[len("@loader_path/"):]))
                   if os.path.exists(cand):
                       return cand
+              if dep.startswith("@rpath/"):
+                  rel = dep[len("@rpath/"):]
+                  for d in [origin_dir, os.path.normpath(os.path.join(origin_dir, "..", "lib"))] + search_dirs:
+                      cand = os.path.join(d, rel)
+                      if os.path.exists(cand):
+                          return cand
               name = os.path.basename(dep)
               for d in [origin_dir] + search_dirs:
                   cand = os.path.join(d, name)
@@ -301,7 +334,12 @@ jobs:
               (os.path.join(macos_dir, "HainbuchCAD"), macos_dir),
               (os.path.join(macos_dir, "hainbuch-mcp"), macos_dir),
               (os.path.join(macos_dir, "hainbuch-cli"), macos_dir),
+              (os.path.join(macos_dir, "hainbuch-web"), macos_dir),
           ]
+          gmsh_bundle_path = os.path.join(macos_dir, "gmsh")
+          if os.path.isfile(gmsh_bundle_path):
+              gmsh_real_src = os.path.realpath(os.path.join(brew_prefix, "bin", "gmsh"))
+              queue.append((gmsh_bundle_path, os.path.dirname(gmsh_real_src)))
           processed = set()
           bundled = {}
 
@@ -352,12 +390,14 @@ jobs:
                       cur_path,
                   ])
 
-          print(f"Bundled and relocated {len(bundled)} Homebrew/OCCT dylibs into Contents/Frameworks/")
+          print(f"Bundled and relocated {len(bundled)} Homebrew/OCCT/Gmsh dylibs into Contents/Frameworks/")
 
           for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
               subprocess.check_call(["codesign", "--force", "--sign", "-", dylib])
-          for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli"]:
-              subprocess.check_call(["codesign", "--force", "--sign", "-", os.path.join(macos_dir, exe)])
+          for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli", "hainbuch-web", "gmsh"]:
+              exe_path = os.path.join(macos_dir, exe)
+              if os.path.isfile(exe_path):
+                  subprocess.check_call(["codesign", "--force", "--sign", "-", exe_path])
           subprocess.check_call(["codesign", "--force", "--deep", "--sign", "-", app_dir])
           PY
 
@@ -378,6 +418,7 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -399,31 +440,166 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Hainbuch CAD Linux binaries
-        run: cargo build --release -p hainbuch-app -p hainbuch-agent
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web
 
-      - name: Stage Linux archive (tar.gz)
+      - name: Stage portable Linux archive (tar.gz with bundled OCCT/TBB/Gmsh libs)
         shell: bash
         run: |
           set -euo pipefail
           STAGE="dist/hainbuch-cad-linux-x86_64"
           rm -rf "$STAGE" dist/Hainbuch-CAD-Linux-x86_64.tar.gz
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/lib"
 
-          cp target/release/hainbuch-cad "$STAGE/hainbuch-cad"
-          cp target/release/hainbuch-mcp "$STAGE/hainbuch-mcp"
-          cp target/release/hainbuch-cli "$STAGE/hainbuch-cli"
-          chmod +x "$STAGE/hainbuch-cad" "$STAGE/hainbuch-mcp" "$STAGE/hainbuch-cli"
+          cp target/release/hainbuch-cad "$STAGE/bin/hainbuch-cad"
+          cp target/release/hainbuch-mcp "$STAGE/bin/hainbuch-mcp"
+          cp target/release/hainbuch-cli "$STAGE/bin/hainbuch-cli"
+          cp target/release/hainbuch-web "$STAGE/bin/hainbuch-web"
+          chmod +x \
+            "$STAGE/bin/hainbuch-cad" \
+            "$STAGE/bin/hainbuch-mcp" \
+            "$STAGE/bin/hainbuch-cli" \
+            "$STAGE/bin/hainbuch-web"
 
+          if GMSH_BIN="$(command -v gmsh)"; then
+            cp -L "$GMSH_BIN" "$STAGE/bin/gmsh"
+            chmod +x "$STAGE/bin/gmsh"
+            echo "Bundled Gmsh from $GMSH_BIN"
+          else
+            echo "::warning::gmsh not found in PATH"
+          fi
+
+          # Recursively collect OCCT, TBB, and Gmsh shared libraries into lib/
+          python3 - <<'PY'
+          import os, re, shutil, subprocess
+
+          stage = os.path.abspath("dist/hainbuch-cad-linux-x86_64")
+          bin_dir = os.path.join(stage, "bin")
+          lib_dir = os.path.join(stage, "lib")
+
+          # Never bundle core system glibc, display, graphics, or GTK/GLib libraries
+          skip_prefixes = (
+              "linux-vdso",
+              "ld-linux",
+              "libc.so",
+              "libm.so",
+              "libdl.so",
+              "librt.so",
+              "libpthread.so",
+              "libresolv.so",
+              "libutil.so",
+              "libnsl.so",
+              "libstdc++.so",
+              "libgcc_s.so",
+              "libGL",
+              "libEGL",
+              "libGLES",
+              "libOpenGL",
+              "libvulkan",
+              "libdrm",
+              "libgbm",
+              "libX",
+              "libxcb",
+              "libwayland",
+              "libxkb",
+              "libgtk",
+              "libgdk",
+              "libglib",
+              "libgio",
+              "libgobject",
+              "libgmodule",
+              "libgthread",
+              "libpango",
+              "libcairo",
+              "libatk",
+              "libharfbuzz",
+              "libfontconfig",
+              "libfreetype",
+              "libpixman",
+              "libdbus",
+              "libsystemd",
+              "libudev",
+              "libmount",
+              "libblkid",
+              "libselinux",
+              "libpcre",
+              "libffi",
+              "libexpat",
+              "libz.so",
+              "libuuid",
+              "libasound",
+              "libpulse",
+          )
+
+          def should_skip(soname: str) -> bool:
+              return any(soname.startswith(p) for p in skip_prefixes)
+
+          def ldd_deps(path: str) -> list[tuple[str, str]]:
+              out = subprocess.check_output(["ldd", path], text=True, stderr=subprocess.DEVNULL)
+              deps = []
+              for line in out.splitlines():
+                  m = re.match(r"^\s*(\S+)\s+=>\s+(\S+)\s+\(0x", line)
+                  if m:
+                      soname, target = m.group(1), m.group(2)
+                      if os.path.isfile(target):
+                          deps.append((soname, target))
+              return deps
+
+          queue = [
+              os.path.join(bin_dir, f)
+              for f in sorted(os.listdir(bin_dir))
+              if os.path.isfile(os.path.join(bin_dir, f))
+          ]
+          processed = set()
+          copied = set()
+
+          while queue:
+              cur = queue.pop(0)
+              if cur in processed:
+                  continue
+              processed.add(cur)
+              for soname, target in ldd_deps(cur):
+                  if should_skip(soname) or soname in copied:
+                      continue
+                  real_src = os.path.realpath(target)
+                  dst = os.path.join(lib_dir, soname)
+                  shutil.copy2(real_src, dst)
+                  os.chmod(dst, 0o644)
+                  copied.add(soname)
+                  queue.append(dst)
+
+          print(f"Bundled {len(copied)} OCCT/TBB/Gmsh shared libraries into lib/")
+          PY
+
+          # Create clean launcher wrappers setting LD_LIBRARY_PATH and PATH
+          for tool in hainbuch-cad hainbuch-mcp hainbuch-cli hainbuch-web; do
+            cat > "$STAGE/$tool" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+          export LD_LIBRARY_PATH="\$DIR/lib:\${LD_LIBRARY_PATH:-}"
+          export PATH="\$DIR/bin:\${PATH:-}"
+          exec "\$DIR/bin/${tool}" "\$@"
+          EOF
+            chmod +x "$STAGE/$tool"
+          done
+
+          # Generate PNG icon from assets/HainbuchCAD.ico (Pillow or ImageMagick, fallback safe)
+          ICON_NAME="HainbuchCAD.ico"
           if [[ -f assets/HainbuchCAD.png ]]; then
             cp assets/HainbuchCAD.png "$STAGE/HainbuchCAD.png"
             ICON_NAME="HainbuchCAD.png"
+          elif python3 -c 'from PIL import Image; img = Image.open("assets/HainbuchCAD.ico"); img.save("dist/hainbuch-cad-linux-x86_64/HainbuchCAD.png")' 2>/dev/null; then
+            ICON_NAME="HainbuchCAD.png"
+          elif command -v convert >/dev/null 2>&1 && convert "assets/HainbuchCAD.ico[0]" "$STAGE/HainbuchCAD.png" 2>/dev/null; then
+            ICON_NAME="HainbuchCAD.png"
           else
             cp assets/HainbuchCAD.ico "$STAGE/HainbuchCAD.ico"
-            ICON_NAME="HainbuchCAD.ico"
           fi
 
           cp LICENSE-MIT "$STAGE/LICENSE-MIT"
           cp LICENSE-APACHE "$STAGE/LICENSE-APACHE"
+          cp LICENSE-LGPL-2.1 "$STAGE/LICENSE-LGPL-2.1"
+          cp LICENSE-GPL-2.0 "$STAGE/LICENSE-GPL-2.0"
           cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
 
           cat > "$STAGE/hainbuch-cad.desktop" <<EOF
@@ -436,6 +612,30 @@ jobs:
           Terminal=false
           Categories=Graphics;Engineering;3DGraphics;
           MimeType=application/x-hainbuch-cad;
+          EOF
+
+          cat > "$STAGE/README-INSTALL.txt" <<'EOF'
+          Hainbuch CAD - Portable Linux x86_64 Distribution
+          =================================================
+
+          Quick Start:
+            1. Extract this archive to any directory (e.g. ~/Apps/hainbuch-cad).
+            2. Run the desktop application via the launcher wrapper:
+                 ./hainbuch-cad [optional-file.hcad|.hcproj|.hcasm|.step|.iges|.brep|.stl]
+            3. Optional tools included (all use bundled OCCT/TBB/Gmsh libs in ./lib/):
+                 ./hainbuch-web   (local offline Web CAD server)
+                 ./hainbuch-mcp   (AI-Agent MCP JSON-RPC 2.0 server)
+                 ./hainbuch-cli   (headless CAD automation CLI)
+
+          Desktop Integration (optional):
+            Copy hainbuch-cad.desktop to ~/.local/share/applications/ and update
+            the Exec= and Icon= lines with the full path to your install folder.
+
+          Licensing:
+            Hainbuch CAD is dual-licensed under MIT (LICENSE-MIT) or Apache-2.0
+            (LICENSE-APACHE). Bundled OpenCASCADE Technology libraries are covered
+            by LICENSE-LGPL-2.1 (with Open CASCADE Exception 1.0); bundled Gmsh is
+            covered by LICENSE-GPL-2.0. See THIRD_PARTY_NOTICES.md for details.
           EOF
 
           tar -C dist -czf dist/Hainbuch-CAD-Linux-x86_64.tar.gz hainbuch-cad-linux-x86_64

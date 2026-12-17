@@ -217,7 +217,10 @@ pub fn draw_heads_up_toolbar(
 
                     // Standard Views dropdown
                     ui.menu_button(
-                        RichText::new("Ansicht v").size(11.0).strong().color(CAD_NAVY),
+                        RichText::new("Ansicht v")
+                            .size(11.0)
+                            .strong()
+                            .color(CAD_NAVY),
                         |ui| {
                             ui.set_min_width(126.0);
                             for &(view, label) in STANDARD_VIEW_MENU {

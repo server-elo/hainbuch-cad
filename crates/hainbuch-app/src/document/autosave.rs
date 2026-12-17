@@ -62,7 +62,7 @@ pub fn scan_recovery_autosaves_in(dir: &Path, exclude_pid: Option<u32>) -> Vec<P
             found.push((mtime, path));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -147,7 +147,10 @@ mod tests {
         let found = scan_recovery_autosaves_in(&dir, Some(std::process::id()));
         assert!(found.contains(&p_other));
         assert!(found.contains(&path));
-        assert!(!found.contains(&p_own), "own PID file must be excluded from crash recovery scan");
+        assert!(
+            !found.contains(&p_own),
+            "own PID file must be excluded from crash recovery scan"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

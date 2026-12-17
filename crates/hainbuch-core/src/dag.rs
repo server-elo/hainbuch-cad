@@ -264,11 +264,21 @@ impl DependencyGraph {
                     | Some(RefPlaneDef::TangentToCylinder { .. }),
                 ..
             } => true,
-            FeatureKind::Fillet { edge_signatures, .. }
-            | FeatureKind::Chamfer { edge_signatures, .. }
-            | FeatureKind::AsymmetricChamfer { edge_signatures, .. } => !edge_signatures.is_empty(),
-            FeatureKind::Shell { face_signatures, .. }
-            | FeatureKind::DeleteFace { face_signatures, .. } => !face_signatures.is_empty(),
+            FeatureKind::Fillet {
+                edge_signatures, ..
+            }
+            | FeatureKind::Chamfer {
+                edge_signatures, ..
+            }
+            | FeatureKind::AsymmetricChamfer {
+                edge_signatures, ..
+            } => !edge_signatures.is_empty(),
+            FeatureKind::Shell {
+                face_signatures, ..
+            }
+            | FeatureKind::DeleteFace {
+                face_signatures, ..
+            } => !face_signatures.is_empty(),
             FeatureKind::Thread { face_signature, .. }
             | FeatureKind::Knurl { face_signature, .. }
             | FeatureKind::Groove { face_signature, .. }
@@ -282,7 +292,11 @@ impl DependencyGraph {
     /// 1. Explicit sketch / reference-axis parent-before-child ordering
     /// 2. Topological face/edge parent-before-child ordering (`SketchOnFace`, signatured Fillet/Chamfer/Shell)
     /// 3. Body-history prerequisite: every body-modifying feature must still have an active solid producer before it
-    pub fn can_move(features: &[FeatureNode], id: FeatureId, target_idx: usize) -> Result<(), String> {
+    pub fn can_move(
+        features: &[FeatureNode],
+        id: FeatureId,
+        target_idx: usize,
+    ) -> Result<(), String> {
         let Some(from_idx) = features.iter().position(|f| f.id == id) else {
             return Err(format!("Feature #{id} nicht gefunden"));
         };
@@ -294,11 +308,8 @@ impl DependencyGraph {
         let moved = order.remove(from_idx);
         order.insert(target_idx, moved);
 
-        let pos_map: HashMap<FeatureId, usize> = order
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.id, i))
-            .collect();
+        let pos_map: HashMap<FeatureId, usize> =
+            order.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
 
         let mut has_active_solid = false;
         let mut has_any_solid = false;
@@ -310,7 +321,7 @@ impl DependencyGraph {
                 }
                 | FeatureKind::SplitFace {
                     plane_feature_id, ..
-                } => plane_feature_id.into_iter().copied().collect(),
+                } => plane_feature_id.iter().copied().collect(),
                 FeatureKind::RefPlane {
                     definition:
                         Some(RefPlaneDef::OffsetAngle {
@@ -330,7 +341,7 @@ impl DependencyGraph {
                     ..
                 } => vec![*secondary_sketch_id],
                 FeatureKind::CircularBodyPattern { axis_ref, .. } => {
-                    axis_ref.into_iter().copied().collect()
+                    axis_ref.iter().copied().collect()
                 }
                 _ => Vec::new(),
             };
@@ -386,7 +397,10 @@ impl DependencyGraph {
 
     /// Authoritative deletion check: blocks deleting `id` if any downstream feature explicitly
     /// references `id`, anchors topological references to `id`, or would lose its sole base body.
-    pub fn can_delete(features: &[FeatureNode], id: FeatureId) -> Result<(), Vec<(FeatureId, String)>> {
+    pub fn can_delete(
+        features: &[FeatureNode],
+        id: FeatureId,
+    ) -> Result<(), Vec<(FeatureId, String)>> {
         let mut dependents: Vec<(FeatureId, String)> = Vec::new();
         let dag = Self::build(features);
 
@@ -434,7 +448,8 @@ impl DependencyGraph {
                 FeatureKind::CircularBodyPattern { axis_ref, .. } => *axis_ref == Some(id),
                 _ => false,
             };
-            let topo_ref = Self::has_topological_body_ref(&f.kind) && dag.parents_of(f.id).contains(&id);
+            let topo_ref =
+                Self::has_topological_body_ref(&f.kind) && dag.parents_of(f.id).contains(&id);
             if explicit_ref || topo_ref || orphaned_body_mods.contains(&f.id) {
                 dependents.push((f.id, f.name.clone()));
             }

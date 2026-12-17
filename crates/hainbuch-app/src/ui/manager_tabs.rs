@@ -123,7 +123,7 @@ impl DimXpertState {
         // Advance suggested next datum letter (A -> B -> C -> D...)
         if normalized.len() == 1 {
             let b = normalized.as_bytes()[0];
-            if (b'A'..b'Z').contains(&b) {
+            if (b'A'..=b'Y').contains(&b) {
                 self.new_datum_label = ((b + 1) as char).to_string();
             }
         }
@@ -230,10 +230,7 @@ pub fn left_tab_rail_code(tab: LeftManagerTab) -> &'static str {
 
 /// Resolves the active left tab, automatically prioritizing `PropertyManager` while a
 /// pending feature creation command is active.
-pub fn effective_left_tab(
-    requested: LeftManagerTab,
-    pending_cmd_active: bool,
-) -> LeftManagerTab {
+pub fn effective_left_tab(requested: LeftManagerTab, pending_cmd_active: bool) -> LeftManagerTab {
     if pending_cmd_active {
         LeftManagerTab::PropertyManager
     } else {
@@ -353,8 +350,7 @@ pub fn draw_left_manager_panel(
                     LeftManagerTab::DimXpertManager,
                 ] {
                     let is_active = panels.active_left_tab == tab;
-                    let show_badge =
-                        tab == LeftManagerTab::PropertyManager && has_tx_badge;
+                    let show_badge = tab == LeftManagerTab::PropertyManager && has_tx_badge;
                     let lbl_str = if show_badge {
                         format!("{}*", left_tab_label(tab))
                     } else {
@@ -366,10 +362,7 @@ pub fn draw_left_manager_panel(
                             .size(11.0)
                             .color(HAINBUCH_RED)
                     } else if show_badge {
-                        RichText::new(lbl_str)
-                            .strong()
-                            .size(11.0)
-                            .color(CAD_AMBER)
+                        RichText::new(lbl_str).strong().size(11.0).color(CAD_AMBER)
                     } else {
                         RichText::new(lbl_str).size(11.0).color(CAD_NAVY)
                     };
@@ -417,8 +410,11 @@ pub fn draw_left_manager_panel(
                     if show_badge {
                         let r = resp.rect;
                         let dot_col = if has_pending { HAINBUCH_RED } else { CAD_AMBER };
-                        ui.painter()
-                            .circle_filled(egui::pos2(r.right() - 4.0, r.top() + 4.0), 2.5, dot_col);
+                        ui.painter().circle_filled(
+                            egui::pos2(r.right() - 4.0, r.top() + 4.0),
+                            2.5,
+                            dot_col,
+                        );
                     }
                     if resp.clicked() {
                         panels.active_left_tab = tab;
@@ -521,8 +517,7 @@ pub fn draw_configuration_manager_contents(
                 .desired_width(155.0)
                 .hint_text("z.B. Variante_DN110"),
         );
-        let enter_pressed =
-            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if ui.button("Erstellen").clicked() || enter_pressed {
             let trimmed = state.new_config_name.trim().to_string();
             let cfg_name = if trimmed.is_empty() {
@@ -1264,7 +1259,8 @@ mod tests {
     #[test]
     fn draw_left_manager_panel_renders_all_four_tabs_and_collapsed_rail_without_panic() {
         let ctx = egui::Context::default();
-        let mut ctrl = DocumentController::new(hainbuch_core::PartDocument::sample_hainbuch_flange());
+        let mut ctrl =
+            DocumentController::new(hainbuch_core::PartDocument::sample_hainbuch_flange());
         let mut panels = PanelVisibility::default();
         let mut tree_state = FeatureManagerState::default();
         let mut pending_cmd: Option<PendingFeatureCmd> = None;

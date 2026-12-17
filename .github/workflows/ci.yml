@@ -27,11 +27,14 @@ jobs:
             libocct-modeling-data-dev \
             libgtk-3-dev
 
+      - name: Check Rust Formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
       - name: Check Workspace & Tests
         run: cargo check --workspace --tests
 
-      - name: Run Clippy across Workspace
-        run: cargo clippy --workspace --all-targets
+      - name: Run Clippy across Workspace (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
     strategy:
@@ -80,5 +83,5 @@ jobs:
           HAINBUCH_REQUIRE_GMSH: "1"
         run: cargo test --workspace
 
-      - name: Build Release Binaries (Desktop + AI-Agent MCP/CLI)
-        run: cargo build --release -p hainbuch-app -p hainbuch-agent
+      - name: Build Release Binaries (Desktop + AI-Agent MCP/CLI + Web CAD)
+        run: cargo build --release -p hainbuch-app -p hainbuch-agent -p hainbuch-web

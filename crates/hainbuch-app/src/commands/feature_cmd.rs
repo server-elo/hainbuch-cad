@@ -380,11 +380,9 @@ impl PendingFeatureCmd {
                 let mut is_internal = true;
 
                 if let Some(m) = mesh {
-                    if let Some(f) = selected_faces
-                        .iter()
-                        .rev()
-                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
-                    {
+                    if let Some(f) = selected_faces.iter().rev().find_map(|&fid| {
+                        m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical)
+                    }) {
                         face_id = f.id;
                         face_signature = Some(FaceSignature::from(f));
                         is_internal = f.is_internal;
@@ -438,11 +436,9 @@ impl PendingFeatureCmd {
                 let mut face_signature = None;
                 let mut length_mm = 15.0_f64;
                 if let Some(m) = mesh {
-                    if let Some(f) = selected_faces
-                        .iter()
-                        .rev()
-                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
-                    {
+                    if let Some(f) = selected_faces.iter().rev().find_map(|&fid| {
+                        m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical)
+                    }) {
                         face_id = f.id;
                         face_signature = Some(FaceSignature::from(f));
                         if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(f, m) {
@@ -474,11 +470,9 @@ impl PendingFeatureCmd {
                 let mut is_internal = false;
                 let mut offset_mm = 5.0_f64;
                 if let Some(m) = mesh {
-                    if let Some(f) = selected_faces
-                        .iter()
-                        .rev()
-                        .find_map(|&fid| m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical))
-                    {
+                    if let Some(f) = selected_faces.iter().rev().find_map(|&fid| {
+                        m.faces.iter().find(|fi| fi.id == fid && fi.is_cylindrical)
+                    }) {
                         face_id = f.id;
                         face_signature = Some(FaceSignature::from(f));
                         is_internal = f.is_internal;
@@ -509,7 +503,10 @@ impl PendingFeatureCmd {
                     Some(m) => face_ids
                         .iter()
                         .filter_map(|&fid| {
-                            m.faces.iter().find(|f| f.id == fid).map(FaceSignature::from)
+                            m.faces
+                                .iter()
+                                .find(|f| f.id == fid)
+                                .map(FaceSignature::from)
                         })
                         .collect(),
                     None => Vec::new(),
@@ -746,7 +743,8 @@ impl PendingFeatureCmd {
             } => {
                 if let Some(&fid) = faces.last() {
                     if fid != *face_id {
-                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        if let Some(fm) =
+                            mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
                         {
                             *face_id = fid;
                             *face_signature = FaceSignature::from(fm);
@@ -767,13 +765,16 @@ impl PendingFeatureCmd {
             } => {
                 if let Some(&fid) = faces.last() {
                     if fid != *face_id {
-                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        if let Some(fm) =
+                            mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
                         {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
                             *is_internal = fm.is_internal;
                             let dia = fm.radius_mm * 2.0;
-                            if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                            if let Some((_, _, t_min, t_max)) =
+                                cylinder_face_axial_interval(fm, mesh)
+                            {
                                 let span = (t_max - t_min).abs();
                                 if span > 1.0 {
                                     *length_mm = (span * 10.0).round() / 10.0;
@@ -803,11 +804,14 @@ impl PendingFeatureCmd {
             } => {
                 if let Some(&fid) = faces.last() {
                     if fid != *face_id {
-                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        if let Some(fm) =
+                            mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
                         {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
-                            if let Some((_, _, t_min, t_max)) = cylinder_face_axial_interval(fm, mesh) {
+                            if let Some((_, _, t_min, t_max)) =
+                                cylinder_face_axial_interval(fm, mesh)
+                            {
                                 let span = (t_max - t_min).abs();
                                 if span > 1.0 {
                                     *length_mm = (span * 10.0).round() / 10.0;
@@ -826,7 +830,8 @@ impl PendingFeatureCmd {
             } => {
                 if let Some(&fid) = faces.last() {
                     if fid != *face_id {
-                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
+                        if let Some(fm) =
+                            mesh.faces.iter().find(|f| f.id == fid && f.is_cylindrical)
                         {
                             *face_id = fid;
                             *face_signature = Some(FaceSignature::from(fm));
@@ -1248,9 +1253,7 @@ impl PendingFeatureCmd {
                 plane,
                 plane_feature_id,
             } => {
-                let id = ctrl
-                    .doc
-                    .add_split_face(self.name, face_id, plane, mesh_ref);
+                let id = ctrl.doc.add_split_face(self.name, face_id, plane, mesh_ref);
                 if let Some(node) = ctrl.doc.feature_mut(id) {
                     if let FeatureKind::SplitFace {
                         face_signature: ref mut s,
@@ -1284,7 +1287,11 @@ mod tests {
         let orig_len = doc.features.len();
         let mut cmd = PendingFeatureCmd::start(PendingFeatureType::HoleWizard, None, &[], &[]);
         cmd.update_preview_if_needed(&doc, &[], None, None);
-        assert_eq!(doc.features.len(), orig_len, "preview must never mutate real document");
+        assert_eq!(
+            doc.features.len(),
+            orig_len,
+            "preview must never mutate real document"
+        );
         assert!(cmd.preview_error.is_none());
         assert!(cmd.preview_mesh.is_some());
     }
@@ -1450,7 +1457,11 @@ mod tests {
             ctrl.solid.as_ref(),
             Some(&ctrl.mesh),
         );
-        assert!(move_cmd.preview_error.is_none(), "MoveFace preview error: {:?}", move_cmd.preview_error);
+        assert!(
+            move_cmd.preview_error.is_none(),
+            "MoveFace preview error: {:?}",
+            move_cmd.preview_error
+        );
         assert!(move_cmd.preview_mesh.is_some());
         let move_fid = move_cmd.commit(&mut ctrl).expect("MoveFace commit");
         assert!(matches!(
@@ -1483,7 +1494,11 @@ mod tests {
             ctrl.solid.as_ref(),
             Some(&ctrl.mesh),
         );
-        assert!(split_cmd.preview_error.is_none(), "SplitFace preview error: {:?}", split_cmd.preview_error);
+        assert!(
+            split_cmd.preview_error.is_none(),
+            "SplitFace preview error: {:?}",
+            split_cmd.preview_error
+        );
         assert!(split_cmd.preview_mesh.is_some());
         let split_fid = split_cmd.commit(&mut ctrl).expect("SplitFace commit");
         assert!(matches!(
@@ -1516,7 +1531,11 @@ mod tests {
             ctrl.solid.as_ref(),
             Some(&ctrl.mesh),
         );
-        assert!(del_cmd.preview_error.is_none(), "DeleteFace preview error: {:?}", del_cmd.preview_error);
+        assert!(
+            del_cmd.preview_error.is_none(),
+            "DeleteFace preview error: {:?}",
+            del_cmd.preview_error
+        );
         assert!(del_cmd.preview_mesh.is_some());
         let del_fid = del_cmd.commit(&mut ctrl).expect("DeleteFace commit");
         assert!(matches!(
@@ -1549,7 +1568,11 @@ mod tests {
             ctrl.solid.as_ref(),
             Some(&ctrl.mesh),
         );
-        assert!(heal_cmd.preview_error.is_none(), "DeepHeal preview error: {:?}", heal_cmd.preview_error);
+        assert!(
+            heal_cmd.preview_error.is_none(),
+            "DeepHeal preview error: {:?}",
+            heal_cmd.preview_error
+        );
         assert!(heal_cmd.preview_mesh.is_some());
         assert!(heal_cmd.preview_heal_report.is_some());
         let heal_fid = heal_cmd.commit(&mut ctrl).expect("DeepHeal commit");

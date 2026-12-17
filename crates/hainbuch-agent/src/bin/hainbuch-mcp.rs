@@ -1,9 +1,10 @@
 //! `hainbuch-mcp`: Official Model Context Protocol (MCP 2024-11-05) stdio server for Hainbuch CAD.
 //!
 //! Usage:
-//!   hainbuch-mcp                  # starts with empty part
-//!   hainbuch-mcp --sample         # starts with Hainbuch clamping flange template
-//!   hainbuch-mcp --open part.hcad # preloads an existing .hcad or .hcproj file
+//!   hainbuch-mcp                             # starts with empty part
+//!   hainbuch-mcp --sample                    # starts with Hainbuch clamping flange template
+//!   hainbuch-mcp --open part.hcad            # preloads an existing .hcad or .hcproj file
+//!   hainbuch-mcp --workspace-root <DIR>      # sandboxes all file tools inside <DIR> (or HAINBUCH_WORKSPACE_ROOT)
 //!
 //! Protocol notes:
 //! - Strictly reads newline-delimited JSON-RPC 2.0 messages from `stdin` and writes responses to `stdout`.
@@ -20,26 +21,29 @@ const MAX_RPC_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut session = AgentSession::default();
-    let mut preloaded_explicit = false;
+    let mut use_sample = false;
+    let mut open_path: Option<String> = None;
     let mut enable_live_sync = true;
     let mut custom_live_sync_path: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = std::env::var_os("HAINBUCH_WORKSPACE_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--sample" => {
-                session = AgentSession::new_sample_flange();
-                preloaded_explicit = true;
+                use_sample = true;
             }
             "--open" => {
                 if let Some(p) = args.get(i + 1) {
-                    let res = session.call_tool("cad_open", &json!({ "path": p }));
-                    if res.is_error {
-                        eprintln!("[hainbuch-mcp] Warning: failed to preload '{p}': {}", res.payload);
-                    } else {
-                        preloaded_explicit = true;
-                    }
+                    open_path = Some(p.clone());
+                    i += 1;
+                }
+            }
+            "--workspace-root" => {
+                if let Some(p) = args.get(i + 1) {
+                    workspace_root = Some(PathBuf::from(p));
                     i += 1;
                 }
             }
@@ -59,13 +63,14 @@ fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "hainbuch-mcp {} — Model Context Protocol (MCP 2024-11-05) CAD server over stdio\n\n\
+                    "hainbuch-mcp {} — Model Context Protocol (MCP 2024-11-05 / 2025-03-26 / 2025-06-18) CAD server over stdio\n\n\
                      OPTIONS:\n  \
-                       --sample              Start with Hainbuch sample flange\n  \
-                       --open <FILE>         Preload .hcad or .hcproj file\n  \
-                       --live-sync <PATH>    Use a custom live GUI sync bridge path\n  \
-                       --no-live-sync        Disable live sync with Hainbuch CAD desktop GUI\n  \
-                       --version             Print version\n",
+                       --sample                 Start with Hainbuch sample flange\n  \
+                       --open <FILE>            Preload .hcad or .hcproj file\n  \
+                       --workspace-root <DIR>   Restrict file tools to <DIR> (env: HAINBUCH_WORKSPACE_ROOT)\n  \
+                       --live-sync <PATH>       Use a custom live GUI sync bridge path\n  \
+                       --no-live-sync           Disable live sync with Hainbuch CAD desktop GUI\n  \
+                       --version                Print version\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
@@ -73,6 +78,33 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    let mut session = if use_sample {
+        AgentSession::new_sample_flange()
+    } else {
+        AgentSession::default()
+    };
+    let mut preloaded_explicit = use_sample;
+
+    if let Some(ref root) = workspace_root {
+        eprintln!(
+            "[hainbuch-mcp] Workspace sandbox enabled: {}",
+            root.display()
+        );
+        session.set_workspace_root(Some(root.clone()));
+    }
+
+    if let Some(ref p) = open_path {
+        let res = session.call_tool("cad_open", &json!({ "path": p }));
+        if res.is_error {
+            eprintln!(
+                "[hainbuch-mcp] Warning: failed to preload '{p}': {}",
+                res.payload
+            );
+        } else {
+            preloaded_explicit = true;
+        }
     }
 
     let mut server = McpServer::new(session);

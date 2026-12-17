@@ -133,16 +133,21 @@ pub fn ui_parameters(
         });
     } else {
         ui.label(
-            RichText::new("Waehle links ein Feature aus, um eines seiner Felder an eine Gleichung zu binden.")
-                .small()
-                .color(CAD_MUTED),
+            RichText::new(
+                "Waehle links ein Feature aus, um eines seiner Felder an eine Gleichung zu binden.",
+            )
+            .small()
+            .color(CAD_MUTED),
         );
     }
 
     let mut del_bind: Option<usize> = None;
     for (i, b) in doc.parameter_bindings.iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.label(format!("Feature #{} . {} = {}", b.feature_id, b.field, b.expr));
+            ui.label(format!(
+                "Feature #{} . {} = {}",
+                b.feature_id, b.field, b.expr
+            ));
             if ui.small_button("X").clicked() {
                 del_bind = Some(i);
             }

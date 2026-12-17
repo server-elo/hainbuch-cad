@@ -24,7 +24,7 @@ pub struct PlaneRenderItem {
 
 pub const MAX_HIGHLIGHT_IDS: usize = 64;
 
-/// Clean SOLIDWORKS light-gray-to-white studio viewport backdrop gradient colors (RGB).
+/// Clean Hainbuch CAD light-gray-to-white studio viewport backdrop gradient colors (RGB).
 pub const STUDIO_BG_TOP: [u8; 3] = [232, 236, 242];
 pub const STUDIO_BG_BOTTOM: [u8; 3] = [254, 255, 255];
 
@@ -83,13 +83,13 @@ struct LineVertex {
 struct CadUniforms {
     view_proj: [[f32; 4]; 4],
     eye_pos: [f32; 4],
-    base_color: [f32; 4],       // rgb + alpha
-    cap_color: [f32; 4],        // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
-    hover_counts: [u32; 4],     // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
-    cap_body_flags: [u32; 4],   // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=0
-    sel_faces: [[u32; 4]; 16],  // 64 selected face IDs (packed as 16 x vec4<u32>)
-    sel_edges: [[u32; 4]; 16],  // 64 selected edge IDs (packed as 16 x vec4<u32>)
-    cap_faces: [[u32; 4]; 16],  // 64 section-cap face IDs (packed as 16 x vec4<u32>)
+    base_color: [f32; 4],      // rgb + alpha
+    cap_color: [f32; 4],       // rgb = section cap tint, w = ghost_mode (1.0 = preview ghost)
+    hover_counts: [u32; 4],    // x=hover_face, y=hover_edge, z=num_sel_faces, w=num_sel_edges
+    cap_body_flags: [u32; 4],  // x=num_cap_faces, y=body_selected (0/1), z=fem_heatmap (0/1), w=0
+    sel_faces: [[u32; 4]; 16], // 64 selected face IDs (packed as 16 x vec4<u32>)
+    sel_edges: [[u32; 4]; 16], // 64 selected edge IDs (packed as 16 x vec4<u32>)
+    cap_faces: [[u32; 4]; 16], // 64 section-cap face IDs (packed as 16 x vec4<u32>)
 }
 
 fn pack_u32_64(ids: &[u32]) -> ([[u32; 4]; 16], u32) {
@@ -206,6 +206,10 @@ fn studio_env_sample(refl_dir: vec3<f32>) -> vec3<f32> {
     return env + vec3<f32>(0.55) * softbox1 + vec3<f32>(0.30) * softbox2;
 }
 
+fn safe_normalize(n: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0, 0.0, 1.0), normalize(n), dot(n, n) > 1e-12);
+}
+
 fn pbr_light(
     n: vec3<f32>,
     v: vec3<f32>,
@@ -221,7 +225,7 @@ fn pbr_light(
         return vec3<f32>(0.0);
     }
     let ndotv = max(dot(n, v), 0.001);
-    let h = normalize(l_dir + v);
+    let h = safe_normalize(l_dir + v);
     let ndoth = max(dot(n, h), 0.0);
     let vdoth = max(dot(v, h), 0.0);
 
@@ -241,7 +245,7 @@ fn vs_main(v_in: VsIn) -> VsOut {
     var v_out: VsOut;
     v_out.clip_pos = u.view_proj * vec4<f32>(v_in.pos, 1.0);
     v_out.world_pos = v_in.pos;
-    v_out.world_norm = normalize(v_in.normal);
+    v_out.world_norm = safe_normalize(v_in.normal);
     v_out.face_id = v_in.face_id;
     v_out.stress_norm = v_in.stress_norm;
     v_out.vert_color = v_in.color;
@@ -251,11 +255,11 @@ fn vs_main(v_in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    var n = normalize(f_in.world_norm);
+    var n = safe_normalize(f_in.world_norm);
     if (!front_facing) {
         n = -n;
     }
-    let v = normalize(u.eye_pos.xyz - f_in.world_pos);
+    let v = safe_normalize(u.eye_pos.xyz - f_in.world_pos);
     let ndotv = max(dot(n, v), 0.001);
 
     let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.45));
@@ -832,9 +836,7 @@ impl CadGpuResources {
                     let pos = mesh.positions[idx];
                     let normal = mesh.normals.get(idx).copied().unwrap_or([0.0, 1.0, 0.0]);
                     let face_id = mesh.vert_face_ids.get(idx).copied().unwrap_or(0);
-                    let color = color_slice
-                        .map(|c| c[idx])
-                        .unwrap_or([-1.0, -1.0, -1.0]);
+                    let color = color_slice.map(|c| c[idx]).unwrap_or([-1.0, -1.0, -1.0]);
                     let is_cap = if face_id != 0 && cap_set.contains(&face_id) {
                         1.0
                     } else {
@@ -855,8 +857,13 @@ impl CadGpuResources {
 
             // Guard against wgpu max_buffer_size panics on extreme meshes
             let max_buf = device.limits().max_buffer_size as usize;
-            let vb_bytes = verts.len().saturating_mul(std::mem::size_of::<MeshVertex>());
-            let ib_bytes = mesh.indices.len().saturating_mul(std::mem::size_of::<u32>());
+            let vb_bytes = verts
+                .len()
+                .saturating_mul(std::mem::size_of::<MeshVertex>());
+            let ib_bytes = mesh
+                .indices
+                .len()
+                .saturating_mul(std::mem::size_of::<u32>());
             if vb_bytes > max_buf || ib_bytes > max_buf {
                 self.mesh_vbuf = None;
                 self.mesh_ibuf = None;
@@ -892,7 +899,9 @@ impl CadGpuResources {
                 })
                 .collect();
             let max_buf = device.limits().max_buffer_size as usize;
-            let eb_bytes = edges.len().saturating_mul(std::mem::size_of::<LineVertex>());
+            let eb_bytes = edges
+                .len()
+                .saturating_mul(std::mem::size_of::<LineVertex>());
             if eb_bytes > max_buf {
                 self.edge_vbuf = None;
                 self.edge_vert_count = 0;
@@ -964,7 +973,9 @@ impl CadGpuResources {
         half_size: f32,
     ) {
         let key = hash_plane_items(planes, half_size);
-        if self.uploaded_planes_hash == key && (planes.is_empty() == self.planes_line_vbuf.is_none()) {
+        if self.uploaded_planes_hash == key
+            && (planes.is_empty() == self.planes_line_vbuf.is_none())
+        {
             return;
         }
         self.uploaded_planes_hash = key;
@@ -1008,7 +1019,9 @@ impl CadGpuResources {
         lines: &[([f32; 3], [f32; 3], [f32; 4])],
         revision: u64,
     ) {
-        if self.uploaded_cam_revision == revision && (lines.is_empty() == self.cam_line_vbuf.is_none()) {
+        if self.uploaded_cam_revision == revision
+            && (lines.is_empty() == self.cam_line_vbuf.is_none())
+        {
             return;
         }
         self.uploaded_cam_revision = revision;
@@ -1232,14 +1245,14 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 self.base_color[2],
                 alpha,
             ],
-            cap_color: [
-                self.cap_color[0],
-                self.cap_color[1],
-                self.cap_color[2],
-                0.0,
-            ],
+            cap_color: [self.cap_color[0], self.cap_color[1], self.cap_color[2], 0.0],
             hover_counts: [self.hover_face, self.hover_edge, n_sf, n_se],
-            cap_body_flags: [n_cf, u32::from(self.body_selected), u32::from(fem_active), 0],
+            cap_body_flags: [
+                n_cf,
+                u32::from(self.body_selected),
+                u32::from(fem_active),
+                0,
+            ],
             sel_faces: sel_f,
             sel_edges: sel_e,
             cap_faces: cap_f,
@@ -1417,9 +1430,24 @@ fn build_grid_and_triad() -> Vec<LineVertex> {
     }
 
     let ax = 35.0;
-    push_line(&mut v, [0.0, 0.05, 0.0], [ax, 0.05, 0.0], [0.92, 0.22, 0.22, 1.0]);
-    push_line(&mut v, [0.0, 0.05, 0.0], [0.0, ax, 0.0], [0.18, 0.76, 0.28, 1.0]);
-    push_line(&mut v, [0.0, 0.05, 0.0], [0.0, 0.05, ax], [0.18, 0.48, 0.96, 1.0]);
+    push_line(
+        &mut v,
+        [0.0, 0.05, 0.0],
+        [ax, 0.05, 0.0],
+        [0.92, 0.22, 0.22, 1.0],
+    );
+    push_line(
+        &mut v,
+        [0.0, 0.05, 0.0],
+        [0.0, ax, 0.0],
+        [0.18, 0.76, 0.28, 1.0],
+    );
+    push_line(
+        &mut v,
+        [0.0, 0.05, 0.0],
+        [0.0, 0.05, ax],
+        [0.18, 0.48, 0.96, 1.0],
+    );
     v
 }
 

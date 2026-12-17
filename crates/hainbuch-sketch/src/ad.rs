@@ -34,6 +34,7 @@ pub(crate) trait Real:
     fn sqrt(self) -> Self;
     #[allow(dead_code)]
     fn abs(self) -> Self;
+    #[allow(dead_code)]
     fn max_c(self, c: f64) -> Self;
     fn atan2(self, other: Self) -> Self;
 }
@@ -52,7 +53,11 @@ impl Real for f64 {
         f64::abs(self)
     }
     fn max_c(self, c: f64) -> Self {
-        if self < c { c } else { self }
+        if self < c {
+            c
+        } else {
+            self
+        }
     }
     fn atan2(self, other: Self) -> Self {
         f64::atan2(self, other)
@@ -66,7 +71,10 @@ impl Add for Dual {
         for i in 0..NV {
             d[i] = self.d[i] + rhs.d[i];
         }
-        Self { v: self.v + rhs.v, d }
+        Self {
+            v: self.v + rhs.v,
+            d,
+        }
     }
 }
 
@@ -77,7 +85,10 @@ impl Sub for Dual {
         for i in 0..NV {
             d[i] = self.d[i] - rhs.d[i];
         }
-        Self { v: self.v - rhs.v, d }
+        Self {
+            v: self.v - rhs.v,
+            d,
+        }
     }
 }
 
@@ -88,7 +99,10 @@ impl Mul for Dual {
         for i in 0..NV {
             d[i] = self.d[i] * rhs.v + rhs.d[i] * self.v;
         }
-        Self { v: self.v * rhs.v, d }
+        Self {
+            v: self.v * rhs.v,
+            d,
+        }
     }
 }
 
@@ -139,10 +153,18 @@ impl Real for Dual {
         Self { v: r, d }
     }
     fn abs(self) -> Self {
-        if self.v < 0.0 { -self } else { self }
+        if self.v < 0.0 {
+            -self
+        } else {
+            self
+        }
     }
     fn max_c(self, c: f64) -> Self {
-        if self.v < c { Self::cst(c) } else { self }
+        if self.v < c {
+            Self::cst(c)
+        } else {
+            self
+        }
     }
     fn atan2(self, other: Self) -> Self {
         let v = self.v.atan2(other.v);

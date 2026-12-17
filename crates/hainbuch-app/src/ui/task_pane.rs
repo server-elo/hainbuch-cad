@@ -163,9 +163,11 @@ impl TaskPaneState {
             }
         }
         self.dir_entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         self.dir_loaded = true;
     }
@@ -405,9 +407,7 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
         .show(ui, |ui| {
             for cat in &categories {
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("[K] {cat}"))
-                        .strong()
-                        .color(CAD_NAVY),
+                    RichText::new(format!("[K] {cat}")).strong().color(CAD_NAVY),
                 )
                 .default_open(true)
                 .show(ui, |ui| {
@@ -420,10 +420,7 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(&it.name_de)
-                                            .small()
-                                            .strong()
-                                            .color(CAD_NAVY),
+                                        RichText::new(&it.name_de).small().strong().color(CAD_NAVY),
                                     );
                                 });
                                 ui.label(
@@ -432,16 +429,12 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
                                         .color(CAD_BLUE),
                                 );
                                 ui.label(
-                                    RichText::new(&it.description_de)
-                                        .small()
-                                        .color(CAD_MUTED),
+                                    RichText::new(&it.description_de).small().color(CAD_MUTED),
                                 );
                                 ui.horizontal(|ui| {
                                     if ui
                                         .small_button(
-                                            RichText::new("+ Einfuegen")
-                                                .strong()
-                                                .color(CAD_GREEN),
+                                            RichText::new("+ Einfuegen").strong().color(CAD_GREEN),
                                         )
                                         .on_hover_text(format!(
                                             "{} in das aktuelle Bauteil einfuegen",
@@ -547,11 +540,18 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(badge).small().strong().color(col));
                         let resp = ui
-                            .selectable_label(false, RichText::new(&entry.name).small().color(CAD_NAVY))
+                            .selectable_label(
+                                false,
+                                RichText::new(&entry.name).small().color(CAD_NAVY),
+                            )
                             .on_hover_text(format!(
                                 "{}\nKlicken zum {}",
                                 entry.path.display(),
-                                if is_step_like { "Importieren" } else { "Oeffnen" }
+                                if is_step_like {
+                                    "Importieren"
+                                } else {
+                                    "Oeffnen"
+                                }
                             ));
                         if resp.clicked() {
                             action = if is_step_like {
@@ -613,13 +613,11 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
                                 );
                                 ui.painter().rect_filled(swatch_rect, 3.0, base_col);
                                 // Specular highlight band proportional to shininess (1 - roughness)
-                                let sheen = ((1.0 - preset.roughness) * 95.0).clamp(15.0, 95.0) as u8;
+                                let sheen =
+                                    ((1.0 - preset.roughness) * 95.0).clamp(15.0, 95.0) as u8;
                                 let highlight_rect = egui::Rect::from_min_max(
                                     swatch_rect.left_top() + Vec2::new(4.0, 4.0),
-                                    egui::pos2(
-                                        swatch_rect.right() - 4.0,
-                                        swatch_rect.top() + 11.0,
-                                    ),
+                                    egui::pos2(swatch_rect.right() - 4.0, swatch_rect.top() + 11.0),
                                 );
                                 ui.painter().rect_filled(
                                     highlight_rect,

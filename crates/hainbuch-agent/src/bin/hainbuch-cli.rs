@@ -34,9 +34,7 @@ fn print_result(res: &ToolResult) -> ExitCode {
 }
 
 fn flag_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == key)
-        .map(|w| w[1].as_str())
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
 }
 
 fn has_flag(args: &[String], key: &str) -> bool {
@@ -144,7 +142,9 @@ fn main() -> ExitCode {
         }
         "render" => {
             let (Some(path), Some(out_png)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad]");
+                eprintln!(
+                    "Usage: hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad]"
+                );
                 return ExitCode::FAILURE;
             };
             let preset = flag_val(&args, "--preset").unwrap_or("quad");
@@ -199,7 +199,9 @@ fn main() -> ExitCode {
         }
         "featureworks" => {
             let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>");
+                eprintln!(
+                    "Usage: hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>"
+                );
                 return ExitCode::FAILURE;
             };
             match open_session(path) {
@@ -262,10 +264,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             match open_session(path) {
-                Ok(mut s) => print_result(&s.call_tool(
-                    "cad_export",
-                    &json!({ "output_path": out_file }),
-                )),
+                Ok(mut s) => {
+                    print_result(&s.call_tool("cad_export", &json!({ "output_path": out_file })))
+                }
                 Err(e) => print_result(&e),
             }
         }
@@ -277,9 +278,15 @@ fn main() -> ExitCode {
             let res: u64 = flag_val(&args, "--res")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(10);
-            let fx: f64 = flag_val(&args, "--fx").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let fy: f64 = flag_val(&args, "--fy").and_then(|s| s.parse().ok()).unwrap_or(-5000.0);
-            let fz: f64 = flag_val(&args, "--fz").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let fx: f64 = flag_val(&args, "--fx")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            let fy: f64 = flag_val(&args, "--fy")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(-5000.0);
+            let fz: f64 = flag_val(&args, "--fz")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
             match open_session(path) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_run_fem",
@@ -318,7 +325,9 @@ fn main() -> ExitCode {
         }
         "heal" => {
             let Some(path) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]");
+                eprintln!(
+                    "Usage: hainbuch-cli heal <file.hcad|.hcproj|.step> [--out <out.hcad|.hcproj>]"
+                );
                 return ExitCode::FAILURE;
             };
             match open_session(path) {
