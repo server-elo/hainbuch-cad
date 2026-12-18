@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE (OCCT) & Gmsh via conda-forge
         uses: mamba-org/setup-micromamba@v2
@@ -171,7 +171,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE & Gmsh via Homebrew
         run: brew install opencascade gmsh
@@ -444,7 +444,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install OpenCASCADE, GTK3, Gmsh & patchelf
         run: |
@@ -763,7 +763,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all platform release artifacts
         uses: actions/download-artifact@v4
