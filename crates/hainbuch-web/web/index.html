@@ -2030,6 +2030,44 @@ function drawSketchOverlay2D() {
     } else if (ent.Slot) {
       const s = ent.Slot;
       drawSlot2D(s.x1, s.y1, s.x2, s.y2, s.width, entityStrokeColor(s.id), 'rgba(21, 94, 194, 0.09)', false);
+    } else if (ent.Ellipse) {
+      const el = ent.Ellipse, pt = getSketchPoint(el.center);
+      if (!pt) continue;
+      const stroke = entityStrokeColor(el.id), rot = el.rotation_rad || 0;
+      const cosR = Math.cos(rot), sinR = Math.sin(rot);
+      skCtx.strokeStyle = stroke; skCtx.fillStyle = el.construction ? 'transparent' : 'rgba(21, 94, 194, 0.08)'; skCtx.lineWidth = 2.0;
+      if (el.construction) skCtx.setLineDash([5, 3]);
+      skCtx.beginPath();
+      for (let i = 0; i <= 64; i++) {
+        const a = (i / 64) * Math.PI * 2;
+        const lx = Math.cos(a) * el.rx, ly = Math.sin(a) * el.ry;
+        const p = planeUVToScreen(pt.x + lx * cosR - ly * sinR, pt.y + lx * sinR + ly * cosR);
+        if (i === 0) skCtx.moveTo(p.x, p.y); else skCtx.lineTo(p.x, p.y);
+      }
+      skCtx.closePath();
+      if (!el.construction) skCtx.fill();
+      skCtx.stroke(); skCtx.setLineDash([]);
+      const cp = planeUVToScreen(pt.x, pt.y);
+      skCtx.fillStyle = stroke; skCtx.beginPath(); skCtx.arc(cp.x, cp.y, 2.6, 0, Math.PI * 2); skCtx.fill();
+      const rp = planeUVToScreen(pt.x + el.rx * cosR, pt.y + el.rx * sinR);
+      drawDimTag(rp.x + 26, rp.y - 12, `R${fmtDe(el.rx, 1)}×${fmtDe(el.ry, 1)}`, false);
+    } else if (ent.Spline) {
+      const sp = ent.Spline, pts = (sp.control_points || []).map(pid => getSketchPoint(pid)).filter(Boolean);
+      if (pts.length < 2) continue;
+      const stroke = entityStrokeColor(sp.id);
+      skCtx.strokeStyle = stroke; skCtx.fillStyle = (sp.closed && !sp.construction) ? 'rgba(21, 94, 194, 0.08)' : 'transparent'; skCtx.lineWidth = 2.0;
+      if (sp.construction) skCtx.setLineDash([5, 3]);
+      skCtx.beginPath();
+      pts.forEach((p, idx) => {
+        const s = planeUVToScreen(p.x, p.y);
+        if (idx === 0) skCtx.moveTo(s.x, s.y); else skCtx.lineTo(s.x, s.y);
+      });
+      if (sp.closed) { skCtx.closePath(); if (!sp.construction) skCtx.fill(); }
+      skCtx.stroke(); skCtx.setLineDash([]);
+      pts.forEach(p => {
+        const s = planeUVToScreen(p.x, p.y);
+        skCtx.fillStyle = stroke; skCtx.beginPath(); skCtx.arc(s.x, s.y, 2.4, 0, Math.PI * 2); skCtx.fill();
+      });
     } else if (ent.Line) {
       const l = ent.Line, pa = getSketchPoint(l.start), pb = getSketchPoint(l.end);
       if (!pa || !pb) continue;
@@ -2272,6 +2310,19 @@ function findNearestSketchEntity(u, v) {
     } else if (ent.Slot) {
       const s = ent.Slot, d = Math.hypot(u - (s.x1 + s.x2) * 0.5, v - (s.y1 + s.y2) * 0.5);
       if (d < Math.max(s.width, Math.hypot(s.x2 - s.x1, s.y2 - s.y1) * 0.6) && d < bestDist + 20) { bestDist = Math.min(bestDist, d); best = ent; }
+    } else if (ent.Ellipse) {
+      const el = ent.Ellipse, pt = getSketchPoint(el.center); if (!pt) continue;
+      const rot = el.rotation_rad || 0, dx = u - pt.x, dy = v - pt.y;
+      const lx = dx * Math.cos(rot) + dy * Math.sin(rot), ly = -dx * Math.sin(rot) + dy * Math.cos(rot);
+      const norm = Math.hypot(lx / Math.max(el.rx, 1e-3), ly / Math.max(el.ry, 1e-3));
+      const d = Math.abs(norm - 1.0) * Math.min(el.rx, el.ry);
+      if (d < bestDist) { bestDist = d; best = ent; }
+    } else if (ent.Spline) {
+      const sp = ent.Spline, pts = (sp.control_points || []).map(pid => getSketchPoint(pid)).filter(Boolean);
+      for (const p of pts) {
+        const d = Math.hypot(u - p.x, v - p.y);
+        if (d < bestDist) { bestDist = d; best = ent; }
+      }
     } else if (ent.Line) {
       const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end); if (!a || !b) continue;
       const abx = b.x - a.x, aby = b.y - a.y;
@@ -2315,6 +2366,11 @@ skCanvas.addEventListener('pointerdown', async e => {
         const w = parseFloat(raw.replace(',', '.'));
         if (w > 0.5) { ent.Slot.width = w; await solveSketchLive(); }
       });
+    } else if (ent.Ellipse) {
+      openInlineInput('Ellipse Halbachsen Rx × Ry (mm):', `${ent.Ellipse.rx}x${ent.Ellipse.ry}`, async raw => {
+        const m = parseMultiDim(raw);
+        if (m.length >= 2 && m[0] > 0.1 && m[1] > 0.1) { ent.Ellipse.rx = m[0]; ent.Ellipse.ry = m[1]; await solveSketchLive(); }
+      });
     } else if (ent.Line) {
       const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end);
       openInlineInput('Linienlänge (mm):', Math.hypot(b.x - a.x, b.y - a.y).toFixed(1), async raw => {
@@ -2331,7 +2387,7 @@ skCanvas.addEventListener('pointerdown', async e => {
   if (sketchTool === 'trim') {
     const ent = findNearestSketchEntity(uv[0], uv[1]);
     if (ent) {
-      const id = (ent.Circle || ent.Rectangle || ent.Slot || ent.Line).id;
+      const id = (ent.Circle || ent.Rectangle || ent.Slot || ent.Ellipse || ent.Spline || ent.Line).id;
       await runSketchOp('trim', 0, id);
     }
     return;
@@ -2813,6 +2869,7 @@ function featureIconSvg(kind) {
     RevolveBoss: '<svg viewBox="0 0 16 16"><path d="M8 3.5a4.8 4.8 0 1 1-4.2 7" fill="none" stroke="#1e293b" stroke-width="1.6"/><line x1="8" y1="1.5" x2="8" y2="14.5" stroke="#155ec2" stroke-width="1.2" stroke-dasharray="2 1.2"/></svg>',
     MirrorBody: '<svg viewBox="0 0 16 16"><polygon points="2,5 6.5,8 2,11.5" fill="#cbd5e1" stroke="#1e293b" stroke-width="1.1"/><polygon points="14,5 9.5,8 14,11.5" fill="rgba(21,94,194,0.22)" stroke="#155ec2" stroke-width="1.1"/><line x1="8" y1="2" x2="8" y2="14" stroke="#c8102e" stroke-width="1.3" stroke-dasharray="2 1.3"/></svg>',
     SweepPipe: '<svg viewBox="0 0 16 16"><path d="M2.5 12.5c0-4 2.5-4.5 5.5-4.5s5.5-.5 5.5-4.5" fill="none" stroke="#1e293b" stroke-width="2.4"/><path d="M2.5 12.5c0-4 2.5-4.5 5.5-4.5s5.5-.5 5.5-4.5" fill="none" stroke="#cbd5e1" stroke-width="1.1"/><circle cx="2.5" cy="12.5" r="1.5" fill="#c8102e"/></svg>',
+    Sketch3D: '<svg viewBox="0 0 16 16"><path d="M2.5 12.5C5 12.5 5 8 8 8s3-4.5 5.5-4.5" fill="none" stroke="#155ec2" stroke-width="1.6"/><circle cx="2.5" cy="12.5" r="1.4" fill="#c8102e"/><circle cx="8" cy="8" r="1.4" fill="#c8102e"/><circle cx="13.5" cy="3.5" r="1.4" fill="#c8102e"/></svg>',
     Draft: '<svg viewBox="0 0 16 16"><polygon points="3,13.5 5,3 11,3 13,13.5" fill="#d7e0ea" stroke="#1e293b" stroke-width="1.2"/><line x1="11" y1="2" x2="11" y2="14" stroke="#d97706" stroke-width="1.2" stroke-dasharray="1.8 1.2"/></svg>',
     LinearPattern: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="4.5" height="4.5" fill="#cbd5e1" stroke="#1e293b" stroke-width="1"/><rect x="9.5" y="2.5" width="4.5" height="4.5" fill="rgba(21,94,194,0.2)" stroke="#155ec2" stroke-width="1"/><rect x="2" y="9" width="4.5" height="4.5" fill="rgba(21,94,194,0.2)" stroke="#155ec2" stroke-width="1"/><rect x="9.5" y="9" width="4.5" height="4.5" fill="rgba(21,94,194,0.2)" stroke="#155ec2" stroke-width="1"/></svg>',
     CircularBodyPattern: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="none" stroke="#64748b" stroke-width="1" stroke-dasharray="1.8 1.2"/><circle cx="8" cy="3" r="1.6" fill="#cbd5e1" stroke="#1e293b" stroke-width="1"/><circle cx="13" cy="8" r="1.6" fill="rgba(21,94,194,0.25)" stroke="#155ec2" stroke-width="1"/><circle cx="8" cy="13" r="1.6" fill="rgba(21,94,194,0.25)" stroke="#155ec2" stroke-width="1"/><circle cx="3" cy="8" r="1.6" fill="rgba(21,94,194,0.25)" stroke="#155ec2" stroke-width="1"/></svg>',
@@ -2827,7 +2884,7 @@ function featureIconSvg(kind) {
   return map[k] || '<svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="#cbd5e1" stroke="#1e293b" stroke-width="1.2"/></svg>';
 }
 function kindLabelDe(k) {
-  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import', DeepHeal:'Geometrie heilen', RefPlane:'Bezugsebene', RefAxis:'Bezugsachse', RefPoint:'Bezugspunkt' })[k] || k;
+  return ({ Sketch:'Skizze', SketchOnFace:'Skizze auf Fläche', Sketch3D:'3D-Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', RevolveCut:'Rotationsschnitt', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', SweepProfile:'Profilaustragung', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import', DeepHeal:'Geometrie heilen', RefPlane:'Bezugsebene', RefAxis:'Bezugsachse', RefPoint:'Bezugspunkt' })[k] || k;
 }
 function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.id === selectedFeatureId) || null; }
 
@@ -3118,6 +3175,23 @@ function renderProps() {
         addParamControl(box, `Rechteck #${e.Rectangle.id} Höhe`, e.Rectangle.height, 4, 240, 1, 'mm', v => e.Rectangle.height = v);
         addParamControl(box, `Rechteck #${e.Rectangle.id} Pos. Y`, e.Rectangle.cy, -80, 80, 1, 'mm', v => e.Rectangle.cy = v);
       } else if (e.Slot) addParamControl(box, `Langloch #${e.Slot.id} Breite`, e.Slot.width, 2, 60, 0.5, 'mm', v => e.Slot.width = v);
+      else if (e.Ellipse) {
+        addParamControl(box, `Ellipse #${e.Ellipse.id} Rx`, e.Ellipse.rx, 1, 200, 0.5, 'mm', v => e.Ellipse.rx = v);
+        addParamControl(box, `Ellipse #${e.Ellipse.id} Ry`, e.Ellipse.ry, 1, 200, 0.5, 'mm', v => e.Ellipse.ry = v);
+      }
+    });
+  } else if (kindKey === 'Sketch3D') {
+    const ents = k.sketch?.entities || [];
+    const info = document.createElement('div');
+    info.style.cssText = 'font-size:11px;color:var(--muted);margin-bottom:8px';
+    info.textContent = `3D-Skizze: ${ents.length} 3D-Element(e)`;
+    box.appendChild(info);
+    ents.forEach((e, idx) => {
+      if (e.Helix3D) {
+        addParamControl(box, `Helix #${idx + 1} Radius`, e.Helix3D.radius_mm, 1, 200, 0.5, 'mm', v => e.Helix3D.radius_mm = v);
+        addParamControl(box, `Helix #${idx + 1} Steigung`, e.Helix3D.pitch_mm, 0.5, 100, 0.5, 'mm', v => e.Helix3D.pitch_mm = v);
+        addParamControl(box, `Helix #${idx + 1} Windungen`, e.Helix3D.turns, 0.25, 50, 0.25, '×', v => e.Helix3D.turns = v);
+      }
     });
   } else if (kindKey === 'ExtrudeBoss' || kindKey === 'ExtrudeCut') {
     addParamControl(box, 'Tiefe / Höhe', k.depth_mm, 2, 160, 1, 'mm', v => k.depth_mm = v);

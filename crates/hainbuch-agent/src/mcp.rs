@@ -510,6 +510,12 @@ fn add_feature_schema_properties() -> Value {
         "edge_ids": { "type": "array", "items": { "type": "integer" } },
         "remove_face_ids": { "type": "array", "items": { "type": "integer" } },
         "spine_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+        "spine_sketch_3d_id": { "type": "integer", "description": "Optional Sketch3D feature ID for smooth C2 B-Spline 3D sweep_pipe or sweep_profile" },
+        "outer_dia_mm": { "type": "number", "description": "Outer pipe/wire diameter in mm for sweep_pipe" },
+        "wall_mm": { "type": "number", "description": "Optional hollow wall thickness in mm for sweep_pipe" },
+        "lines": { "type": "array", "items": { "type": "object" }, "description": "3D line segments { start: [x,y,z], end: [x,y,z], construction? } for type='sketch_3d'" },
+        "splines": { "type": "array", "items": { "type": "object" }, "description": "3D splines { points: [[x,y,z], ...], closed?, construction? } for type='sketch_3d'" },
+        "helices": { "type": "array", "items": { "type": "object" }, "description": "3D helices { origin?, axis?, radius_mm, pitch_mm, turns, right_hand? } for type='sketch_3d'" },
         "cut": { "type": "boolean" },
         "plane": { "type": "string" },
         "symmetric": { "type": "boolean" },
@@ -635,7 +641,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_sketch",
-            "description": "Create a 2D parametric sketch on one of the 6 standard planes, a user RefPlane (plane_feature_id), or a 3D planar face (face_id). Supports circles, rectangles, constrained_rect, slots, polygons, closed polylines, lines, 3-point arcs, and geometric/dimensional constraints. Returns the solver DOF report.",
+            "description": "Create a 2D parametric sketch on one of the 6 standard planes, a user RefPlane (plane_feature_id), or a 3D planar face (face_id). Supports circles, ellipses, B-splines (spline), rectangles, constrained_rect, slots, polygons, closed polylines, lines, 3-point arcs, and geometric/dimensional constraints. Returns the solver DOF report.",
             "inputSchema": {
                 "type": "object",
                 "required": ["entities"],
@@ -682,7 +688,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -3118,5 +3124,191 @@ DN140_Big,140,24,Aluminum6061
         assert!(ws.join("inside.hcad").is_file());
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn mcp_e2e_v500_ellipse_bspline_and_sketch3d_helix_sweep() {
+        let mut srv = McpServer::default();
+
+        // 1. Ellipse extrusion via cad_add_sketch ("ellipse") + cad_add_feature ("extrude_boss")
+        let (r_new1, p_new1) = call_json(
+            &mut srv,
+            1,
+            "cad_new_part",
+            json!({ "name": "V500_EllipseMcp", "template": "empty", "material": "6061" }),
+        );
+        assert_eq!(r_new1["result"]["isError"], false, "{p_new1}");
+
+        let (r_sk1, p_sk1) = call_json(
+            &mut srv,
+            2,
+            "cad_add_sketch",
+            json!({
+                "name": "EllipseSketch",
+                "plane": "top",
+                "entities": [
+                    { "type": "ellipse", "cx": 0.0, "cy": 0.0, "rx": 20.0, "ry": 12.0, "rotation_deg": 25.0 }
+                ]
+            }),
+        );
+        assert_eq!(
+            r_sk1["result"]["isError"], false,
+            "ellipse sketch failed: {p_sk1}"
+        );
+        let sk1_id = p_sk1["feature_id"].as_u64().expect("sketch id");
+
+        let (r_ext1, p_ext1) = call_json(
+            &mut srv,
+            3,
+            "cad_add_feature",
+            json!({
+                "type": "extrude_boss",
+                "name": "EllipseBoss",
+                "sketch_id": sk1_id,
+                "depth_mm": 15.0
+            }),
+        );
+        assert_eq!(
+            r_ext1["result"]["isError"], false,
+            "ellipse extrude failed: {p_ext1}"
+        );
+        let el_vol = p_ext1["mass_properties"]["volume_mm3"]
+            .as_f64()
+            .expect("ellipse volume");
+        let expected_el_vol = std::f64::consts::PI * 20.0 * 12.0 * 15.0;
+        assert!(
+            (el_vol - expected_el_vol).abs() / expected_el_vol < 1e-3,
+            "MCP ellipse volume {el_vol:.2} vs exact {expected_el_vol:.2}"
+        );
+
+        // 2. Closed B-Spline extrusion via cad_add_sketch + cad_edit_sketch ("spline")
+        let (r_new2, p_new2) = call_json(
+            &mut srv,
+            4,
+            "cad_new_part",
+            json!({ "name": "V500_BSplineMcp", "template": "empty", "material": "42CrMo4" }),
+        );
+        assert_eq!(r_new2["result"]["isError"], false, "{p_new2}");
+
+        let (r_sk2, p_sk2) = call_json(
+            &mut srv,
+            5,
+            "cad_add_sketch",
+            json!({
+                "name": "BSplineSketch",
+                "plane": "top",
+                "entities": [
+                    {
+                        "type": "spline",
+                        "closed": true,
+                        "points": [[18.0, 0.0], [8.0, 16.0], [-12.0, 12.0], [-16.0, -6.0], [4.0, -14.0]]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            r_sk2["result"]["isError"], false,
+            "spline sketch failed: {p_sk2}"
+        );
+        let sk2_id = p_sk2["feature_id"].as_u64().expect("spline sketch id");
+
+        // Also test cad_edit_sketch adding a construction ellipse into the existing sketch
+        let (r_ed2, p_ed2) = call_json(
+            &mut srv,
+            6,
+            "cad_edit_sketch",
+            json!({
+                "feature_id": sk2_id,
+                "add_entities": [
+                    { "type": "ellipse", "cx": 0.0, "cy": 0.0, "rx": 25.0, "ry": 20.0, "rotation_deg": 0.0, "construction": true }
+                ]
+            }),
+        );
+        assert_eq!(
+            r_ed2["result"]["isError"], false,
+            "edit_sketch ellipse failed: {p_ed2}"
+        );
+
+        let (r_ext2, p_ext2) = call_json(
+            &mut srv,
+            7,
+            "cad_add_feature",
+            json!({
+                "type": "extrude_boss",
+                "name": "BSplineBoss",
+                "sketch_id": sk2_id,
+                "depth_mm": 12.0
+            }),
+        );
+        assert_eq!(
+            r_ext2["result"]["isError"], false,
+            "bspline extrude failed: {p_ext2}"
+        );
+        let sp_vol = p_ext2["mass_properties"]["volume_mm3"]
+            .as_f64()
+            .expect("bspline volume");
+        assert!(
+            sp_vol > 4_000.0,
+            "expected solid bspline volume, got {sp_vol}"
+        );
+
+        // 3. Sketch3D helical spring swept via sweep_pipe (spine_sketch_3d_id)
+        let (r_new3, p_new3) = call_json(
+            &mut srv,
+            8,
+            "cad_new_part",
+            json!({ "name": "V500_HelixSpringMcp", "template": "empty", "material": "42CrMo4" }),
+        );
+        assert_eq!(r_new3["result"]["isError"], false, "{p_new3}");
+
+        let (r_s3d, p_s3d) = call_json(
+            &mut srv,
+            9,
+            "cad_add_feature",
+            json!({
+                "type": "sketch_3d",
+                "name": "HelixSpine3D",
+                "helices": [
+                    {
+                        "origin": [0.0, 0.0, 0.0],
+                        "axis": [0.0, 1.0, 0.0],
+                        "radius_mm": 10.0,
+                        "pitch_mm": 7.0,
+                        "turns": 2.0,
+                        "right_hand": true
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            r_s3d["result"]["isError"], false,
+            "sketch_3d failed: {p_s3d}"
+        );
+        let s3d_id = p_s3d["feature_id"].as_u64().expect("sketch_3d feature_id");
+
+        let (r_sw, p_sw) = call_json(
+            &mut srv,
+            10,
+            "cad_add_feature",
+            json!({
+                "type": "sweep_pipe",
+                "name": "HelixSpringBody",
+                "spine_sketch_3d_id": s3d_id,
+                "outer_dia_mm": 2.5,
+                "wall_mm": 0.0,
+                "cut": false
+            }),
+        );
+        assert_eq!(
+            r_sw["result"]["isError"], false,
+            "sweep_pipe helix failed: {p_sw}"
+        );
+        let spring_vol = p_sw["mass_properties"]["volume_mm3"]
+            .as_f64()
+            .expect("spring volume");
+        assert!(
+            spring_vol > 400.0 && spring_vol < 1_000.0,
+            "unexpected helical spring volume: {spring_vol}"
+        );
     }
 }

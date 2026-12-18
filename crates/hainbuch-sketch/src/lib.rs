@@ -1,8 +1,11 @@
-//! Pure-Rust industrial 2D parametric sketch model, iterative Gauss-Newton/LM constraint solver,
+//! Pure-Rust industrial 2D/3D parametric sketch model, iterative Gauss-Newton/LM constraint solver,
 //! sketch editing ops (Offset, Mirror, Trim), and exact closed-profile extraction (including
-//! analytical circles, arcs, slots, and polygons) for OpenCASCADE B-Rep modeling.
+//! analytical circles, arcs, ellipses, B-splines, slots, and polygons) for OpenCASCADE B-Rep modeling.
 
 mod ad;
+pub mod sketch3d;
+
+pub use sketch3d::{evaluate_spline_3d, Sketch3D, Sketch3DEntity};
 
 use ad::{Dual, Real, NV};
 use serde::{Deserialize, Serialize};
@@ -85,6 +88,26 @@ pub enum SketchEntity {
         width: f64,
         construction: bool,
     },
+    /// Analytical 2D ellipse defined by center point, semi-axes `rx`, `ry`, and rotation `rotation_rad`.
+    Ellipse {
+        id: EntityId,
+        center: EntityId,
+        rx: f64,
+        ry: f64,
+        #[serde(default)]
+        rotation_rad: f64,
+        #[serde(default)]
+        construction: bool,
+    },
+    /// Interpolating 2D B-Spline / Catmull-Rom curve through ordered control points.
+    Spline {
+        id: EntityId,
+        control_points: Vec<EntityId>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        construction: bool,
+    },
 }
 
 impl SketchEntity {
@@ -95,8 +118,14 @@ impl SketchEntity {
             | SketchEntity::Circle { id, .. }
             | SketchEntity::Arc { id, .. }
             | SketchEntity::Rectangle { id, .. }
-            | SketchEntity::Slot { id, .. } => *id,
+            | SketchEntity::Slot { id, .. }
+            | SketchEntity::Ellipse { id, .. }
+            | SketchEntity::Spline { id, .. } => *id,
         }
+    }
+
+    pub fn entity_id(&self) -> EntityId {
+        self.id()
     }
 
     pub fn is_construction(&self) -> bool {
@@ -106,7 +135,24 @@ impl SketchEntity {
             | SketchEntity::Circle { construction, .. }
             | SketchEntity::Arc { construction, .. }
             | SketchEntity::Rectangle { construction, .. }
-            | SketchEntity::Slot { construction, .. } => *construction,
+            | SketchEntity::Slot { construction, .. }
+            | SketchEntity::Ellipse { construction, .. }
+            | SketchEntity::Spline { construction, .. } => *construction,
+        }
+    }
+
+    pub fn set_construction(&mut self, value: bool) {
+        match self {
+            SketchEntity::Point { construction, .. }
+            | SketchEntity::Line { construction, .. }
+            | SketchEntity::Circle { construction, .. }
+            | SketchEntity::Arc { construction, .. }
+            | SketchEntity::Rectangle { construction, .. }
+            | SketchEntity::Slot { construction, .. }
+            | SketchEntity::Ellipse { construction, .. }
+            | SketchEntity::Spline { construction, .. } => {
+                *construction = value;
+            }
         }
     }
 }
@@ -258,6 +304,20 @@ pub enum ClosedProfile2D {
     WireLoop {
         entity_ids: Vec<EntityId>,
         segments: Vec<WireSegment2D>,
+    },
+    /// Analytical 2D ellipse loop.
+    Ellipse {
+        entity_id: EntityId,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation_rad: f64,
+    },
+    /// Smooth closed 2D B-Spline loop through control points.
+    BSplineLoop {
+        entity_id: EntityId,
+        control_points: Vec<[f64; 2]>,
     },
 }
 
@@ -458,6 +518,83 @@ impl Sketch2D {
         id
     }
 
+    /// Adds a validated analytical 2D ellipse centered at `(cx, cy)` with semi-axes `rx`, `ry`
+    /// and counter-clockwise rotation `rotation_rad` (creating a center `Point` entity).
+    pub fn add_ellipse(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation_rad: f64,
+        construction: bool,
+    ) -> Result<EntityId, String> {
+        if !is_valid_coord(cx) || !is_valid_coord(cy) {
+            return Err(format!(
+                "Ellipse center ({cx}, {cy}) must be finite and within ±{MAX_SKETCH_DIM_MM} mm"
+            ));
+        }
+        if !is_valid_ellipse_radius(rx) || !is_valid_ellipse_radius(ry) {
+            return Err(format!(
+                "Ellipse radii ({rx}, {ry}) must be finite, > 1e-3 mm, and <= {MAX_SKETCH_DIM_MM} mm"
+            ));
+        }
+        if !rotation_rad.is_finite() {
+            return Err(format!("Ellipse rotation ({rotation_rad}) must be finite"));
+        }
+        let center = self.add_point(cx, cy, false);
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        self.entities.push(SketchEntity::Ellipse {
+            id,
+            center,
+            rx,
+            ry,
+            rotation_rad,
+            construction,
+        });
+        Ok(id)
+    }
+
+    /// Adds a validated 2D B-Spline / Catmull-Rom curve through `pts` (creating control `Point` entities).
+    /// Requires `>= 3` finite points when `closed == true`, or `>= 2` finite points when open.
+    pub fn add_spline(
+        &mut self,
+        pts: &[[f64; 2]],
+        closed: bool,
+        construction: bool,
+    ) -> Result<EntityId, String> {
+        let min_pts = if closed { 3 } else { 2 };
+        if pts.len() < min_pts {
+            return Err(format!(
+                "{} spline requires at least {min_pts} control points (got {})",
+                if closed { "Closed" } else { "Open" },
+                pts.len()
+            ));
+        }
+        for (idx, &p) in pts.iter().enumerate() {
+            if !is_valid_xy(p) {
+                return Err(format!(
+                    "Spline control point #{idx} ({}, {}) must be finite and within ±{MAX_SKETCH_DIM_MM} mm",
+                    p[0], p[1]
+                ));
+            }
+        }
+        let mut control_points = Vec::with_capacity(pts.len());
+        for &[x, y] in pts {
+            control_points.push(self.add_point(x, y, false));
+        }
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        self.entities.push(SketchEntity::Spline {
+            id,
+            control_points,
+            closed,
+            construction,
+        });
+        Ok(id)
+    }
+
     /// Strict geometric & numerical input validation before solving or extruding.
     /// Catches NaN/Infinity, zero/negative dimensions, excessive coordinates, and stale entity IDs.
     pub fn validate_inputs(&self) -> Vec<String> {
@@ -469,29 +606,33 @@ impl Sketch2D {
         let mut lines: HashSet<EntityId> = HashSet::new();
         let mut circles: HashSet<EntityId> = HashSet::new();
         let mut arcs: HashSet<EntityId> = HashSet::new();
+        let mut ellipses: HashSet<EntityId> = HashSet::new();
 
         for ent in &self.entities {
-            match *ent {
+            match ent {
                 SketchEntity::Point { id, .. } => {
-                    points.insert(id);
+                    points.insert(*id);
                 }
                 SketchEntity::Line { id, .. } => {
-                    lines.insert(id);
+                    lines.insert(*id);
                 }
                 SketchEntity::Circle { id, .. } => {
-                    circles.insert(id);
+                    circles.insert(*id);
                 }
                 SketchEntity::Arc { id, .. } => {
-                    arcs.insert(id);
+                    arcs.insert(*id);
+                }
+                SketchEntity::Ellipse { id, .. } => {
+                    ellipses.insert(*id);
                 }
                 _ => {}
             }
         }
 
         for ent in &self.entities {
-            match *ent {
+            match ent {
                 SketchEntity::Point { id, x, y, .. } => {
-                    if !ok_coord(x) || !ok_coord(y) {
+                    if !ok_coord(*x) || !ok_coord(*y) {
                         errs.push(format!("Punkt #{id} hat ungültige Koordinaten ({x}, {y})"));
                     }
                 }
@@ -501,7 +642,7 @@ impl Sketch2D {
                             "Linie #{id} hat identische Start- und Endpunkte (#{start})"
                         ));
                     }
-                    if !points.contains(&start) || !points.contains(&end) {
+                    if !points.contains(start) || !points.contains(end) {
                         errs.push(format!(
                             "Linie #{id} verweist auf fehlenden Punkt (#{start} -> #{end})"
                         ));
@@ -510,12 +651,12 @@ impl Sketch2D {
                 SketchEntity::Circle {
                     id, center, radius, ..
                 } => {
-                    if !points.contains(&center) {
+                    if !points.contains(center) {
                         errs.push(format!(
                             "Kreis #{id} verweist auf fehlenden Mittelpunkt #{center}"
                         ));
                     }
-                    if !ok_pos(radius) {
+                    if !ok_pos(*radius) {
                         errs.push(format!("Kreis #{id} hat ungültigen Radius ({radius})"));
                     }
                 }
@@ -526,9 +667,7 @@ impl Sketch2D {
                     end,
                     ..
                 } => {
-                    if !points.contains(&center)
-                        || !points.contains(&start)
-                        || !points.contains(&end)
+                    if !points.contains(center) || !points.contains(start) || !points.contains(end)
                     {
                         errs.push(format!("Bogen #{id} verweist auf fehlende Punkte (#{center}, #{start}, #{end})"));
                     }
@@ -544,12 +683,12 @@ impl Sketch2D {
                     height,
                     ..
                 } => {
-                    if !ok_coord(cx) || !ok_coord(cy) {
+                    if !ok_coord(*cx) || !ok_coord(*cy) {
                         errs.push(format!(
                             "Rechteck #{id} hat ungültigen Mittelpunkt ({cx}, {cy})"
                         ));
                     }
-                    if !ok_pos(width) || !ok_pos(height) {
+                    if !ok_pos(*width) || !ok_pos(*height) {
                         errs.push(format!(
                             "Rechteck #{id} hat ungültige Abmessungen ({width} x {height})"
                         ));
@@ -564,11 +703,51 @@ impl Sketch2D {
                     width,
                     ..
                 } => {
-                    if !ok_coord(x1) || !ok_coord(y1) || !ok_coord(x2) || !ok_coord(y2) {
+                    if !ok_coord(*x1) || !ok_coord(*y1) || !ok_coord(*x2) || !ok_coord(*y2) {
                         errs.push(format!("Langloch #{id} hat ungültige Endpunkte"));
                     }
-                    if !ok_pos(width) {
+                    if !ok_pos(*width) {
                         errs.push(format!("Langloch #{id} hat ungültige Breite ({width})"));
+                    }
+                }
+                SketchEntity::Ellipse {
+                    id,
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if !points.contains(center) {
+                        errs.push(format!(
+                            "Ellipse #{id} verweist auf fehlenden Mittelpunkt #{center}"
+                        ));
+                    }
+                    if !is_valid_ellipse_radius(*rx) || !is_valid_ellipse_radius(*ry) {
+                        errs.push(format!(
+                            "Ellipse #{id} hat ungültige Halbachsen ({rx}, {ry})"
+                        ));
+                    }
+                    if !rotation_rad.is_finite() {
+                        errs.push(format!(
+                            "Ellipse #{id} hat ungültige Rotation ({rotation_rad})"
+                        ));
+                    }
+                }
+                SketchEntity::Spline {
+                    id,
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let min_pts = if *closed { 3 } else { 2 };
+                    if control_points.len() < min_pts {
+                        errs.push(format!(
+                            "Spline #{id} benötigt mindestens {min_pts} Kontrollpunkte"
+                        ));
+                    }
+                    if control_points.iter().any(|pid| !points.contains(pid)) {
+                        errs.push(format!("Spline #{id} verweist auf fehlende Kontrollpunkte"));
                     }
                 }
             }
@@ -649,11 +828,15 @@ impl Sketch2D {
                     circle_a,
                     circle_b,
                 } => {
-                    let has_a = circles.contains(&circle_a) || arcs.contains(&circle_a);
-                    let has_b = circles.contains(&circle_b) || arcs.contains(&circle_b);
+                    let has_a = circles.contains(&circle_a)
+                        || arcs.contains(&circle_a)
+                        || ellipses.contains(&circle_a);
+                    let has_b = circles.contains(&circle_b)
+                        || arcs.contains(&circle_b)
+                        || ellipses.contains(&circle_b);
                     if !has_a || !has_b {
                         errs.push(format!(
-                            "Bedingung #{id}: Kreis/Bogen #{circle_a} oder #{circle_b} fehlt"
+                            "Bedingung #{id}: Kreis/Bogen/Ellipse #{circle_a} oder #{circle_b} fehlt"
                         ));
                     }
                 }
@@ -843,6 +1026,29 @@ impl Sketch2D {
                         added += 1;
                     }
                 }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if let Some([cx, cy]) = self.point_coords(center) {
+                        let new_rx = rx + delta_mm;
+                        let new_ry = ry + delta_mm;
+                        if is_valid_coord(cx)
+                            && is_valid_coord(cy)
+                            && is_valid_ellipse_radius(new_rx)
+                            && is_valid_ellipse_radius(new_ry)
+                            && rotation_rad.is_finite()
+                            && self
+                                .add_ellipse(cx, cy, new_rx, new_ry, rotation_rad, false)
+                                .is_ok()
+                        {
+                            added += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -858,8 +1064,8 @@ impl Sketch2D {
         let snapshot = self.entities.clone();
         let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
             .iter()
-            .filter_map(|e| match *e {
-                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+            .filter_map(|e| match e {
+                SketchEntity::Point { id, x, y, .. } => Some((*id, [*x, *y])),
                 _ => None,
             })
             .collect();
@@ -1044,6 +1250,113 @@ impl Sketch2D {
                         }
                     }
                 }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
+                        if !is_valid_coord(cx)
+                            || !is_valid_coord(cy)
+                            || !is_valid_ellipse_radius(rx)
+                            || !is_valid_ellipse_radius(ry)
+                            || !rotation_rad.is_finite()
+                        {
+                            continue;
+                        }
+                        let (mx, my) = map_xy(cx, cy);
+                        let mrot = if -rotation_rad == 0.0 {
+                            0.0
+                        } else {
+                            -rotation_rad
+                        };
+                        let center_on_axis =
+                            (mx - cx).abs() <= AXIS_TOL && (my - cy).abs() <= AXIS_TOL;
+                        let axis_aligned =
+                            (rx - ry).abs() <= AXIS_TOL || (2.0 * rotation_rad).sin().abs() <= 1e-6;
+                        if !(center_on_axis && axis_aligned)
+                            && self.add_ellipse(mx, my, rx, ry, mrot, false).is_ok()
+                        {
+                            added += 1;
+                        }
+                    }
+                }
+                SketchEntity::Spline {
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let min_pts = if closed { 3 } else { 2 };
+                    if control_points.len() < min_pts {
+                        continue;
+                    }
+                    let mut orig_pts = Vec::with_capacity(control_points.len());
+                    let mut mirrored_pts = Vec::with_capacity(control_points.len());
+                    let mut all_valid = true;
+                    for &pid in &control_points {
+                        if let Some(&p) = pt_snapshot.get(&pid) {
+                            if !is_valid_xy(p) {
+                                all_valid = false;
+                                break;
+                            }
+                            let (mx, my) = map_xy(p[0], p[1]);
+                            orig_pts.push(p);
+                            mirrored_pts.push([mx, my]);
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if !all_valid {
+                        continue;
+                    }
+                    let is_same_spline = if closed {
+                        let k = orig_pts.len();
+                        (0..k).any(|shift| {
+                            (0..k).all(|i| {
+                                pt_dist(mirrored_pts[i], orig_pts[(i + shift) % k]) <= AXIS_TOL
+                            }) || (0..k).all(|i| {
+                                pt_dist(mirrored_pts[i], orig_pts[(k + shift - i) % k]) <= AXIS_TOL
+                            })
+                        })
+                    } else {
+                        orig_pts
+                            .iter()
+                            .zip(mirrored_pts.iter())
+                            .all(|(&a, &b)| pt_dist(a, b) <= AXIS_TOL)
+                            || orig_pts
+                                .iter()
+                                .rev()
+                                .zip(mirrored_pts.iter())
+                                .all(|(&a, &b)| pt_dist(a, b) <= AXIS_TOL)
+                    };
+                    if is_same_spline {
+                        continue;
+                    }
+                    let mut new_pids = Vec::with_capacity(control_points.len());
+                    let mut mapped_ok = true;
+                    for &pid in &control_points {
+                        if let Some(np) = get_or_mirror_pt(self, &mut pt_map, pid) {
+                            new_pids.push(np);
+                        } else {
+                            mapped_ok = false;
+                            break;
+                        }
+                    }
+                    if mapped_ok {
+                        let id = self.next_entity_id;
+                        self.next_entity_id += 1;
+                        self.entities.push(SketchEntity::Spline {
+                            id,
+                            control_points: new_pids,
+                            closed,
+                            construction: false,
+                        });
+                        added += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1159,6 +1472,12 @@ impl Sketch2D {
                     *x2 = nx2;
                     *y2 = ny2;
                     return true;
+                }
+                SketchEntity::Ellipse { center, .. } => {
+                    pts_to_move.push(*center);
+                }
+                SketchEntity::Spline { control_points, .. } => {
+                    pts_to_move.extend(control_points.iter().copied());
                 }
             }
         }
@@ -1374,6 +1693,32 @@ impl Sketch2D {
         false
     }
 
+    /// Validated geometry update on a `SketchEntity::Ellipse` for parametric bindings.
+    pub fn set_ellipse_dims(&mut self, eid: EntityId, rx: f64, ry: f64, rotation_rad: f64) -> bool {
+        if !is_valid_ellipse_radius(rx) || !is_valid_ellipse_radius(ry) || !rotation_rad.is_finite()
+        {
+            return false;
+        }
+        for e in &mut self.entities {
+            if let SketchEntity::Ellipse {
+                id,
+                rx: erx,
+                ry: ery,
+                rotation_rad: erot,
+                ..
+            } = e
+            {
+                if *id == eid {
+                    *erx = rx;
+                    *ery = ry;
+                    *erot = rotation_rad;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Applies named dimensional overrides from a parameter map.
     ///
     /// Supported key formats:
@@ -1472,13 +1817,13 @@ impl Sketch2D {
         px: f64,
         py: f64,
     ) -> Option<(EntityId, EntityId, EntityId)> {
-        let (start, end, construction) = self.entities.iter().find_map(|e| match *e {
+        let (start, end, construction) = self.entities.iter().find_map(|e| match e {
             SketchEntity::Line {
                 id,
                 start,
                 end,
                 construction,
-            } if id == line_id => Some((start, end, construction)),
+            } if *id == line_id => Some((*start, *end, *construction)),
             _ => None,
         })?;
         let a = self.point_coords(start)?;
@@ -1508,13 +1853,13 @@ impl Sketch2D {
         if !click_x.is_finite() || !click_y.is_finite() {
             return false;
         }
-        let Some((start, end, construction)) = self.entities.iter().find_map(|e| match *e {
+        let Some((start, end, construction)) = self.entities.iter().find_map(|e| match e {
             SketchEntity::Line {
                 id,
                 start,
                 end,
                 construction,
-            } if id == line_id => Some((start, end, construction)),
+            } if *id == line_id => Some((*start, *end, *construction)),
             _ => None,
         }) else {
             return self.trim_entity(line_id);
@@ -1534,11 +1879,11 @@ impl Sketch2D {
             if ent.id() == line_id {
                 continue;
             }
-            match *ent {
+            match ent {
                 SketchEntity::Line {
                     start: s2, end: e2, ..
                 } => {
-                    if let (Some(c), Some(d)) = (self.point_coords(s2), self.point_coords(e2)) {
+                    if let (Some(c), Some(d)) = (self.point_coords(*s2), self.point_coords(*e2)) {
                         if let Some((t, u)) = seg_seg_intersection(a, b, c, d) {
                             if t > 0.005 && t < 0.995 && (-0.005..=1.005).contains(&u) {
                                 ts.push(t);
@@ -1547,8 +1892,8 @@ impl Sketch2D {
                     }
                 }
                 SketchEntity::Circle { center, radius, .. } => {
-                    if let Some(c) = self.point_coords(center) {
-                        for t in seg_circle_intersections(a, b, c, radius) {
+                    if let Some(c) = self.point_coords(*center) {
+                        for t in seg_circle_intersections(a, b, c, *radius) {
                             if t > 0.005 && t < 0.995 {
                                 ts.push(t);
                             }
@@ -1648,11 +1993,11 @@ impl Sketch2D {
             if ent.id() == line_id {
                 continue;
             }
-            match *ent {
+            match ent {
                 SketchEntity::Line {
                     start: s2, end: e2, ..
                 } => {
-                    if let (Some(c), Some(d)) = (self.point_coords(s2), self.point_coords(e2)) {
+                    if let (Some(c), Some(d)) = (self.point_coords(*s2), self.point_coords(*e2)) {
                         if let Some((t, u)) = seg_seg_intersection(origin, far, c, d) {
                             let dist = t * 10_000.0;
                             if dist > 1e-3 && (-1e-4..=1.0 + 1e-4).contains(&u) && dist < best_dist
@@ -1665,8 +2010,8 @@ impl Sketch2D {
                     }
                 }
                 SketchEntity::Circle { center, radius, .. } => {
-                    if let Some(c) = self.point_coords(center) {
-                        for t in seg_circle_intersections(origin, far, c, radius) {
+                    if let Some(c) = self.point_coords(*center) {
+                        for t in seg_circle_intersections(origin, far, c, *radius) {
                             let dist = t * 10_000.0;
                             if dist > 1e-3 && dist < best_dist {
                                 best_dist = dist;
@@ -1716,22 +2061,24 @@ impl Sketch2D {
         }
     }
 
+    /// Sets construction/centerline flag on an entity (construction geometry is excluded from solid profiles).
+    pub fn set_construction(&mut self, entity_id: EntityId, value: bool) -> bool {
+        for e in &mut self.entities {
+            if e.id() == entity_id {
+                e.set_construction(value);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Toggles construction/centerline flag on an entity (construction geometry is excluded from solid profiles).
     pub fn toggle_construction(&mut self, entity_id: EntityId) -> Option<bool> {
         for e in &mut self.entities {
             if e.id() == entity_id {
-                let flag = match e {
-                    SketchEntity::Point { construction, .. }
-                    | SketchEntity::Line { construction, .. }
-                    | SketchEntity::Circle { construction, .. }
-                    | SketchEntity::Arc { construction, .. }
-                    | SketchEntity::Rectangle { construction, .. }
-                    | SketchEntity::Slot { construction, .. } => {
-                        *construction = !*construction;
-                        *construction
-                    }
-                };
-                return Some(flag);
+                let next = !e.is_construction();
+                e.set_construction(next);
+                return Some(next);
             }
         }
         None
@@ -1783,16 +2130,16 @@ impl Sketch2D {
         let (a_s, a_e) = self
             .entities
             .iter()
-            .find_map(|e| match *e {
-                SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+            .find_map(|e| match e {
+                SketchEntity::Line { id, start, end, .. } if *id == line_a => Some((*start, *end)),
                 _ => None,
             })
             .ok_or_else(|| "First line entity not found".to_string())?;
         let (b_s, b_e) = self
             .entities
             .iter()
-            .find_map(|e| match *e {
-                SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+            .find_map(|e| match e {
+                SketchEntity::Line { id, start, end, .. } if *id == line_b => Some((*start, *end)),
                 _ => None,
             })
             .ok_or_else(|| "Second line entity not found".to_string())?;
@@ -1930,16 +2277,16 @@ impl Sketch2D {
         let (a_s, a_e) = self
             .entities
             .iter()
-            .find_map(|e| match *e {
-                SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+            .find_map(|e| match e {
+                SketchEntity::Line { id, start, end, .. } if *id == line_a => Some((*start, *end)),
                 _ => None,
             })
             .ok_or_else(|| "First line entity not found".to_string())?;
         let (b_s, b_e) = self
             .entities
             .iter()
-            .find_map(|e| match *e {
-                SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+            .find_map(|e| match e {
+                SketchEntity::Line { id, start, end, .. } if *id == line_b => Some((*start, *end)),
                 _ => None,
             })
             .ok_or_else(|| "Second line entity not found".to_string())?;
@@ -2058,8 +2405,8 @@ impl Sketch2D {
         let snapshot = self.entities.clone();
         let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
             .iter()
-            .filter_map(|e| match *e {
-                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+            .filter_map(|e| match e {
+                SketchEntity::Point { id, x, y, .. } => Some((*id, [*x, *y])),
                 _ => None,
             })
             .collect();
@@ -2079,12 +2426,12 @@ impl Sketch2D {
                     if ent.is_construction() {
                         continue;
                     }
-                    match *ent {
+                    match ent {
                         SketchEntity::Circle { center, radius, .. } => {
-                            if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
+                            if let Some(&[cx, cy]) = pt_snapshot.get(center) {
                                 if !is_valid_coord(cx + dx)
                                     || !is_valid_coord(cy + dy)
-                                    || !is_valid_pos_dim(radius)
+                                    || !is_valid_pos_dim(*radius)
                                 {
                                     return 0;
                                 }
@@ -2097,7 +2444,7 @@ impl Sketch2D {
                             height,
                             ..
                         } => {
-                            if !is_valid_rectangle(cx + dx, cy + dy, width, height) {
+                            if !is_valid_rectangle(*cx + dx, *cy + dy, *width, *height) {
                                 return 0;
                             }
                         }
@@ -2109,13 +2456,13 @@ impl Sketch2D {
                             width,
                             ..
                         } => {
-                            if !is_valid_slot(x1 + dx, y1 + dy, x2 + dx, y2 + dy, width) {
+                            if !is_valid_slot(*x1 + dx, *y1 + dy, *x2 + dx, *y2 + dy, *width) {
                                 return 0;
                             }
                         }
                         SketchEntity::Line { start, end, .. } => {
                             if let (Some(&s), Some(&e)) =
-                                (pt_snapshot.get(&start), pt_snapshot.get(&end))
+                                (pt_snapshot.get(start), pt_snapshot.get(end))
                             {
                                 if !is_valid_coord(s[0] + dx)
                                     || !is_valid_coord(s[1] + dy)
@@ -2130,9 +2477,9 @@ impl Sketch2D {
                             center, start, end, ..
                         } => {
                             if let (Some(&c), Some(&s), Some(&e)) = (
-                                pt_snapshot.get(&center),
-                                pt_snapshot.get(&start),
-                                pt_snapshot.get(&end),
+                                pt_snapshot.get(center),
+                                pt_snapshot.get(start),
+                                pt_snapshot.get(end),
                             ) {
                                 if !is_valid_coord(c[0] + dx)
                                     || !is_valid_coord(c[1] + dy)
@@ -2142,6 +2489,33 @@ impl Sketch2D {
                                     || !is_valid_coord(e[1] + dy)
                                 {
                                     return 0;
+                                }
+                            }
+                        }
+                        SketchEntity::Ellipse {
+                            center,
+                            rx,
+                            ry,
+                            rotation_rad,
+                            ..
+                        } => {
+                            if let Some(&[cx, cy]) = pt_snapshot.get(center) {
+                                if !is_valid_coord(cx + dx)
+                                    || !is_valid_coord(cy + dy)
+                                    || !is_valid_ellipse_radius(*rx)
+                                    || !is_valid_ellipse_radius(*ry)
+                                    || !rotation_rad.is_finite()
+                                {
+                                    return 0;
+                                }
+                            }
+                        }
+                        SketchEntity::Spline { control_points, .. } => {
+                            for pid in control_points {
+                                if let Some(&p) = pt_snapshot.get(pid) {
+                                    if !is_valid_coord(p[0] + dx) || !is_valid_coord(p[1] + dy) {
+                                        return 0;
+                                    }
                                 }
                             }
                         }
@@ -2183,10 +2557,10 @@ impl Sketch2D {
                     if ent.is_construction() {
                         continue;
                     }
-                    match *ent {
+                    match ent {
                         SketchEntity::Circle { center, radius, .. } => {
-                            if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
-                                self.add_circle(cx + dx, cy + dy, radius, false);
+                            if let Some(&[cx, cy]) = pt_snapshot.get(center) {
+                                self.add_circle(cx + dx, cy + dy, *radius, false);
                                 added += 1;
                             }
                         }
@@ -2197,7 +2571,7 @@ impl Sketch2D {
                             height,
                             ..
                         } => {
-                            self.add_rectangle(cx + dx, cy + dy, width, height, false);
+                            self.add_rectangle(*cx + dx, *cy + dy, *width, *height, false);
                             added += 1;
                         }
                         SketchEntity::Slot {
@@ -2208,13 +2582,13 @@ impl Sketch2D {
                             width,
                             ..
                         } => {
-                            self.add_slot(x1 + dx, y1 + dy, x2 + dx, y2 + dy, width, false);
+                            self.add_slot(*x1 + dx, *y1 + dy, *x2 + dx, *y2 + dy, *width, false);
                             added += 1;
                         }
                         SketchEntity::Line { start, end, .. } => {
                             if let (Some(ns), Some(ne)) = (
-                                get_or_translate_pt(self, &mut pt_map, start),
-                                get_or_translate_pt(self, &mut pt_map, end),
+                                get_or_translate_pt(self, &mut pt_map, *start),
+                                get_or_translate_pt(self, &mut pt_map, *end),
                             ) {
                                 self.add_line(ns, ne, false);
                                 added += 1;
@@ -2228,12 +2602,58 @@ impl Sketch2D {
                             ..
                         } => {
                             if let (Some(nc), Some(ns), Some(ne)) = (
-                                get_or_translate_pt(self, &mut pt_map, center),
-                                get_or_translate_pt(self, &mut pt_map, start),
-                                get_or_translate_pt(self, &mut pt_map, end),
+                                get_or_translate_pt(self, &mut pt_map, *center),
+                                get_or_translate_pt(self, &mut pt_map, *start),
+                                get_or_translate_pt(self, &mut pt_map, *end),
                             ) {
-                                self.add_arc(nc, ns, ne, ccw, false);
+                                self.add_arc(nc, ns, ne, *ccw, false);
                                 added += 1;
+                            }
+                        }
+                        SketchEntity::Ellipse {
+                            center,
+                            rx,
+                            ry,
+                            rotation_rad,
+                            ..
+                        } => {
+                            if let Some(&[cx, cy]) = pt_snapshot.get(center) {
+                                if self
+                                    .add_ellipse(cx + dx, cy + dy, *rx, *ry, *rotation_rad, false)
+                                    .is_ok()
+                                {
+                                    added += 1;
+                                }
+                            }
+                        }
+                        SketchEntity::Spline {
+                            control_points,
+                            closed,
+                            ..
+                        } => {
+                            let min_pts = if *closed { 3 } else { 2 };
+                            if control_points.len() >= min_pts {
+                                let mut new_pids = Vec::with_capacity(control_points.len());
+                                let mut ok = true;
+                                for &pid in control_points {
+                                    if let Some(np) = get_or_translate_pt(self, &mut pt_map, pid) {
+                                        new_pids.push(np);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    let id = self.next_entity_id;
+                                    self.next_entity_id += 1;
+                                    self.entities.push(SketchEntity::Spline {
+                                        id,
+                                        control_points: new_pids,
+                                        closed: *closed,
+                                        construction: false,
+                                    });
+                                    added += 1;
+                                }
                             }
                         }
                         SketchEntity::Point { .. } => {}
@@ -2277,8 +2697,8 @@ impl Sketch2D {
         let snapshot = self.entities.clone();
         let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
             .iter()
-            .filter_map(|e| match *e {
-                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+            .filter_map(|e| match e {
+                SketchEntity::Point { id, x, y, .. } => Some((*id, [*x, *y])),
                 _ => None,
             })
             .collect();
@@ -2296,13 +2716,13 @@ impl Sketch2D {
                 if ent.is_construction() {
                     continue;
                 }
-                match *ent {
+                match ent {
                     SketchEntity::Circle { center, radius, .. } => {
-                        if let Some(&[px, py]) = pt_snapshot.get(&center) {
+                        if let Some(&[px, py]) = pt_snapshot.get(center) {
                             let (nx, ny) = rot(px, py);
                             if !is_valid_coord(nx)
                                 || !is_valid_coord(ny)
-                                || !is_valid_pos_dim(radius)
+                                || !is_valid_pos_dim(*radius)
                             {
                                 return 0;
                             }
@@ -2315,7 +2735,7 @@ impl Sketch2D {
                         height,
                         ..
                     } => {
-                        if !is_valid_rectangle(rcx, rcy, width, height) {
+                        if !is_valid_rectangle(*rcx, *rcy, *width, *height) {
                             return 0;
                         }
                         let hw = width * 0.5;
@@ -2340,15 +2760,15 @@ impl Sketch2D {
                         width,
                         ..
                     } => {
-                        let (nx1, ny1) = rot(x1, y1);
-                        let (nx2, ny2) = rot(x2, y2);
-                        if !is_valid_slot(nx1, ny1, nx2, ny2, width) {
+                        let (nx1, ny1) = rot(*x1, *y1);
+                        let (nx2, ny2) = rot(*x2, *y2);
+                        if !is_valid_slot(nx1, ny1, nx2, ny2, *width) {
                             return 0;
                         }
                     }
                     SketchEntity::Line { start, end, .. } => {
                         if let (Some(&ps), Some(&pe)) =
-                            (pt_snapshot.get(&start), pt_snapshot.get(&end))
+                            (pt_snapshot.get(start), pt_snapshot.get(end))
                         {
                             let (sx, sy) = rot(ps[0], ps[1]);
                             let (ex, ey) = rot(pe[0], pe[1]);
@@ -2365,9 +2785,9 @@ impl Sketch2D {
                         center, start, end, ..
                     } => {
                         if let (Some(&pc), Some(&ps), Some(&pe)) = (
-                            pt_snapshot.get(&center),
-                            pt_snapshot.get(&start),
-                            pt_snapshot.get(&end),
+                            pt_snapshot.get(center),
+                            pt_snapshot.get(start),
+                            pt_snapshot.get(end),
                         ) {
                             let (ncx, ncy) = rot(pc[0], pc[1]);
                             let (nsx, nsy) = rot(ps[0], ps[1]);
@@ -2380,6 +2800,35 @@ impl Sketch2D {
                                 || !is_valid_coord(ney)
                             {
                                 return 0;
+                            }
+                        }
+                    }
+                    SketchEntity::Ellipse {
+                        center,
+                        rx,
+                        ry,
+                        rotation_rad,
+                        ..
+                    } => {
+                        if let Some(&[px, py]) = pt_snapshot.get(center) {
+                            let (nx, ny) = rot(px, py);
+                            if !is_valid_coord(nx)
+                                || !is_valid_coord(ny)
+                                || !is_valid_ellipse_radius(*rx)
+                                || !is_valid_ellipse_radius(*ry)
+                                || !(rotation_rad + rad).is_finite()
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    SketchEntity::Spline { control_points, .. } => {
+                        for pid in control_points {
+                            if let Some(&p) = pt_snapshot.get(pid) {
+                                let (nx, ny) = rot(p[0], p[1]);
+                                if !is_valid_coord(nx) || !is_valid_coord(ny) {
+                                    return 0;
+                                }
                             }
                         }
                     }
@@ -2420,11 +2869,11 @@ impl Sketch2D {
                 if ent.is_construction() {
                     continue;
                 }
-                match *ent {
+                match ent {
                     SketchEntity::Circle { center, radius, .. } => {
-                        if let Some(&[px, py]) = pt_snapshot.get(&center) {
+                        if let Some(&[px, py]) = pt_snapshot.get(center) {
                             let (nx, ny) = rot(px, py);
-                            self.add_circle(nx, ny, radius, false);
+                            self.add_circle(nx, ny, *radius, false);
                             added += 1;
                         }
                     }
@@ -2436,12 +2885,12 @@ impl Sketch2D {
                         ..
                     } => {
                         if s.abs() < 1e-6 {
-                            let (ncx, ncy) = rot(rcx, rcy);
-                            self.add_rectangle(ncx, ncy, width, height, false);
+                            let (ncx, ncy) = rot(*rcx, *rcy);
+                            self.add_rectangle(ncx, ncy, *width, *height, false);
                             added += 1;
                         } else if c.abs() < 1e-6 {
-                            let (ncx, ncy) = rot(rcx, rcy);
-                            self.add_rectangle(ncx, ncy, height, width, false);
+                            let (ncx, ncy) = rot(*rcx, *rcy);
+                            self.add_rectangle(ncx, ncy, *height, *width, false);
                             added += 1;
                         } else {
                             let hw = width * 0.5;
@@ -2472,15 +2921,15 @@ impl Sketch2D {
                         width,
                         ..
                     } => {
-                        let (nx1, ny1) = rot(x1, y1);
-                        let (nx2, ny2) = rot(x2, y2);
-                        self.add_slot(nx1, ny1, nx2, ny2, width, false);
+                        let (nx1, ny1) = rot(*x1, *y1);
+                        let (nx2, ny2) = rot(*x2, *y2);
+                        self.add_slot(nx1, ny1, nx2, ny2, *width, false);
                         added += 1;
                     }
                     SketchEntity::Line { start, end, .. } => {
                         if let (Some(ns), Some(ne)) = (
-                            get_or_rotate_pt(self, &mut pt_map, start),
-                            get_or_rotate_pt(self, &mut pt_map, end),
+                            get_or_rotate_pt(self, &mut pt_map, *start),
+                            get_or_rotate_pt(self, &mut pt_map, *end),
                         ) {
                             self.add_line(ns, ne, false);
                             added += 1;
@@ -2494,12 +2943,59 @@ impl Sketch2D {
                         ..
                     } => {
                         if let (Some(nc), Some(ns), Some(ne)) = (
-                            get_or_rotate_pt(self, &mut pt_map, center),
-                            get_or_rotate_pt(self, &mut pt_map, start),
-                            get_or_rotate_pt(self, &mut pt_map, end),
+                            get_or_rotate_pt(self, &mut pt_map, *center),
+                            get_or_rotate_pt(self, &mut pt_map, *start),
+                            get_or_rotate_pt(self, &mut pt_map, *end),
                         ) {
-                            self.add_arc(nc, ns, ne, ccw, false);
+                            self.add_arc(nc, ns, ne, *ccw, false);
                             added += 1;
+                        }
+                    }
+                    SketchEntity::Ellipse {
+                        center,
+                        rx,
+                        ry,
+                        rotation_rad,
+                        ..
+                    } => {
+                        if let Some(&[px, py]) = pt_snapshot.get(center) {
+                            let (nx, ny) = rot(px, py);
+                            if self
+                                .add_ellipse(nx, ny, *rx, *ry, *rotation_rad + rad, false)
+                                .is_ok()
+                            {
+                                added += 1;
+                            }
+                        }
+                    }
+                    SketchEntity::Spline {
+                        control_points,
+                        closed,
+                        ..
+                    } => {
+                        let min_pts = if *closed { 3 } else { 2 };
+                        if control_points.len() >= min_pts {
+                            let mut new_pids = Vec::with_capacity(control_points.len());
+                            let mut ok = true;
+                            for &pid in control_points {
+                                if let Some(np) = get_or_rotate_pt(self, &mut pt_map, pid) {
+                                    new_pids.push(np);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let id = self.next_entity_id;
+                                self.next_entity_id += 1;
+                                self.entities.push(SketchEntity::Spline {
+                                    id,
+                                    control_points: new_pids,
+                                    closed: *closed,
+                                    construction: false,
+                                });
+                                added += 1;
+                            }
                         }
                     }
                     SketchEntity::Point { .. } => {}
@@ -2531,10 +3027,15 @@ impl Sketch2D {
         let points: Vec<PtSnap> = self
             .entities
             .iter()
-            .filter_map(|e| match *e {
+            .filter_map(|e| match e {
                 SketchEntity::Point {
                     id, x, y, fixed, ..
-                } if is_valid_coord(x) && is_valid_coord(y) => Some(PtSnap { id, x, y, fixed }),
+                } if is_valid_coord(*x) && is_valid_coord(*y) => Some(PtSnap {
+                    id: *id,
+                    x: *x,
+                    y: *y,
+                    fixed: *fixed,
+                }),
                 _ => None,
             })
             .collect();
@@ -2549,29 +3050,29 @@ impl Sketch2D {
                 end,
                 construction: false,
                 ..
-            } = *ent
+            } = ent
             {
-                if let (Some(&pa), Some(&pb)) = (pt_map.get(&start), pt_map.get(&end)) {
+                if let (Some(&pa), Some(&pb)) = (pt_map.get(start), pt_map.get(end)) {
                     let dx = pb[0] - pa[0];
                     let dy = pb[1] - pa[1];
                     let len = (dx * dx + dy * dy).sqrt();
                     if len >= 1e-6 {
                         let ang_deg = dy.abs().atan2(dx.abs()).to_degrees();
                         if ang_deg <= tol_deg {
-                            if !has_hv_constraint(&self.constraints, true, start, end) {
+                            if !has_hv_constraint(&self.constraints, true, *start, *end) {
                                 candidates.push(SketchConstraint::Horizontal {
                                     id: 0,
-                                    a: start,
-                                    b: end,
+                                    a: *start,
+                                    b: *end,
                                 });
                             }
                         } else if ang_deg >= 90.0 - tol_deg
-                            && !has_hv_constraint(&self.constraints, false, start, end)
+                            && !has_hv_constraint(&self.constraints, false, *start, *end)
                         {
                             candidates.push(SketchConstraint::Vertical {
                                 id: 0,
-                                a: start,
-                                b: end,
+                                a: *start,
+                                b: *end,
                             });
                         }
                     }
@@ -2582,7 +3083,7 @@ impl Sketch2D {
         let circles: Vec<(EntityId, EntityId)> = self
             .entities
             .iter()
-            .filter_map(|e| match *e {
+            .filter_map(|e| match e {
                 SketchEntity::Circle {
                     id,
                     center,
@@ -2594,7 +3095,13 @@ impl Sketch2D {
                     center,
                     construction: false,
                     ..
-                } => Some((id, center)),
+                }
+                | SketchEntity::Ellipse {
+                    id,
+                    center,
+                    construction: false,
+                    ..
+                } => Some((*id, *center)),
                 _ => None,
             })
             .collect();
@@ -2679,6 +3186,7 @@ impl Sketch2D {
     pub(crate) fn build_system(&self) -> System {
         let mut var_map_pt: HashMap<EntityId, usize> = HashMap::new();
         let mut var_map_rad: HashMap<EntityId, usize> = HashMap::new();
+        let mut var_map_ellipse: HashMap<EntityId, (usize, usize)> = HashMap::new();
         let mut fixed_pts: HashMap<EntityId, [f64; 2]> = HashMap::new();
         let mut x0: Vec<f64> = Vec::new();
 
@@ -2701,6 +3209,13 @@ impl Sketch2D {
                     var_map_rad.insert(*id, idx);
                     x0.push(*radius);
                 }
+                SketchEntity::Ellipse { id, rx, ry, .. } => {
+                    let rx_idx = x0.len();
+                    x0.push(*rx);
+                    let ry_idx = x0.len();
+                    x0.push(*ry);
+                    var_map_ellipse.insert(*id, (rx_idx, ry_idx));
+                }
                 _ => {}
             }
         }
@@ -2708,8 +3223,8 @@ impl Sketch2D {
         let line_map: HashMap<EntityId, (EntityId, EntityId)> = self
             .entities
             .iter()
-            .filter_map(|e| match *e {
-                SketchEntity::Line { id, start, end, .. } => Some((id, (start, end))),
+            .filter_map(|e| match e {
+                SketchEntity::Line { id, start, end, .. } => Some((*id, (*start, *end))),
                 _ => None,
             })
             .collect();
@@ -2717,9 +3232,10 @@ impl Sketch2D {
         let circle_center_map: HashMap<EntityId, EntityId> = self
             .entities
             .iter()
-            .filter_map(|e| match *e {
-                SketchEntity::Circle { id, center, .. } => Some((id, center)),
-                SketchEntity::Arc { id, center, .. } => Some((id, center)),
+            .filter_map(|e| match e {
+                SketchEntity::Circle { id, center, .. }
+                | SketchEntity::Arc { id, center, .. }
+                | SketchEntity::Ellipse { id, center, .. } => Some((*id, *center)),
                 _ => None,
             })
             .collect();
@@ -2739,10 +3255,10 @@ impl Sketch2D {
         for ent in &self.entities {
             if let SketchEntity::Arc {
                 center, start, end, ..
-            } = *ent
+            } = ent
             {
                 if let (Some(pc), Some(ps), Some(pe)) =
-                    (resolve_pt(center), resolve_pt(start), resolve_pt(end))
+                    (resolve_pt(*center), resolve_pt(*start), resolve_pt(*end))
                 {
                     let kind = CC::ArcEqualRadius {
                         center: pc,
@@ -2973,6 +3489,7 @@ impl Sketch2D {
             compiled,
             var_map_pt,
             var_map_rad,
+            var_map_ellipse,
         }
     }
 
@@ -2986,10 +3503,18 @@ impl Sketch2D {
         let n = x_vec.len();
         let tol = 1e-6;
 
-        let mut is_rad_var = vec![false; n];
+        let mut var_min: Vec<Option<f64>> = vec![None; n];
         for &idx in sys.var_map_rad.values() {
             if idx < n {
-                is_rad_var[idx] = true;
+                var_min[idx] = Some(0.05);
+            }
+        }
+        for &(rx_idx, ry_idx) in sys.var_map_ellipse.values() {
+            if rx_idx < n {
+                var_min[rx_idx] = Some(1e-3);
+            }
+            if ry_idx < n {
+                var_min[ry_idx] = Some(1e-3);
             }
         }
 
@@ -3002,23 +3527,50 @@ impl Sketch2D {
         let mut has_invalid_non_primitive = false;
 
         for ent in &self.entities {
-            match *ent {
+            match ent {
                 SketchEntity::Point { id, x, y, .. } => {
                     if !x.is_finite() || !y.is_finite() {
                         has_non_finite_input = true;
-                        non_finite_entities.insert(id);
-                    } else if !is_valid_coord(x) || !is_valid_coord(y) {
+                        non_finite_entities.insert(*id);
+                    } else if !is_valid_coord(*x) || !is_valid_coord(*y) {
                         has_invalid_non_primitive = true;
-                        non_finite_entities.insert(id);
+                        non_finite_entities.insert(*id);
                     }
                 }
                 SketchEntity::Circle { id, radius, .. } => {
                     if !radius.is_finite() {
                         has_non_finite_input = true;
-                        non_finite_entities.insert(id);
-                    } else if !is_valid_pos_dim(radius) {
+                        non_finite_entities.insert(*id);
+                    } else if !is_valid_pos_dim(*radius) {
                         has_invalid_non_primitive = true;
-                        non_finite_entities.insert(id);
+                        non_finite_entities.insert(*id);
+                    }
+                }
+                SketchEntity::Ellipse {
+                    id,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if !rx.is_finite() || !ry.is_finite() || !rotation_rad.is_finite() {
+                        has_non_finite_input = true;
+                        non_finite_entities.insert(*id);
+                    } else if !is_valid_ellipse_radius(*rx) || !is_valid_ellipse_radius(*ry) {
+                        has_invalid_non_primitive = true;
+                        non_finite_entities.insert(*id);
+                    }
+                }
+                SketchEntity::Spline {
+                    id,
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let min_pts = if *closed { 3 } else { 2 };
+                    if control_points.len() < min_pts {
+                        has_invalid_non_primitive = true;
+                        non_finite_entities.insert(*id);
                     }
                 }
                 SketchEntity::Rectangle {
@@ -3035,9 +3587,9 @@ impl Sketch2D {
                         || !height.is_finite()
                     {
                         has_non_finite_input = true;
-                        invalid_primitives.insert(id);
-                    } else if !is_valid_rectangle(cx, cy, width, height) {
-                        invalid_primitives.insert(id);
+                        invalid_primitives.insert(*id);
+                    } else if !is_valid_rectangle(*cx, *cy, *width, *height) {
+                        invalid_primitives.insert(*id);
                     }
                 }
                 SketchEntity::Slot {
@@ -3056,9 +3608,9 @@ impl Sketch2D {
                         || !width.is_finite()
                     {
                         has_non_finite_input = true;
-                        invalid_primitives.insert(id);
-                    } else if !is_valid_slot(x1, y1, x2, y2, width) {
-                        invalid_primitives.insert(id);
+                        invalid_primitives.insert(*id);
+                    } else if !is_valid_slot(*x1, *y1, *x2, *y2, *width) {
+                        invalid_primitives.insert(*id);
                     }
                 }
                 _ => {}
@@ -3258,8 +3810,10 @@ impl Sketch2D {
                             let mut step_in_bounds = true;
                             for (k, &g) in vars.iter().enumerate() {
                                 let mut cand = x_best_comp[k] + alpha * dx[k];
-                                if is_rad_var[g] && cand < 0.05 {
-                                    cand = 0.05;
+                                if let Some(min_v) = var_min[g] {
+                                    if cand < min_v {
+                                        cand = min_v;
+                                    }
                                 }
                                 if !cand.is_finite() || cand.abs() > MAX_SKETCH_DIM_MM {
                                     step_in_bounds = false;
@@ -3420,8 +3974,10 @@ impl Sketch2D {
                                         let mut step_in_bounds = true;
                                         for (k, &g) in vars.iter().enumerate() {
                                             let mut cand = x_try_best[k] + alpha * dx[k];
-                                            if is_rad_var[g] && cand < 0.05 {
-                                                cand = 0.05;
+                                            if let Some(min_v) = var_min[g] {
+                                                if cand < min_v {
+                                                    cand = min_v;
+                                                }
                                             }
                                             if !cand.is_finite() || cand.abs() > MAX_SKETCH_DIM_MM {
                                                 step_in_bounds = false;
@@ -3510,11 +4066,13 @@ impl Sketch2D {
                 }
             }
 
-            // Project radius variables to valid physical domain (>= 0.05 mm) BEFORE evaluating
+            // Project radius variables to valid physical domain BEFORE evaluating
             // final residuals and status so write-back can never silently invalidate a FullyDefined report.
             for &g in vars {
-                if is_rad_var[g] && x_vec[g].is_finite() && x_vec[g] < 0.05 {
-                    x_vec[g] = 0.05;
+                if let Some(min_v) = var_min[g] {
+                    if x_vec[g].is_finite() && x_vec[g] < min_v {
+                        x_vec[g] = min_v;
+                    }
                 }
             }
 
@@ -3626,6 +4184,16 @@ impl Sketch2D {
                             }
                         }
                     }
+                    SketchEntity::Ellipse { id, rx, ry, .. } => {
+                        if let Some(&(rx_idx, ry_idx)) = sys.var_map_ellipse.get(id) {
+                            if x_vec[rx_idx].is_finite() && x_vec[rx_idx] <= MAX_SKETCH_DIM_MM {
+                                *rx = x_vec[rx_idx].clamp(1e-3, MAX_SKETCH_DIM_MM);
+                            }
+                            if x_vec[ry_idx].is_finite() && x_vec[ry_idx] <= MAX_SKETCH_DIM_MM {
+                                *ry = x_vec[ry_idx].clamp(1e-3, MAX_SKETCH_DIM_MM);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3693,28 +4261,28 @@ impl Sketch2D {
         let mut entity_status = HashMap::new();
         for ent in &self.entities {
             let eid = ent.id();
-            let mut st = match *ent {
+            let mut st = match ent {
                 SketchEntity::Point { id, fixed, .. } => {
-                    if fixed {
-                        if conflicting_entities.contains(&id) {
+                    if *fixed {
+                        if conflicting_entities.contains(id) {
                             SolveStatus::Inconsistent
-                        } else if redundant_entities.contains(&id) {
+                        } else if redundant_entities.contains(id) {
                             SolveStatus::OverDefined
                         } else {
                             SolveStatus::FullyDefined
                         }
                     } else {
-                        point_status(id)
+                        point_status(*id)
                     }
                 }
                 SketchEntity::Line { start, end, .. } => {
-                    merge_solve_status(point_status(start), point_status(end))
+                    merge_solve_status(point_status(*start), point_status(*end))
                 }
                 SketchEntity::Circle { id, center, .. } => {
-                    let cs = point_status(center);
+                    let cs = point_status(*center);
                     let rs = sys
                         .var_map_rad
-                        .get(&id)
+                        .get(id)
                         .map(|&idx| var_status[idx])
                         .unwrap_or(SolveStatus::UnderDefined);
                     merge_solve_status(cs, rs)
@@ -3722,11 +4290,37 @@ impl Sketch2D {
                 SketchEntity::Arc {
                     center, start, end, ..
                 } => merge_solve_status(
-                    merge_solve_status(point_status(center), point_status(start)),
-                    point_status(end),
+                    merge_solve_status(point_status(*center), point_status(*start)),
+                    point_status(*end),
                 ),
+                SketchEntity::Ellipse { id, center, .. } => {
+                    let cs = point_status(*center);
+                    let rs = sys
+                        .var_map_ellipse
+                        .get(id)
+                        .map(|&(rxi, ryi)| merge_solve_status(var_status[rxi], var_status[ryi]))
+                        .unwrap_or(SolveStatus::UnderDefined);
+                    if non_finite_entities.contains(id) {
+                        SolveStatus::Inconsistent
+                    } else {
+                        merge_solve_status(cs, rs)
+                    }
+                }
+                SketchEntity::Spline {
+                    id, control_points, ..
+                } => {
+                    if non_finite_entities.contains(id) {
+                        SolveStatus::Inconsistent
+                    } else {
+                        control_points
+                            .iter()
+                            .fold(SolveStatus::FullyDefined, |acc, &pid| {
+                                merge_solve_status(acc, point_status(pid))
+                            })
+                    }
+                }
                 SketchEntity::Rectangle { id, .. } | SketchEntity::Slot { id, .. } => {
-                    if invalid_primitives.contains(&id) {
+                    if invalid_primitives.contains(id) {
                         SolveStatus::Inconsistent
                     } else {
                         SolveStatus::FullyDefined
@@ -4083,18 +4677,74 @@ impl Sketch2D {
             if ent.is_construction() {
                 continue;
             }
-            match *ent {
+            match ent {
                 SketchEntity::Circle {
                     id, center, radius, ..
                 } => {
-                    if is_valid_pos_dim(radius) {
-                        if let Some([cx, cy]) = self.point_coords(center) {
+                    if is_valid_pos_dim(*radius) {
+                        if let Some([cx, cy]) = self.point_coords(*center) {
                             if is_valid_coord(cx) && is_valid_coord(cy) {
                                 profiles.push(ClosedProfile2D::Circle {
-                                    entity_id: id,
+                                    entity_id: *id,
                                     cx,
                                     cy,
-                                    radius,
+                                    radius: *radius,
+                                });
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Ellipse {
+                    id,
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if is_valid_ellipse_radius(*rx)
+                        && is_valid_ellipse_radius(*ry)
+                        && rotation_rad.is_finite()
+                    {
+                        if let Some([cx, cy]) = self.point_coords(*center) {
+                            if is_valid_coord(cx) && is_valid_coord(cy) {
+                                profiles.push(ClosedProfile2D::Ellipse {
+                                    entity_id: *id,
+                                    cx,
+                                    cy,
+                                    rx: *rx,
+                                    ry: *ry,
+                                    rotation_rad: *rotation_rad,
+                                });
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Spline {
+                    id,
+                    control_points,
+                    closed: true,
+                    ..
+                } => {
+                    if control_points.len() >= 3 {
+                        let mut pts = Vec::with_capacity(control_points.len());
+                        let mut valid = true;
+                        for &pid in control_points {
+                            if let Some(xy) = self.point_coords(pid) {
+                                if is_valid_xy(xy) {
+                                    pts.push(xy);
+                                    continue;
+                                }
+                            }
+                            valid = false;
+                            break;
+                        }
+                        if valid {
+                            let sampled = evaluate_spline_2d(&pts, true, 8);
+                            if sampled.len() >= 3 && polygon_signed_area(&sampled).abs() > 1e-6 {
+                                profiles.push(ClosedProfile2D::BSplineLoop {
+                                    entity_id: *id,
+                                    control_points: pts,
                                 });
                             }
                         }
@@ -4108,13 +4758,13 @@ impl Sketch2D {
                     height,
                     ..
                 } => {
-                    if !is_valid_rectangle(cx, cy, width, height) {
+                    if !is_valid_rectangle(*cx, *cy, *width, *height) {
                         continue;
                     }
                     let hw = width * 0.5;
                     let hh = height * 0.5;
                     profiles.push(ClosedProfile2D::Polygon {
-                        entity_ids: vec![id],
+                        entity_ids: vec![*id],
                         points: vec![
                             [cx - hw, cy - hh],
                             [cx + hw, cy - hh],
@@ -4132,7 +4782,7 @@ impl Sketch2D {
                     width,
                     ..
                 } => {
-                    if !is_valid_slot(x1, y1, x2, y2, width) {
+                    if !is_valid_slot(*x1, *y1, *x2, *y2, *width) {
                         continue;
                     }
                     let dx = x2 - x1;
@@ -4141,9 +4791,9 @@ impl Sketch2D {
                     let r = (width * 0.5).max(0.2);
                     if len < 1e-4 {
                         profiles.push(ClosedProfile2D::Circle {
-                            entity_id: id,
-                            cx: x1,
-                            cy: y1,
+                            entity_id: *id,
+                            cx: *x1,
+                            cy: *y1,
                             radius: r,
                         });
                     } else {
@@ -4158,7 +4808,7 @@ impl Sketch2D {
                         let b1 = [x1 - nx * r, y1 - ny * r];
                         let m1 = [x1 - ux * r, y1 - uy * r];
                         profiles.push(ClosedProfile2D::WireLoop {
-                            entity_ids: vec![id],
+                            entity_ids: vec![*id],
                             segments: vec![
                                 WireSegment2D::Line { start: a1, end: a2 },
                                 WireSegment2D::Arc3Pt {
@@ -4214,13 +4864,17 @@ impl Sketch2D {
         let pieces: Vec<EdgePiece> = self
             .entities
             .iter()
-            .filter_map(|e| match *e {
+            .filter_map(|e| match e {
                 SketchEntity::Line {
                     id,
                     start,
                     end,
                     construction: false,
-                } => Some(EdgePiece::Line { id, start, end }),
+                } => Some(EdgePiece::Line {
+                    id: *id,
+                    start: *start,
+                    end: *end,
+                }),
                 SketchEntity::Arc {
                     id,
                     center,
@@ -4229,11 +4883,11 @@ impl Sketch2D {
                     ccw,
                     construction: false,
                 } => Some(EdgePiece::Arc {
-                    id,
-                    center,
-                    start,
-                    end,
-                    ccw,
+                    id: *id,
+                    center: *center,
+                    start: *start,
+                    end: *end,
+                    ccw: *ccw,
                 }),
                 _ => None,
             })
@@ -4250,13 +4904,13 @@ impl Sketch2D {
             for ent in &self.entities {
                 if let SketchEntity::Point {
                     id, x, y, fixed, ..
-                } = *ent
+                } = ent
                 {
                     if x.is_finite() && y.is_finite() {
                         let idx = pt_xy.len();
-                        pt_to_idx.insert(id, idx);
-                        pt_xy.push([x, y]);
-                        pt_fixed.push(fixed);
+                        pt_to_idx.insert(*id, idx);
+                        pt_xy.push([*x, *y]);
+                        pt_fixed.push(*fixed);
                     }
                 }
             }
@@ -4606,6 +5260,310 @@ impl Sketch2D {
 
         profiles
     }
+
+    /// Computes the exact 2D axis-aligned bounding box `([min_x, min_y], [max_x, max_y])`
+    /// covering all valid finite entities in the sketch, or `None` if empty.
+    pub fn bounding_box(&self) -> Option<([f64; 2], [f64; 2])> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut include = |x: f64, y: f64| {
+            if is_valid_coord(x) && is_valid_coord(y) {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        };
+
+        for ent in &self.entities {
+            match ent {
+                SketchEntity::Point { x, y, .. } => {
+                    include(*x, *y);
+                }
+                SketchEntity::Line { start, end, .. } => {
+                    if let Some([x, y]) = self.point_coords(*start) {
+                        include(x, y);
+                    }
+                    if let Some([x, y]) = self.point_coords(*end) {
+                        include(x, y);
+                    }
+                }
+                SketchEntity::Circle { center, radius, .. } => {
+                    if is_valid_pos_dim(*radius) {
+                        if let Some([cx, cy]) = self.point_coords(*center) {
+                            include(cx - *radius, cy - *radius);
+                            include(cx + *radius, cy + *radius);
+                        }
+                    }
+                }
+                SketchEntity::Arc {
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    ..
+                } => {
+                    if let (Some(c), Some(s), Some(e)) = (
+                        self.point_coords(*center),
+                        self.point_coords(*start),
+                        self.point_coords(*end),
+                    ) {
+                        include(s[0], s[1]);
+                        include(e[0], e[1]);
+                        let mid = arc_midpoint(c, s, e, *ccw);
+                        include(mid[0], mid[1]);
+                        let r = (s[0] - c[0]).hypot(s[1] - c[1]);
+                        if is_valid_pos_dim(r) {
+                            let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+                            let sweep = arc_sweep_angle(c, s, e, *ccw);
+                            for k in 0..4 {
+                                let ca = (k as f64) * std::f64::consts::FRAC_PI_2;
+                                let delta = if *ccw {
+                                    (ca - a0).rem_euclid(std::f64::consts::TAU)
+                                } else {
+                                    -((a0 - ca).rem_euclid(std::f64::consts::TAU))
+                                };
+                                let on_arc = if *ccw {
+                                    delta <= sweep + 1e-9
+                                } else {
+                                    delta >= sweep - 1e-9
+                                };
+                                if on_arc {
+                                    include(c[0] + r * ca.cos(), c[1] + r * ca.sin());
+                                }
+                            }
+                        }
+                    }
+                }
+                SketchEntity::Rectangle {
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    ..
+                } => {
+                    if is_valid_rectangle(*cx, *cy, *width, *height) {
+                        let hw = width * 0.5;
+                        let hh = height * 0.5;
+                        include(cx - hw, cy - hh);
+                        include(cx + hw, cy + hh);
+                    }
+                }
+                SketchEntity::Slot {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    ..
+                } => {
+                    if is_valid_slot(*x1, *y1, *x2, *y2, *width) {
+                        let r = width * 0.5;
+                        include(x1 - r, y1 - r);
+                        include(x1 + r, y1 + r);
+                        include(x2 - r, y2 - r);
+                        include(x2 + r, y2 + r);
+                    }
+                }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => {
+                    if is_valid_ellipse_radius(*rx)
+                        && is_valid_ellipse_radius(*ry)
+                        && rotation_rad.is_finite()
+                    {
+                        if let Some([cx, cy]) = self.point_coords(*center) {
+                            let (sr, cr) = rotation_rad.sin_cos();
+                            let hx = (rx * cr).hypot(ry * sr);
+                            let hy = (rx * sr).hypot(ry * cr);
+                            include(cx - hx, cy - hy);
+                            include(cx + hx, cy + hy);
+                        }
+                    }
+                }
+                SketchEntity::Spline {
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let mut pts = Vec::with_capacity(control_points.len());
+                    for &pid in control_points {
+                        if let Some(xy) = self.point_coords(pid) {
+                            if is_valid_xy(xy) {
+                                include(xy[0], xy[1]);
+                                pts.push(xy);
+                            }
+                        }
+                    }
+                    if pts.len() >= 2 {
+                        for p in evaluate_spline_2d(&pts, *closed, 16) {
+                            include(p[0], p[1]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            Some(([min_x, min_y], [max_x, max_y]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Samples `segments` evenly spaced parameter points along an analytical 2D ellipse
+/// centered at `(cx, cy)` with semi-axes `rx`, `ry` and CCW rotation `rotation_rad`.
+pub fn sample_ellipse_points(
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    rotation_rad: f64,
+    segments: usize,
+) -> Vec<[f64; 2]> {
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !rotation_rad.is_finite()
+        || rx <= 0.0
+        || ry <= 0.0
+        || segments == 0
+    {
+        return Vec::new();
+    }
+    let n = segments.clamp(3, 4096);
+    let (sin_r, cos_r) = rotation_rad.sin_cos();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let theta = (i as f64) * std::f64::consts::TAU / (n as f64);
+        let lx = rx * theta.cos();
+        let ly = ry * theta.sin();
+        out.push([cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r]);
+    }
+    out
+}
+
+/// Evaluates a deterministic C1-continuous centripetal Catmull-Rom / interpolating cubic spline
+/// through `pts` with `samples_per_span` subdivisions per span.
+pub fn evaluate_spline_2d(
+    pts: &[[f64; 2]],
+    closed: bool,
+    samples_per_span: usize,
+) -> Vec<[f64; 2]> {
+    if pts.is_empty() || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Vec::new();
+    }
+    if pts.len() == 1 {
+        return vec![pts[0]];
+    }
+    let steps = samples_per_span.clamp(1, 256);
+    let n = pts.len();
+    if n == 2 {
+        let mut out = Vec::with_capacity(if closed { 2 * steps } else { steps + 1 });
+        for s in 0..steps {
+            let u = s as f64 / steps as f64;
+            out.push([
+                pts[0][0] + (pts[1][0] - pts[0][0]) * u,
+                pts[0][1] + (pts[1][1] - pts[0][1]) * u,
+            ]);
+        }
+        if closed {
+            for s in 0..steps {
+                let u = s as f64 / steps as f64;
+                out.push([
+                    pts[1][0] + (pts[0][0] - pts[1][0]) * u,
+                    pts[1][1] + (pts[0][1] - pts[1][1]) * u,
+                ]);
+            }
+        } else {
+            out.push(pts[1]);
+        }
+        return out;
+    }
+
+    if closed {
+        let mut out = Vec::with_capacity(n * steps);
+        for i in 0..n {
+            let p0 = pts[(i + n - 1) % n];
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % n];
+            let p3 = pts[(i + 2) % n];
+            for s in 0..steps {
+                let u = s as f64 / steps as f64;
+                out.push(catmull_rom_2d(p0, p1, p2, p3, u));
+            }
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity((n - 1) * steps + 1);
+        for i in 0..(n - 1) {
+            let p1 = pts[i];
+            let p2 = pts[i + 1];
+            let p0 = if i == 0 {
+                [2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1]]
+            } else {
+                pts[i - 1]
+            };
+            let p3 = if i + 2 >= n {
+                [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1]]
+            } else {
+                pts[i + 2]
+            };
+            for s in 0..steps {
+                let u = s as f64 / steps as f64;
+                out.push(catmull_rom_2d(p0, p1, p2, p3, u));
+            }
+        }
+        out.push(pts[n - 1]);
+        out
+    }
+}
+
+fn catmull_rom_2d(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], u: f64) -> [f64; 2] {
+    let dist = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let lerp2 =
+        |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    let d12 = dist(p1, p2);
+    if d12 < 1e-9 {
+        return lerp2(p1, p2, u);
+    }
+    let dt01 = dist(p0, p1).sqrt().max(1e-6);
+    let dt12 = d12.sqrt();
+    let dt23 = dist(p2, p3).sqrt().max(1e-6);
+
+    let t0 = 0.0;
+    let t1 = dt01;
+    let t2 = t1 + dt12;
+    let t3 = t2 + dt23;
+    let t = t1 + u * (t2 - t1);
+
+    let a1 = lerp2(p0, p1, (t - t0) / (t1 - t0));
+    let a2 = lerp2(p1, p2, (t - t1) / (t2 - t1));
+    let a3 = lerp2(p2, p3, (t - t2) / (t3 - t2));
+    let b1 = lerp2(a1, a2, (t - t0) / (t2 - t0));
+    let b2 = lerp2(a2, a3, (t - t1) / (t3 - t1));
+    lerp2(b1, b2, (t - t1) / (t2 - t1))
+}
+
+fn polygon_signed_area(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut area = 0.0_f64;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area += 0.5 * (a[0] * b[1] - b[0] * a[1]);
+    }
+    area
 }
 
 const ANGLE_ORDER_BUCKETS: u64 = 1_000_000_000;
@@ -4773,6 +5731,10 @@ fn is_valid_pos_dim(v: f64) -> bool {
     v.is_finite() && v > 1e-4 && v <= MAX_SKETCH_DIM_MM
 }
 
+fn is_valid_ellipse_radius(v: f64) -> bool {
+    v.is_finite() && v > 1e-3 && v <= MAX_SKETCH_DIM_MM
+}
+
 fn is_valid_rectangle(cx: f64, cy: f64, width: f64, height: f64) -> bool {
     is_valid_coord(cx) && is_valid_coord(cy) && is_valid_pos_dim(width) && is_valid_pos_dim(height)
 }
@@ -4861,20 +5823,23 @@ fn collect_constraint_expanded_entities(
         out.insert(eid);
         for ent in &sketch.entities {
             if ent.id() == eid {
-                match *ent {
+                match ent {
                     SketchEntity::Line { start, end, .. } => {
-                        out.insert(start);
-                        out.insert(end);
+                        out.insert(*start);
+                        out.insert(*end);
                     }
-                    SketchEntity::Circle { center, .. } => {
-                        out.insert(center);
+                    SketchEntity::Circle { center, .. } | SketchEntity::Ellipse { center, .. } => {
+                        out.insert(*center);
                     }
                     SketchEntity::Arc {
                         center, start, end, ..
                     } => {
-                        out.insert(center);
-                        out.insert(start);
-                        out.insert(end);
+                        out.insert(*center);
+                        out.insert(*start);
+                        out.insert(*end);
+                    }
+                    SketchEntity::Spline { control_points, .. } => {
+                        out.extend(control_points.iter().copied());
                     }
                     _ => {}
                 }
@@ -5276,6 +6241,7 @@ pub(crate) struct System {
     compiled: Vec<Compiled>,
     var_map_pt: HashMap<EntityId, usize>,
     var_map_rad: HashMap<EntityId, usize>,
+    var_map_ellipse: HashMap<EntityId, (usize, usize)>,
 }
 
 fn push_var_idx(locals: &mut Vec<usize>, g: usize) {
@@ -8012,5 +8978,383 @@ mod tests {
         assert!(!sk.trim_segment_at(lid, f64::NAN, 0.0));
         assert!(!sk.trim_segment_at(lid, 10.0, f64::INFINITY));
         assert_eq!(sk.entities.len(), before_count);
+    }
+
+    #[test]
+    fn v500_ellipse_validation_ops_concentric_and_json_roundtrip() {
+        let mut sk = Sketch2D::new();
+        // Validation rejects non-finite, tiny/non-positive, and out-of-bounds radii/coords
+        assert!(sk
+            .add_ellipse(f64::NAN, 0.0, 10.0, 5.0, 0.0, false)
+            .is_err());
+        assert!(sk.add_ellipse(0.0, 0.0, 1e-4, 5.0, 0.0, false).is_err());
+        assert!(sk.add_ellipse(0.0, 0.0, 10.0, -2.0, 0.0, false).is_err());
+        assert!(sk
+            .add_ellipse(0.0, 0.0, MAX_SKETCH_DIM_MM + 1.0, 5.0, 0.0, false)
+            .is_err());
+        assert!(sk
+            .add_ellipse(0.0, 0.0, 10.0, 5.0, f64::INFINITY, false)
+            .is_err());
+        assert!(
+            sk.entities.is_empty(),
+            "failed add_ellipse must not create orphan center points"
+        );
+
+        let rot = std::f64::consts::FRAC_PI_6; // 30 deg
+        let eid = sk
+            .add_ellipse(25.0, 10.0, 20.0, 10.0, rot, false)
+            .expect("valid ellipse");
+        let ent = sk.entities.iter().find(|e| e.entity_id() == eid).unwrap();
+        assert_eq!(ent.entity_id(), eid);
+        assert!(!ent.is_construction());
+
+        // Construction toggle & set_construction
+        assert!(sk.set_construction(eid, true));
+        assert!(sk.extract_profiles().is_empty());
+        assert!(sk.set_construction(eid, false));
+
+        // extract_profiles emits ClosedProfile2D::Ellipse
+        let profs = sk.extract_profiles();
+        assert_eq!(profs.len(), 1);
+        match &profs[0] {
+            ClosedProfile2D::Ellipse {
+                entity_id,
+                cx,
+                cy,
+                rx,
+                ry,
+                rotation_rad,
+            } => {
+                assert_eq!(*entity_id, eid);
+                assert!((*cx - 25.0).abs() < 1e-9);
+                assert!((*cy - 10.0).abs() < 1e-9);
+                assert!((*rx - 20.0).abs() < 1e-9);
+                assert!((*ry - 10.0).abs() < 1e-9);
+                assert!((*rotation_rad - rot).abs() < 1e-9);
+            }
+            other => panic!("expected ClosedProfile2D::Ellipse, got {other:?}"),
+        }
+
+        // Exact analytical bounding box of rotated ellipse
+        let (bb_min, bb_max) = sk.bounding_box().expect("non-empty bbox");
+        let expected_hx = (20.0 * rot.cos()).hypot(10.0 * rot.sin());
+        let expected_hy = (20.0 * rot.sin()).hypot(10.0 * rot.cos());
+        assert!((bb_min[0] - (25.0 - expected_hx)).abs() < 1e-6);
+        assert!((bb_max[0] - (25.0 + expected_hx)).abs() < 1e-6);
+        assert!((bb_min[1] - (10.0 - expected_hy)).abs() < 1e-6);
+        assert!((bb_max[1] - (10.0 + expected_hy)).abs() < 1e-6);
+
+        // sample_ellipse_points lies analytically on rotated ellipse
+        let sampled = sample_ellipse_points(25.0, 10.0, 20.0, 10.0, rot, 64);
+        assert_eq!(sampled.len(), 64);
+        let (sr, cr) = rot.sin_cos();
+        for p in &sampled {
+            let dx = p[0] - 25.0;
+            let dy = p[1] - 10.0;
+            let lx = dx * cr + dy * sr;
+            let ly = -dx * sr + dy * cr;
+            let eq = (lx / 20.0).powi(2) + (ly / 10.0).powi(2);
+            assert!((eq - 1.0).abs() < 1e-9, "point off ellipse: eq={eq}");
+        }
+
+        // offset_all creates rx + d, ry + d
+        assert_eq!(sk.offset_all(5.0), 1);
+        let profs_after_offset = sk.extract_profiles();
+        assert_eq!(profs_after_offset.len(), 2);
+        assert!(profs_after_offset.iter().any(|p| matches!(
+            p,
+            ClosedProfile2D::Ellipse { rx, ry, .. }
+            if (*rx - 25.0).abs() < 1e-9 && (*ry - 15.0).abs() < 1e-9
+        )));
+        // Inward offset exceeding minor axis is safely skipped
+        assert_eq!(sk.offset_all(-100.0), 0);
+
+        // mirror_all mirrors center x -> -x and rotation -> -rot
+        assert_eq!(sk.mirror_all(true), 2);
+        let profs_after_mirror = sk.extract_profiles();
+        assert_eq!(profs_after_mirror.len(), 4);
+        assert!(profs_after_mirror.iter().any(|p| matches!(
+            p,
+            ClosedProfile2D::Ellipse { cx, cy, rx, ry, rotation_rad, .. }
+            if (*cx + 25.0).abs() < 1e-6
+                && (*cy - 10.0).abs() < 1e-6
+                && (*rx - 20.0).abs() < 1e-6
+                && (*ry - 10.0).abs() < 1e-6
+                && (*rotation_rad + rot).abs() < 1e-6
+        )));
+
+        // Concentric constraint between fixed Circle and free Ellipse solves center accurately
+        let mut sk_conc = Sketch2D::new();
+        let c1 = sk_conc.add_circle(12.0, -7.0, 15.0, false);
+        let c1_center = sk_conc
+            .entities
+            .iter()
+            .find_map(|e| match e {
+                SketchEntity::Circle { id, center, .. } if *id == c1 => Some(*center),
+                _ => None,
+            })
+            .unwrap();
+        assert!(sk_conc.set_point_fixed(c1_center, true));
+        sk_conc.add_constraint(SketchConstraint::Radius {
+            id: 0,
+            circle: c1,
+            value: 15.0,
+        });
+        let e2 = sk_conc
+            .add_ellipse(40.0, 22.0, 18.0, 8.0, 0.25, false)
+            .unwrap();
+        let e2_center = sk_conc
+            .entities
+            .iter()
+            .find_map(|e| match e {
+                SketchEntity::Ellipse { id, center, .. } if *id == e2 => Some(*center),
+                _ => None,
+            })
+            .unwrap();
+        sk_conc.add_constraint(SketchConstraint::Concentric {
+            id: 0,
+            circle_a: c1,
+            circle_b: e2,
+        });
+        assert!(sk_conc.validate_inputs().is_empty());
+        let rep = sk_conc.solve();
+        assert!(rep.max_residual < 1e-6, "res={}", rep.max_residual);
+        assert_eq!(
+            rep.degrees_of_freedom, 2,
+            "only ellipse rx & ry remain free"
+        );
+        let solved_c = sk_conc.point_coords(e2_center).unwrap();
+        assert!((solved_c[0] - 12.0).abs() < 1e-6);
+        assert!((solved_c[1] + 7.0).abs() < 1e-6);
+
+        // Linear & circular pattern support for Ellipse
+        let mut sk_pat = Sketch2D::new();
+        sk_pat.add_ellipse(20.0, 0.0, 6.0, 3.0, 0.0, false).unwrap();
+        assert_eq!(sk_pat.linear_pattern_all(2, 30.0, 1, 0.0), 1);
+        assert_eq!(sk_pat.circular_pattern_all(0.0, 0.0, 4, 360.0), 6);
+        assert_eq!(sk_pat.extract_profiles().len(), 8);
+
+        // JSON roundtrip (including backward-compatible defaults)
+        let json = serde_json::to_string(&sk).expect("serialize Sketch2D with ellipses");
+        let restored: Sketch2D = serde_json::from_str(&json).expect("deserialize Sketch2D");
+        assert_eq!(restored.extract_profiles().len(), 4);
+    }
+
+    #[test]
+    fn v500_spline_open_closed_smoothness_profiles_mirror_and_json_roundtrip() {
+        let mut sk = Sketch2D::new();
+        // Validation checks
+        assert!(sk.add_spline(&[[0.0, 0.0]], false, false).is_err());
+        assert!(sk
+            .add_spline(&[[0.0, 0.0], [10.0, 0.0]], true, false)
+            .is_err());
+        assert!(sk
+            .add_spline(&[[0.0, 0.0], [f64::NAN, 5.0]], false, false)
+            .is_err());
+        assert!(
+            sk.entities.is_empty(),
+            "failed add_spline must not create orphan points"
+        );
+
+        // Closed spline (4 control points forming an off-axis organic loop)
+        let closed_pts = [[10.0, 0.0], [30.0, 0.0], [30.0, 20.0], [10.0, 20.0]];
+        let closed_id = sk
+            .add_spline(&closed_pts, true, false)
+            .expect("closed spline");
+        // Open spline (3 control points)
+        let open_pts = [[40.0, 0.0], [50.0, 15.0], [60.0, 5.0]];
+        let open_id = sk.add_spline(&open_pts, false, false).expect("open spline");
+
+        // Evaluate smoothness and exact interpolation at control points
+        let eval_closed = evaluate_spline_2d(&closed_pts, true, 16);
+        assert_eq!(eval_closed.len(), 64);
+        for (idx, &cp) in closed_pts.iter().enumerate() {
+            let p = eval_closed[idx * 16];
+            assert!((p[0] - cp[0]).abs() < 1e-9 && (p[1] - cp[1]).abs() < 1e-9);
+        }
+        // Check consecutive chord lengths & turning angles stay smooth
+        for i in 0..eval_closed.len() {
+            let a = eval_closed[i];
+            let b = eval_closed[(i + 1) % eval_closed.len()];
+            let c = eval_closed[(i + 2) % eval_closed.len()];
+            let v1 = [b[0] - a[0], b[1] - a[1]];
+            let v2 = [c[0] - b[0], c[1] - b[1]];
+            let l1 = v1[0].hypot(v1[1]);
+            let l2 = v2[0].hypot(v2[1]);
+            assert!(l1 > 0.1 && l2 > 0.1);
+            let cos_turn = ((v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)).clamp(-1.0, 1.0);
+            assert!(
+                cos_turn > 0.9,
+                "expected smooth curve (small turning angle), cos={cos_turn}"
+            );
+        }
+
+        let eval_open = evaluate_spline_2d(&open_pts, false, 12);
+        assert_eq!(eval_open.len(), 25);
+        assert!((eval_open[0][0] - 40.0).abs() < 1e-9);
+        assert!((eval_open.last().unwrap()[0] - 60.0).abs() < 1e-9);
+
+        // extract_profiles emits BSplineLoop ONLY for closed non-construction spline
+        let profs = sk.extract_profiles();
+        assert_eq!(profs.len(), 1);
+        match &profs[0] {
+            ClosedProfile2D::BSplineLoop {
+                entity_id,
+                control_points,
+            } => {
+                assert_eq!(*entity_id, closed_id);
+                assert_eq!(control_points.len(), 4);
+            }
+            other => panic!("expected BSplineLoop, got {other:?}"),
+        }
+
+        // Construction flag excludes spline from profiles
+        assert!(sk.set_construction(closed_id, true));
+        assert!(sk.extract_profiles().is_empty());
+        assert!(sk.set_construction(closed_id, false));
+
+        // solve() tracks control-point DOFs cleanly (4 + 3 = 7 points => 14 DOF)
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::UnderDefined);
+        assert_eq!(rep.degrees_of_freedom, 14);
+        assert_eq!(
+            rep.entity_status.get(&open_id),
+            Some(&SolveStatus::UnderDefined)
+        );
+
+        // mirror_all mirrors both closed and open splines across Y-axis
+        assert_eq!(sk.mirror_all(true), 2);
+        let profs_mirrored = sk.extract_profiles();
+        assert_eq!(profs_mirrored.len(), 2);
+        assert!(profs_mirrored.iter().any(|p| matches!(
+            p,
+            ClosedProfile2D::BSplineLoop { control_points, .. }
+            if control_points.iter().all(|pt| pt[0] < 0.0)
+        )));
+
+        // Bounding box covers both original positive X and mirrored negative X
+        let (bb_min, bb_max) = sk.bounding_box().expect("bbox");
+        assert!(bb_min[0] <= -59.9);
+        assert!(bb_max[0] >= 59.9);
+
+        // JSON roundtrip
+        let json = serde_json::to_string(&sk).expect("serialize Sketch2D with splines");
+        let restored: Sketch2D = serde_json::from_str(&json).expect("deserialize Sketch2D");
+        assert_eq!(restored.extract_profiles().len(), 2);
+    }
+
+    #[test]
+    fn v500_sketch3d_line_chain_spline_helix_and_json_roundtrip() {
+        // 1) Connected Line3D chain (even with a reversed segment + ignored construction line)
+        let mut s3_chain = Sketch3D::new();
+        assert!(s3_chain
+            .add_line([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], false)
+            .is_err());
+        assert!(s3_chain
+            .add_line([f64::NAN, 0.0, 0.0], [10.0, 0.0, 0.0], false)
+            .is_err());
+        s3_chain
+            .add_line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], false)
+            .unwrap();
+        // Second segment reversed so chaining must stitch endpoint cleanly
+        s3_chain
+            .add_line([10.0, 20.0, 0.0], [10.0, 0.0, 0.0], false)
+            .unwrap();
+        s3_chain
+            .add_line([10.0, 20.0, 0.0], [10.0, 20.0, 30.0], false)
+            .unwrap();
+        s3_chain
+            .add_line([0.0, 0.0, 0.0], [0.0, 0.0, 100.0], true)
+            .unwrap();
+        let chain_polys = s3_chain.sample_spine_polylines(16);
+        assert_eq!(
+            chain_polys.len(),
+            1,
+            "3 connected Line3D segments form 1 chain"
+        );
+        assert_eq!(chain_polys[0].len(), 4);
+        assert!((s3_chain.total_length_mm() - 60.0).abs() < 1e-6);
+
+        // 2) Smooth 3D Spline3D curve
+        let mut s3_spline = Sketch3D::new();
+        assert!(s3_spline
+            .add_spline(&[[0.0, 0.0, 0.0]], false, false)
+            .is_err());
+        assert!(s3_spline
+            .add_spline(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], true, false)
+            .is_err());
+        s3_spline
+            .add_spline(
+                &[
+                    [0.0, 0.0, 0.0],
+                    [10.0, 10.0, 5.0],
+                    [20.0, 0.0, 15.0],
+                    [30.0, 10.0, 25.0],
+                ],
+                false,
+                false,
+            )
+            .unwrap();
+        let sp_polys = s3_spline.sample_spine_polylines(16);
+        assert_eq!(sp_polys.len(), 1);
+        assert_eq!(sp_polys[0].len(), 3 * 16 + 1);
+        assert!((sp_polys[0][0][0] - 0.0).abs() < 1e-9);
+        assert!((sp_polys[0].last().unwrap()[2] - 25.0).abs() < 1e-9);
+        assert!(s3_spline.total_length_mm() > 40.0);
+
+        // 3) Analytical Helix3D spring geometry + exact length within 1%
+        let mut s3_helix = Sketch3D::new();
+        assert!(s3_helix
+            .add_helix([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 10.0, 5.0, 4.0, true)
+            .is_err());
+        assert!(s3_helix
+            .add_helix([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 5.0, 4.0, true)
+            .is_err());
+        assert!(s3_helix
+            .add_helix([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, 5.0, 250.0, true)
+            .is_err());
+
+        let r = 12.0_f64;
+        let p = 6.0_f64;
+        let turns = 5.0_f64;
+        s3_helix
+            .add_helix([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], r, p, turns, true)
+            .unwrap();
+        let expected_len = turns * (std::f64::consts::TAU * r).hypot(p);
+        let actual_len = s3_helix.total_length_mm();
+        let rel_err = (actual_len - expected_len).abs() / expected_len;
+        assert!(
+            rel_err < 0.01,
+            "helix length {actual_len} vs exact {expected_len} (rel_err={rel_err})"
+        );
+        let helix_polys = s3_helix.sample_spine_polylines(32);
+        assert_eq!(helix_polys.len(), 1);
+        // Every point on the helix must lie at exact radius R from the axis line through (1, 2, z)
+        for pt in &helix_polys[0] {
+            let radial = (pt[0] - 1.0).hypot(pt[1] - 2.0);
+            assert!((radial - r).abs() < 1e-6, "radial={radial} != {r}");
+        }
+        assert!((helix_polys[0].first().unwrap()[2] - 3.0).abs() < 1e-6);
+        assert!((helix_polys[0].last().unwrap()[2] - (3.0 + turns * p)).abs() < 1e-6);
+
+        // JSON roundtrip for Sketch3D containing all 3 entity types
+        let mut combined = Sketch3D::new();
+        combined
+            .add_line([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], false)
+            .unwrap();
+        combined
+            .add_spline(
+                &[[0.0, 0.0, 0.0], [5.0, 5.0, 5.0], [10.0, 0.0, 10.0]],
+                false,
+                false,
+            )
+            .unwrap();
+        combined
+            .add_helix([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 8.0, 4.0, 3.0, false)
+            .unwrap();
+        let json = serde_json::to_string(&combined).expect("serialize Sketch3D");
+        let restored: Sketch3D = serde_json::from_str(&json).expect("deserialize Sketch3D");
+        assert_eq!(restored.entities.len(), 3);
+        assert!((restored.total_length_mm() - combined.total_length_mm()).abs() < 1e-9);
     }
 }

@@ -251,6 +251,48 @@ mod ffi {
         ) -> Result<UniquePtr<ShapeHandle>>;
 
         #[allow(clippy::too_many_arguments)]
+        fn make_extrude_ellipse_on_frame(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            cx: f64,
+            cy: f64,
+            rx: f64,
+            ry: f64,
+            rot_rad: f64,
+            height: f64,
+            symmetric: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_extrude_bspline_on_frame(
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+            ux: f64,
+            uy: f64,
+            uz: f64,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+            flat_xy: &[f64],
+            height: f64,
+            symmetric: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
         fn extrude_wire_segments(
             ox: f64,
             oy: f64,
@@ -406,6 +448,17 @@ mod ffi {
         fn make_sweep_polygon(
             spine_xyz: &[f64],
             profile_xy: &[f64],
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_sweep_pipe_bspline(
+            flat_xyz: &[f64],
+            outer_r: f64,
+            inner_r: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_sweep_polygon_bspline(
+            flat_xyz: &[f64],
+            flat_profile_2d: &[f64],
         ) -> Result<UniquePtr<ShapeHandle>>;
 
         #[allow(clippy::too_many_arguments)]
@@ -1196,6 +1249,75 @@ impl BrepSolid {
         Ok(Self { inner })
     }
 
+    /// Extrudes an analytical OCCT `gp_Elips` on `frame` with center `(cx, cy)`,
+    /// semi-axes `(rx, ry)`, in-plane rotation `rot_rad`, and extrusion `height`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extrude_ellipse_on_frame(
+        frame: &PlaneFrame,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rot_rad: f64,
+        height: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        let inner = ffi::make_extrude_ellipse_on_frame(
+            frame.origin[0],
+            frame.origin[1],
+            frame.origin[2],
+            frame.normal[0],
+            frame.normal[1],
+            frame.normal[2],
+            frame.u_axis[0],
+            frame.u_axis[1],
+            frame.u_axis[2],
+            frame.v_axis[0],
+            frame.v_axis[1],
+            frame.v_axis[2],
+            cx,
+            cy,
+            rx,
+            ry,
+            rot_rad,
+            height,
+            symmetric,
+        )?;
+        Ok(Self { inner })
+    }
+
+    /// Extrudes a smooth periodic closed 2D B-Spline loop on `frame` via OCCT `GeomAPI_Interpolate`.
+    pub fn extrude_bspline_on_frame(
+        frame: &PlaneFrame,
+        points_2d: &[[f64; 2]],
+        height: f64,
+        symmetric: bool,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(points_2d.len() * 2);
+        for p in points_2d {
+            flat.push(p[0]);
+            flat.push(p[1]);
+        }
+        let inner = ffi::make_extrude_bspline_on_frame(
+            frame.origin[0],
+            frame.origin[1],
+            frame.origin[2],
+            frame.normal[0],
+            frame.normal[1],
+            frame.normal[2],
+            frame.u_axis[0],
+            frame.u_axis[1],
+            frame.u_axis[2],
+            frame.v_axis[0],
+            frame.v_axis[1],
+            frame.v_axis[2],
+            &flat,
+            height,
+            symmetric,
+        )?;
+        Ok(Self { inner })
+    }
+
     /// Extrudes a closed wire composed of analytical lines (`seg_types[i] == 0`) and
     /// 3-point circular arcs (`seg_types[i] == 1`), with 6 coordinates per segment.
     pub fn extrude_wire_segments(
@@ -1469,6 +1591,41 @@ impl BrepSolid {
         }
         Ok(Self {
             inner: ffi::make_sweep_polygon(&flat_spine, &flat_profile)?,
+        })
+    }
+
+    /// Sweeps a circular solid or hollow tube along a smooth C2-continuous 3D OCCT B-Spline spine
+    /// via `BRepOffsetAPI_MakePipeShell` (with automatic fallback for 2-point straight segments).
+    pub fn sweep_pipe_bspline(
+        spine: &[[f64; 3]],
+        outer_r: f64,
+        inner_r: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(spine.len() * 3);
+        for p in spine {
+            flat.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_sweep_pipe_bspline(&flat, outer_r, inner_r)?,
+        })
+    }
+
+    /// Sweeps an arbitrary closed 2D polygon profile along a smooth C2-continuous 3D OCCT B-Spline spine
+    /// via `BRepOffsetAPI_MakePipeShell` (with automatic fallback for 2-point straight segments).
+    pub fn sweep_polygon_bspline(
+        spine: &[[f64; 3]],
+        profile_2d: &[[f64; 2]],
+    ) -> Result<Self, KernelError> {
+        let mut flat_spine = Vec::with_capacity(spine.len() * 3);
+        for p in spine {
+            flat_spine.extend_from_slice(p);
+        }
+        let mut flat_profile = Vec::with_capacity(profile_2d.len() * 2);
+        for p in profile_2d {
+            flat_profile.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_sweep_polygon_bspline(&flat_spine, &flat_profile)?,
         })
     }
 
@@ -4960,5 +5117,220 @@ mod tests {
             step_text.contains("Left_Jaw_Alpha") && step_text.contains("Right_Jaw_Beta"),
             "XCAF assembly STEP must preserve both distinct names for shared TShape parts"
         );
+    }
+
+    #[test]
+    fn extrude_ellipse_on_frame_matches_exact_analytical_volume() {
+        // Case 1: rx > ry on Top plane, asymmetric extrusion
+        let frame_top = PlaneFrame::top();
+        let rx1 = 24.0;
+        let ry1 = 12.0;
+        let h1 = 15.0;
+        let solid1 =
+            BrepSolid::extrude_ellipse_on_frame(&frame_top, 0.0, 0.0, rx1, ry1, 0.0, h1, false)
+                .expect("extrude ellipse rx > ry");
+        assert!(solid1.validate_geometry_report().is_valid);
+        let mp1 = solid1.mass_properties();
+        assert_eq!(mp1.num_solids, 1);
+        let expected1 = std::f64::consts::PI * rx1 * ry1 * h1;
+        let rel_err1 = (mp1.volume_mm3 - expected1).abs() / expected1;
+        assert!(
+            rel_err1 < 1e-3,
+            "ellipse (rx > ry) volume mismatch: expected={expected1}, got={}, rel_err={rel_err1}",
+            mp1.volume_mm3
+        );
+        assert!((mp1.bbox_min[1] - 0.0).abs() < 1e-3);
+        assert!((mp1.bbox_max[1] - h1).abs() < 1e-3);
+
+        // Case 2: ry > rx (exercises major/minor swap + 90 deg rotation) + 30 deg rotation + symmetric
+        let frame_front = PlaneFrame::front();
+        let rx2 = 10.0;
+        let ry2 = 22.0;
+        let h2 = 18.0;
+        let rot_rad = 30.0_f64.to_radians();
+        let solid2 = BrepSolid::extrude_ellipse_on_frame(
+            &frame_front,
+            5.0,
+            -3.0,
+            rx2,
+            ry2,
+            rot_rad,
+            h2,
+            true,
+        )
+        .expect("extrude ellipse ry > rx rotated 30 deg symmetric");
+        assert!(solid2.validate_geometry_report().is_valid);
+        let mp2 = solid2.mass_properties();
+        assert_eq!(mp2.num_solids, 1);
+        let expected2 = std::f64::consts::PI * rx2 * ry2 * h2;
+        let rel_err2 = (mp2.volume_mm3 - expected2).abs() / expected2;
+        assert!(
+            rel_err2 < 1e-3,
+            "ellipse (ry > rx, rot=30deg) volume mismatch: expected={expected2}, got={}, rel_err={rel_err2}",
+            mp2.volume_mm3
+        );
+        assert!((mp2.bbox_min[2] + 0.5 * h2).abs() < 1e-3);
+        assert!((mp2.bbox_max[2] - 0.5 * h2).abs() < 1e-3);
+
+        // Verify analytical OCCT ellipse curve representation is preserved
+        let mesh2 = solid2.tessellate(0.25, 0.3);
+        assert!(
+            mesh2
+                .edges
+                .iter()
+                .any(|e| e.curve_type == CurveKind::Ellipse),
+            "extruded ellipse must expose analytical Ellipse edges"
+        );
+
+        // Validation checks
+        let err_r =
+            BrepSolid::extrude_ellipse_on_frame(&frame_top, 0.0, 0.0, 1e-4, 10.0, 0.0, 10.0, false)
+                .err()
+                .expect("tiny rx must fail");
+        assert_eq!(err_r.code, KernelErrorCode::InvalidInput);
+        let err_h =
+            BrepSolid::extrude_ellipse_on_frame(&frame_top, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, false)
+                .err()
+                .expect("zero height must fail");
+        assert_eq!(err_h.code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn extrude_bspline_on_frame_builds_smooth_watertight_solid() {
+        // 3-lobe smooth cam profile: r(theta) = 20 + 4 * cos(3*theta)
+        let n = 12usize;
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let theta = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+            let r = 20.0 + 4.0 * (3.0 * theta).cos();
+            pts.push([r * theta.cos(), r * theta.sin()]);
+        }
+
+        let frame = PlaneFrame::top().offset(5.0);
+        let height = 12.0;
+        let solid = BrepSolid::extrude_bspline_on_frame(&frame, &pts, height, false)
+            .expect("extrude closed B-Spline loop");
+        assert!(solid.validate_geometry_report().is_valid);
+        let mp = solid.mass_properties();
+        assert_eq!(mp.num_solids, 1);
+
+        // Analytical area of r(theta) = 20 + 4*cos(3*theta) is pi * (20^2 + 0.5 * 4^2) = 408 * pi
+        let expected_vol =
+            std::f64::consts::PI * (20.0_f64.powi(2) + 0.5 * 4.0_f64.powi(2)) * height;
+        let rel_err = (mp.volume_mm3 - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 0.03,
+            "closed B-Spline cam volume mismatch: expected={expected_vol}, got={}, rel_err={rel_err}",
+            mp.volume_mm3
+        );
+        assert!((mp.bbox_min[1] - 5.0).abs() < 1e-2);
+        assert!((mp.bbox_max[1] - 17.0).abs() < 1e-2);
+
+        let inside = solid.classify_points_in_solid(&[[0.0, 11.0, 0.0], [40.0, 11.0, 0.0]]);
+        assert_eq!(inside, vec![true, false]);
+
+        let mesh = solid.tessellate(0.25, 0.3);
+        assert!(
+            mesh.edges
+                .iter()
+                .any(|e| e.curve_type == CurveKind::BSpline),
+            "extruded B-Spline must preserve analytical BSpline edges"
+        );
+
+        // Also test symmetric extrusion when caller passes duplicated closing point
+        let mut pts_closed = pts.clone();
+        pts_closed.push(pts[0]);
+        let sym_solid = BrepSolid::extrude_bspline_on_frame(&frame, &pts_closed, height, true)
+            .expect("symmetric closed B-Spline with duplicated closing vertex");
+        assert!(sym_solid.validate_geometry_report().is_valid);
+        let sym_mp = sym_solid.mass_properties();
+        assert!((sym_mp.volume_mm3 - mp.volume_mm3).abs() / mp.volume_mm3 < 1e-4);
+        assert!((sym_mp.bbox_min[1] - (5.0 - 0.5 * height)).abs() < 1e-2);
+        assert!((sym_mp.bbox_max[1] - (5.0 + 0.5 * height)).abs() < 1e-2);
+
+        // Validation check: fewer than 3 points must fail cleanly
+        let err =
+            BrepSolid::extrude_bspline_on_frame(&frame, &[[0.0, 0.0], [10.0, 0.0]], 10.0, false)
+                .err()
+                .expect("2-point B-Spline must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn sweep_pipe_bspline_and_polygon_bspline_build_valid_3d_helical_spring() {
+        // 3D helical spring: R = 20 mm, pitch = 12 mm, 2.5 turns (60 smooth waypoints)
+        let radius = 20.0_f64;
+        let pitch = 12.0_f64;
+        let turns = 2.5_f64;
+        let steps = 60usize;
+        let mut helix = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let frac = (i as f64) / (steps as f64);
+            let angle = 2.0 * std::f64::consts::PI * turns * frac;
+            helix.push([
+                radius * angle.cos(),
+                pitch * turns * frac,
+                radius * angle.sin(),
+            ]);
+        }
+        let helix_len =
+            turns * ((2.0 * std::f64::consts::PI * radius).powi(2) + pitch.powi(2)).sqrt();
+
+        // 1) Solid circular helical spring wire (outer_r = 2.5 mm)
+        let wire_r = 2.5;
+        let spring_pipe = BrepSolid::sweep_pipe_bspline(&helix, wire_r, 0.0)
+            .expect("solid helical B-Spline pipe");
+        assert!(spring_pipe.validate_geometry_report().is_valid);
+        let mp_pipe = spring_pipe.mass_properties();
+        assert_eq!(mp_pipe.num_solids, 1);
+        let expected_pipe_vol = std::f64::consts::PI * wire_r * wire_r * helix_len;
+        let pipe_rel_err = (mp_pipe.volume_mm3 - expected_pipe_vol).abs() / expected_pipe_vol;
+        assert!(
+            pipe_rel_err < 0.02,
+            "helical pipe volume mismatch: expected={expected_pipe_vol}, got={}, rel_err={pipe_rel_err}",
+            mp_pipe.volume_mm3
+        );
+
+        // 2) Hollow helical tube (outer_r = 2.5 mm, inner_r = 1.2 mm)
+        let inner_r = 1.2;
+        let hollow_pipe = BrepSolid::sweep_pipe_bspline(&helix, wire_r, inner_r)
+            .expect("hollow helical B-Spline pipe");
+        assert!(hollow_pipe.validate_geometry_report().is_valid);
+        let mp_hollow = hollow_pipe.mass_properties();
+        assert_eq!(mp_hollow.num_solids, 1);
+        let expected_hollow_vol =
+            std::f64::consts::PI * (wire_r * wire_r - inner_r * inner_r) * helix_len;
+        let hollow_rel_err =
+            (mp_hollow.volume_mm3 - expected_hollow_vol).abs() / expected_hollow_vol;
+        assert!(
+            hollow_rel_err < 0.03,
+            "hollow helical pipe volume mismatch: expected={expected_hollow_vol}, got={}, rel_err={hollow_rel_err}",
+            mp_hollow.volume_mm3
+        );
+
+        // 3) Rectangular-section helical spring (4.0 mm x 3.0 mm die spring)
+        let rect_profile = [[-2.0, -1.5], [2.0, -1.5], [2.0, 1.5], [-2.0, 1.5]];
+        let spring_poly = BrepSolid::sweep_polygon_bspline(&helix, &rect_profile)
+            .expect("rectangular helical B-Spline polygon sweep");
+        assert!(spring_poly.validate_geometry_report().is_valid);
+        let mp_poly = spring_poly.mass_properties();
+        assert_eq!(mp_poly.num_solids, 1);
+        let expected_poly_vol = 4.0 * 3.0 * helix_len;
+        let poly_rel_err = (mp_poly.volume_mm3 - expected_poly_vol).abs() / expected_poly_vol;
+        assert!(
+            poly_rel_err < 0.03,
+            "helical polygon sweep volume mismatch: expected={expected_poly_vol}, got={}, rel_err={poly_rel_err}",
+            mp_poly.volume_mm3
+        );
+
+        // 4) 2-point straight segment fallback for both pipe and polygon B-Spline sweeps
+        let straight = [[0.0, 0.0, 0.0], [0.0, 25.0, 0.0]];
+        let straight_pipe =
+            BrepSolid::sweep_pipe_bspline(&straight, 3.0, 0.0).expect("2-pt pipe fallback");
+        assert!(straight_pipe.validate_geometry_report().is_valid);
+        let straight_poly = BrepSolid::sweep_polygon_bspline(&straight, &rect_profile)
+            .expect("2-pt polygon fallback");
+        assert!(straight_poly.validate_geometry_report().is_valid);
+        assert!((straight_poly.mass_properties().volume_mm3 - 4.0 * 3.0 * 25.0).abs() < 1.0);
     }
 }

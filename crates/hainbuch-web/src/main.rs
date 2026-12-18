@@ -867,6 +867,7 @@ fn preset_manifold() -> PartDocument {
         "Sweep1 (3D-Kühlkanal Ø12)",
         FeatureKind::SweepPipe {
             spine_points: vec![[-62.0, 15.0, -10.0], [0.0, 15.0, 14.0], [62.0, 15.0, -10.0]],
+            spine_sketch_3d_id: None,
             outer_dia_mm: 12.0,
             wall_mm: 0.0,
             cut: true,

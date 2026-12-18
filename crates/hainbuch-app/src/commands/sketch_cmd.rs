@@ -1,9 +1,11 @@
 //! Interactive Mouse-Driven 2D Sketch Tool State Machine & Intelligent Snap Engine.
 //! Supports Line (chain), Centerline (Hilfslinie), 2-Click Rectangle, Center+Radius Circle,
-//! 3-Point Arc, Slot, Regular Polygon, Point, Smart Dimension, Power Trim, Extend, Split,
-//! Drag-Solve, and automatic H/V inference.
+//! 3-Point Arc, 3-Click Ellipse, Multi-Click B-Spline, Slot, Regular Polygon, Point,
+//! Smart Dimension, Power Trim, Extend, Split, Drag-Solve, and automatic H/V inference.
 
-use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
+use hainbuch_sketch::{
+    evaluate_spline_2d, sample_ellipse_points, EntityId, Sketch2D, SketchConstraint, SketchEntity,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SketchTool {
@@ -13,6 +15,8 @@ pub enum SketchTool {
     Rectangle2Pt,
     CircleCenterRadius,
     Arc3Pt,
+    Ellipse,
+    Spline,
     Slot,
     Polygon,
     Point,
@@ -31,6 +35,8 @@ impl SketchTool {
             SketchTool::Rectangle2Pt => "Rechteck",
             SketchTool::CircleCenterRadius => "Kreis",
             SketchTool::Arc3Pt => "Bogen",
+            SketchTool::Ellipse => "Ellipse",
+            SketchTool::Spline => "B-Spline",
             SketchTool::Slot => "Langloch",
             SketchTool::Polygon => "Polygon",
             SketchTool::Point => "Punkt",
@@ -49,6 +55,12 @@ impl SketchTool {
             SketchTool::Rectangle2Pt => "Rechteck ueber 2 Eckpunkte mit H/V-Relationen",
             SketchTool::CircleCenterRadius => "Kreis ueber Mittelpunkt und Radius",
             SketchTool::Arc3Pt => "Kreisbogen ueber Start-, End- und Bogenpunkt (3 Klicks)",
+            SketchTool::Ellipse => {
+                "Ellipse (1. Klick Zentrum, 2. Klick Hauptachse, 3. Klick Nebenachse)"
+            }
+            SketchTool::Spline => {
+                "B-Spline ueber Kontrollpunkte (Startpunkt schliesst, Rechtsklick/Enter beendet)"
+            }
             SketchTool::Slot => "Langloch ueber 2 Mittelpunkte",
             SketchTool::Polygon => {
                 "Regelmaessiges Polygon (1. Klick Zentrum, 2. Klick Radius & Winkel)"
@@ -297,19 +309,19 @@ impl SketchEditorState {
         // Curves / shapes next
         let mut best: Option<(f64, EntityId)> = None;
         for e in &sk.entities {
-            let d = match *e {
+            let d = match e {
                 SketchEntity::Line { start, end, .. } => {
-                    match (sk.point_coords(start), sk.point_coords(end)) {
+                    match (sk.point_coords(*start), sk.point_coords(*end)) {
                         (Some(a), Some(b)) => dist_pt_seg([x, y], a, b),
                         _ => f64::INFINITY,
                     }
                 }
-                SketchEntity::Circle { center, radius, .. } => match sk.point_coords(center) {
-                    Some(c) => ((x - c[0]).hypot(y - c[1]) - radius).abs(),
+                SketchEntity::Circle { center, radius, .. } => match sk.point_coords(*center) {
+                    Some(c) => ((x - c[0]).hypot(y - c[1]) - *radius).abs(),
                     None => f64::INFINITY,
                 },
                 SketchEntity::Arc { center, start, .. } => {
-                    match (sk.point_coords(center), sk.point_coords(start)) {
+                    match (sk.point_coords(*center), sk.point_coords(*start)) {
                         (Some(c), Some(a)) => {
                             let r = (a[0] - c[0]).hypot(a[1] - c[1]);
                             ((x - c[0]).hypot(y - c[1]) - r).abs()
@@ -324,13 +336,13 @@ impl SketchEditorState {
                     height,
                     ..
                 } => {
-                    let hw = width * 0.5;
-                    let hh = height * 0.5;
+                    let hw = *width * 0.5;
+                    let hh = *height * 0.5;
                     let corners = [
-                        [cx - hw, cy - hh],
-                        [cx + hw, cy - hh],
-                        [cx + hw, cy + hh],
-                        [cx - hw, cy + hh],
+                        [*cx - hw, *cy - hh],
+                        [*cx + hw, *cy - hh],
+                        [*cx + hw, *cy + hh],
+                        [*cx - hw, *cy + hh],
                     ];
                     (0..4)
                         .map(|k| dist_pt_seg([x, y], corners[k], corners[(k + 1) % 4]))
@@ -344,8 +356,54 @@ impl SketchEditorState {
                     width,
                     ..
                 } => {
-                    let d_axis = dist_pt_seg([x, y], [x1, y1], [x2, y2]);
-                    (d_axis - width * 0.5).abs()
+                    let d_axis = dist_pt_seg([x, y], [*x1, *y1], [*x2, *y2]);
+                    (d_axis - *width * 0.5).abs()
+                }
+                SketchEntity::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    rotation_rad,
+                    ..
+                } => match sk.point_coords(*center) {
+                    Some(c) => {
+                        let pts = sample_ellipse_points(c[0], c[1], *rx, *ry, *rotation_rad, 48);
+                        if pts.len() < 2 {
+                            f64::INFINITY
+                        } else {
+                            (0..pts.len())
+                                .map(|k| dist_pt_seg([x, y], pts[k], pts[(k + 1) % pts.len()]))
+                                .fold(f64::INFINITY, f64::min)
+                        }
+                    }
+                    None => f64::INFINITY,
+                },
+                SketchEntity::Spline {
+                    control_points,
+                    closed,
+                    ..
+                } => {
+                    let ctrl: Vec<[f64; 2]> = control_points
+                        .iter()
+                        .filter_map(|&pid| sk.point_coords(pid))
+                        .collect();
+                    let sampled = evaluate_spline_2d(&ctrl, *closed, 10);
+                    if sampled.len() < 2 {
+                        f64::INFINITY
+                    } else {
+                        let mut min_d = sampled
+                            .windows(2)
+                            .map(|w| dist_pt_seg([x, y], w[0], w[1]))
+                            .fold(f64::INFINITY, f64::min);
+                        if *closed && sampled.len() >= 3 {
+                            min_d = min_d.min(dist_pt_seg(
+                                [x, y],
+                                *sampled.last().unwrap(),
+                                sampled[0],
+                            ));
+                        }
+                        min_d
+                    }
                 }
                 SketchEntity::Point { .. } => f64::INFINITY,
             };
@@ -521,6 +579,69 @@ impl SketchEditorState {
                     }
                 }
             }
+            SketchTool::Ellipse => {
+                if self.draft_pts.is_empty() {
+                    // 1st click: ellipse center
+                    self.draft_pts.push(([snap.x, snap.y], snap.point_id));
+                    false
+                } else if self.draft_pts.len() == 1 {
+                    // 2nd click: major axis endpoint (defines rx & rotation_rad)
+                    let c = self.draft_pts[0].0;
+                    if (snap.x - c[0]).hypot(snap.y - c[1]) > 0.25 {
+                        self.draft_pts.push(([snap.x, snap.y], snap.point_id));
+                    }
+                    false
+                } else {
+                    // 3rd click: minor semi-axis radius ry
+                    let c = self.draft_pts[0].0;
+                    let maj = self.draft_pts[1].0;
+                    let dx = maj[0] - c[0];
+                    let dy = maj[1] - c[1];
+                    let rx = dx.hypot(dy);
+                    let rot = dy.atan2(dx);
+                    let perp = ((snap.x - c[0]) * (-rot.sin()) + (snap.y - c[1]) * rot.cos()).abs();
+                    let ry = if perp > 0.25 {
+                        perp
+                    } else {
+                        (snap.x - c[0]).hypot(snap.y - c[1])
+                    };
+                    self.draft_pts.clear();
+                    if rx > 0.25 && ry > 0.25 {
+                        if let Ok(eid) = sk.add_ellipse(c[0], c[1], rx, ry, rot, false) {
+                            if c[0].hypot(c[1]) < 1e-4 {
+                                if let Some(SketchEntity::Ellipse { center, .. }) =
+                                    sk.entities.iter().find(|e| e.id() == eid)
+                                {
+                                    let center_id = *center;
+                                    sk.set_point_fixed(center_id, true);
+                                }
+                            }
+                            self.selected_entities = vec![eid];
+                            sk.solve();
+                            return true;
+                        }
+                    }
+                    false
+                }
+            }
+            SketchTool::Spline => {
+                // Close & commit when clicking back onto the 1st control point with >= 3 points
+                if self.draft_pts.len() >= 3 {
+                    let first = self.draft_pts[0].0;
+                    let d_snap = (snap.x - first[0]).hypot(snap.y - first[1]);
+                    let d_raw = (raw_x - first[0]).hypot(raw_y - first[1]);
+                    if d_snap <= hit_tol_mm || d_raw <= hit_tol_mm {
+                        return self.commit_spline(sk, true);
+                    }
+                }
+                if let Some(&(prev, _)) = self.draft_pts.last() {
+                    if (snap.x - prev[0]).hypot(snap.y - prev[1]) < 0.2 {
+                        return false;
+                    }
+                }
+                self.draft_pts.push(([snap.x, snap.y], snap.point_id));
+                false
+            }
             SketchTool::Slot => {
                 if let Some(&(p0_xy, _)) = self.draft_pts.first() {
                     if (snap.x - p0_xy[0]).hypot(snap.y - p0_xy[1]) > 0.5 {
@@ -652,6 +773,26 @@ impl SketchEditorState {
         }
     }
 
+    /// Commits pending `SketchTool::Spline` control points as either a closed (`>= 3` pts)
+    /// or open (`>= 2` pts) interpolating B-Spline entity.
+    pub fn commit_spline(&mut self, sk: &mut Sketch2D, closed: bool) -> bool {
+        let min_pts = if closed { 3 } else { 2 };
+        if self.draft_pts.len() < min_pts {
+            self.draft_pts.clear();
+            return false;
+        }
+        let pts: Vec<[f64; 2]> = self.draft_pts.iter().map(|(xy, _)| *xy).collect();
+        self.draft_pts.clear();
+        match sk.add_spline(&pts, closed, false) {
+            Ok(sid) => {
+                self.selected_entities = vec![sid];
+                sk.solve();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Commits the open Smart Dimension prompt into a real `SketchConstraint` and solves.
     pub fn apply_dim_prompt(&mut self, sk: &mut Sketch2D) -> bool {
         let Some(p) = self.dim_prompt.take() else {
@@ -679,8 +820,8 @@ impl SketchEditorState {
     }
 }
 
-/// Flips `construction: bool` on any selected Line/Circle/Arc/Rectangle/Slot/Point in `sk`
-/// so users can convert any sketch geometry to or from a Hilfslinie with 1 click.
+/// Flips `construction: bool` on any selected Line/Circle/Arc/Rectangle/Slot/Ellipse/Spline/Point
+/// in `sk` so users can convert any sketch geometry to or from a Hilfslinie with 1 click.
 /// Returns the number of entities whose construction flag was toggled.
 pub fn toggle_construction_for_entities(sk: &mut Sketch2D, ids: &[EntityId]) -> usize {
     let mut toggled = 0usize;
@@ -866,5 +1007,120 @@ mod tests {
             .find(|e| e.id() == circle)
             .unwrap()
             .is_construction());
+    }
+
+    #[test]
+    fn sketch_tool_ellipse_3click_and_toggle_construction() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState {
+            grid_snap_enabled: false,
+            ..Default::default()
+        };
+        ed.set_tool(SketchTool::Ellipse);
+        assert_eq!(SketchTool::Ellipse.label_de(), "Ellipse");
+
+        // 1st click: center (10, 5)
+        assert!(!ed.handle_click(&mut sk, 10.0, 5.0, 1.5, false));
+        // 2nd click: major axis point (30, 5) -> rx = 20, rot = 0
+        assert!(!ed.handle_click(&mut sk, 30.0, 5.0, 1.5, false));
+        // 3rd click: minor radius point (10, 17) -> ry = 12
+        assert!(ed.handle_click(&mut sk, 10.0, 17.0, 1.5, false));
+
+        assert_eq!(ed.selected_entities.len(), 1);
+        let eid = ed.selected_entities[0];
+        let ent = sk.entities.iter().find(|e| e.id() == eid).expect("ellipse");
+        match ent {
+            SketchEntity::Ellipse {
+                rx,
+                ry,
+                rotation_rad,
+                construction,
+                ..
+            } => {
+                assert!((*rx - 20.0).abs() < 1e-6);
+                assert!((*ry - 12.0).abs() < 1e-6);
+                assert!(rotation_rad.abs() < 1e-6);
+                assert!(!*construction);
+            }
+            other => panic!("expected Ellipse, got {other:?}"),
+        }
+        assert_eq!(
+            sk.extract_profiles().len(),
+            1,
+            "non-construction ellipse must extract as 1 closed profile"
+        );
+        // Hit-test along ellipse boundary at (30, 5)
+        assert_eq!(ed.hit_test_entity(&sk, 30.0, 5.0, 1.5), Some(eid));
+
+        // Toggle construction flag cleanly on Ellipse
+        assert_eq!(toggle_construction_for_entities(&mut sk, &[eid]), 1);
+        assert!(sk
+            .entities
+            .iter()
+            .find(|e| e.id() == eid)
+            .unwrap()
+            .is_construction());
+        assert_eq!(toggle_construction_for_entities(&mut sk, &[eid]), 1);
+        assert!(!sk
+            .entities
+            .iter()
+            .find(|e| e.id() == eid)
+            .unwrap()
+            .is_construction());
+    }
+
+    #[test]
+    fn sketch_tool_spline_closed_creation_open_commit_and_toggle_construction() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState {
+            grid_snap_enabled: false,
+            ..Default::default()
+        };
+        ed.set_tool(SketchTool::Spline);
+        assert_eq!(SketchTool::Spline.label_de(), "B-Spline");
+
+        // Place 4 control points, then click near 1st point to close & commit
+        assert!(!ed.handle_click(&mut sk, 0.0, 0.0, 2.0, false));
+        assert!(!ed.handle_click(&mut sk, 30.0, 5.0, 2.0, false));
+        assert!(!ed.handle_click(&mut sk, 25.0, 35.0, 2.0, false));
+        assert!(!ed.handle_click(&mut sk, -5.0, 25.0, 2.0, false));
+        assert!(ed.handle_click(&mut sk, 0.4, -0.3, 2.0, false));
+
+        assert_eq!(ed.selected_entities.len(), 1);
+        let sid = ed.selected_entities[0];
+        let ent = sk.entities.iter().find(|e| e.id() == sid).expect("spline");
+        assert!(matches!(
+            ent,
+            SketchEntity::Spline {
+                closed: true,
+                construction: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            sk.extract_profiles().len(),
+            1,
+            "closed non-construction spline must extract as 1 closed profile"
+        );
+
+        // Toggle construction flag cleanly on Spline
+        assert_eq!(toggle_construction_for_entities(&mut sk, &[sid]), 1);
+        assert!(sk
+            .entities
+            .iter()
+            .find(|e| e.id() == sid)
+            .unwrap()
+            .is_construction());
+
+        // Open spline via commit_spline(&mut sk, false)
+        assert!(!ed.handle_click(&mut sk, 40.0, 0.0, 2.0, false));
+        assert!(!ed.handle_click(&mut sk, 55.0, 15.0, 2.0, false));
+        assert!(!ed.handle_click(&mut sk, 70.0, 5.0, 2.0, false));
+        assert!(ed.commit_spline(&mut sk, false));
+        let open_id = ed.selected_entities[0];
+        assert!(matches!(
+            sk.entities.iter().find(|e| e.id() == open_id).unwrap(),
+            SketchEntity::Spline { closed: false, .. }
+        ));
     }
 }

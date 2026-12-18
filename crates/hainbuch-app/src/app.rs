@@ -1132,6 +1132,10 @@ impl HainbuchCadApp {
     }
 
     fn start_feature_command(&mut self, cmd_type: PendingFeatureType) {
+        if cmd_type == PendingFeatureType::Sketch3D && self.center_mode == CenterMode::Sketch2D {
+            self.finish_active_sketch();
+            self.center_mode = CenterMode::Viewport3D;
+        }
         self.awaiting_sketch_plane = false;
         self.banner_hover_plane = None;
         // Commit any open existing-feature edit transaction cleanly before starting a new command
@@ -3367,6 +3371,69 @@ impl HainbuchCadApp {
                                         delta.snap_step_mm
                                     );
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Draw 3D-Skizze curves (committed & live pending preview) directly in the 3D viewport
+                {
+                    let vp_painter = ui.painter_at(rect);
+                    let active_limit = self
+                        .ctrl
+                        .doc
+                        .rollback_count
+                        .unwrap_or(self.ctrl.doc.features.len());
+                    let draw_sketch_3d = |sk3: &hainbuch_core::Sketch3D, col: Color32, width: f32| {
+                        for poly in sk3.sample_spine_polylines(28) {
+                            let mut seg_pts: Vec<Pos2> = Vec::with_capacity(poly.len());
+                            for p in &poly {
+                                let wpt = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                                if let Some(px) = project_world_to_viewport(
+                                    view_proj,
+                                    wpt,
+                                    rect.width(),
+                                    rect.height(),
+                                ) {
+                                    seg_pts.push(Pos2::new(rect.left() + px.x, rect.top() + px.y));
+                                } else if seg_pts.len() >= 2 {
+                                    vp_painter.add(egui::Shape::line(
+                                        std::mem::take(&mut seg_pts),
+                                        Stroke::new(width, col),
+                                    ));
+                                } else {
+                                    seg_pts.clear();
+                                }
+                            }
+                            if seg_pts.len() >= 2 {
+                                let first = seg_pts[0];
+                                let last = *seg_pts.last().unwrap();
+                                vp_painter.add(egui::Shape::line(seg_pts, Stroke::new(width, col)));
+                                vp_painter.circle_filled(first, 3.5_f32, col);
+                                vp_painter.circle_filled(last, 3.0_f32, col);
+                            }
+                        }
+                    };
+
+                    for (fidx, feat) in self.ctrl.doc.features.iter().enumerate() {
+                        if fidx >= active_limit || feat.suppressed {
+                            continue;
+                        }
+                        if let FeatureKind::Sketch3D { ref sketch } = feat.kind {
+                            let is_sel = self.tree_state.selected_feature == Some(feat.id);
+                            let col = if is_sel {
+                                Color32::from_rgb(20, 152, 74)
+                            } else {
+                                Color32::from_rgb(24, 108, 212)
+                            };
+                            draw_sketch_3d(sketch, col, if is_sel { 2.6 } else { 1.8 });
+                        }
+                    }
+
+                    if let Some(ref cmd) = self.pending_cmd {
+                        if cmd.preview_enabled {
+                            if let FeatureKind::Sketch3D { ref sketch } = cmd.kind {
+                                draw_sketch_3d(sketch, Color32::from_rgb(209, 18, 26), 2.4);
                             }
                         }
                     }

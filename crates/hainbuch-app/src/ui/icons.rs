@@ -44,8 +44,9 @@ pub enum CadIcon {
     BooleanCombine,
     Library,
 
-    // 2D Sketch (24)
+    // 2D & 3D Sketch (27)
     NewSketch,
+    Sketch3D,
     FinishSketch,
     CancelSketch,
     EditPlane,
@@ -54,6 +55,8 @@ pub enum CadIcon {
     Centerline,
     Circle,
     Arc,
+    Ellipse,
+    Spline,
     Rectangle,
     Slot,
     Polygon,
@@ -149,8 +152,9 @@ pub const ALL_CAD_ICONS: &[CadIcon] = &[
     CadIcon::RefPoint,
     CadIcon::BooleanCombine,
     CadIcon::Library,
-    // 2D Sketch
+    // 2D & 3D Sketch
     CadIcon::NewSketch,
+    CadIcon::Sketch3D,
     CadIcon::FinishSketch,
     CadIcon::CancelSketch,
     CadIcon::EditPlane,
@@ -159,6 +163,8 @@ pub const ALL_CAD_ICONS: &[CadIcon] = &[
     CadIcon::Centerline,
     CadIcon::Circle,
     CadIcon::Arc,
+    CadIcon::Ellipse,
+    CadIcon::Spline,
     CadIcon::Rectangle,
     CadIcon::Slot,
     CadIcon::Polygon,
@@ -258,6 +264,7 @@ pub fn cad_icon_for_feature(kind: &FeatureKind) -> CadIcon {
         FeatureKind::MoveFace { .. } => CadIcon::MoveFace,
         FeatureKind::SplitFace { .. } => CadIcon::SplitFace,
         FeatureKind::DeepHeal => CadIcon::DeepHeal,
+        FeatureKind::Sketch3D { .. } => CadIcon::Sketch3D,
     }
 }
 
@@ -270,6 +277,8 @@ pub fn cad_icon_for_sketch_tool(tool: SketchTool) -> CadIcon {
         SketchTool::Rectangle2Pt => CadIcon::Rectangle,
         SketchTool::CircleCenterRadius => CadIcon::Circle,
         SketchTool::Arc3Pt => CadIcon::Arc,
+        SketchTool::Ellipse => CadIcon::Ellipse,
+        SketchTool::Spline => CadIcon::Spline,
         SketchTool::Slot => CadIcon::Slot,
         SketchTool::Polygon => CadIcon::Polygon,
         SketchTool::Point => CadIcon::Point,
@@ -1383,6 +1392,106 @@ pub fn paint_cad_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, tint: 
             painter.circle_filled(pt(0.19, 0.66), side * 0.08, pal.red);
             painter.circle_filled(pt(0.50, 0.24), side * 0.08, pal.red);
             painter.circle_filled(pt(0.86, 0.56), side * 0.08, pal.red);
+        }
+        CadIcon::Ellipse => {
+            // Rotated analytical ellipse with major/minor axes and 3 control dots
+            let c = pt(0.50, 0.50);
+            let rx = side * 0.40;
+            let ry = side * 0.23;
+            let rot = -0.35_f32;
+            let (sr, cr) = rot.sin_cos();
+            let n = 24usize;
+            let mut pts = Vec::with_capacity(n);
+            for i in 0..n {
+                let a = (i as f32) * TAU / (n as f32);
+                let lx = rx * a.cos();
+                let ly = ry * a.sin();
+                pts.push(Pos2::new(c.x + lx * cr - ly * sr, c.y + lx * sr + ly * cr));
+            }
+            painter.add(Shape::closed_line(pts, Stroke::new(bold, pal.blue)));
+            let maj_end = Pos2::new(c.x + rx * cr, c.y + rx * sr);
+            let min_end = Pos2::new(c.x - ry * sr, c.y + ry * cr);
+            draw_dashed(
+                painter,
+                Pos2::new(c.x - rx * cr, c.y - rx * sr),
+                maj_end,
+                Stroke::new(thin, pal.slate),
+                side * 0.12,
+                side * 0.07,
+            );
+            painter.line_segment([c, min_end], Stroke::new(thin, pal.slate));
+            painter.circle_filled(c, side * 0.075, pal.red);
+            painter.circle_filled(maj_end, side * 0.07, pal.navy);
+            painter.circle_filled(min_end, side * 0.065, pal.green);
+        }
+        CadIcon::Spline => {
+            // Smooth S-curve cubic B-spline with subtle control polygon & control points
+            let p0 = pt(0.14, 0.78);
+            let p1 = pt(0.34, 0.16);
+            let p2 = pt(0.66, 0.84);
+            let p3 = pt(0.86, 0.22);
+            draw_dashed(
+                painter,
+                p0,
+                p1,
+                Stroke::new(thin, pal.slate),
+                side * 0.10,
+                side * 0.07,
+            );
+            draw_dashed(
+                painter,
+                p1,
+                p2,
+                Stroke::new(thin, pal.slate),
+                side * 0.10,
+                side * 0.07,
+            );
+            draw_dashed(
+                painter,
+                p2,
+                p3,
+                Stroke::new(thin, pal.slate),
+                side * 0.10,
+                side * 0.07,
+            );
+            let segs = 18usize;
+            let mut curve = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let t = i as f32 / segs as f32;
+                let u = 1.0 - t;
+                let x = u * u * u * p0.x
+                    + 3.0 * u * u * t * p1.x
+                    + 3.0 * u * t * t * p2.x
+                    + t * t * t * p3.x;
+                let y = u * u * u * p0.y
+                    + 3.0 * u * u * t * p1.y
+                    + 3.0 * u * t * t * p2.y
+                    + t * t * t * p3.y;
+                curve.push(Pos2::new(x, y));
+            }
+            painter.add(Shape::line(curve, Stroke::new(bold, pal.blue)));
+            painter.circle_filled(p0, side * 0.075, pal.red);
+            painter.circle_filled(pt(0.50, 0.50), side * 0.07, pal.red);
+            painter.circle_filled(p3, side * 0.075, pal.red);
+        }
+        CadIcon::Sketch3D => {
+            // Spatial 3D XYZ origin triad + rising 3D helical/spline path
+            let o = pt(0.20, 0.78);
+            painter.line_segment([o, pt(0.46, 0.84)], Stroke::new(sw, pal.red));
+            painter.line_segment([o, pt(0.20, 0.48)], Stroke::new(sw, pal.green));
+            painter.line_segment([o, pt(0.08, 0.90)], Stroke::new(sw, pal.navy));
+            let pts_3d = vec![
+                pt(0.26, 0.68),
+                pt(0.44, 0.56),
+                pt(0.36, 0.42),
+                pt(0.62, 0.34),
+                pt(0.54, 0.22),
+                pt(0.84, 0.18),
+            ];
+            painter.add(Shape::line(pts_3d, Stroke::new(bold, pal.blue)));
+            painter.circle_filled(pt(0.26, 0.68), side * 0.075, pal.amber);
+            painter.circle_filled(pt(0.62, 0.34), side * 0.07, pal.red);
+            painter.circle_filled(pt(0.84, 0.18), side * 0.075, pal.red);
         }
         CadIcon::Rectangle => {
             let box_r = Rect::from_min_max(pt(0.16, 0.22), pt(0.84, 0.78));
@@ -2833,15 +2942,15 @@ fn draw_ellipse(painter: &egui::Painter, center: Pos2, rx: f32, ry: f32, stroke:
 mod tests {
     use super::*;
     use hainbuch_core::{BasePlane, BooleanOp, FaceSignature, KnurlPattern, PlaneRef};
-    use hainbuch_sketch::Sketch2D;
+    use hainbuch_sketch::{Sketch2D, Sketch3D};
     use std::path::PathBuf;
 
     #[test]
     fn headless_egui_paints_all_cad_icons_without_panic() {
         assert_eq!(
             ALL_CAD_ICONS.len(),
-            92,
-            "ALL_CAD_ICONS should cover all 92 CadIcon variants"
+            95,
+            "ALL_CAD_ICONS should cover all 95 CadIcon variants"
         );
 
         let ctx = egui::Context::default();
@@ -2888,6 +2997,8 @@ mod tests {
             SketchTool::Rectangle2Pt,
             SketchTool::CircleCenterRadius,
             SketchTool::Arc3Pt,
+            SketchTool::Ellipse,
+            SketchTool::Spline,
             SketchTool::Slot,
             SketchTool::Polygon,
             SketchTool::Point,
@@ -2974,6 +3085,7 @@ mod tests {
             FeatureKind::MirrorBody { plane, fuse: true },
             FeatureKind::SweepPipe {
                 spine_points: vec![],
+                spine_sketch_3d_id: None,
                 outer_dia_mm: 10.0,
                 wall_mm: 2.0,
                 cut: false,
@@ -3045,6 +3157,7 @@ mod tests {
             FeatureKind::SweepProfile {
                 sketch_id: 1,
                 spine_points: vec![],
+                spine_sketch_3d_id: None,
                 cut: false,
             },
             FeatureKind::Thread {
@@ -3099,8 +3212,11 @@ mod tests {
                 plane_feature_id: None,
             },
             FeatureKind::DeepHeal,
+            FeatureKind::Sketch3D {
+                sketch: Sketch3D::new(),
+            },
         ];
-        assert_eq!(sample_features.len(), 33);
+        assert_eq!(sample_features.len(), 34);
         for f in &sample_features {
             assert!(ALL_CAD_ICONS.contains(&cad_icon_for_feature(f)));
         }

@@ -71,6 +71,26 @@ std::unique_ptr<ShapeHandle> extrude_circle(
     double depth,
     bool symmetric);
 
+std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double cx, double cy,
+    double rx, double ry,
+    double rot_rad,
+    double height,
+    bool symmetric);
+
+std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    rust::Slice<const double> flat_xy,
+    double height,
+    bool symmetric);
+
 /// Mixed analytical wire extrusion: `seg_types` (0 = Line, 1 = Arc3Pt),
 /// `seg_coords` has 6 doubles per segment: `[x0, y0, xm, ym, x1, y1]` (xm, ym ignored for Line).
 std::unique_ptr<ShapeHandle> extrude_wire_segments(
@@ -170,6 +190,15 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
 std::unique_ptr<ShapeHandle> make_sweep_polygon(
     rust::Slice<const double> spine_xyz,
     rust::Slice<const double> profile_xy);
+
+std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
+    rust::Slice<const double> flat_xyz,
+    double outer_r,
+    double inner_r);
+
+std::unique_ptr<ShapeHandle> make_sweep_polygon_bspline(
+    rust::Slice<const double> flat_xyz,
+    rust::Slice<const double> flat_profile_2d);
 
 std::unique_ptr<ShapeHandle> apply_draft_angle(
     const ShapeHandle& shape,

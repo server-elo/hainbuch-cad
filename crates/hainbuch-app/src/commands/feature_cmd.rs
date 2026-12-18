@@ -8,7 +8,7 @@ use hainbuch_core::threads::{
 };
 use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
-    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane,
+    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane, Sketch3D,
 };
 use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh};
 use std::sync::Arc;
@@ -16,12 +16,74 @@ use std::time::{Duration, Instant};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 
+/// Ready-to-use industrial 3D curve presets for creating or resetting a `FeatureKind::Sketch3D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sketch3DCreateMode {
+    Helix,
+    Spline3D,
+    Polyline3D,
+}
+
+impl Sketch3DCreateMode {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Sketch3DCreateMode::Helix => "3D-Helix / Feder",
+            Sketch3DCreateMode::Spline3D => "3D-B-Spline",
+            Sketch3DCreateMode::Polyline3D => "3D-Linienzug",
+        }
+    }
+
+    pub fn default_feature_name(self) -> &'static str {
+        match self {
+            Sketch3DCreateMode::Helix => "3D-Skizze (Helix)",
+            Sketch3DCreateMode::Spline3D => "3D-Skizze (B-Spline)",
+            Sketch3DCreateMode::Polyline3D => "3D-Skizze (Linienzug)",
+        }
+    }
+
+    /// Builds a validated ready-to-use industrial `Sketch3D` preset for this creation mode.
+    pub fn build_default_sketch(self) -> Sketch3D {
+        let mut sk = Sketch3D::new();
+        match self {
+            Sketch3DCreateMode::Helix => {
+                let _ = sk.add_helix([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 20.0, 12.0, 3.0, true);
+            }
+            Sketch3DCreateMode::Spline3D => {
+                let _ = sk.add_spline(
+                    &[
+                        [0.0, 0.0, 0.0],
+                        [15.0, 20.0, 10.0],
+                        [35.0, 45.0, -10.0],
+                        [55.0, 70.0, 0.0],
+                    ],
+                    false,
+                    false,
+                );
+            }
+            Sketch3DCreateMode::Polyline3D => {
+                let pts = [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 35.0, 0.0],
+                    [30.0, 35.0, 0.0],
+                    [30.0, 35.0, 35.0],
+                ];
+                for seg in pts.windows(2) {
+                    let _ = sk.add_line(seg[0], seg[1], false);
+                }
+            }
+        }
+        sk
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingFeatureType {
+    Sketch3D,
     ExtrudeBoss,
     ExtrudeCut,
     RevolveBoss,
     RevolveCut,
+    SweepPipe,
     SweepProfile,
     HoleWizard,
     BoltCircle,
@@ -51,10 +113,12 @@ pub enum PendingFeatureType {
 impl PendingFeatureType {
     pub fn title_de(self) -> &'static str {
         match self {
+            PendingFeatureType::Sketch3D => "3D-SKIZZE (LEITKURVE)",
             PendingFeatureType::ExtrudeBoss => "LINEAR AUSTRAGEN (BOSS)",
             PendingFeatureType::ExtrudeCut => "LINEAR AUSGESCHNITTEN (CUT)",
             PendingFeatureType::RevolveBoss => "ROTATION (REVOLVE)",
             PendingFeatureType::RevolveCut => "ROTATIONSSCHNITT (REVOLVE CUT)",
+            PendingFeatureType::SweepPipe => "ROHR-SWEEP (3D-LEITKURVE)",
             PendingFeatureType::SweepProfile => "PROFIL-SWEEP",
             PendingFeatureType::HoleWizard => "BOHRUNGSASSISTENT (ISO)",
             PendingFeatureType::BoltCircle => "LOCHKREIS-MUSTER",
@@ -201,6 +265,12 @@ impl PendingFeatureCmd {
     ) -> Self {
         let sk_id = sketch_id.unwrap_or(1);
         let (name, kind) = match cmd_type {
+            PendingFeatureType::Sketch3D => (
+                Sketch3DCreateMode::Helix.default_feature_name().into(),
+                FeatureKind::Sketch3D {
+                    sketch: Sketch3DCreateMode::Helix.build_default_sketch(),
+                },
+            ),
             PendingFeatureType::ExtrudeBoss => (
                 "Austragen".into(),
                 FeatureKind::ExtrudeBoss {
@@ -234,11 +304,22 @@ impl PendingFeatureCmd {
                     angle_deg: 360.0,
                 },
             ),
+            PendingFeatureType::SweepPipe => (
+                "Rohr-Sweep".into(),
+                FeatureKind::SweepPipe {
+                    spine_points: vec![[0.0, 0.0, 0.0], [0.0, 35.0, 0.0], [30.0, 60.0, 0.0]],
+                    spine_sketch_3d_id: None,
+                    outer_dia_mm: 12.0,
+                    wall_mm: 2.0,
+                    cut: false,
+                },
+            ),
             PendingFeatureType::SweepProfile => (
                 "Profil-Sweep".into(),
                 FeatureKind::SweepProfile {
                     sketch_id: sk_id,
                     spine_points: vec![[0.0, 0.0, 0.0], [0.0, 35.0, 0.0], [25.0, 65.0, 0.0]],
+                    spine_sketch_3d_id: None,
                     cut: false,
                 },
             ),
@@ -611,6 +692,24 @@ impl PendingFeatureCmd {
         }
     }
 
+    /// Starts a 3D-Skizze PropertyManager command pre-populated with a ready-to-use preset
+    /// (`Helix`, `Spline3D`, or `Polyline3D`).
+    #[cfg(test)]
+    pub fn start_sketch_3d(mode: Sketch3DCreateMode) -> Self {
+        let mut cmd = Self::start_with_mesh(PendingFeatureType::Sketch3D, None, &[], &[], None);
+        cmd.set_sketch_3d_mode(mode);
+        cmd
+    }
+
+    /// Switches an active `Sketch3D` command to one of the 3 ready-to-use industrial presets.
+    pub fn set_sketch_3d_mode(&mut self, mode: Sketch3DCreateMode) {
+        self.name = mode.default_feature_name().to_string();
+        self.kind = FeatureKind::Sketch3D {
+            sketch: mode.build_default_sketch(),
+        };
+        self.preview_dirty = true;
+    }
+
     /// Starts a RefPlane PropertyManager command pre-configured as an offset from a standard or user plane.
     pub fn start_ref_plane_offset(
         base: BasePlane,
@@ -963,6 +1062,20 @@ impl PendingFeatureCmd {
             self.has_initial_preview = true;
             return false;
         }
+        if let FeatureKind::Sketch3D { sketch } = &self.kind {
+            self.preview_dirty = false;
+            self.dirty_since = None;
+            self.preview_mesh = None;
+            self.preview_plane_frame = None;
+            self.has_initial_preview = true;
+            let polylines = sketch.sample_spine_polylines(24);
+            self.preview_error = if polylines.is_empty() {
+                Some("3D-Skizze enthaelt keine gueltige 3D-Leitkurve (Parameter pruefen)".into())
+            } else {
+                None
+            };
+            return false;
+        }
 
         // 60ms debounce for interactive dragging after initial preview has rendered
         if self.has_initial_preview {
@@ -1192,6 +1305,9 @@ impl PendingFeatureCmd {
             FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => Err(
                 "Flaeche teilen erfordert eine ausgewaehlte Flaeche im 3D-Viewport.".into(),
             ),
+            FeatureKind::Sketch3D { sketch } if sketch.sample_spine_polylines(12).is_empty() => {
+                Err("3D-Skizze erfordert mindestens eine gueltige 3D-Kurve (Helix, Spline oder Linienzug).".into())
+            }
             _ => Ok(()),
         }
     }
@@ -1270,6 +1386,7 @@ impl PendingFeatureCmd {
                 id
             }
             FeatureKind::DeepHeal => ctrl.doc.add_deep_heal(self.name),
+            FeatureKind::Sketch3D { sketch } => ctrl.doc.add_sketch_3d(self.name, sketch),
             other => ctrl.doc.push_feature(self.name, other),
         };
         ctrl.rebuild();
@@ -1586,5 +1703,73 @@ mod tests {
         // Undo removes DeepHeal cleanly
         assert!(ctrl.undo_step());
         assert!(ctrl.doc.feature(heal_fid).is_none());
+    }
+
+    #[test]
+    fn pending_sketch_3d_helix_creates_feature_and_drives_sweep_pipe() {
+        use hainbuch_core::Sketch3DEntity;
+
+        let mut ctrl = DocumentController::new(PartDocument::empty("Sketch3DTest"));
+        let mut cmd = PendingFeatureCmd::start(PendingFeatureType::Sketch3D, None, &[], &[]);
+        assert_eq!(cmd.cmd_type.title_de(), "3D-SKIZZE (LEITKURVE)");
+        cmd.update_preview_if_needed(&ctrl.doc, &ctrl.resolved_planes, None, None);
+        assert!(
+            cmd.preview_error.is_none(),
+            "Sketch3D Helix preview must be valid: {:?}",
+            cmd.preview_error
+        );
+        let helix_fid = cmd.commit(&mut ctrl).expect("commit Sketch3D Helix");
+        let helix_node = ctrl.doc.feature(helix_fid).expect("Sketch3D feature");
+        match &helix_node.kind {
+            FeatureKind::Sketch3D { sketch } => {
+                assert_eq!(sketch.entities.len(), 1);
+                assert!(matches!(sketch.entities[0], Sketch3DEntity::Helix3D { .. }));
+                assert!(sketch.total_length_mm() > 100.0);
+            }
+            other => panic!("expected FeatureKind::Sketch3D, got {other:?}"),
+        }
+
+        // Also test Spline3D and Polyline3D presets
+        let spline_cmd = PendingFeatureCmd::start_sketch_3d(Sketch3DCreateMode::Spline3D);
+        let spline_fid = spline_cmd
+            .commit(&mut ctrl)
+            .expect("commit Sketch3D Spline");
+        assert!(matches!(
+            ctrl.doc.feature(spline_fid).unwrap().kind,
+            FeatureKind::Sketch3D { .. }
+        ));
+
+        let poly_cmd = PendingFeatureCmd::start_sketch_3d(Sketch3DCreateMode::Polyline3D);
+        let poly_fid = poly_cmd
+            .commit(&mut ctrl)
+            .expect("commit Sketch3D Polyline");
+        assert!(matches!(
+            ctrl.doc.feature(poly_fid).unwrap().kind,
+            FeatureKind::Sketch3D { .. }
+        ));
+
+        // Bind PendingFeatureType::SweepPipe to the created 3D Helix sketch
+        let mut sweep_cmd = PendingFeatureCmd::start(PendingFeatureType::SweepPipe, None, &[], &[]);
+        if let FeatureKind::SweepPipe {
+            ref mut spine_sketch_3d_id,
+            ref mut outer_dia_mm,
+            ref mut wall_mm,
+            ..
+        } = sweep_cmd.kind
+        {
+            assert!(spine_sketch_3d_id.is_none());
+            *spine_sketch_3d_id = Some(helix_fid);
+            *outer_dia_mm = 4.0;
+            *wall_mm = 0.0;
+        }
+        let sweep_fid = sweep_cmd
+            .commit(&mut ctrl)
+            .expect("commit SweepPipe on Sketch3D");
+        assert!(
+            ctrl.solid.is_some(),
+            "SweepPipe along 3D Helix must build a solid"
+        );
+        assert!(ctrl.mass_props.volume_mm3 > 100.0);
+        assert!(ctrl.dag.parents_of(sweep_fid).contains(&helix_fid));
     }
 }

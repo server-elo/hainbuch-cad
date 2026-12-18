@@ -453,19 +453,37 @@ pub fn draw_feature_manager_contents(
             .push(d.message.clone());
     }
 
-    // Nest sketches consumed by a 3D feature directly underneath their parent feature
+    // Nest sketches (2D profiles & 3D guide sketches) consumed by a 3D feature directly underneath their parent feature
     let mut nested_sketches: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
     let mut consumed_sketch_ids: HashSet<FeatureId> = HashSet::new();
     for f in &ctrl.doc.features {
-        let sk_opt = match f.kind {
+        let mut child_sids: Vec<FeatureId> = Vec::new();
+        match f.kind {
             FeatureKind::ExtrudeBoss { sketch_id, .. }
             | FeatureKind::ExtrudeCut { sketch_id, .. }
             | FeatureKind::RevolveBoss { sketch_id, .. }
-            | FeatureKind::RevolveCut { sketch_id, .. }
-            | FeatureKind::SweepProfile { sketch_id, .. } => Some(sketch_id),
-            _ => None,
-        };
-        if let Some(sid) = sk_opt {
+            | FeatureKind::RevolveCut { sketch_id, .. } => {
+                child_sids.push(sketch_id);
+            }
+            FeatureKind::SweepProfile {
+                sketch_id,
+                spine_sketch_3d_id,
+                ..
+            } => {
+                child_sids.push(sketch_id);
+                if let Some(s3d) = spine_sketch_3d_id {
+                    child_sids.push(s3d);
+                }
+            }
+            FeatureKind::SweepPipe {
+                spine_sketch_3d_id: Some(s3d),
+                ..
+            } => {
+                child_sids.push(s3d);
+            }
+            _ => {}
+        }
+        for sid in child_sids {
             if !consumed_sketch_ids.contains(&sid) {
                 consumed_sketch_ids.insert(sid);
                 nested_sketches.entry(f.id).or_default().push(sid);
@@ -1340,9 +1358,17 @@ fn draw_feature_row(
                 text = text.color(CAD_NAVY);
             }
 
-            let mut tooltip = format!(
-                "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen/Skizze | Ziehen: Sortieren | Rechtsklick: Menue"
-            );
+            let mut tooltip = if let FeatureKind::Sketch3D { ref sketch } = ctrl.doc.features[idx].kind {
+                format!(
+                    "3D-Skizze #{feat_id} | {} Element(e), Laenge {:.1} mm | Eltern: {n_parents} | Kinder: {n_children}\nKlick: Im PropertyManager bearbeiten | Rechtsklick: Menue",
+                    sketch.entities.len(),
+                    sketch.total_length_mm()
+                )
+            } else {
+                format!(
+                    "Feature #{feat_id} | Eltern: {n_parents} | Kinder: {n_children}\nDoppelklick: Umbenennen/Skizze | Ziehen: Sortieren | Rechtsklick: Menue"
+                )
+            };
             if let Some(msgs) = feat_diags {
                 tooltip.push_str("\n\nDiagnose:");
                 for m in msgs {

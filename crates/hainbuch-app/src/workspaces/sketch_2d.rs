@@ -13,7 +13,8 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
 use hainbuch_kernel::{BrepSolid, PlaneFrame, ProjectedCurve2D, RenderMesh};
 use hainbuch_sketch::{
-    EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity, SolveStatus,
+    evaluate_spline_2d, sample_ellipse_points, EntityId, ProjectedInput2D, Sketch2D,
+    SketchConstraint, SketchEntity, SolveStatus,
 };
 
 /// Projects 3D B-Rep face boundary or selected edges onto `frame` and imports them into `sk`
@@ -182,6 +183,8 @@ pub fn ui_sketch_canvas(
             SketchTool::Rectangle2Pt,
             SketchTool::CircleCenterRadius,
             SketchTool::Arc3Pt,
+            SketchTool::Ellipse,
+            SketchTool::Spline,
             SketchTool::Slot,
             SketchTool::Polygon,
             SketchTool::Point,
@@ -210,6 +213,31 @@ pub fn ui_sketch_canvas(
                     .prefix("Ecken: ")
                     .range(3..=24),
             );
+        }
+        if state.tool == SketchTool::Spline && !state.draft_pts.is_empty() {
+            let n_pts = state.draft_pts.len();
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Spline: {n_pts} Pkt."))
+                    .small()
+                    .color(CAD_BLUE),
+            );
+            if ui
+                .add_enabled(n_pts >= 3, egui::Button::new("Spline schliessen").small())
+                .on_hover_text("Geschlossene B-Spline aus den gesetzten Punkten erzeugen")
+                .clicked()
+                && state.commit_spline(sk, true)
+            {
+                changed = true;
+            }
+            if ui
+                .add_enabled(n_pts >= 2, egui::Button::new("Offen beenden").small())
+                .on_hover_text("Offene B-Spline abschliessen (auch Enter / Rechtsklick)")
+                .clicked()
+                && state.commit_spline(sk, false)
+            {
+                changed = true;
+            }
         }
         ui.separator();
         ui.checkbox(&mut state.grid_snap_enabled, "Rasterfang");
@@ -634,9 +662,24 @@ pub fn ui_sketch_canvas(
     {
         state.pan += resp.drag_delta();
     }
-    if resp.clicked_by(egui::PointerButton::Secondary)
-        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+    if resp.clicked_by(egui::PointerButton::Secondary) {
+        if state.tool == SketchTool::Spline && state.draft_pts.len() >= 2 {
+            if state.commit_spline(sk, false) {
+                changed = true;
+            }
+        } else {
+            state.cancel_draft();
+        }
+    }
+    if state.dim_prompt.is_none()
+        && state.tool == SketchTool::Spline
+        && state.draft_pts.len() >= 2
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && state.commit_spline(sk, false)
     {
+        changed = true;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.cancel_draft();
     }
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -785,7 +828,7 @@ pub fn ui_sketch_canvas(
         };
         let stroke = Stroke::new(stroke_w, ent_col);
 
-        match *ent {
+        match ent {
             SketchEntity::Point {
                 x,
                 y,
@@ -793,17 +836,17 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                let p = to_scr(x, y);
+                let p = to_scr(*x, *y);
                 let pt_col = if is_sel {
                     CAD_GREEN
-                } else if construction {
+                } else if *construction {
                     Color32::from_rgb(76, 118, 168)
-                } else if fixed {
+                } else if *fixed {
                     Color32::from_rgb(16, 22, 32)
                 } else {
                     HAINBUCH_RED
                 };
-                if construction {
+                if *construction {
                     painter.circle_stroke(
                         p,
                         if is_hov || is_sel { 4.5 } else { 3.5 },
@@ -820,7 +863,7 @@ pub fn ui_sketch_canvas(
                 } else {
                     painter.circle_filled(p, if is_hov || is_sel { 4.2 } else { 3.0 }, pt_col);
                 }
-                if fixed {
+                if *fixed {
                     painter.rect_stroke(
                         Rect::from_center_size(p, Vec2::splat(8.0)),
                         0.0_f32,
@@ -835,10 +878,10 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let (Some(a), Some(b)) = (sk.point_coords(start), sk.point_coords(end)) {
+                if let (Some(a), Some(b)) = (sk.point_coords(*start), sk.point_coords(*end)) {
                     let pa = to_scr(a[0], a[1]);
                     let pb = to_scr(b[0], b[1]);
-                    if construction {
+                    if *construction {
                         draw_dash_dot_line(&painter, pa, pb, stroke, 12.0, 4.0, 2.5);
                     } else {
                         painter.line_segment([pa, pb], stroke);
@@ -851,17 +894,20 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                if let Some(c) = sk.point_coords(center) {
-                    if construction {
+                if let Some(c) = sk.point_coords(*center) {
+                    if *construction {
                         let segs = 48usize;
                         let mut pts = Vec::with_capacity(segs + 1);
                         for i in 0..=segs {
                             let ang = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                            pts.push(to_scr(c[0] + radius * ang.cos(), c[1] + radius * ang.sin()));
+                            pts.push(to_scr(
+                                c[0] + *radius * ang.cos(),
+                                c[1] + *radius * ang.sin(),
+                            ));
                         }
                         draw_dash_dot_polyline(&painter, &pts, stroke, 10.0, 4.0, 2.5);
                     } else {
-                        painter.circle_stroke(to_scr(c[0], c[1]), radius as f32 * z, stroke);
+                        painter.circle_stroke(to_scr(c[0], c[1]), *radius as f32 * z, stroke);
                     }
                 }
             }
@@ -873,9 +919,9 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                let p0 = to_scr(cx - width * 0.5, cy + height * 0.5);
-                let p1 = to_scr(cx + width * 0.5, cy - height * 0.5);
-                if construction {
+                let p0 = to_scr(*cx - *width * 0.5, *cy + *height * 0.5);
+                let p1 = to_scr(*cx + *width * 0.5, *cy - *height * 0.5);
+                if *construction {
                     let r = Rect::from_min_max(p0, p1);
                     let tl = r.left_top();
                     let tr = r.right_top();
@@ -902,9 +948,9 @@ pub fn ui_sketch_canvas(
                 construction,
                 ..
             } => {
-                let r = (width * 0.5) as f32 * z;
-                let pa = to_scr(x1, y1);
-                let pb = to_scr(x2, y2);
+                let r = (*width * 0.5) as f32 * z;
+                let pa = to_scr(*x1, *y1);
+                let pb = to_scr(*x2, *y2);
                 draw_dash_dot_line(
                     &painter,
                     pa,
@@ -914,9 +960,9 @@ pub fn ui_sketch_canvas(
                     4.0,
                     2.5,
                 );
-                if construction {
-                    for center_mm in [[x1, y1], [x2, y2]] {
-                        let rad_mm = width * 0.5;
+                if *construction {
+                    for center_mm in [[*x1, *y1], [*x2, *y2]] {
+                        let rad_mm = *width * 0.5;
                         let segs = 28usize;
                         let mut pts = Vec::with_capacity(segs + 1);
                         for i in 0..=segs {
@@ -942,14 +988,14 @@ pub fn ui_sketch_canvas(
                 ..
             } => {
                 if let (Some(c), Some(a), Some(b)) = (
-                    sk.point_coords(center),
-                    sk.point_coords(start),
-                    sk.point_coords(end),
+                    sk.point_coords(*center),
+                    sk.point_coords(*start),
+                    sk.point_coords(*end),
                 ) {
                     let r = (a[0] - c[0]).hypot(a[1] - c[1]);
                     let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
                     let mut a1 = (b[1] - c[1]).atan2(b[0] - c[0]);
-                    if ccw {
+                    if *ccw {
                         while a1 <= a0 {
                             a1 += std::f64::consts::TAU;
                         }
@@ -965,10 +1011,104 @@ pub fn ui_sketch_canvas(
                         let ang = a0 + (a1 - a0) * t;
                         pts.push(to_scr(c[0] + r * ang.cos(), c[1] + r * ang.sin()));
                     }
-                    if construction {
+                    if *construction {
                         draw_dash_dot_polyline(&painter, &pts, stroke, 10.0, 4.0, 2.5);
                     } else {
                         painter.add(egui::Shape::line(pts, stroke));
+                    }
+                }
+            }
+            SketchEntity::Ellipse {
+                center,
+                rx,
+                ry,
+                rotation_rad,
+                construction,
+                ..
+            } => {
+                if let Some(c) = sk.point_coords(*center) {
+                    let sampled = sample_ellipse_points(c[0], c[1], *rx, *ry, *rotation_rad, 64);
+                    if sampled.len() >= 3 {
+                        let mut scr_pts: Vec<Pos2> =
+                            sampled.iter().map(|p| to_scr(p[0], p[1])).collect();
+                        if *construction {
+                            if let Some(&first) = scr_pts.first() {
+                                scr_pts.push(first);
+                            }
+                            draw_dash_dot_polyline(&painter, &scr_pts, stroke, 10.0, 4.0, 2.5);
+                        } else {
+                            painter.add(egui::Shape::closed_line(scr_pts, stroke));
+                        }
+                        if is_sel || is_hov {
+                            // Subtle major/minor axis guides when selected or hovered
+                            let (sr, cr) = rotation_rad.sin_cos();
+                            let maj_a = to_scr(c[0] - *rx * cr, c[1] - *rx * sr);
+                            let maj_b = to_scr(c[0] + *rx * cr, c[1] + *rx * sr);
+                            let min_a = to_scr(c[0] + *ry * sr, c[1] - *ry * cr);
+                            let min_b = to_scr(c[0] - *ry * sr, c[1] + *ry * cr);
+                            let axis_stroke = Stroke::new(1.0_f32, CAD_MUTED);
+                            draw_dashed_line(&painter, maj_a, maj_b, axis_stroke, 5.0, 3.0);
+                            draw_dashed_line(&painter, min_a, min_b, axis_stroke, 5.0, 3.0);
+                        }
+                    }
+                }
+            }
+            SketchEntity::Spline {
+                control_points,
+                closed,
+                construction,
+                ..
+            } => {
+                let ctrl: Vec<[f64; 2]> = control_points
+                    .iter()
+                    .filter_map(|&pid| sk.point_coords(pid))
+                    .collect();
+                let sampled = evaluate_spline_2d(&ctrl, *closed, 14);
+                if sampled.len() >= 2 {
+                    let mut scr_pts: Vec<Pos2> =
+                        sampled.iter().map(|p| to_scr(p[0], p[1])).collect();
+                    if *construction {
+                        if *closed && scr_pts.len() >= 3 {
+                            if let Some(&first) = scr_pts.first() {
+                                scr_pts.push(first);
+                            }
+                        }
+                        draw_dash_dot_polyline(&painter, &scr_pts, stroke, 10.0, 4.0, 2.5);
+                    } else if *closed && scr_pts.len() >= 3 {
+                        painter.add(egui::Shape::closed_line(scr_pts, stroke));
+                    } else {
+                        painter.add(egui::Shape::line(scr_pts, stroke));
+                    }
+                }
+                if (is_sel || is_hov) && ctrl.len() >= 2 {
+                    let poly_stroke =
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(110, 128, 152, 180));
+                    let scr_ctrl: Vec<Pos2> = ctrl.iter().map(|p| to_scr(p[0], p[1])).collect();
+                    for seg in scr_ctrl.windows(2) {
+                        draw_dashed_line(&painter, seg[0], seg[1], poly_stroke, 4.0, 3.0);
+                    }
+                    if *closed && scr_ctrl.len() >= 3 {
+                        draw_dashed_line(
+                            &painter,
+                            *scr_ctrl.last().unwrap(),
+                            scr_ctrl[0],
+                            poly_stroke,
+                            4.0,
+                            3.0,
+                        );
+                    }
+                    for &cp in &scr_ctrl {
+                        painter.rect_filled(
+                            Rect::from_center_size(cp, Vec2::splat(6.5)),
+                            1.0,
+                            Color32::WHITE,
+                        );
+                        painter.rect_stroke(
+                            Rect::from_center_size(cp, Vec2::splat(6.5)),
+                            1.0,
+                            Stroke::new(1.2_f32, ent_col),
+                            egui::StrokeKind::Middle,
+                        );
                     }
                 }
             }
@@ -1258,6 +1398,141 @@ pub fn ui_sketch_canvas(
                     painter.line_segment([sp, p2], preview_stroke);
                 }
             }
+            SketchTool::Ellipse => {
+                if state.draft_pts.len() == 1 {
+                    let c = state.draft_pts[0].0;
+                    let dx = sn.x - c[0];
+                    let dy = sn.y - c[1];
+                    let rx = dx.hypot(dy);
+                    let rot = dy.atan2(dx);
+                    let cs = to_scr(c[0], c[1]);
+                    draw_dashed_line(&painter, cs, sp, preview_stroke, 5.0, 3.0);
+                    if rx > 0.25 {
+                        let ry = (rx * 0.55).max(0.5);
+                        let epts: Vec<Pos2> = sample_ellipse_points(c[0], c[1], rx, ry, rot, 48)
+                            .into_iter()
+                            .map(|p| to_scr(p[0], p[1]))
+                            .collect();
+                        if epts.len() >= 3 {
+                            painter.add(egui::Shape::closed_line(
+                                epts,
+                                Stroke::new(
+                                    1.1_f32,
+                                    Color32::from_rgba_unmultiplied(209, 18, 26, 130),
+                                ),
+                            ));
+                        }
+                        painter.text(
+                            sp + Vec2::new(10.0, -10.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("a={rx:.1} mm  {:.1}°", rot.to_degrees()),
+                            FontId::proportional(11.0),
+                            HAINBUCH_RED,
+                        );
+                    }
+                } else if state.draft_pts.len() >= 2 {
+                    let c = state.draft_pts[0].0;
+                    let maj = state.draft_pts[1].0;
+                    let dx = maj[0] - c[0];
+                    let dy = maj[1] - c[1];
+                    let rx = dx.hypot(dy);
+                    let rot = dy.atan2(dx);
+                    let perp = ((sn.x - c[0]) * (-rot.sin()) + (sn.y - c[1]) * rot.cos()).abs();
+                    let ry = if perp > 0.25 {
+                        perp
+                    } else {
+                        (sn.x - c[0]).hypot(sn.y - c[1])
+                    };
+                    let cs = to_scr(c[0], c[1]);
+                    let ms = to_scr(maj[0], maj[1]);
+                    draw_dashed_line(&painter, cs, ms, Stroke::new(1.0_f32, CAD_MUTED), 4.0, 3.0);
+                    draw_dashed_line(&painter, cs, sp, Stroke::new(1.0_f32, CAD_MUTED), 4.0, 3.0);
+                    if rx > 0.25 && ry > 0.25 {
+                        let epts: Vec<Pos2> = sample_ellipse_points(c[0], c[1], rx, ry, rot, 64)
+                            .into_iter()
+                            .map(|p| to_scr(p[0], p[1]))
+                            .collect();
+                        if epts.len() >= 3 {
+                            painter.add(egui::Shape::closed_line(epts, preview_stroke));
+                        }
+                        painter.text(
+                            sp + Vec2::new(10.0, -10.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("a={rx:.1} mm  b={ry:.1} mm"),
+                            FontId::proportional(11.0),
+                            HAINBUCH_RED,
+                        );
+                    }
+                }
+            }
+            SketchTool::Spline => {
+                if !state.draft_pts.is_empty() {
+                    let first = state.draft_pts[0].0;
+                    let can_close = state.draft_pts.len() >= 3
+                        && (sn.x - first[0]).hypot(sn.y - first[1]) <= hit_tol_mm;
+                    let mut preview_ctrl: Vec<[f64; 2]> =
+                        state.draft_pts.iter().map(|(xy, _)| *xy).collect();
+                    if !can_close {
+                        preview_ctrl.push([sn.x, sn.y]);
+                    }
+                    // Faint dashed control polygon
+                    let ctrl_scr: Vec<Pos2> =
+                        preview_ctrl.iter().map(|p| to_scr(p[0], p[1])).collect();
+                    let poly_stroke =
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 130, 146, 170));
+                    for seg in ctrl_scr.windows(2) {
+                        draw_dashed_line(&painter, seg[0], seg[1], poly_stroke, 4.0, 3.0);
+                    }
+                    if can_close && ctrl_scr.len() >= 3 {
+                        draw_dashed_line(
+                            &painter,
+                            *ctrl_scr.last().unwrap(),
+                            ctrl_scr[0],
+                            poly_stroke,
+                            4.0,
+                            3.0,
+                        );
+                    }
+                    // Smooth evaluated spline preview
+                    let sampled = evaluate_spline_2d(&preview_ctrl, can_close, 12);
+                    if sampled.len() >= 2 {
+                        let curve_scr: Vec<Pos2> =
+                            sampled.iter().map(|p| to_scr(p[0], p[1])).collect();
+                        if can_close && curve_scr.len() >= 3 {
+                            painter.add(egui::Shape::closed_line(
+                                curve_scr,
+                                Stroke::new(1.8_f32, CAD_GREEN),
+                            ));
+                        } else {
+                            painter.add(egui::Shape::line(curve_scr, preview_stroke));
+                        }
+                    }
+                    for &(xy, _) in &state.draft_pts {
+                        painter.circle_filled(to_scr(xy[0], xy[1]), 3.5_f32, HAINBUCH_RED);
+                    }
+                    if can_close {
+                        let fp = to_scr(first[0], first[1]);
+                        painter.circle_stroke(fp, 7.5_f32, Stroke::new(2.0_f32, CAD_GREEN));
+                        draw_rel_badge(
+                            &painter,
+                            fp + Vec2::new(28.0, -14.0),
+                            "Schliessen",
+                            CAD_GREEN,
+                        );
+                    } else {
+                        painter.text(
+                            sp + Vec2::new(10.0, -10.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!(
+                                "B-Spline ({} Pkt.) | Rechtsklick/Enter: Beenden",
+                                state.draft_pts.len() + 1
+                            ),
+                            FontId::proportional(11.0),
+                            HAINBUCH_RED,
+                        );
+                    }
+                }
+            }
             SketchTool::Slot => {
                 if let Some(&(p0, _)) = state.draft_pts.first() {
                     let a = to_scr(p0[0], p0[1]);
@@ -1521,6 +1796,15 @@ mod tests {
         let _const_line = sk.add_line(p0, p1, true);
         let _const_circle = sk.add_circle(10.0, 10.0, 8.0, true);
         let _solid_rect = sk.add_rectangle(-10.0, -10.0, 14.0, 10.0, false);
+        let _solid_ellipse = sk.add_ellipse(15.0, -5.0, 12.0, 6.0, 0.3, false).unwrap();
+        let _const_ellipse = sk.add_ellipse(-15.0, 15.0, 8.0, 4.0, 0.0, true).unwrap();
+        let spl_id = sk
+            .add_spline(
+                &[[0.0, 0.0], [10.0, 12.0], [22.0, 4.0], [12.0, -8.0]],
+                true,
+                false,
+            )
+            .unwrap();
         let fid = doc.push_feature(
             "Skizze 1",
             FeatureKind::Sketch {
@@ -1531,7 +1815,9 @@ mod tests {
         );
 
         let mut state = SketchEditorState {
-            tool: SketchTool::Polygon,
+            tool: SketchTool::Spline,
+            selected_entities: vec![spl_id],
+            draft_pts: vec![([0.0, 0.0], None), ([10.0, 5.0], None), ([20.0, 0.0], None)],
             ..Default::default()
         };
         let mesh = RenderMesh::default();

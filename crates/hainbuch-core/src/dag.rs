@@ -50,12 +50,30 @@ impl DependencyGraph {
                     produces_solid = false;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
+                FeatureKind::Sketch3D { .. } => {
+                    produces_solid = false;
+                }
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
-                | FeatureKind::RevolveBoss { sketch_id, .. }
-                | FeatureKind::SweepProfile { sketch_id, .. } => {
+                | FeatureKind::RevolveBoss { sketch_id, .. } => {
                     produces_solid = true;
                     if existing_ids.contains(sketch_id) {
                         p.push(*sketch_id);
+                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
+                }
+                FeatureKind::SweepProfile {
+                    sketch_id,
+                    spine_sketch_3d_id,
+                    ..
+                } => {
+                    produces_solid = true;
+                    if existing_ids.contains(sketch_id) {
+                        p.push(*sketch_id);
+                    }
+                    if let Some(s3d_id) = spine_sketch_3d_id {
+                        if existing_ids.contains(s3d_id) {
+                            p.push(*s3d_id);
+                        }
                     }
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
@@ -125,9 +143,18 @@ impl DependencyGraph {
                     }
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
-                FeatureKind::LoftConic { .. }
-                | FeatureKind::SweepPipe { .. }
-                | FeatureKind::ImportedStep { .. } => {
+                FeatureKind::SweepPipe {
+                    spine_sketch_3d_id, ..
+                } => {
+                    produces_solid = true;
+                    if let Some(s3d_id) = spine_sketch_3d_id {
+                        if existing_ids.contains(s3d_id) {
+                            p.push(*s3d_id);
+                        }
+                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
+                }
+                FeatureKind::LoftConic { .. } | FeatureKind::ImportedStep { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
@@ -363,8 +390,21 @@ impl DependencyGraph {
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
                 | FeatureKind::RevolveBoss { sketch_id, .. }
-                | FeatureKind::RevolveCut { sketch_id, .. }
-                | FeatureKind::SweepProfile { sketch_id, .. } => vec![*sketch_id],
+                | FeatureKind::RevolveCut { sketch_id, .. } => vec![*sketch_id],
+                FeatureKind::SweepPipe {
+                    spine_sketch_3d_id, ..
+                } => spine_sketch_3d_id.iter().copied().collect(),
+                FeatureKind::SweepProfile {
+                    sketch_id,
+                    spine_sketch_3d_id,
+                    ..
+                } => {
+                    let mut refs = vec![*sketch_id];
+                    if let Some(s3d_id) = spine_sketch_3d_id {
+                        refs.push(*s3d_id);
+                    }
+                    refs
+                }
                 FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.clone(),
                 FeatureKind::BooleanCombine {
                     secondary_sketch_id,
@@ -475,8 +515,15 @@ impl DependencyGraph {
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::ExtrudeCut { sketch_id, .. }
                 | FeatureKind::RevolveBoss { sketch_id, .. }
-                | FeatureKind::RevolveCut { sketch_id, .. }
-                | FeatureKind::SweepProfile { sketch_id, .. } => *sketch_id == id,
+                | FeatureKind::RevolveCut { sketch_id, .. } => *sketch_id == id,
+                FeatureKind::SweepPipe {
+                    spine_sketch_3d_id, ..
+                } => *spine_sketch_3d_id == Some(id),
+                FeatureKind::SweepProfile {
+                    sketch_id,
+                    spine_sketch_3d_id,
+                    ..
+                } => *sketch_id == id || *spine_sketch_3d_id == Some(id),
                 FeatureKind::MultiSketchLoft { sketch_ids, .. } => sketch_ids.contains(&id),
                 FeatureKind::BooleanCombine {
                     secondary_sketch_id,
@@ -539,9 +586,17 @@ impl DependencyGraph {
                     FeatureKind::ExtrudeBoss { sketch_id, .. }
                     | FeatureKind::ExtrudeCut { sketch_id, .. }
                     | FeatureKind::RevolveBoss { sketch_id, .. }
-                    | FeatureKind::RevolveCut { sketch_id, .. }
-                    | FeatureKind::SweepProfile { sketch_id, .. } => {
+                    | FeatureKind::RevolveCut { sketch_id, .. } => to_suppress.contains(sketch_id),
+                    FeatureKind::SweepPipe {
+                        spine_sketch_3d_id, ..
+                    } => spine_sketch_3d_id.is_some_and(|sid| to_suppress.contains(&sid)),
+                    FeatureKind::SweepProfile {
+                        sketch_id,
+                        spine_sketch_3d_id,
+                        ..
+                    } => {
                         to_suppress.contains(sketch_id)
+                            || spine_sketch_3d_id.is_some_and(|sid| to_suppress.contains(&sid))
                     }
                     FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
                         sketch_ids.iter().any(|sid| to_suppress.contains(sid))

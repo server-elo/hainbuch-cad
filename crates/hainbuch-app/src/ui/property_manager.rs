@@ -5,7 +5,7 @@
 //! 2. Transactional Editing of Selected Existing Feature ([Uebernehmen] / [Verwerfen] -> 1 Undo step!)
 //! 3. Real OpenCASCADE Section View Controls (Multi-Plane X/Y/Z, Cap Color, Saved Presets)
 
-use crate::commands::PendingFeatureCmd;
+use crate::commands::{PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
@@ -22,7 +22,7 @@ use hainbuch_core::{
     RefPlaneDef,
 };
 use hainbuch_kernel::{DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
-use hainbuch_sketch::SketchEntity;
+use hainbuch_sketch::{Sketch3D, Sketch3DEntity, SketchEntity};
 
 /// Target plane or planar 3D face when re-hosting an existing sketch via "Skizzenebene aendern".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +244,13 @@ pub fn draw_property_manager_contents(
             .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
             .map(|f| (f.id, f.name.clone()))
             .collect();
+        let sketches_3d: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .filter(|f| matches!(f.kind, FeatureKind::Sketch3D { .. }))
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
 
         egui::ScrollArea::vertical()
                     .id_salt("pending_prop_scroll")
@@ -254,12 +261,51 @@ pub fn draw_property_manager_contents(
                         });
                         ui.add_space(4.0);
 
+                        if matches!(cmd.kind, FeatureKind::Sketch3D { .. }) {
+                            let active_mode = match &cmd.kind {
+                                FeatureKind::Sketch3D { sketch } => match sketch.entities.first() {
+                                    Some(Sketch3DEntity::Helix3D { .. }) => {
+                                        Some(Sketch3DCreateMode::Helix)
+                                    }
+                                    Some(Sketch3DEntity::Spline3D { .. }) => {
+                                        Some(Sketch3DCreateMode::Spline3D)
+                                    }
+                                    Some(Sketch3DEntity::Line3D { .. }) => {
+                                        Some(Sketch3DCreateMode::Polyline3D)
+                                    }
+                                    None => None,
+                                },
+                                _ => None,
+                            };
+                            ui.label(RichText::new("Schnellvorlage:").strong().small());
+                            ui.horizontal_wrapped(|ui| {
+                                for mode in [
+                                    Sketch3DCreateMode::Helix,
+                                    Sketch3DCreateMode::Spline3D,
+                                    Sketch3DCreateMode::Polyline3D,
+                                ] {
+                                    let is_cur = active_mode == Some(mode);
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            RichText::new(mode.label_de()).small(),
+                                        )
+                                        .clicked()
+                                        && !is_cur
+                                    {
+                                        cmd.set_sketch_3d_mode(mode);
+                                    }
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
                         let preview_heal = cmd.preview_heal_report.as_ref();
                         if draw_feature_kind_editor(
                             ui,
                             &mut cmd.kind,
                             None,
                             &sketches,
+                            &sketches_3d,
                             &ref_planes,
                             &ctrl.mesh,
                             &selection.selected_edges,
@@ -288,6 +334,23 @@ pub fn draw_property_manager_contents(
                                     RichText::new(
                                         "[!] Ebene nicht aufloesbar (Flaeche/Zylinder/Punkte/Eltern pruefen)",
                                     )
+                                    .small(),
+                                );
+                            }
+                        } else if let FeatureKind::Sketch3D { ref sketch } = cmd.kind {
+                            ui.separator();
+                            if let Some(ref err) = cmd.preview_error {
+                                ui.colored_label(
+                                    HAINBUCH_RED,
+                                    RichText::new(format!("[!] {err}")).small(),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    CAD_GREEN,
+                                    RichText::new(format!(
+                                        "OK: 3D-Skizze gueltig ({:.1} mm) - bereit fuer OK",
+                                        sketch.total_length_mm()
+                                    ))
                                     .small(),
                                 );
                             }
@@ -341,6 +404,14 @@ pub fn draw_property_manager_contents(
             .iter()
             .take_while(|f| f.id != fid)
             .filter(|f| matches!(f.kind, FeatureKind::RefPlane { .. }))
+            .map(|f| (f.id, f.name.clone()))
+            .collect();
+        let sketches_3d: Vec<(FeatureId, String)> = ctrl
+            .doc
+            .features
+            .iter()
+            .take_while(|f| f.id != fid)
+            .filter(|f| matches!(f.kind, FeatureKind::Sketch3D { .. }))
             .map(|f| (f.id, f.name.clone()))
             .collect();
 
@@ -605,6 +676,7 @@ pub fn draw_property_manager_contents(
                         &mut node.kind,
                         Some(fid),
                         &sketches,
+                        &sketches_3d,
                         &ref_planes,
                         &mesh_arc,
                         &selection.selected_edges,
@@ -768,12 +840,56 @@ fn draw_sketch_selector(
     changed
 }
 
+fn draw_sketch_3d_selector(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    spine_sketch_3d_id: &mut Option<FeatureId>,
+    sketches_3d: &[(FeatureId, String)],
+) -> bool {
+    let mut changed = false;
+    let current_label = match spine_sketch_3d_id {
+        None => "Inline-Stuetzpunkte (manuell)".to_string(),
+        Some(sid) => sketches_3d
+            .iter()
+            .find(|(id, _)| *id == *sid)
+            .map(|(id, n)| format!("3D-Skizze #{id} {n}"))
+            .unwrap_or_else(|| format!("3D-Skizze #{sid}")),
+    };
+    ui.horizontal(|ui| {
+        ui.label("Leitkurve (3D):");
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_value(spine_sketch_3d_id, None, "Inline-Stuetzpunkte (manuell)")
+                    .changed()
+                {
+                    changed = true;
+                }
+                for (id, name) in sketches_3d {
+                    if ui
+                        .selectable_value(
+                            spine_sketch_3d_id,
+                            Some(*id),
+                            format!("3D-Skizze #{id} {name}"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_feature_kind_editor(
     ui: &mut egui::Ui,
     kind: &mut FeatureKind,
     current_fid: Option<FeatureId>,
     sketches: &[(FeatureId, String)],
+    sketches_3d: &[(FeatureId, String)],
     ref_planes: &[(FeatureId, String)],
     mesh: &RenderMesh,
     selected_edges: &[u32],
@@ -898,6 +1014,65 @@ fn draw_feature_kind_editor(
                                 .changed();
                         });
                     }
+                    SketchEntity::Ellipse {
+                        id,
+                        rx,
+                        ry,
+                        rotation_rad,
+                        ..
+                    } => {
+                        ui.label(RichText::new(format!("Ellipse #{id}")).strong());
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(rx)
+                                        .prefix("a ")
+                                        .suffix(" mm")
+                                        .speed(0.5)
+                                        .range(0.25..=1000.0),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(ry)
+                                        .prefix("b ")
+                                        .suffix(" mm")
+                                        .speed(0.5)
+                                        .range(0.25..=1000.0),
+                                )
+                                .changed();
+                            let mut rot_deg = rotation_rad.to_degrees();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rot_deg)
+                                        .prefix("W ")
+                                        .suffix("°")
+                                        .speed(1.0)
+                                        .range(-180.0..=180.0),
+                                )
+                                .changed()
+                            {
+                                *rotation_rad = rot_deg.to_radians();
+                                changed = true;
+                            }
+                        });
+                    }
+                    SketchEntity::Spline {
+                        id,
+                        control_points,
+                        closed,
+                        ..
+                    } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "B-Spline #{id} ({} Punkte, {})",
+                                control_points.len(),
+                                if *closed { "geschlossen" } else { "offen" }
+                            ))
+                            .small()
+                            .color(CAD_MUTED),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -983,43 +1158,53 @@ fn draw_feature_kind_editor(
         FeatureKind::SweepProfile {
             sketch_id,
             spine_points,
+            spine_sketch_3d_id,
             cut,
         } => {
             changed |= draw_sketch_selector(ui, "sweep_prof_sk_cb", sketch_id, sketches);
+            changed |=
+                draw_sketch_3d_selector(ui, "sweep_prof_3d_cb", spine_sketch_3d_id, sketches_3d);
             changed |= ui
                 .checkbox(cut, "Als Schnitt (Material abtragen)")
                 .changed();
-            ui.label(
-                RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
-                    .strong()
-                    .small(),
-            );
-            let mut remove_pt: Option<usize> = None;
-            for (idx, pt) in spine_points.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("P{}:", idx + 1));
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                        .changed();
-                    if idx >= 2 && ui.small_button("X").clicked() {
-                        remove_pt = Some(idx);
-                    }
-                });
-            }
-            if let Some(rm) = remove_pt {
-                spine_points.remove(rm);
-                changed = true;
-            }
-            if ui.small_button("+ Leitpunkt").clicked() {
-                let last = spine_points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
-                spine_points.push([last[0], last[1] + 25.0, last[2]]);
-                changed = true;
+            if let Some(s3d_id) = spine_sketch_3d_id {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(format!("Parametrisch an 3D-Skizze #{s3d_id} gebunden")).small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
+                        .strong()
+                        .small(),
+                );
+                let mut remove_pt: Option<usize> = None;
+                for (idx, pt) in spine_points.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("P{}:", idx + 1));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                            .changed();
+                        if idx >= 2 && ui.small_button("-").clicked() {
+                            remove_pt = Some(idx);
+                        }
+                    });
+                }
+                if let Some(rm) = remove_pt {
+                    spine_points.remove(rm);
+                    changed = true;
+                }
+                if ui.small_button("+ Leitpunkt").clicked() {
+                    let last = spine_points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+                    spine_points.push([last[0], last[1] + 25.0, last[2]]);
+                    changed = true;
+                }
             }
         }
         FeatureKind::HoleWizard {
@@ -1361,22 +1546,72 @@ fn draw_feature_kind_editor(
             changed |= ui.checkbox(fuse, "Mit Original verschmelzen").changed();
         }
         FeatureKind::SweepPipe {
+            spine_points,
+            spine_sketch_3d_id,
             outer_dia_mm,
             wall_mm,
             cut,
-            ..
         } => {
+            changed |=
+                draw_sketch_3d_selector(ui, "sweep_pipe_3d_cb", spine_sketch_3d_id, sketches_3d);
             changed |= ui
                 .add(
                     egui::DragValue::new(outer_dia_mm)
                         .prefix("Aussen-Ø ")
-                        .suffix(" mm"),
+                        .suffix(" mm")
+                        .speed(0.5)
+                        .range(1.0..=500.0),
                 )
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(wall_mm).prefix("Wand ").suffix(" mm"))
+                .add(
+                    egui::DragValue::new(wall_mm)
+                        .prefix("Wand ")
+                        .suffix(" mm")
+                        .speed(0.2)
+                        .range(0.0..=200.0),
+                )
                 .changed();
             changed |= ui.checkbox(cut, "Als Kanal ausschneiden").changed();
+            if let Some(s3d_id) = spine_sketch_3d_id {
+                ui.colored_label(
+                    CAD_GREEN,
+                    RichText::new(format!("Parametrisch an 3D-Skizze #{s3d_id} gebunden")).small(),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
+                        .strong()
+                        .small(),
+                );
+                let mut remove_pt: Option<usize> = None;
+                for (idx, pt) in spine_points.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("P{}:", idx + 1));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                            .changed();
+                        if idx >= 2 && ui.small_button("-").clicked() {
+                            remove_pt = Some(idx);
+                        }
+                    });
+                }
+                if let Some(rm) = remove_pt {
+                    spine_points.remove(rm);
+                    changed = true;
+                }
+                if ui.small_button("+ Leitpunkt").clicked() {
+                    let last = spine_points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+                    spine_points.push([last[0], last[1] + 25.0, last[2]]);
+                    changed = true;
+                }
+            }
         }
         FeatureKind::Draft {
             neutral_plane,
@@ -2562,7 +2797,300 @@ fn draw_feature_kind_editor(
                 }
             }
         }
+        FeatureKind::Sketch3D { sketch } => {
+            changed |= draw_sketch_3d_editor(ui, sketch);
+        }
     }
+    changed
+}
+
+/// Interactive PropertyManager editor for `FeatureKind::Sketch3D` supporting:
+/// - 3 ready-to-use industrial presets: `3D-Helix / Feder`, `3D-B-Spline`, `3D-Linienzug`
+/// - Full inline editing of existing `Helix3D`, `Spline3D`, and connected `Line3D` entities.
+fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
+    let mut changed = false;
+
+    let active_mode = match sketch.entities.first() {
+        Some(Sketch3DEntity::Helix3D { .. }) => Some(Sketch3DCreateMode::Helix),
+        Some(Sketch3DEntity::Spline3D { .. }) => Some(Sketch3DCreateMode::Spline3D),
+        Some(Sketch3DEntity::Line3D { .. }) => Some(Sketch3DCreateMode::Polyline3D),
+        None => None,
+    };
+
+    ui.label(RichText::new("3D-Kurventyp / Vorlage:").strong().small());
+    ui.horizontal_wrapped(|ui| {
+        for mode in [
+            Sketch3DCreateMode::Helix,
+            Sketch3DCreateMode::Spline3D,
+            Sketch3DCreateMode::Polyline3D,
+        ] {
+            let is_cur = active_mode == Some(mode);
+            if ui
+                .selectable_label(is_cur, RichText::new(mode.label_de()).small())
+                .clicked()
+                && !is_cur
+            {
+                *sketch = mode.build_default_sketch();
+                changed = true;
+            }
+        }
+    });
+
+    ui.label(
+        RichText::new(format!(
+            "Elemente: {} | Kurvenlaenge: {:.1} mm",
+            sketch.entities.len(),
+            sketch.total_length_mm()
+        ))
+        .small()
+        .color(CAD_MUTED),
+    );
+    ui.separator();
+
+    // If the 3D sketch consists purely of Line3D segments, expose a clean connected waypoint list
+    let all_lines = !sketch.entities.is_empty()
+        && sketch
+            .entities
+            .iter()
+            .all(|e| matches!(e, Sketch3DEntity::Line3D { .. }));
+
+    if all_lines {
+        let mut waypoints: Vec<[f64; 3]> = Vec::new();
+        for ent in &sketch.entities {
+            if let Sketch3DEntity::Line3D { start, end, .. } = *ent {
+                if waypoints.is_empty() {
+                    waypoints.push(start);
+                } else {
+                    let prev = *waypoints.last().unwrap();
+                    let d = ((prev[0] - start[0]).powi(2)
+                        + (prev[1] - start[1]).powi(2)
+                        + (prev[2] - start[2]).powi(2))
+                    .sqrt();
+                    if d > 1e-3 {
+                        waypoints.push(start);
+                    }
+                }
+                waypoints.push(end);
+            }
+        }
+        if waypoints.len() < 2 {
+            waypoints = vec![[0.0, 0.0, 0.0], [0.0, 35.0, 0.0]];
+        }
+        ui.label(RichText::new("3D-Linienzug Punkte (mm):").strong().small());
+        let mut pts_changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let can_remove = waypoints.len() > 2;
+        for (idx, pt) in waypoints.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("P{}:", idx + 1));
+                pts_changed |= ui
+                    .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                    .changed();
+                pts_changed |= ui
+                    .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                    .changed();
+                pts_changed |= ui
+                    .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                    .changed();
+                if can_remove && ui.small_button("-").clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+        }
+        if let Some(rm) = remove_idx {
+            waypoints.remove(rm);
+            pts_changed = true;
+        }
+        if ui.small_button("+ Punkt").clicked() {
+            let last = waypoints.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+            waypoints.push([last[0] + 20.0, last[1], last[2]]);
+            pts_changed = true;
+        }
+        if pts_changed {
+            let mut rebuilt = Sketch3D::new();
+            for seg in waypoints.windows(2) {
+                let _ = rebuilt.add_line(seg[0], seg[1], false);
+            }
+            if !rebuilt.entities.is_empty() {
+                *sketch = rebuilt;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    // Inline editor for Helix3D, Spline3D, or mixed 3D entities
+    for (idx, ent) in sketch.entities.iter_mut().enumerate() {
+        if idx > 0 {
+            ui.separator();
+        }
+        match ent {
+            Sketch3DEntity::Helix3D {
+                origin,
+                axis,
+                radius_mm,
+                pitch_mm,
+                turns,
+                right_hand,
+            } => {
+                ui.label(RichText::new("3D-Helix / Feder:").strong().small());
+                ui.horizontal(|ui| {
+                    ui.label("Ursprung:");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut origin[0]).prefix("X").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut origin[1]).prefix("Y").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut origin[2]).prefix("Z").speed(1.0))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Achse:");
+                    for (lbl, v) in [
+                        ("X", [1.0, 0.0, 0.0]),
+                        ("Y", [0.0, 1.0, 0.0]),
+                        ("Z", [0.0, 0.0, 1.0]),
+                    ] {
+                        let is_ax = (axis[0] - v[0]).abs() < 1e-3
+                            && (axis[1] - v[1]).abs() < 1e-3
+                            && (axis[2] - v[2]).abs() < 1e-3;
+                        if ui.selectable_label(is_ax, lbl).clicked() {
+                            *axis = v;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut axis[0])
+                                .prefix("Ax")
+                                .speed(0.05)
+                                .range(-1.0..=1.0),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut axis[1])
+                                .prefix("Ay")
+                                .speed(0.05)
+                                .range(-1.0..=1.0),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut axis[2])
+                                .prefix("Az")
+                                .speed(0.05)
+                                .range(-1.0..=1.0),
+                        )
+                        .changed();
+                });
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(radius_mm)
+                            .prefix("Radius R ")
+                            .suffix(" mm")
+                            .speed(0.5)
+                            .range(0.5..=500.0),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(pitch_mm)
+                            .prefix("Steigung P ")
+                            .suffix(" mm")
+                            .speed(0.5)
+                            .range(0.5..=500.0),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(turns)
+                            .prefix("Windungen ")
+                            .speed(0.25)
+                            .range(0.25..=200.0),
+                    )
+                    .changed();
+                changed |= ui.checkbox(right_hand, "Rechtsgaengig (RH)").changed();
+            }
+            Sketch3DEntity::Spline3D { points, closed, .. } => {
+                ui.label(
+                    RichText::new("3D-B-Spline Stuetzpunkte (mm):")
+                        .strong()
+                        .small(),
+                );
+                if points.len() >= 3 {
+                    changed |= ui.checkbox(closed, "Geschlossene 3D-Kurve").changed();
+                } else {
+                    *closed = false;
+                }
+                let min_pts = if *closed { 3 } else { 2 };
+                let can_remove = points.len() > min_pts;
+                let mut remove_idx: Option<usize> = None;
+                for (p_idx, pt) in points.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("P{}:", p_idx + 1));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                            .changed();
+                        if can_remove && ui.small_button("-").clicked() {
+                            remove_idx = Some(p_idx);
+                        }
+                    });
+                }
+                if let Some(rm) = remove_idx {
+                    points.remove(rm);
+                    changed = true;
+                }
+                if ui.small_button("+ Punkt").clicked() {
+                    let last = points.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+                    points.push([last[0] + 15.0, last[1] + 20.0, last[2]]);
+                    changed = true;
+                }
+            }
+            Sketch3DEntity::Line3D { start, end, .. } => {
+                ui.label(
+                    RichText::new(format!("3D-Linie #{}", idx + 1))
+                        .strong()
+                        .small(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Start:");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut start[0]).prefix("X").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut start[1]).prefix("Y").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut start[2]).prefix("Z").speed(1.0))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Ende:");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut end[0]).prefix("X").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut end[1]).prefix("Y").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut end[2]).prefix("Z").speed(1.0))
+                        .changed();
+                });
+            }
+        }
+    }
+
     changed
 }
 

@@ -36,7 +36,11 @@ use hainbuch_kernel::{
 pub use hainbuch_kernel::{
     CurveKind, DeepHealReport, GeometryAuditReport, KernelErrorCode, ProjectedCurve2D, SurfaceKind,
 };
-use hainbuch_sketch::{ClosedProfile2D, Sketch2D, SolveReport, SolveStatus, WireSegment2D};
+use hainbuch_sketch::{
+    evaluate_spline_2d, sample_ellipse_points, ClosedProfile2D, Sketch2D, SolveReport, SolveStatus,
+    WireSegment2D,
+};
+pub use hainbuch_sketch::{Sketch3D, Sketch3DEntity};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -727,7 +731,10 @@ pub enum FeatureKind {
         fuse: bool,
     },
     SweepPipe {
+        #[serde(default)]
         spine_points: Vec<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spine_sketch_3d_id: Option<FeatureId>,
         outer_dia_mm: f64,
         wall_mm: f64,
         cut: bool,
@@ -809,8 +816,15 @@ pub enum FeatureKind {
     /// Sweeps a closed 2D sketch profile along an arbitrary 3D polyline/spline spine (additive or subtractive).
     SweepProfile {
         sketch_id: FeatureId,
+        #[serde(default)]
         spine_points: Vec<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spine_sketch_3d_id: Option<FeatureId>,
         cut: bool,
+    },
+    /// Parametric 3D sketch (Line3D chains, 3D interpolating splines, analytical helices) for 3D guide sweeps.
+    Sketch3D {
+        sketch: Sketch3D,
     },
     /// Parametric ISO / DIN thread (cosmetic engineering metadata or true 3D helical B-Rep cut).
     Thread {
@@ -899,6 +913,7 @@ impl FeatureKind {
         match self {
             FeatureKind::Sketch { .. } => "Skizze",
             FeatureKind::SketchOnFace { .. } => "Skizze auf Flaeche",
+            FeatureKind::Sketch3D { .. } => "3D-Skizze",
             FeatureKind::ExtrudeBoss { .. } => "Linear ausgetragen (Aufsatz)",
             FeatureKind::ExtrudeCut { .. } => "Linear ausgetragen (Schnitt)",
             FeatureKind::HoleWizard { .. } => "Bohrungsassistent",
@@ -990,6 +1005,7 @@ impl FeatureNode {
         match &self.kind {
             FeatureKind::Sketch { .. } => "[S]",
             FeatureKind::SketchOnFace { .. } => "[SF]",
+            FeatureKind::Sketch3D { .. } => "[3D]",
             FeatureKind::ExtrudeBoss { .. } => "[+]",
             FeatureKind::ExtrudeCut { .. } => "[-]",
             FeatureKind::HoleWizard { .. } => "[O]",
@@ -1214,6 +1230,8 @@ impl RebuildCache {
 struct EvalState {
     sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)>,
     failed_sketches: HashSet<FeatureId>,
+    sketches_3d: HashMap<FeatureId, Sketch3D>,
+    failed_sketches_3d: HashSet<FeatureId>,
     sketch_reports: HashMap<FeatureId, SolveReport>,
     ref_planes: HashMap<FeatureId, PlaneFrame>,
     failed_ref_planes: HashSet<FeatureId>,
@@ -1237,6 +1255,8 @@ impl EvalState {
         Self {
             sketches: HashMap::new(),
             failed_sketches: HashSet::new(),
+            sketches_3d: HashMap::new(),
+            failed_sketches_3d: HashSet::new(),
             sketch_reports: HashMap::new(),
             ref_planes: HashMap::new(),
             failed_ref_planes: HashSet::new(),
@@ -1296,6 +1316,8 @@ impl EvalState {
         Ok(Self {
             sketches: self.sketches.clone(),
             failed_sketches: self.failed_sketches.clone(),
+            sketches_3d: self.sketches_3d.clone(),
+            failed_sketches_3d: self.failed_sketches_3d.clone(),
             sketch_reports: self.sketch_reports.clone(),
             ref_planes: self.ref_planes.clone(),
             failed_ref_planes: self.failed_ref_planes.clone(),
@@ -1459,8 +1481,15 @@ impl PartDocument {
                         FeatureKind::ExtrudeBoss { sketch_id, .. }
                         | FeatureKind::ExtrudeCut { sketch_id, .. }
                         | FeatureKind::RevolveBoss { sketch_id, .. }
-                        | FeatureKind::RevolveCut { sketch_id, .. }
-                        | FeatureKind::SweepProfile { sketch_id, .. } => *sketch_id == pid,
+                        | FeatureKind::RevolveCut { sketch_id, .. } => *sketch_id == pid,
+                        FeatureKind::SweepPipe {
+                            spine_sketch_3d_id, ..
+                        } => *spine_sketch_3d_id == Some(pid),
+                        FeatureKind::SweepProfile {
+                            sketch_id,
+                            spine_sketch_3d_id,
+                            ..
+                        } => *sketch_id == pid || *spine_sketch_3d_id == Some(pid),
                         FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
                             sketch_ids.contains(&pid)
                         }
@@ -1775,6 +1804,10 @@ impl PartDocument {
 
     pub fn add_deep_heal(&mut self, name: impl Into<String>) -> FeatureId {
         self.push_feature(name, FeatureKind::DeepHeal)
+    }
+
+    pub fn add_sketch_3d(&mut self, name: impl Into<String>, sketch: Sketch3D) -> FeatureId {
+        self.push_feature(name, FeatureKind::Sketch3D { sketch })
     }
 
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
@@ -2302,6 +2335,40 @@ fn apply_sketch_dimension_field(sketch: &mut Sketch2D, field: &str, val: f64) ->
             });
             if let Some(w) = cur_w {
                 return sketch.set_rectangle_dims(eid, w, val);
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = field.strip_prefix("ellipse_rx:") {
+        if let Ok(eid) = rest.parse::<hainbuch_sketch::EntityId>() {
+            let cur = sketch.entities.iter().find_map(|e| match *e {
+                hainbuch_sketch::SketchEntity::Ellipse {
+                    id,
+                    ry,
+                    rotation_rad,
+                    ..
+                } if id == eid => Some((ry, rotation_rad)),
+                _ => None,
+            });
+            if let Some((ry, rot)) = cur {
+                return sketch.set_ellipse_dims(eid, val, ry, rot);
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = field.strip_prefix("ellipse_ry:") {
+        if let Ok(eid) = rest.parse::<hainbuch_sketch::EntityId>() {
+            let cur = sketch.entities.iter().find_map(|e| match *e {
+                hainbuch_sketch::SketchEntity::Ellipse {
+                    id,
+                    rx,
+                    rotation_rad,
+                    ..
+                } if id == eid => Some((rx, rotation_rad)),
+                _ => None,
+            });
+            if let Some((rx, rot)) = cur {
+                return sketch.set_ellipse_dims(eid, rx, val, rot);
             }
         }
         return false;
@@ -3371,8 +3438,82 @@ impl EvalState {
                     ));
                 }
             }
+            FeatureKind::Sketch3D { sketch } => {
+                let mut err_msg: Option<String> = None;
+                for ent in &sketch.entities {
+                    match ent {
+                        Sketch3DEntity::Line3D { start, end, .. } => {
+                            if !start.iter().all(|c| valid_coord(*c))
+                                || !end.iter().all(|c| valid_coord(*c))
+                            {
+                                err_msg = Some(
+                                    "3D-Skizze: Line3D enthält ungültige Koordinaten".to_string(),
+                                );
+                                break;
+                            }
+                            let dx = end[0] - start[0];
+                            let dy = end[1] - start[1];
+                            let dz = end[2] - start[2];
+                            if (dx * dx + dy * dy + dz * dz).sqrt() < 1e-6 {
+                                err_msg = Some(
+                                    "3D-Skizze: Line3D Endpunkte dürfen nicht zusammenfallen"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                        Sketch3DEntity::Spline3D { points, closed, .. } => {
+                            let min_pts = if *closed { 3 } else { 2 };
+                            if points.len() < min_pts
+                                || points.iter().any(|p| !p.iter().all(|c| valid_coord(*c)))
+                            {
+                                err_msg = Some(format!(
+                                    "3D-Skizze: Spline3D benötigt mindestens {min_pts} gültige 3D-Punkte"
+                                ));
+                                break;
+                            }
+                        }
+                        Sketch3DEntity::Helix3D {
+                            origin,
+                            axis,
+                            radius_mm,
+                            pitch_mm,
+                            turns,
+                            ..
+                        } => {
+                            let ax_len =
+                                (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                            if !origin.iter().all(|c| valid_coord(*c))
+                                || !ax_len.is_finite()
+                                || ax_len < 1e-9
+                                || !valid_pos(*radius_mm, 1e-3)
+                                || !valid_pos(*pitch_mm, 1e-3)
+                                || !turns.is_finite()
+                                || *turns <= 1e-3
+                                || *turns > 200.0
+                            {
+                                err_msg = Some(
+                                    "3D-Skizze: Helix3D enthält ungültige Parameter".to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = err_msg {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    ));
+                    self.failed_sketches_3d.insert(feat.id);
+                } else {
+                    self.sketches_3d.insert(feat.id, sketch.clone());
+                }
+            }
             FeatureKind::SweepPipe {
                 spine_points,
+                spine_sketch_3d_id,
                 outer_dia_mm,
                 wall_mm,
                 cut,
@@ -3381,15 +3522,11 @@ impl EvalState {
                     || !wall_mm.is_finite()
                     || *wall_mm < 0.0
                     || *wall_mm > MAX_CAD_DIM_MM
-                    || spine_points.len() < 2
-                    || spine_points
-                        .iter()
-                        .any(|p| !p.iter().all(|c| valid_coord(*c)))
                 {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
-                        "Sweep benötigt endlichen Außendurchmesser > 0, gültige Wandstärke und mindestens 2 gültige Leitkurven-Punkte",
+                        "Sweep benötigt endlichen Außendurchmesser > 0 und gültige Wandstärke",
                     ));
                 } else if *cut && self.current_solid.is_none() {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3398,42 +3535,125 @@ impl EvalState {
                         "Kein Grundkörper vorhanden",
                     ));
                 } else {
-                    let r_out = (*outer_dia_mm * 0.5).max(0.5);
+                    let r_out = (*outer_dia_mm * 0.5).max(0.05);
                     let r_in = if *wall_mm > 0.1 && *wall_mm < r_out - 0.15 {
                         r_out - *wall_mm
                     } else {
                         0.0
                     };
-                    let eff_spine = if *cut {
-                        extend_sweep_cutter_spine(spine_points, 0.5)
-                    } else {
-                        spine_points.clone()
-                    };
-                    match BrepSolid::sweep_pipe(&eff_spine, r_out, r_in) {
-                        Ok(pipe) => {
-                            let next_solid = match self.take_solid() {
-                                None => Some(pipe),
-                                Some(prev) => {
-                                    let op_res = if *cut {
-                                        prev.cut(&pipe)
+                    if let Some(s3d_id) = spine_sketch_3d_id {
+                        if self.failed_sketches_3d.contains(s3d_id) {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!(
+                                    "Referenzierte 3D-Skizze #{s3d_id} ist fehlerhaft – Feature übersprungen"
+                                ),
+                            ));
+                        } else if let Some(s3d) = self.sketches_3d.get(s3d_id).cloned() {
+                            let polylines: Vec<Vec<[f64; 3]>> = s3d
+                                .sample_spine_polylines(12)
+                                .into_iter()
+                                .filter(|p| {
+                                    p.len() >= 2
+                                        && p.iter().all(|pt| pt.iter().all(|c| valid_coord(*c)))
+                                })
+                                .collect();
+                            if polylines.is_empty() {
+                                self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::InvalidParameter,
+                                    format!(
+                                        "Referenzierte 3D-Skizze #{s3d_id} enthält keine gültige 3D-Leitkurve"
+                                    ),
+                                ));
+                            } else {
+                                for spine in polylines {
+                                    let eff_spine = if *cut {
+                                        extend_sweep_cutter_spine(&spine, 0.5)
                                     } else {
-                                        prev.fuse(&pipe)
+                                        spine
                                     };
-                                    match op_res {
-                                        Ok(res) => Some(res),
-                                        Err(e) => {
-                                            self.diagnostics
-                                                .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                            Some(prev)
+                                    match BrepSolid::sweep_pipe_bspline(&eff_spine, r_out, r_in) {
+                                        Ok(pipe) => {
+                                            let next_solid = match self.take_solid() {
+                                                None => Some(pipe),
+                                                Some(prev) => {
+                                                    let op_res = if *cut {
+                                                        prev.cut(&pipe)
+                                                    } else {
+                                                        prev.fuse(&pipe)
+                                                    };
+                                                    match op_res {
+                                                        Ok(res) => Some(res),
+                                                        Err(e) => {
+                                                            self.diagnostics.push(
+                                                                FeatureDiagnostic::kernel(
+                                                                    feat.id, &e,
+                                                                ),
+                                                            );
+                                                            Some(prev)
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            self.set_solid(next_solid);
                                         }
+                                        Err(e) => self
+                                            .diagnostics
+                                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
                                     }
                                 }
-                            };
-                            self.set_solid(next_solid);
+                            }
+                        } else {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!("Referenzierte 3D-Skizze #{s3d_id} nicht gefunden"),
+                            ));
                         }
-                        Err(e) => self
-                            .diagnostics
-                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    } else if spine_points.len() < 2
+                        || spine_points
+                            .iter()
+                            .any(|p| !p.iter().all(|c| valid_coord(*c)))
+                    {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Sweep benötigt mindestens 2 gültige Leitkurven-Punkte",
+                        ));
+                    } else {
+                        let eff_spine = if *cut {
+                            extend_sweep_cutter_spine(spine_points, 0.5)
+                        } else {
+                            spine_points.clone()
+                        };
+                        match BrepSolid::sweep_pipe(&eff_spine, r_out, r_in) {
+                            Ok(pipe) => {
+                                let next_solid = match self.take_solid() {
+                                    None => Some(pipe),
+                                    Some(prev) => {
+                                        let op_res = if *cut {
+                                            prev.cut(&pipe)
+                                        } else {
+                                            prev.fuse(&pipe)
+                                        };
+                                        match op_res {
+                                            Ok(res) => Some(res),
+                                            Err(e) => {
+                                                self.diagnostics
+                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                                Some(prev)
+                                            }
+                                        }
+                                    }
+                                };
+                                self.set_solid(next_solid);
+                            }
+                            Err(e) => self
+                                .diagnostics
+                                .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                        }
                     }
                 }
             }
@@ -4471,9 +4691,51 @@ impl EvalState {
             FeatureKind::SweepProfile {
                 sketch_id,
                 spine_points,
+                spine_sketch_3d_id,
                 cut,
             } => {
-                if spine_points.len() < 2
+                let resolved_spines: Option<(Vec<Vec<[f64; 3]>>, bool)> = if let Some(s3d_id) =
+                    spine_sketch_3d_id
+                {
+                    if self.failed_sketches_3d.contains(s3d_id) {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                format!(
+                                    "Referenzierte 3D-Skizze #{s3d_id} ist fehlerhaft – Feature übersprungen"
+                                ),
+                            ));
+                        None
+                    } else if let Some(s3d) = self.sketches_3d.get(s3d_id).cloned() {
+                        let polylines: Vec<Vec<[f64; 3]>> = s3d
+                            .sample_spine_polylines(12)
+                            .into_iter()
+                            .filter(|p| {
+                                p.len() >= 2
+                                    && p.iter().all(|pt| pt.iter().all(|c| valid_coord(*c)))
+                            })
+                            .collect();
+                        if polylines.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                    feat.id,
+                                    DiagCode::InvalidParameter,
+                                    format!(
+                                        "Referenzierte 3D-Skizze #{s3d_id} enthält keine gültige 3D-Leitkurve"
+                                    ),
+                                ));
+                            None
+                        } else {
+                            Some((polylines, true))
+                        }
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte 3D-Skizze #{s3d_id} nicht gefunden"),
+                        ));
+                        None
+                    }
+                } else if spine_points.len() < 2
                     || spine_points
                         .iter()
                         .any(|p| !p.iter().all(|c| valid_coord(*c)))
@@ -4483,78 +4745,94 @@ impl EvalState {
                         DiagCode::InvalidParameter,
                         "Profil-Sweep benötigt mindestens 2 gültige Leitkurven-Punkte",
                     ));
-                } else if *cut && self.current_solid.is_none() {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::NoBaseBody,
-                        "Kein Grundkörper für Sweep-Schnitt vorhanden",
-                    ));
-                } else if self.failed_sketches.contains(sketch_id) {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::MissingReference,
-                        format!(
-                            "Referenzierte Skizze #{sketch_id} ist fehlerhaft – Feature übersprungen"
-                        ),
-                    ));
-                } else if let Some((_frame, profiles)) = self.sketches.get(sketch_id).cloned() {
-                    if profiles.is_empty() {
+                    None
+                } else {
+                    Some((vec![spine_points.clone()], false))
+                };
+
+                if let Some((spines, use_bspline)) = resolved_spines {
+                    if *cut && self.current_solid.is_none() {
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
-                            DiagCode::NoClosedProfiles,
-                            "Skizze enthält keine geschlossene Kontur",
+                            DiagCode::NoBaseBody,
+                            "Kein Grundkörper für Sweep-Schnitt vorhanden",
                         ));
-                    } else {
-                        for prof in &profiles {
-                            let poly = profile_to_polygon_2d(prof);
-                            if poly.len() < 3 {
-                                self.diagnostics.push(FeatureDiagnostic::warning(
-                                    feat.id,
-                                    DiagCode::UnsupportedProfile,
-                                    "Profil-Sweep benötigt geschlossenes Profil mit >= 3 Punkten",
-                                ));
-                                continue;
-                            }
-                            let eff_spine = if *cut {
-                                extend_sweep_cutter_spine(spine_points, 0.5)
-                            } else {
-                                spine_points.clone()
-                            };
-                            match BrepSolid::sweep_polygon(&eff_spine, &poly) {
-                                Ok(swept) => {
-                                    let next_solid = match self.take_solid() {
-                                        None => Some(swept),
-                                        Some(prev) => {
-                                            let op_res = if *cut {
-                                                prev.cut(&swept)
-                                            } else {
-                                                prev.fuse(&swept)
-                                            };
-                                            match op_res {
-                                                Ok(res) => Some(res),
-                                                Err(e) => {
-                                                    self.diagnostics.push(
-                                                        FeatureDiagnostic::kernel(feat.id, &e),
-                                                    );
-                                                    Some(prev)
-                                                }
-                                            }
-                                        }
-                                    };
-                                    self.set_solid(next_solid);
+                    } else if self.failed_sketches.contains(sketch_id) {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!(
+                                "Referenzierte Skizze #{sketch_id} ist fehlerhaft – Feature übersprungen"
+                            ),
+                        ));
+                    } else if let Some((_frame, profiles)) = self.sketches.get(sketch_id).cloned() {
+                        if profiles.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::NoClosedProfiles,
+                                "Skizze enthält keine geschlossene Kontur",
+                            ));
+                        } else {
+                            for prof in &profiles {
+                                let poly = profile_to_polygon_2d(prof);
+                                if poly.len() < 3 {
+                                    self.diagnostics.push(FeatureDiagnostic::warning(
+                                        feat.id,
+                                        DiagCode::UnsupportedProfile,
+                                        "Profil-Sweep benötigt geschlossenes Profil mit >= 3 Punkten",
+                                    ));
+                                    continue;
                                 }
-                                Err(e) => self
-                                    .diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                for spine in &spines {
+                                    let eff_spine = if *cut {
+                                        extend_sweep_cutter_spine(spine, 0.5)
+                                    } else {
+                                        spine.clone()
+                                    };
+                                    let sweep_res = if use_bspline {
+                                        BrepSolid::sweep_polygon_bspline(&eff_spine, &poly)
+                                    } else {
+                                        BrepSolid::sweep_polygon(&eff_spine, &poly)
+                                    };
+                                    match sweep_res {
+                                        Ok(swept) => {
+                                            let next_solid = match self.take_solid() {
+                                                None => Some(swept),
+                                                Some(prev) => {
+                                                    let op_res = if *cut {
+                                                        prev.cut(&swept)
+                                                    } else {
+                                                        prev.fuse(&swept)
+                                                    };
+                                                    match op_res {
+                                                        Ok(res) => Some(res),
+                                                        Err(e) => {
+                                                            self.diagnostics.push(
+                                                                FeatureDiagnostic::kernel(
+                                                                    feat.id, &e,
+                                                                ),
+                                                            );
+                                                            Some(prev)
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            self.set_solid(next_solid);
+                                        }
+                                        Err(e) => self
+                                            .diagnostics
+                                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                    }
+                                }
                             }
                         }
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Skizze #{sketch_id} nicht gefunden"),
+                        ));
                     }
-                } else {
-                    self.diagnostics.push(FeatureDiagnostic::error(
-                        feat.id,
-                        DiagCode::MissingReference,
-                        format!("Referenzierte Skizze #{sketch_id} nicht gefunden"),
-                    ));
                 }
             }
             FeatureKind::Thread {
@@ -5408,6 +5686,17 @@ fn profile_to_polygon_2d(profile: &ClosedProfile2D) -> Vec<[f64; 2]> {
                 [cx + radius * a.cos(), cy + radius * a.sin()]
             })
             .collect(),
+        ClosedProfile2D::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation_rad,
+            ..
+        } => sample_ellipse_points(*cx, *cy, *rx, *ry, *rotation_rad, 48),
+        ClosedProfile2D::BSplineLoop { control_points, .. } => {
+            evaluate_spline_2d(control_points, true, 12)
+        }
         ClosedProfile2D::WireLoop { segments, .. } => {
             let mut pts = Vec::with_capacity(segments.len() * 8);
             for seg in segments {
@@ -5426,6 +5715,7 @@ fn profile_to_polygon_2d(profile: &ClosedProfile2D) -> Vec<[f64; 2]> {
 fn profile_area_2d(profile: &ClosedProfile2D) -> f64 {
     match profile {
         ClosedProfile2D::Circle { radius, .. } => std::f64::consts::PI * radius * radius,
+        ClosedProfile2D::Ellipse { rx, ry, .. } => std::f64::consts::PI * rx * ry,
         _ => {
             let pts = profile_to_polygon_2d(profile);
             if pts.len() < 3 {
@@ -5471,6 +5761,22 @@ fn point_in_profile_2d(
     match container {
         ClosedProfile2D::Circle { cx, cy, radius, .. } => {
             (pt[0] - cx).hypot(pt[1] - cy) < *radius - 1e-5
+        }
+        ClosedProfile2D::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation_rad,
+            ..
+        } => {
+            let dx = pt[0] - cx;
+            let dy = pt[1] - cy;
+            let c = rotation_rad.cos();
+            let s = rotation_rad.sin();
+            let lx = dx * c + dy * s;
+            let ly = -dx * s + dy * c;
+            (lx / rx).powi(2) + (ly / ry).powi(2) < 1.0 - 1e-5
         }
         _ => point_in_polygon_2d(pt, container_poly),
     }
@@ -5904,6 +6210,54 @@ fn extrude_profile(
         }
         ClosedProfile2D::Polygon { points, .. } => {
             BrepSolid::extrude_polygon(plane, points, depth, symmetric)
+        }
+        ClosedProfile2D::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation_rad,
+            ..
+        } => {
+            let (eff_frame, eff_height) = if depth < 0.0 {
+                (
+                    PlaneFrame {
+                        origin: plane.origin,
+                        u_axis: plane.u_axis,
+                        v_axis: plane.v_axis,
+                        normal: [-plane.normal[0], -plane.normal[1], -plane.normal[2]],
+                    },
+                    -depth,
+                )
+            } else {
+                (plane, depth)
+            };
+            BrepSolid::extrude_ellipse_on_frame(
+                &eff_frame,
+                *cx,
+                *cy,
+                *rx,
+                *ry,
+                *rotation_rad,
+                eff_height,
+                symmetric,
+            )
+        }
+        ClosedProfile2D::BSplineLoop { control_points, .. } => {
+            let (eff_frame, eff_height) = if depth < 0.0 {
+                (
+                    PlaneFrame {
+                        origin: plane.origin,
+                        u_axis: plane.u_axis,
+                        v_axis: plane.v_axis,
+                        normal: [-plane.normal[0], -plane.normal[1], -plane.normal[2]],
+                    },
+                    -depth,
+                )
+            } else {
+                (plane, depth)
+            };
+            BrepSolid::extrude_bspline_on_frame(&eff_frame, control_points, eff_height, symmetric)
         }
         ClosedProfile2D::WireLoop { segments, .. } => {
             let mut types = Vec::with_capacity(segments.len());
@@ -6552,6 +6906,7 @@ mod tests {
             "Kühlkanal1 (3D Sweep)",
             FeatureKind::SweepPipe {
                 spine_points: vec![[-55.0, 14.0, 0.0], [0.0, 14.0, 12.0], [55.0, 14.0, 0.0]],
+                spine_sketch_3d_id: None,
                 outer_dia_mm: 10.0,
                 wall_mm: 0.0,
                 cut: true,
@@ -8219,6 +8574,7 @@ mod tests {
             FeatureKind::SweepProfile {
                 sketch_id: s_prof,
                 spine_points: vec![[0.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 60.0, 0.0]],
+                spine_sketch_3d_id: None,
                 cut: false,
             },
         );
@@ -9499,6 +9855,7 @@ mod tests {
             "ThroughPipeCut",
             FeatureKind::SweepPipe {
                 spine_points: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+                spine_sketch_3d_id: None,
                 outer_dia_mm: 10.0,
                 wall_mm: 0.0,
                 cut: true,
@@ -9626,5 +9983,295 @@ mod tests {
             "empty baseline parameters must be restored cleanly without leaking TEMP_P: {:?}",
             cfg_doc.parameters
         );
+    }
+
+    #[test]
+    fn v500_ellipse_and_bspline_extrude_produce_exact_solids() {
+        // 1. Analytical Ellipse Extrude (rotated 30°) + exact volume PI * rx * ry * h
+        let rx = 25.0_f64;
+        let ry = 14.0_f64;
+        let h = 18.0_f64;
+        let mut doc_el = PartDocument::empty("V500_EllipseExtrude");
+        let mut sk_el = Sketch2D::new();
+        sk_el
+            .add_ellipse(0.0, 0.0, rx, ry, 30.0_f64.to_radians(), false)
+            .expect("valid ellipse");
+        let sk_el_id = doc_el.push_feature(
+            "SkizzeEllipse",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_el,
+            },
+        );
+        doc_el.push_feature(
+            "AustragenEllipse",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_el_id,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out_el = doc_el.rebuild(0.25);
+        assert!(
+            !out_el.has_errors(),
+            "ellipse extrude errors: {:?}",
+            out_el.diagnostics
+        );
+        assert!(out_el.solid.is_some());
+        let expected_el_vol = std::f64::consts::PI * rx * ry * h;
+        let rel_err = (out_el.mass_props.volume_mm3 - expected_el_vol).abs() / expected_el_vol;
+        assert!(
+            rel_err < 1e-3,
+            "ellipse extrude volume {:.3} vs exact {:.3} (rel_err {:.5})",
+            out_el.mass_props.volume_mm3,
+            expected_el_vol,
+            rel_err
+        );
+
+        // Also verify Ellipse ExtrudeCut (negative/reverse direction) subtracts cleanly
+        let mut sk_cut = Sketch2D::new();
+        sk_cut
+            .add_ellipse(0.0, 0.0, 10.0, 6.0, 0.0, false)
+            .expect("valid inner ellipse");
+        let sk_cut_id = doc_el.push_feature(
+            "SkizzeEllipseCut",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_cut,
+            },
+        );
+        doc_el.push_feature(
+            "SchnittEllipse",
+            FeatureKind::ExtrudeCut {
+                sketch_id: sk_cut_id,
+                depth_mm: h,
+                through_all: true,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out_cut = doc_el.rebuild(0.25);
+        assert!(
+            !out_cut.has_errors(),
+            "ellipse cut errors: {:?}",
+            out_cut.diagnostics
+        );
+        let expected_cut_vol = expected_el_vol - std::f64::consts::PI * 10.0 * 6.0 * h;
+        let cut_rel_err =
+            (out_cut.mass_props.volume_mm3 - expected_cut_vol).abs() / expected_cut_vol;
+        assert!(
+            cut_rel_err < 2e-3,
+            "ellipse cut volume {:.3} vs exact {:.3}",
+            out_cut.mass_props.volume_mm3,
+            expected_cut_vol
+        );
+
+        // 2. Analytical Closed B-Spline Extrude + RevolveBoss compatibility + JSON roundtrip
+        let mut doc_sp = PartDocument::empty("V500_BSplineExtrude");
+        let mut sk_sp = Sketch2D::new();
+        sk_sp
+            .add_spline(
+                &[
+                    [20.0, 0.0],
+                    [10.0, 18.0],
+                    [-14.0, 14.0],
+                    [-20.0, -4.0],
+                    [-6.0, -18.0],
+                    [14.0, -14.0],
+                ],
+                true,
+                false,
+            )
+            .expect("valid closed spline");
+        let sk_sp_id = doc_sp.push_feature(
+            "SkizzeBSpline",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_sp,
+            },
+        );
+        doc_sp.push_feature(
+            "AustragenBSpline",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_sp_id,
+                depth_mm: 15.0,
+                symmetric: true,
+                reverse: false,
+            },
+        );
+        let out_sp = doc_sp.rebuild(0.25);
+        assert!(
+            !out_sp.has_errors(),
+            "bspline extrude errors: {:?}",
+            out_sp.diagnostics
+        );
+        assert!(out_sp.solid.is_some());
+        assert!(
+            out_sp.mass_props.volume_mm3 > 8_000.0 && out_sp.mass_props.volume_mm3 < 30_000.0,
+            "unexpected closed B-Spline volume: {}",
+            out_sp.mass_props.volume_mm3
+        );
+
+        // .hcad JSON roundtrip preserves Ellipse and B-Spline features cleanly
+        let json_el = serde_json::to_string(&doc_el).expect("serialize ellipse doc");
+        let round_el = PartDocument::from_json_str(&json_el).expect("deserialize ellipse doc");
+        assert_eq!(round_el.features.len(), doc_el.features.len());
+        let json_sp = serde_json::to_string(&doc_sp).expect("serialize bspline doc");
+        let round_sp = PartDocument::from_json_str(&json_sp).expect("deserialize bspline doc");
+        assert_eq!(round_sp.features.len(), doc_sp.features.len());
+    }
+
+    #[test]
+    fn v500_sketch3d_helix_sweep_pipe_builds_valid_3d_spring_and_dag() {
+        let mut doc = PartDocument::empty("V500_HelixSpring3D");
+        let mut s3d = Sketch3D::new();
+        let radius_mm = 12.0_f64;
+        let pitch_mm = 8.0_f64;
+        let turns = 2.5_f64;
+        s3d.add_helix(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            radius_mm,
+            pitch_mm,
+            turns,
+            true,
+        )
+        .expect("valid helix");
+        let expected_len = s3d.total_length_mm();
+        let s3d_id = doc.add_sketch_3d("3D-Skizze1 (Schraubenfeder)", s3d);
+
+        let s3d_node = doc.feature(s3d_id).expect("sketch3d node");
+        assert_eq!(s3d_node.kind.kind_label(), "3D-Skizze");
+        assert_eq!(s3d_node.icon(), "[3D]");
+
+        let wire_dia = 3.0_f64;
+        let sweep_id = doc.push_feature(
+            "Rohraustragung1 (Feder)",
+            FeatureKind::SweepPipe {
+                spine_points: Vec::new(),
+                spine_sketch_3d_id: Some(s3d_id),
+                outer_dia_mm: wire_dia,
+                wall_mm: 0.0,
+                cut: false,
+            },
+        );
+
+        let out = doc.rebuild(0.35);
+        assert!(
+            !out.has_errors(),
+            "sketch3d helix sweep errors: {:?}",
+            out.diagnostics
+        );
+        assert!(out.solid.is_some());
+        let wire_r = wire_dia * 0.5;
+        let approx_vol = std::f64::consts::PI * wire_r * wire_r * expected_len;
+        let rel_err = (out.mass_props.volume_mm3 - approx_vol).abs() / approx_vol;
+        assert!(
+            rel_err < 0.12,
+            "helical spring volume {:.1} vs approx {:.1} (rel_err {:.3})",
+            out.mass_props.volume_mm3,
+            approx_vol,
+            rel_err
+        );
+
+        // Verify DAG wiring: parents, children, can_delete, can_move, suppression_cascade
+        let dag = doc.dependency_graph();
+        assert!(
+            dag.parents_of(sweep_id).contains(&s3d_id),
+            "SweepPipe must depend on Sketch3D parent in DAG"
+        );
+        assert!(
+            dag.children_of(s3d_id).contains(&sweep_id),
+            "Sketch3D must list SweepPipe as DAG child"
+        );
+        assert!(
+            DependencyGraph::can_delete(&doc.features, s3d_id).is_err(),
+            "deleting referenced Sketch3D must be blocked"
+        );
+        assert!(
+            DependencyGraph::can_move(&doc.features, sweep_id, 0).is_err(),
+            "moving SweepPipe before its Sketch3D must be blocked"
+        );
+        let cascade = DependencyGraph::suppression_cascade(&doc.features, s3d_id);
+        assert!(
+            cascade.contains(&sweep_id),
+            "suppressing Sketch3D must cascade to SweepPipe: {cascade:?}"
+        );
+
+        // Verify JSON roundtrip + backward compatibility for legacy SweepPipe without spine_sketch_3d_id
+        let json_str = serde_json::to_string(&doc).expect("serialize spring doc");
+        let parsed = PartDocument::from_json_str(&json_str).expect("deserialize spring doc");
+        assert_eq!(parsed.features.len(), 2);
+
+        let legacy_sweep_json = r#"{
+            "SweepPipe": {
+                "spine_points": [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+                "outer_dia_mm": 6.0,
+                "wall_mm": 0.0,
+                "cut": false
+            }
+        }"#;
+        let legacy_kind: FeatureKind =
+            serde_json::from_str(legacy_sweep_json).expect("legacy SweepPipe JSON must parse");
+        assert!(matches!(
+            legacy_kind,
+            FeatureKind::SweepPipe {
+                spine_sketch_3d_id: None,
+                ..
+            }
+        ));
+
+        // Verify SweepProfile with Sketch3D smooth 3D spline rail + elliptical 2D cross-section
+        let mut doc_sp = PartDocument::empty("V500_SweepProfile3DSpline");
+        let mut sk_prof = Sketch2D::new();
+        sk_prof
+            .add_ellipse(0.0, 0.0, 4.0, 2.5, 0.0, false)
+            .expect("valid ellipse profile");
+        let sk_prof_id = doc_sp.push_feature(
+            "SkizzeProfil",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk_prof,
+            },
+        );
+        let mut rail = Sketch3D::new();
+        rail.add_spline(
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0, 20.0, 8.0],
+                [0.0, 40.0, -4.0],
+                [0.0, 60.0, 0.0],
+            ],
+            false,
+            false,
+        )
+        .expect("valid 3D spline rail");
+        let rail_id = doc_sp.add_sketch_3d("3D-Leitkurve", rail);
+        let sp_id = doc_sp.push_feature(
+            "ProfilSweep3D",
+            FeatureKind::SweepProfile {
+                sketch_id: sk_prof_id,
+                spine_points: Vec::new(),
+                spine_sketch_3d_id: Some(rail_id),
+                cut: false,
+            },
+        );
+        let out_sp = doc_sp.rebuild(0.35);
+        assert!(
+            !out_sp.has_errors(),
+            "sweep_profile 3D spline errors: {:?}",
+            out_sp.diagnostics
+        );
+        assert!(out_sp.solid.is_some());
+        assert!(out_sp.mass_props.volume_mm3 > 1_000.0);
+        let dag_sp = doc_sp.dependency_graph();
+        assert!(dag_sp.parents_of(sp_id).contains(&sk_prof_id));
+        assert!(dag_sp.parents_of(sp_id).contains(&rail_id));
+        assert!(DependencyGraph::can_delete(&doc_sp.features, rail_id).is_err());
     }
 }

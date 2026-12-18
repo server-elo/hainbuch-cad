@@ -54,6 +54,7 @@
 #include <GC_MakeArcOfCircle.hxx>
 #include <GCPnts_UniformDeflection.hxx>
 #include <GProp_GProps.hxx>
+#include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSpline.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
@@ -72,12 +73,14 @@
 #include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Controller.hxx>
 #include <TColgp_Array1OfPnt.hxx>
+#include <TColgp_HArray1OfPnt.hxx>
 #include <TCollection_ExtendedString.hxx>
 #include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <Poly_Triangulation.hxx>
 #include <ShapeFix_FixSmallFace.hxx>
 #include <ShapeFix_Shape.hxx>
+#include <ShapeFix_Wire.hxx>
 #include <ShapeFix_Wireframe.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <STEPControl_Reader.hxx>
@@ -110,6 +113,7 @@
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Dir2d.hxx>
+#include <gp_Elips.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
@@ -380,6 +384,224 @@ std::unique_ptr<ShapeHandle> extrude_circle(
         return finalize_solid(prism.Shape(), "ExtrudeCircle");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeCircle error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_extrude_ellipse_on_frame(
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    double cx, double cy,
+    double rx, double ry,
+    double rot_rad,
+    double height,
+    bool symmetric) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (!is_valid_pos(rx, 1e-3) || !is_valid_pos(ry, 1e-3) || !is_valid_pos(height, 1e-3) ||
+        !is_valid_coord(cx) || !is_valid_coord(cy) || !std::isfinite(rot_rad) ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(nx, ny, nz) || !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz)) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Ellipse radii (>1e-3), height (>1e-3), center, rotation, or plane frame is invalid");
+    }
+
+    try {
+        gp_Dir n_dir(nx, ny, nz);
+        gp_Dir u_dir(ux, uy, uz);
+        gp_Dir v_dir(vx, vy, vz);
+        gp_Vec n_vec(n_dir);
+        gp_Vec u_vec(u_dir);
+        gp_Vec v_vec(v_dir);
+
+        double shift = symmetric ? -0.5 * height : 0.0;
+        gp_Pnt center(
+            ox + cx * u_vec.X() + cy * v_vec.X() + shift * n_vec.X(),
+            oy + cx * u_vec.Y() + cy * v_vec.Y() + shift * n_vec.Y(),
+            oz + cx * u_vec.Z() + cy * v_vec.Z() + shift * n_vec.Z());
+
+        double cos_r = std::cos(rot_rad);
+        double sin_r = std::sin(rot_rad);
+        gp_Vec ex = u_vec * cos_r + v_vec * sin_r;
+        gp_Vec ey = u_vec * (-sin_r) + v_vec * cos_r;
+
+        // OCCT gp_Elips strictly requires MajorRadius >= MinorRadius.
+        // Swap major/minor and rotate X-direction by +90 deg when ry > rx.
+        double major_r = rx;
+        double minor_r = ry;
+        gp_Vec x_vec = ex;
+        if (ry > rx) {
+            major_r = ry;
+            minor_r = rx;
+            x_vec = ey;
+        }
+        if (x_vec.Magnitude() < 1e-9 || std::abs(gp_Vec(gp_Dir(x_vec)).Dot(n_vec)) > 1.0 - 1e-6) {
+            throw std::runtime_error("E_INVALID_INPUT|Ellipse plane frame axes are degenerate");
+        }
+
+        gp_Ax2 ax2(center, n_dir, gp_Dir(x_vec));
+        gp_Elips elips(ax2, major_r, minor_r);
+        TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(elips);
+        TopoDS_Wire wire = BRepBuilderAPI_MakeWire(edge);
+        BRepBuilderAPI_MakeFace mk_face(wire, true);
+        if (!mk_face.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from ellipse failed");
+        }
+
+        gp_Vec prism_vec(n_vec.X() * height, n_vec.Y() * height, n_vec.Z() * height);
+        BRepPrimAPI_MakePrism prism(mk_face.Face(), prism_vec, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (ellipse) failed");
+        }
+        return finalize_solid(prism.Shape(), "ExtrudeEllipse");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeEllipse error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_extrude_bspline_on_frame(
+    double ox, double oy, double oz,
+    double nx, double ny, double nz,
+    double ux, double uy, double uz,
+    double vx, double vy, double vz,
+    rust::Slice<const double> flat_xy,
+    double height,
+    bool symmetric) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (flat_xy.size() < 6 || (flat_xy.size() % 2) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|Closed B-Spline requires at least 3 2D points");
+    }
+    if (!is_valid_pos(height, 1e-3) ||
+        !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
+        !is_valid_dir(nx, ny, nz) || !is_valid_dir(ux, uy, uz) || !is_valid_dir(vx, vy, vz)) {
+        throw std::runtime_error("E_INVALID_INPUT|B-Spline extrude height (>1e-3) or plane frame is invalid");
+    }
+    for (size_t i = 0; i < flat_xy.size(); ++i) {
+        if (!is_valid_coord(flat_xy[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline contains non-finite or out-of-range coordinate");
+        }
+    }
+
+    try {
+        gp_Dir n_dir(nx, ny, nz);
+        gp_Dir u_dir(ux, uy, uz);
+        gp_Dir v_dir(vx, vy, vz);
+        gp_Vec n_vec(n_dir);
+        gp_Vec u_vec(u_dir);
+        gp_Vec v_vec(v_dir);
+
+        double shift = symmetric ? -0.5 * height : 0.0;
+        gp_Pnt base_origin(
+            ox + shift * n_vec.X(),
+            oy + shift * n_vec.Y(),
+            oz + shift * n_vec.Z());
+
+        size_t n_raw = flat_xy.size() / 2;
+        std::vector<gp_Pnt> clean_pts;
+        clean_pts.reserve(n_raw);
+        for (size_t i = 0; i < n_raw; ++i) {
+            double x = flat_xy[2 * i];
+            double y = flat_xy[2 * i + 1];
+            gp_Pnt p(
+                base_origin.X() + x * u_vec.X() + y * v_vec.X(),
+                base_origin.Y() + x * u_vec.Y() + y * v_vec.Y(),
+                base_origin.Z() + x * u_vec.Z() + y * v_vec.Z());
+            if (clean_pts.empty() || clean_pts.back().Distance(p) >= 2e-5) {
+                clean_pts.push_back(p);
+            }
+        }
+        // Drop duplicated closing point because periodic GeomAPI_Interpolate closes back to point 1.
+        if (clean_pts.size() >= 2 && clean_pts.front().Distance(clean_pts.back()) < 2e-5) {
+            clean_pts.pop_back();
+        }
+        if (clean_pts.size() < 3) {
+            throw std::runtime_error("E_INVALID_INPUT|Closed B-Spline requires at least 3 distinct 2D points");
+        }
+
+        Handle(Geom_BSplineCurve) curve;
+        // Primary: periodic C2 interpolation through all 2D sketch control points.
+        try {
+            Handle(TColgp_HArray1OfPnt) pts =
+                new TColgp_HArray1OfPnt(1, static_cast<int>(clean_pts.size()));
+            for (size_t i = 0; i < clean_pts.size(); ++i) {
+                pts->SetValue(static_cast<int>(i + 1), clean_pts[i]);
+            }
+            GeomAPI_Interpolate interp(pts, Standard_True, 1e-5);
+            interp.Perform();
+            if (interp.IsDone()) {
+                curve = interp.Curve();
+            }
+        } catch (const Standard_Failure&) {
+            curve.Nullify();
+        }
+
+        // Fallback: closed C2 B-Spline approximation via GeomAPI_PointsToBSpline.
+        if (curve.IsNull()) {
+            try {
+                int n_closed = static_cast<int>(clean_pts.size()) + 1;
+                TColgp_Array1OfPnt arr(1, n_closed);
+                for (size_t i = 0; i < clean_pts.size(); ++i) {
+                    arr.SetValue(static_cast<int>(i + 1), clean_pts[i]);
+                }
+                arr.SetValue(n_closed, clean_pts[0]);
+                GeomAPI_PointsToBSpline bsp(arr, 2, 3, GeomAbs_C2, 1e-3);
+                if (bsp.IsDone()) {
+                    curve = bsp.Curve();
+                }
+            } catch (const Standard_Failure&) {
+                curve.Nullify();
+            }
+        }
+
+        if (curve.IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT closed B-Spline curve fit failed");
+        }
+
+        TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(curve);
+        BRepBuilderAPI_MakeWire mk_wire;
+        mk_wire.Add(edge);
+        if (!curve->IsClosed()) {
+            gp_Pnt p_start = curve->Value(curve->FirstParameter());
+            gp_Pnt p_end = curve->Value(curve->LastParameter());
+            if (p_start.Distance(p_end) > 1e-6) {
+                mk_wire.Add(BRepBuilderAPI_MakeEdge(p_end, p_start));
+            }
+        }
+        if (!mk_wire.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeWire from B-Spline failed");
+        }
+        TopoDS_Wire wire = mk_wire.Wire();
+        gp_Pln base_pln(base_origin, n_dir);
+        if (!wire.Closed()) {
+            TopoDS_Face pln_face = BRepBuilderAPI_MakeFace(base_pln);
+            ShapeFix_Wire sfw(wire, pln_face, 1e-4);
+            sfw.FixClosed();
+            sfw.FixConnected();
+            wire = sfw.Wire();
+        }
+
+        TopoDS_Face face;
+        BRepBuilderAPI_MakeFace mk_face(base_pln, wire, true);
+        if (mk_face.IsDone()) {
+            face = mk_face.Face();
+        } else {
+            BRepBuilderAPI_MakeFace mk_face_fallback(wire, true);
+            if (!mk_face_fallback.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeFace from B-Spline wire failed");
+            }
+            face = mk_face_fallback.Face();
+        }
+
+        gp_Vec prism_vec(n_vec.X() * height, n_vec.Y() * height, n_vec.Z() * height);
+        BRepPrimAPI_MakePrism prism(face, prism_vec, true);
+        prism.Build();
+        if (!prism.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (B-Spline) failed");
+        }
+        return finalize_solid(prism.Shape(), "ExtrudeBSpline");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeBSpline error: ") + occt_err_msg(ex));
     }
 }
 
@@ -1997,6 +2219,350 @@ std::unique_ptr<ShapeHandle> make_sweep_polygon(
         return finalize_solid(pipe.Shape(), "SweepPolygon");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT SweepPolygon error: ") + occt_err_msg(ex));
+    }
+}
+
+namespace {
+
+struct SmoothBSplineSpine {
+    TopoDS_Edge edge;
+    TopoDS_Wire wire;
+    gp_Pnt start_pt;
+    gp_Pnt end_pt;
+    gp_Vec start_tan;
+    gp_Vec end_tan;
+    double length = 0.0;
+    bool is_closed = false;
+    bool ok = false;
+};
+
+static SmoothBSplineSpine build_smooth_bspline_spine(const std::vector<gp_Pnt>& clean_pts, double chord_len) {
+    SmoothBSplineSpine res;
+    res.length = chord_len;
+    if (clean_pts.size() < 3) {
+        return res;
+    }
+
+    bool closed = (clean_pts.size() >= 4 && clean_pts.front().Distance(clean_pts.back()) < 2e-5);
+    res.is_closed = closed;
+
+    Handle(Geom_BSplineCurve) curve;
+    // Primary: exact C2 interpolation through every 3D waypoint (zero kinks on helices & 3D splines).
+    try {
+        size_t fit_count = closed ? (clean_pts.size() - 1) : clean_pts.size();
+        Handle(TColgp_HArray1OfPnt) h_pts = new TColgp_HArray1OfPnt(1, static_cast<int>(fit_count));
+        for (size_t i = 0; i < fit_count; ++i) {
+            h_pts->SetValue(static_cast<int>(i + 1), clean_pts[i]);
+        }
+        GeomAPI_Interpolate interp(h_pts, closed ? Standard_True : Standard_False, 1e-5);
+        interp.Perform();
+        if (interp.IsDone()) {
+            curve = interp.Curve();
+        }
+    } catch (const Standard_Failure&) {
+        curve.Nullify();
+    }
+
+    // Secondary: C2 B-Spline approximation via GeomAPI_PointsToBSpline.
+    if (curve.IsNull()) {
+        try {
+            TColgp_Array1OfPnt arr(1, static_cast<int>(clean_pts.size()));
+            for (size_t i = 0; i < clean_pts.size(); ++i) {
+                arr.SetValue(static_cast<int>(i + 1), clean_pts[i]);
+            }
+            GeomAPI_PointsToBSpline bsp(arr, 3, 8, GeomAbs_C2, 1e-3);
+            if (bsp.IsDone()) {
+                curve = bsp.Curve();
+            } else {
+                GeomAPI_PointsToBSpline bsp_relaxed(arr, 2, 3, GeomAbs_C2, 1e-2);
+                if (bsp_relaxed.IsDone()) {
+                    curve = bsp_relaxed.Curve();
+                }
+            }
+        } catch (const Standard_Failure&) {
+            curve.Nullify();
+        }
+    }
+
+    if (curve.IsNull()) {
+        return res;
+    }
+
+    curve->D1(curve->FirstParameter(), res.start_pt, res.start_tan);
+    curve->D1(curve->LastParameter(), res.end_pt, res.end_tan);
+    if (res.start_tan.Magnitude() < 1e-6) {
+        res.start_tan = gp_Vec(clean_pts[0], clean_pts[1]);
+    }
+    if (res.end_tan.Magnitude() < 1e-6) {
+        res.end_tan = gp_Vec(clean_pts[clean_pts.size() - 2], clean_pts.back());
+    }
+    if (res.start_tan.Magnitude() < 1e-6 || res.end_tan.Magnitude() < 1e-6) {
+        return res;
+    }
+    res.start_tan.Normalize();
+    res.end_tan.Normalize();
+
+    TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(curve);
+    BRepBuilderAPI_MakeWire mk_wire(edge);
+    if (!mk_wire.IsDone()) {
+        return res;
+    }
+    res.edge = edge;
+    res.wire = mk_wire.Wire();
+    res.ok = true;
+    return res;
+}
+
+static bool sweep_profile_wire_pipeshell(
+    const TopoDS_Wire& spine_wire,
+    const TopoDS_Wire& profile_wire,
+    bool allow_make_pipe_fallback,
+    TopoDS_Shape& out_solid) {
+    // Attempt 1: Corrected Frenet auxiliary frame (smooth on inflected 3D splines & helices).
+    try {
+        BRepOffsetAPI_MakePipeShell pipe(spine_wire);
+        pipe.SetMode(false);
+        pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
+        pipe.Add(profile_wire, false, true);
+        if (pipe.IsReady()) {
+            pipe.Build();
+            if (pipe.IsDone() && pipe.MakeSolid() && !pipe.Shape().IsNull()) {
+                out_solid = pipe.Shape();
+                return true;
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+
+    // Attempt 2: Pure Frenet frame.
+    try {
+        BRepOffsetAPI_MakePipeShell pipe(spine_wire);
+        pipe.SetMode(true);
+        pipe.SetTransitionMode(BRepBuilderAPI_RightCorner);
+        pipe.Add(profile_wire, false, true);
+        if (pipe.IsReady()) {
+            pipe.Build();
+            if (pipe.IsDone() && pipe.MakeSolid() && !pipe.Shape().IsNull()) {
+                out_solid = pipe.Shape();
+                return true;
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+
+    // Attempt 3 (optional): BRepOffsetAPI_MakePipe from planar profile face.
+    if (allow_make_pipe_fallback) {
+        try {
+            BRepBuilderAPI_MakeFace mk_face(profile_wire, true);
+            if (mk_face.IsDone()) {
+                BRepOffsetAPI_MakePipe pipe(spine_wire, mk_face.Face());
+                pipe.Build();
+                if (pipe.IsDone() && !pipe.Shape().IsNull()) {
+                    out_solid = pipe.Shape();
+                    return true;
+                }
+            }
+        } catch (const Standard_Failure&) {
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
+    rust::Slice<const double> flat_xyz,
+    double outer_r,
+    double inner_r) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    size_t n_pts = flat_xyz.size() / 3;
+    if (n_pts < 2 || (flat_xyz.size() % 3) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|B-Spline sweep spine requires at least 2 3D points");
+    }
+    if (!is_valid_pos(outer_r, 1e-4) || !std::isfinite(inner_r) || inner_r < 0.0) {
+        throw std::runtime_error("E_INVALID_INPUT|B-Spline sweep outer_r must be finite and positive");
+    }
+    if (inner_r > 0.0 && (inner_r <= 1e-3 || inner_r >= outer_r - 1e-3)) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Hollow B-Spline sweep inner_r must be > 1e-3 and < outer_r - 1e-3");
+    }
+    for (size_t i = 0; i < flat_xyz.size(); ++i) {
+        if (!is_valid_coord(flat_xyz[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline sweep spine contains non-finite coordinate");
+        }
+    }
+
+    try {
+        std::vector<gp_Pnt> clean_pts;
+        clean_pts.reserve(n_pts);
+        double spine_len = 0.0;
+        for (size_t i = 0; i < n_pts; ++i) {
+            gp_Pnt p(flat_xyz[3 * i], flat_xyz[3 * i + 1], flat_xyz[3 * i + 2]);
+            if (clean_pts.empty() || clean_pts.back().Distance(p) >= 2e-5) {
+                if (!clean_pts.empty()) {
+                    spine_len += clean_pts.back().Distance(p);
+                }
+                clean_pts.push_back(p);
+            }
+        }
+        if (clean_pts.size() < 2 || spine_len < 1e-4) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline sweep spine points are coincident");
+        }
+
+        // Fall back cleanly to existing polyline/line sweep for 2-point segments or failed BSpline fit.
+        SmoothBSplineSpine spine = build_smooth_bspline_spine(clean_pts, spine_len);
+        if (!spine.ok) {
+            return make_sweep_pipe(flat_xyz, outer_r, inner_r);
+        }
+
+        gp_Ax2 profile_ax(spine.start_pt, gp_Dir(spine.start_tan));
+        gp_Circ outer_circ(profile_ax, outer_r);
+        TopoDS_Wire outer_wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(outer_circ));
+
+        TopoDS_Shape result;
+        if (!sweep_profile_wire_pipeshell(spine.wire, outer_wire, true, result)) {
+            return make_sweep_pipe(flat_xyz, outer_r, inner_r);
+        }
+
+        if (inner_r > 0.0) {
+            bool hollow_ok = false;
+            auto try_cut_inner = [&](const TopoDS_Wire& in_wire, const gp_Ax2& in_ax) -> bool {
+                gp_Circ inner_circ(in_ax, inner_r);
+                TopoDS_Wire inner_prof = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(inner_circ));
+                TopoDS_Shape inner_solid;
+                if (!sweep_profile_wire_pipeshell(in_wire, inner_prof, true, inner_solid)) {
+                    return false;
+                }
+                TopoDS_Shape cut_res;
+                if (run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+                        result, inner_solid, 1e-4, cut_res)) {
+                    result = cut_res;
+                    return true;
+                }
+                return false;
+            };
+
+            if (!spine.is_closed) {
+                double ext = std::min(1.0, std::max(0.1, 0.1 * spine.length));
+                gp_Pnt start_ext = spine.start_pt.Translated(-spine.start_tan * ext);
+                gp_Pnt end_ext = spine.end_pt.Translated(spine.end_tan * ext);
+                try {
+                    BRepBuilderAPI_MakeWire mk_ext;
+                    mk_ext.Add(BRepBuilderAPI_MakeEdge(start_ext, spine.start_pt));
+                    mk_ext.Add(spine.edge);
+                    mk_ext.Add(BRepBuilderAPI_MakeEdge(spine.end_pt, end_ext));
+                    if (mk_ext.IsDone()) {
+                        gp_Ax2 ext_ax(start_ext, gp_Dir(spine.start_tan));
+                        hollow_ok = try_cut_inner(mk_ext.Wire(), ext_ax);
+                    }
+                } catch (const Standard_Failure&) {
+                    hollow_ok = false;
+                }
+            }
+            if (!hollow_ok) {
+                hollow_ok = try_cut_inner(spine.wire, profile_ax);
+            }
+            if (!hollow_ok) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|OCCT hollow B-Spline sweep pipe cut failed (check inner_r vs bend radius)");
+            }
+        }
+
+        return finalize_solid(result, "SweepPipeBSpline");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT SweepPipeBSpline error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_sweep_polygon_bspline(
+    rust::Slice<const double> flat_xyz,
+    rust::Slice<const double> flat_profile_2d) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    size_t n_spine = flat_xyz.size() / 3;
+    if (n_spine < 2 || (flat_xyz.size() % 3) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep spine requires at least 2 3D points");
+    }
+    size_t n_prof = flat_profile_2d.size() / 2;
+    if (n_prof < 3 || (flat_profile_2d.size() % 2) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep profile requires at least 3 2D points");
+    }
+    for (size_t i = 0; i < flat_xyz.size(); ++i) {
+        if (!is_valid_coord(flat_xyz[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep spine contains non-finite coordinate");
+        }
+    }
+    for (size_t i = 0; i < flat_profile_2d.size(); ++i) {
+        if (!is_valid_coord(flat_profile_2d[i])) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep profile contains non-finite coordinate");
+        }
+    }
+
+    try {
+        std::vector<gp_Pnt> clean_pts;
+        clean_pts.reserve(n_spine);
+        double spine_len = 0.0;
+        for (size_t i = 0; i < n_spine; ++i) {
+            gp_Pnt p(flat_xyz[3 * i], flat_xyz[3 * i + 1], flat_xyz[3 * i + 2]);
+            if (clean_pts.empty() || clean_pts.back().Distance(p) >= 2e-5) {
+                if (!clean_pts.empty()) {
+                    spine_len += clean_pts.back().Distance(p);
+                }
+                clean_pts.push_back(p);
+            }
+        }
+        if (clean_pts.size() < 2 || spine_len < 1e-4) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep spine points are coincident");
+        }
+
+        SmoothBSplineSpine spine = build_smooth_bspline_spine(clean_pts, spine_len);
+        if (!spine.ok) {
+            return make_sweep_polygon(flat_xyz, flat_profile_2d);
+        }
+
+        gp_Ax2 profile_ax(spine.start_pt, gp_Dir(spine.start_tan));
+        gp_Vec u_vec(profile_ax.XDirection());
+        gp_Vec v_vec(profile_ax.YDirection());
+
+        std::vector<gp_Pnt> prof_pts;
+        prof_pts.reserve(n_prof);
+        for (size_t i = 0; i < n_prof; ++i) {
+            double x = flat_profile_2d[2 * i];
+            double y = flat_profile_2d[2 * i + 1];
+            gp_Pnt pt(
+                spine.start_pt.X() + x * u_vec.X() + y * v_vec.X(),
+                spine.start_pt.Y() + x * u_vec.Y() + y * v_vec.Y(),
+                spine.start_pt.Z() + x * u_vec.Z() + y * v_vec.Z());
+            if (prof_pts.empty() || prof_pts.back().Distance(pt) >= 1e-6) {
+                prof_pts.push_back(pt);
+            }
+        }
+        if (prof_pts.size() >= 2 && prof_pts.front().Distance(prof_pts.back()) < 1e-6) {
+            prof_pts.pop_back();
+        }
+        if (prof_pts.size() < 3) {
+            throw std::runtime_error("E_INVALID_INPUT|B-Spline polygon sweep profile requires at least 3 distinct 2D points");
+        }
+
+        BRepBuilderAPI_MakePolygon poly;
+        for (const gp_Pnt& pt : prof_pts) {
+            poly.Add(pt);
+        }
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT B-Spline sweep polygon profile wire failed");
+        }
+        TopoDS_Wire profile_wire = poly.Wire();
+
+        TopoDS_Shape result;
+        if (!sweep_profile_wire_pipeshell(spine.wire, profile_wire, false, result)) {
+            return make_sweep_polygon(flat_xyz, flat_profile_2d);
+        }
+
+        return finalize_solid(result, "SweepPolygonBSpline");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT SweepPolygonBSpline error: ") + occt_err_msg(ex));
     }
 }
 

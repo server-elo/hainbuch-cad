@@ -21,7 +21,7 @@ use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::{
     lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
     FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
-    RebuildCache, RebuildOutput, RefPlaneDef, Severity, SurfaceKind, UndoHistory,
+    RebuildCache, RebuildOutput, RefPlaneDef, Severity, Sketch3D, SurfaceKind, UndoHistory,
 };
 use hainbuch_sketch::{EntityId, ProjectedInput2D, Sketch2D, SketchConstraint, SketchEntity};
 use serde_json::{json, Value};
@@ -1629,17 +1629,23 @@ impl AgentSession {
                             if to_remove.contains(&ent.id()) {
                                 continue;
                             }
-                            let refs_removed = match *ent {
+                            let refs_removed = match ent {
                                 SketchEntity::Line { start, end, .. } => {
-                                    to_remove.contains(&start) || to_remove.contains(&end)
+                                    to_remove.contains(start) || to_remove.contains(end)
                                 }
-                                SketchEntity::Circle { center, .. } => to_remove.contains(&center),
+                                SketchEntity::Circle { center, .. }
+                                | SketchEntity::Ellipse { center, .. } => {
+                                    to_remove.contains(center)
+                                }
                                 SketchEntity::Arc {
                                     center, start, end, ..
                                 } => {
-                                    to_remove.contains(&center)
-                                        || to_remove.contains(&start)
-                                        || to_remove.contains(&end)
+                                    to_remove.contains(center)
+                                        || to_remove.contains(start)
+                                        || to_remove.contains(end)
+                                }
+                                SketchEntity::Spline { control_points, .. } => {
+                                    control_points.iter().any(|p| to_remove.contains(p))
                                 }
                                 _ => false,
                             };
@@ -2095,21 +2101,33 @@ impl AgentSession {
                     .map(|v| v as FeatureId)
                     .or_else(last_sketch_id)
                     .ok_or("sweep_profile requires 'sketch_id'")?;
-                let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) else {
-                    return Err("sweep_profile requires 'spine_points': [[x,y,z], ...]".into());
+                let spine_sketch_3d_id = args
+                    .get("spine_sketch_3d_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as FeatureId);
+                let pts = if let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) {
+                    if spine_sketch_3d_id.is_none() && arr.len() < 2 {
+                        return Err("sweep_profile requires at least 2 'spine_points'".into());
+                    }
+                    let mut pts = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        let v = parse_vec3_opt(Some(p))
+                            .ok_or("Every spine point must be a [x, y, z] triple")?;
+                        pts.push(v);
+                    }
+                    pts
+                } else if spine_sketch_3d_id.is_some() {
+                    Vec::new()
+                } else {
+                    return Err(
+                        "sweep_profile requires 'spine_points': [[x,y,z], ...] or 'spine_sketch_3d_id'"
+                            .into(),
+                    );
                 };
-                if arr.len() < 2 {
-                    return Err("sweep_profile requires at least 2 'spine_points'".into());
-                }
-                let mut pts = Vec::with_capacity(arr.len());
-                for p in arr {
-                    let v = parse_vec3_opt(Some(p))
-                        .ok_or("Every spine point must be a [x, y, z] triple")?;
-                    pts.push(v);
-                }
                 Ok(FeatureKind::SweepProfile {
                     sketch_id,
                     spine_points: pts,
+                    spine_sketch_3d_id,
                     cut: args.get("cut").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
             }
@@ -2287,17 +2305,29 @@ impl AgentSession {
                 fuse: args.get("fuse").and_then(|v| v.as_bool()).unwrap_or(true),
             }),
             "sweep_pipe" => {
-                let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) else {
-                    return Err("sweep_pipe requires 'spine_points': [[x,y,z], ...]".into());
+                let spine_sketch_3d_id = args
+                    .get("spine_sketch_3d_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as FeatureId);
+                let pts = if let Some(arr) = args.get("spine_points").and_then(|v| v.as_array()) {
+                    let mut pts = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        let v = parse_vec3_opt(Some(p))
+                            .ok_or("Every spine point must be a [x, y, z] triple")?;
+                        pts.push(v);
+                    }
+                    pts
+                } else if spine_sketch_3d_id.is_some() {
+                    Vec::new()
+                } else {
+                    return Err(
+                        "sweep_pipe requires 'spine_points': [[x,y,z], ...] or 'spine_sketch_3d_id'"
+                            .into(),
+                    );
                 };
-                let mut pts = Vec::with_capacity(arr.len());
-                for p in arr {
-                    let v = parse_vec3_opt(Some(p))
-                        .ok_or("Every spine point must be a [x, y, z] triple")?;
-                    pts.push(v);
-                }
                 Ok(FeatureKind::SweepPipe {
                     spine_points: pts,
+                    spine_sketch_3d_id,
                     outer_dia_mm: args
                         .get("outer_dia_mm")
                         .and_then(|v| v.as_f64())
@@ -2305,6 +2335,87 @@ impl AgentSession {
                     wall_mm: args.get("wall_mm").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     cut: args.get("cut").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
+            }
+            "sketch_3d" => {
+                let mut sketch = Sketch3D::new();
+                if let Some(lines) = args.get("lines").and_then(|v| v.as_array()) {
+                    for (idx, line) in lines.iter().enumerate() {
+                        let start = parse_vec3_opt(line.get("start")).ok_or_else(|| {
+                            format!("sketch_3d.lines[{idx}] requires 'start': [x,y,z]")
+                        })?;
+                        let end = parse_vec3_opt(line.get("end")).ok_or_else(|| {
+                            format!("sketch_3d.lines[{idx}] requires 'end': [x,y,z]")
+                        })?;
+                        let construction = line
+                            .get("construction")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        sketch
+                            .add_line(start, end, construction)
+                            .map_err(|e| format!("sketch_3d.lines[{idx}]: {e}"))?;
+                    }
+                }
+                if let Some(splines) = args.get("splines").and_then(|v| v.as_array()) {
+                    for (idx, sp) in splines.iter().enumerate() {
+                        let pts_arr = sp
+                            .get("points")
+                            .and_then(|v| v.as_array())
+                            .ok_or_else(|| {
+                                format!("sketch_3d.splines[{idx}] requires 'points': [[x,y,z], ...]")
+                            })?;
+                        let mut pts = Vec::with_capacity(pts_arr.len());
+                        for p in pts_arr {
+                            let v = parse_vec3_opt(Some(p)).ok_or_else(|| {
+                                format!("sketch_3d.splines[{idx}]: every point must be [x,y,z]")
+                            })?;
+                            pts.push(v);
+                        }
+                        let closed = sp.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let construction = sp
+                            .get("construction")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        sketch
+                            .add_spline(&pts, closed, construction)
+                            .map_err(|e| format!("sketch_3d.splines[{idx}]: {e}"))?;
+                    }
+                }
+                if let Some(helices) = args.get("helices").and_then(|v| v.as_array()) {
+                    for (idx, hx) in helices.iter().enumerate() {
+                        let origin = parse_vec3_opt(hx.get("origin")).unwrap_or([0.0, 0.0, 0.0]);
+                        let axis = parse_vec3_opt(hx.get("axis")).unwrap_or([0.0, 1.0, 0.0]);
+                        let radius_mm = hx
+                            .get("radius_mm")
+                            .and_then(|v| v.as_f64())
+                            .ok_or_else(|| {
+                                format!("sketch_3d.helices[{idx}] requires 'radius_mm'")
+                            })?;
+                        let pitch_mm = hx
+                            .get("pitch_mm")
+                            .and_then(|v| v.as_f64())
+                            .ok_or_else(|| {
+                                format!("sketch_3d.helices[{idx}] requires 'pitch_mm'")
+                            })?;
+                        let turns = hx
+                            .get("turns")
+                            .and_then(|v| v.as_f64())
+                            .ok_or_else(|| format!("sketch_3d.helices[{idx}] requires 'turns'"))?;
+                        let right_hand = hx
+                            .get("right_hand")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        sketch
+                            .add_helix(origin, axis, radius_mm, pitch_mm, turns, right_hand)
+                            .map_err(|e| format!("sketch_3d.helices[{idx}]: {e}"))?;
+                    }
+                }
+                if sketch.entities.is_empty() {
+                    return Err(
+                        "sketch_3d requires at least one entry in 'lines', 'splines', or 'helices'"
+                            .into(),
+                    );
+                }
+                Ok(FeatureKind::Sketch3D { sketch })
             }
             "draft" => Ok(FeatureKind::Draft {
                 neutral_plane: get_plane_ref("neutral_plane"),
@@ -2553,7 +2664,7 @@ impl AgentSession {
                 })
             }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove"
             )),
         }
     }
@@ -5573,9 +5684,58 @@ fn add_sketch_entities_from_json(
                     }
                 }
             }
+            "ellipse" => {
+                let cx = item.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let cy = item.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let Some(rx) = item.get("rx").and_then(|v| v.as_f64()) else {
+                    return Err(format!("Entity #{idx} (ellipse) requires 'rx'"));
+                };
+                let Some(ry) = item.get("ry").and_then(|v| v.as_f64()) else {
+                    return Err(format!("Entity #{idx} (ellipse) requires 'ry'"));
+                };
+                let rotation_rad = item
+                    .get("rotation_deg")
+                    .and_then(|v| v.as_f64())
+                    .map(f64::to_radians)
+                    .or_else(|| item.get("rotation_rad").and_then(|v| v.as_f64()))
+                    .unwrap_or(0.0);
+                let eid = sketch
+                    .add_ellipse(cx, cy, rx, ry, rotation_rad, construction)
+                    .map_err(|e| format!("Entity #{idx} (ellipse): {e}"))?;
+                created_entities.push(json!({ "index": idx, "type": "ellipse", "id": eid }));
+            }
+            "spline" => {
+                let Some(pts_arr) = item.get("points").and_then(|v| v.as_array()) else {
+                    return Err(format!(
+                        "Entity #{idx} (spline) requires 'points': [[x,y], ...]"
+                    ));
+                };
+                let mut pts = Vec::with_capacity(pts_arr.len());
+                for p in pts_arr {
+                    let Some(pair) = p.as_array() else {
+                        return Err("Each spline point must be [x, y]".into());
+                    };
+                    if pair.len() != 2 {
+                        return Err("Each spline point must have 2 coordinates".into());
+                    }
+                    let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                        return Err("Spline point coordinates must be numbers".into());
+                    };
+                    pts.push([x, y]);
+                }
+                let closed = item
+                    .get("closed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let eid = sketch
+                    .add_spline(&pts, closed, construction)
+                    .map_err(|e| format!("Entity #{idx} (spline): {e}"))?;
+                created_entities
+                    .push(json!({ "index": idx, "type": "spline", "id": eid, "closed": closed }));
+            }
             other => {
                 return Err(format!(
-                    "Unknown sketch entity type '{other}' (valid: circle, rectangle, constrained_rect, slot, polygon, point, line, polyline_closed, arc_3pt)"
+                    "Unknown sketch entity type '{other}' (valid: circle, rectangle, constrained_rect, slot, polygon, point, line, polyline_closed, arc_3pt, ellipse, spline)"
                 ));
             }
         }
@@ -5850,6 +6010,23 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::LoftConic { height_mm, .. }, "height_mm") => *height_mm = as_f64()?,
         (FeatureKind::RevolveBoss { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
         (FeatureKind::RevolveCut { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
+        (FeatureKind::SweepPipe { outer_dia_mm, .. }, "outer_dia_mm") => *outer_dia_mm = as_f64()?,
+        (FeatureKind::SweepPipe { wall_mm, .. }, "wall_mm") => *wall_mm = as_f64()?,
+        (FeatureKind::SweepPipe { cut, .. }, "cut") => *cut = as_bool()?,
+        (
+            FeatureKind::SweepPipe {
+                spine_sketch_3d_id, ..
+            },
+            "spine_sketch_3d_id",
+        )
+        | (
+            FeatureKind::SweepProfile {
+                spine_sketch_3d_id, ..
+            },
+            "spine_sketch_3d_id",
+        ) => {
+            *spine_sketch_3d_id = if val.is_null() { None } else { Some(as_u32()?) };
+        }
         (FeatureKind::SweepProfile { cut, .. }, "cut") => *cut = as_bool()?,
         (FeatureKind::SweepProfile { spine_points, .. }, "spine_points") => {
             let arr = val

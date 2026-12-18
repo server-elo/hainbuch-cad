@@ -519,6 +519,14 @@ pub fn draw_command_ribbon(
                         action = RibbonAction::NewSketchSmart;
                         ui.close_menu();
                     }
+                    if ui
+                        .button(RichText::new("3D-Skizze (Helix / B-Spline / Linienzug)").color(CAD_BLUE))
+                        .clicked()
+                    {
+                        *center_mode = CenterMode::Viewport3D;
+                        action = RibbonAction::StartFeatureCmd(PendingFeatureType::Sketch3D);
+                        ui.close_menu();
+                    }
                     ui.menu_button("Skizze auf Ebene", |ui| {
                         for plane in BasePlane::ALL_SIX {
                             if ui.button(plane.label()).clicked() {
@@ -554,6 +562,7 @@ pub fn draw_command_ribbon(
                             ("Rippe (Rib)", PendingFeatureType::Rib),
                             ("Loft (Ausformung)", PendingFeatureType::LoftConic),
                             ("Sweep (Profil-Sweep)", PendingFeatureType::SweepProfile),
+                            ("Rohr-Sweep (3D-Leitkurve)", PendingFeatureType::SweepPipe),
                             ("Spiegeln (Koerper)", PendingFeatureType::MirrorBody),
                             ("Formschraege (Draft)", PendingFeatureType::Draft),
                             ("Boolesche Operation", PendingFeatureType::BooleanCombine),
@@ -1268,6 +1277,12 @@ pub fn draw_command_ribbon(
                                 ),
                                 ("Formschraege (Draft)", PendingFeatureType::Draft, true, false),
                                 (
+                                    "Rohr-Sweep (3D-Leitkurve)",
+                                    PendingFeatureType::SweepPipe,
+                                    false,
+                                    false,
+                                ),
+                                (
                                     "Boolesche Operation",
                                     PendingFeatureType::BooleanCombine,
                                     true,
@@ -1502,6 +1517,8 @@ pub fn draw_command_ribbon(
                             SketchTool::Rectangle2Pt,
                             SketchTool::CircleCenterRadius,
                             SketchTool::Arc3Pt,
+                            SketchTool::Ellipse,
+                            SketchTool::Spline,
                             SketchTool::Slot,
                             SketchTool::Polygon,
                             SketchTool::Point,
@@ -1521,6 +1538,22 @@ pub fn draw_command_ribbon(
                             {
                                 action = RibbonAction::SelectSketchTool(st);
                             }
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Sketch3D,
+                            "3D-Skizze",
+                            false,
+                            false,
+                            true,
+                        )
+                        .on_hover_text(
+                            "3D-Skizze (3D-Helix / Feder, 3D-B-Spline, 3D-Linienzug) fuer Sweep-Leitkurven erstellen",
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::Sketch3D);
                         }
 
                         ui.separator();
