@@ -1,7 +1,7 @@
 use hainbuch_core::{
     assembly::{
         bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem,
-        ComponentRenderData,
+        ComponentRenderData, ComponentSource,
     },
     cam::{generate_cam_program, CamConfig, CamResult},
     drawing::{
@@ -14,7 +14,7 @@ use hainbuch_core::{
 use hainbuch_kernel::{BrepSolid, RenderMesh};
 use hainbuch_sketch::{Sketch2D, SolveReport};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -274,6 +274,9 @@ struct ServerState {
     section_mesh: Option<RenderMesh>,
     request_seq: u64,
     doc_revision: u64,
+    section_seq: u64,
+    drawing_seq: u64,
+    cam_seq: u64,
     asm_seq: u64,
     asm_revision: u64,
     assembly: AssemblyDocument,
@@ -281,6 +284,124 @@ struct ServerState {
     last_drawing: Option<DrawingOutput>,
     last_cam: Option<CamResult>,
     import_temp_dirs: Vec<PrivateTempDir>,
+}
+
+fn collect_part_external_paths(doc: &PartDocument, out: &mut HashSet<PathBuf>) {
+    for feat in &doc.features {
+        if let FeatureKind::ImportedStep { path } = &feat.kind {
+            out.insert(path.clone());
+        }
+    }
+}
+
+fn collect_assembly_external_paths(asm: &AssemblyDocument, out: &mut HashSet<PathBuf>) {
+    for comp in &asm.components {
+        match &comp.source {
+            ComponentSource::StepFile { path } => {
+                out.insert(path.clone());
+            }
+            ComponentSource::EmbeddedPart(part) => {
+                collect_part_external_paths(part, out);
+            }
+            ComponentSource::SubAssembly(sub) => {
+                collect_assembly_external_paths(sub, out);
+            }
+        }
+    }
+}
+
+fn is_external_cad_path_allowed(
+    candidate: &Path,
+    existing_allowed: &HashSet<PathBuf>,
+    import_temp_dirs: &[PrivateTempDir],
+) -> bool {
+    if existing_allowed.contains(candidate) {
+        return true;
+    }
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    if !canon_candidate.is_file() {
+        return false;
+    }
+    import_temp_dirs.iter().any(|dir| {
+        std::fs::canonicalize(dir.path()).is_ok_and(|canon_dir| {
+            canon_candidate.starts_with(&canon_dir) && canon_candidate != canon_dir
+        })
+    })
+}
+
+fn validate_part_external_paths(doc: &PartDocument, st: &ServerState) -> Result<(), PathBuf> {
+    let mut existing = HashSet::new();
+    collect_part_external_paths(&st.doc, &mut existing);
+    for feat in &doc.features {
+        if let FeatureKind::ImportedStep { path } = &feat.kind {
+            if !is_external_cad_path_allowed(path, &existing, &st.import_temp_dirs) {
+                return Err(path.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_assembly_external_paths(
+    asm: &AssemblyDocument,
+    st: &ServerState,
+) -> Result<(), PathBuf> {
+    let mut existing = HashSet::new();
+    collect_assembly_external_paths(&st.assembly, &mut existing);
+    collect_part_external_paths(&st.doc, &mut existing);
+
+    fn check_asm(
+        asm: &AssemblyDocument,
+        existing: &HashSet<PathBuf>,
+        temp_dirs: &[PrivateTempDir],
+    ) -> Result<(), PathBuf> {
+        for comp in &asm.components {
+            match &comp.source {
+                ComponentSource::StepFile { path } => {
+                    if !is_external_cad_path_allowed(path, existing, temp_dirs) {
+                        return Err(path.clone());
+                    }
+                }
+                ComponentSource::EmbeddedPart(part) => {
+                    for feat in &part.features {
+                        if let FeatureKind::ImportedStep { path } = &feat.kind {
+                            if !is_external_cad_path_allowed(path, existing, temp_dirs) {
+                                return Err(path.clone());
+                            }
+                        }
+                    }
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    check_asm(sub, existing, temp_dirs)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    check_asm(asm, &existing, &st.import_temp_dirs)
+}
+
+fn send_forbidden_step_path(stream: &mut TcpStream, cors_origin: &str) {
+    let payload = serde_json::json!({
+        "error": "forbidden_step_path",
+        "code": "forbidden_step_path",
+        "message": "Externe CAD-Dateipfade außerhalb der Server-Importsitzung sind nicht erlaubt",
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(
+        stream,
+        cors_origin,
+        "403 Forbidden",
+        "application/json",
+        "",
+        &bytes,
+    );
 }
 
 #[derive(Serialize)]
@@ -308,32 +429,41 @@ fn serialize_assembly(doc: &AssemblyDocument, out: &AssemblyBuildOutput) -> Vec<
 }
 
 fn ensure_assembly_built(state: &Arc<Mutex<ServerState>>) -> Vec<u8> {
-    let asm_opt = {
+    let (asm_rev, asm_opt) = {
         let guard = lock_state(state);
         if let Some(ref out) = guard.last_assembly {
             return serialize_assembly(&guard.assembly, out);
         }
-        guard.assembly.clone()
+        (guard.asm_revision, guard.assembly.clone())
     };
     let built = asm_opt.solve_and_build(0.24);
     let mut guard = lock_state(state);
-    let json = serialize_assembly(&guard.assembly, &built);
-    guard.last_assembly = Some(built);
-    json
+    if guard.asm_revision == asm_rev {
+        guard.last_assembly = Some(built);
+        let out = guard.last_assembly.as_ref().unwrap();
+        serialize_assembly(&guard.assembly, out)
+    } else if let Some(ref out) = guard.last_assembly {
+        serialize_assembly(&guard.assembly, out)
+    } else {
+        serialize_assembly(&asm_opt, &built)
+    }
 }
 
 fn ensure_drawing_built(
     state: &Arc<Mutex<ServerState>>,
     custom_cfg: Option<DrawingDocument>,
 ) -> Result<DrawingOutput, String> {
-    let (doc, solid_opt, mesh, mp, mass_g) = {
-        let guard = lock_state(state);
+    let (rev, drw_seq, doc, solid_opt, mesh, mp, mass_g) = {
+        let mut guard = lock_state(state);
+        guard.drawing_seq += 1;
         let copy = guard
             .last_build
             .solid
             .as_ref()
             .and_then(|s| s.deep_copy().ok());
         (
+            guard.doc_revision,
+            guard.drawing_seq,
             guard.doc.clone(),
             copy,
             guard.last_build.mesh.clone(),
@@ -347,7 +477,9 @@ fn ensure_drawing_built(
     let cfg = custom_cfg.unwrap_or_else(|| DrawingDocument::for_part(&doc));
     let drw = generate_drawing(&doc, &solid, &mesh, &mp, mass_g, &cfg);
     let mut guard = lock_state(state);
-    guard.last_drawing = Some(drw.clone());
+    if guard.doc_revision == rev && guard.drawing_seq == drw_seq {
+        guard.last_drawing = Some(drw.clone());
+    }
     Ok(drw)
 }
 
@@ -597,6 +729,7 @@ fn apply_build(
         if !stale {
             if let Some(sec) = reset_section {
                 guard.section = sec;
+                guard.section_seq += 1;
             }
             guard.doc_revision = seq;
             guard.doc = doc;
@@ -606,19 +739,19 @@ fn apply_build(
             // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
             guard.last_drawing = None;
             guard.last_cam = None;
-            // Drop any private import temp dirs no longer referenced by active ImportedStep features
-            let doc_ref = &guard.doc;
-            let referenced: Vec<PathBuf> = doc_ref
-                .features
-                .iter()
-                .filter_map(|f| match &f.kind {
-                    FeatureKind::ImportedStep { path } => Some(path.clone()),
-                    _ => None,
+            // Drop any private import temp dirs no longer referenced by active part or assembly paths
+            let mut referenced = HashSet::new();
+            collect_part_external_paths(&guard.doc, &mut referenced);
+            collect_assembly_external_paths(&guard.assembly, &mut referenced);
+            guard.import_temp_dirs.retain(|dir| {
+                let canon_dir = std::fs::canonicalize(dir.path()).ok();
+                referenced.iter().any(|p| {
+                    p.starts_with(dir.path())
+                        || canon_dir.as_ref().is_some_and(|cd| {
+                            std::fs::canonicalize(p).is_ok_and(|cp| cp.starts_with(cd))
+                        })
                 })
-                .collect();
-            guard
-                .import_temp_dirs
-                .retain(|dir| referenced.iter().any(|p| p.starts_with(dir.path())));
+            });
         } else if guard.cache.is_empty() {
             guard.cache = cache;
         }
@@ -1522,9 +1655,13 @@ fn handle_client_with_timeout(
         },
         ("POST", "/api/section") => match serde_json::from_slice::<SectionConfig>(&body) {
             Ok(sec) => {
-                let (rev, solid_copy) = {
+                let (rev, sec_seq, solid_copy) = {
                     let mut guard = lock_state(&state);
+                    guard.section_seq += 1;
                     guard.section = sec;
+                    if !sec.enabled {
+                        guard.section_mesh = None;
+                    }
                     let copy = if sec.enabled {
                         guard
                             .last_build
@@ -1534,12 +1671,12 @@ fn handle_client_with_timeout(
                     } else {
                         None
                     };
-                    (guard.doc_revision, copy)
+                    (guard.doc_revision, guard.section_seq, copy)
                 };
                 let sec_mesh = compute_section_mesh(solid_copy.as_ref(), sec);
                 let json = {
                     let mut guard = lock_state(&state);
-                    if guard.doc_revision == rev {
+                    if guard.doc_revision == rev && guard.section_seq == sec_seq {
                         guard.section_mesh = sec_mesh;
                     }
                     serialize_state(&guard)
@@ -1559,7 +1696,20 @@ fn handle_client_with_timeout(
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
             Ok(mut new_doc) => {
                 clamp_rollback_count(&mut new_doc);
-                let (seq, sec, mut cache) = reserve_build_slot(&state, true);
+                let slot = {
+                    let mut guard = lock_state(&state);
+                    if validate_part_external_paths(&new_doc, &guard).is_err() {
+                        None
+                    } else {
+                        guard.request_seq += 1;
+                        let cache = std::mem::take(&mut guard.cache);
+                        Some((guard.request_seq, guard.section, cache))
+                    }
+                };
+                let Some((seq, sec, mut cache)) = slot else {
+                    send_forbidden_step_path(&mut stream, co);
+                    return;
+                };
                 let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
                 apply_build(
@@ -1699,10 +1849,18 @@ fn handle_client_with_timeout(
         }
         ("POST", "/api/assembly") => match serde_json::from_slice::<AssemblyDocument>(&body) {
             Ok(asm) => {
-                let seq = {
+                let seq_opt = {
                     let mut guard = lock_state(&state);
-                    guard.asm_seq += 1;
-                    guard.asm_seq
+                    if validate_assembly_external_paths(&asm, &guard).is_err() {
+                        None
+                    } else {
+                        guard.asm_seq += 1;
+                        Some(guard.asm_seq)
+                    }
+                };
+                let Some(seq) = seq_opt else {
+                    send_forbidden_step_path(&mut stream, co);
+                    return;
                 };
                 let built = asm.solve_and_build(0.24);
                 let json = {
@@ -2111,9 +2269,12 @@ fn handle_client_with_timeout(
                     }
                 }
             };
-            let (doc, mesh, mp) = {
-                let guard = lock_state(&state);
+            let (rev, cam_seq, doc, mesh, mp) = {
+                let mut guard = lock_state(&state);
+                guard.cam_seq += 1;
                 (
+                    guard.doc_revision,
+                    guard.cam_seq,
                     guard.doc.clone(),
                     guard.last_build.mesh.clone(),
                     guard.last_build.mass_props,
@@ -2121,8 +2282,12 @@ fn handle_client_with_timeout(
             };
             let res = generate_cam_program(&doc, &mesh, &mp, &cfg);
             let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec());
-            let mut guard = lock_state(&state);
-            guard.last_cam = Some(res);
+            {
+                let mut guard = lock_state(&state);
+                if guard.doc_revision == rev && guard.cam_seq == cam_seq {
+                    guard.last_cam = Some(res);
+                }
+            }
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("GET", "/api/cam/export/gcode") => {
@@ -2133,9 +2298,12 @@ fn handle_client_with_timeout(
             let cam = match cam_opt {
                 Some(c) => c,
                 None => {
-                    let (doc, mesh, mp) = {
-                        let guard = lock_state(&state);
+                    let (rev, cam_seq, doc, mesh, mp) = {
+                        let mut guard = lock_state(&state);
+                        guard.cam_seq += 1;
                         (
+                            guard.doc_revision,
+                            guard.cam_seq,
                             guard.doc.clone(),
                             guard.last_build.mesh.clone(),
                             guard.last_build.mass_props,
@@ -2143,7 +2311,9 @@ fn handle_client_with_timeout(
                     };
                     let res = generate_cam_program(&doc, &mesh, &mp, &CamConfig::default());
                     let mut guard = lock_state(&state);
-                    guard.last_cam = Some(res.clone());
+                    if guard.doc_revision == rev && guard.cam_seq == cam_seq {
+                        guard.last_cam = Some(res.clone());
+                    }
                     res
                 }
             };
@@ -2191,6 +2361,9 @@ fn build_initial_state() -> ServerState {
         section_mesh: None,
         request_seq: 0,
         doc_revision: 0,
+        section_seq: 0,
+        drawing_seq: 0,
+        cam_seq: 0,
         asm_seq: 0,
         asm_revision: 0,
         assembly: AssemblyDocument::sample_hainbuch_chuck_assembly(),
@@ -2882,12 +3055,230 @@ mod tests {
         assert!(INDEX_HTML.contains("function sanitizeSvgPreview("));
         assert!(INDEX_HTML.contains("function parseMultiDim("));
         assert!(INDEX_HTML.contains("function clampRollbackCount("));
+        assert!(INDEX_HTML.contains("function featureKindKey("));
+        assert!(INDEX_HTML.contains("(el.localName || el.tagName || '').toLowerCase()"));
+        assert!(INDEX_HTML.contains("DeepHeal:'Geometrie heilen'"));
         assert!(INDEX_HTML.contains("camReqSeq"));
         assert!(INDEX_HTML.contains("presetReqSeq"));
         assert!(INDEX_HTML.contains("sectionReqSeq"));
+        assert!(INDEX_HTML.contains("femReqSeq"));
         assert!(INDEX_HTML.contains("/api/export/obj"));
         assert!(INDEX_HTML.contains("/api/export/gltf"));
         assert!(INDEX_HTML.contains("/api/import"));
+    }
+
+    #[test]
+    fn http_post_api_doc_rejects_arbitrary_host_imported_step_path_with_403() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+        let orig_name = lock_state(&isolated).doc.name.clone();
+        let orig_rev = lock_state(&isolated).doc_revision;
+
+        // Also create an actual file on disk outside the server's PrivateTempDir
+        let outside_dir = PrivateTempDir::new("outside_attacker").expect("create attacker dir");
+        let outside_step = outside_dir.path().join("secret.step");
+        std::fs::write(&outside_step, b"ISO-10303-21;\nEND-ISO-10303-21;\n").unwrap();
+
+        for (case_name, path, suppressed) in [
+            ("etc_passwd", PathBuf::from("/etc/passwd"), false),
+            ("traversal", PathBuf::from("../../etc/passwd"), false),
+            ("outside_real_step", outside_step.clone(), false),
+            ("suppressed_etc_passwd", PathBuf::from("/etc/passwd"), true),
+        ] {
+            let mut doc = PartDocument::empty(format!("Evil_{case_name}"));
+            let fid = doc.push_feature("InjectedStep", FeatureKind::ImportedStep { path });
+            if suppressed {
+                doc.features
+                    .iter_mut()
+                    .find(|f| f.id == fid)
+                    .unwrap()
+                    .suppressed = true;
+            }
+            let payload = serde_json::to_vec(&doc).expect("serialize evil doc");
+            let resp = send_http(
+                &isolated,
+                "POST",
+                "/api/doc",
+                |_| "Content-Type: application/json\r\n".to_string(),
+                &payload,
+            );
+            assert_eq!(
+                resp.status_line, "HTTP/1.1 403 Forbidden",
+                "case {case_name} must be rejected with 403"
+            );
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("valid error json");
+            assert_eq!(v["error"], "forbidden_step_path", "case {case_name}");
+            assert_eq!(v["code"], "forbidden_step_path", "case {case_name}");
+        }
+
+        // Verify server state was never mutated
+        let guard = lock_state(&isolated);
+        assert_eq!(guard.doc.name, orig_name);
+        assert_eq!(guard.doc_revision, orig_rev);
+    }
+
+    #[test]
+    fn http_post_api_assembly_rejects_arbitrary_host_step_path_with_403() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+        let orig_name = lock_state(&isolated).assembly.name.clone();
+        let orig_rev = lock_state(&isolated).asm_revision;
+
+        // 1. Direct ComponentSource::StepFile
+        let mut asm_direct = AssemblyDocument::empty("EvilDirectAsm");
+        asm_direct.add_step_component(
+            "Secret",
+            "HB-EVIL-1",
+            PathBuf::from("/etc/passwd"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.5],
+        );
+
+        // 2. Recursive ComponentSource::SubAssembly containing StepFile
+        let mut sub_asm = AssemblyDocument::empty("NestedSubAsm");
+        sub_asm.add_step_component(
+            "NestedSecret",
+            "HB-EVIL-2",
+            PathBuf::from("../secret.step"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.5],
+        );
+        let mut asm_nested = AssemblyDocument::empty("EvilNestedAsm");
+        asm_nested.add_subassembly_component(
+            "Sub",
+            "HB-SUB-1",
+            sub_asm,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.5],
+        );
+
+        // 3. EmbeddedPart containing FeatureKind::ImportedStep
+        let mut evil_part = PartDocument::empty("EvilEmbeddedPart");
+        evil_part.push_feature(
+            "Injected",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from("/etc/hosts"),
+            },
+        );
+        let mut asm_embedded = AssemblyDocument::empty("EvilEmbeddedAsm");
+        asm_embedded.add_part_component(
+            "Part",
+            "HB-EVIL-3",
+            evil_part,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.5, 0.5],
+        );
+
+        for (case_name, asm) in [
+            ("direct_step_file", asm_direct),
+            ("nested_subassembly_step_file", asm_nested),
+            ("embedded_part_imported_step", asm_embedded),
+        ] {
+            let payload = serde_json::to_vec(&asm).expect("serialize evil asm");
+            let resp = send_http(
+                &isolated,
+                "POST",
+                "/api/assembly",
+                |_| "Content-Type: application/json\r\n".to_string(),
+                &payload,
+            );
+            assert_eq!(
+                resp.status_line, "HTTP/1.1 403 Forbidden",
+                "assembly case {case_name} must be rejected with 403"
+            );
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("valid error json");
+            assert_eq!(v["error"], "forbidden_step_path", "case {case_name}");
+            assert_eq!(v["code"], "forbidden_step_path", "case {case_name}");
+        }
+
+        // Verify assembly state was never mutated
+        let guard = lock_state(&isolated);
+        assert_eq!(guard.assembly.name, orig_name);
+        assert_eq!(guard.asm_revision, orig_rev);
+    }
+
+    #[test]
+    fn http_post_api_import_followed_by_post_api_doc_keeping_imported_path_succeeds() {
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // Export a valid STEP payload from the initial part
+        let step_resp = send_http(&isolated, "GET", "/api/export/step", |_| String::new(), b"");
+        assert_eq!(step_resp.status_line, "HTTP/1.1 200 OK");
+        assert!(!step_resp.body.is_empty());
+
+        // Import it via POST /api/import (creates a server-owned PrivateTempDir)
+        let imp = send_http(
+            &isolated,
+            "POST",
+            "/api/import",
+            |_| {
+                "Content-Type: application/octet-stream\r\nX-Filename: allowed_part.step\r\n"
+                    .to_string()
+            },
+            &step_resp.body,
+        );
+        assert_eq!(imp.status_line, "HTTP/1.1 200 OK");
+        let st1: serde_json::Value = serde_json::from_slice(&imp.body).expect("valid state json");
+        let mut imported_doc: PartDocument =
+            serde_json::from_value(st1["doc"].clone()).expect("deserialize imported doc");
+
+        // Extract the server-managed ImportedStep path
+        let imported_path = imported_doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                FeatureKind::ImportedStep { path } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("imported doc must contain ImportedStep feature");
+
+        // Mutate document metadata while keeping the server's imported path and POST /api/doc
+        imported_doc.name = "Allowed_Edited_Import".to_string();
+        let doc_payload = serde_json::to_vec(&imported_doc).expect("serialize updated doc");
+        let doc_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &doc_payload,
+        );
+        assert_eq!(doc_resp.status_line, "HTTP/1.1 200 OK");
+        let st2: serde_json::Value =
+            serde_json::from_slice(&doc_resp.body).expect("valid updated state json");
+        assert_eq!(st2["doc"]["name"], "Allowed_Edited_Import");
+        assert!(
+            st2["mass_props"]["volume_mm3"].as_f64().unwrap_or(0.0) > 10_000.0,
+            "updated imported doc must preserve valid solid volume"
+        );
+
+        // Using the same server-owned temp path in POST /api/assembly must also succeed (200 OK)
+        let mut asm = AssemblyDocument::empty("AllowedImportAsm");
+        asm.add_step_component(
+            "ImportedComp",
+            "HB-IMP-1",
+            imported_path,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        let asm_payload = serde_json::to_vec(&asm).expect("serialize assembly");
+        let asm_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/assembly",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &asm_payload,
+        );
+        assert_eq!(asm_resp.status_line, "HTTP/1.1 200 OK");
     }
 
     #[test]

@@ -60,6 +60,7 @@
 #include <Geom2d_Line.hxx>
 #include <Geom2d_TrimmedCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_Curve.hxx>
 #include <Geom_CylindricalSurface.hxx>
 #include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
@@ -625,6 +626,42 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
     return finalized;
 }
 
+static inline uint32_t safe_map_extent(const TopTools_IndexedMapOfShape& map) {
+    return static_cast<uint32_t>(std::max(0, map.Extent()));
+}
+
+static inline bool valid_map_id(uint32_t id, const TopTools_IndexedMapOfShape& map) {
+    const uint32_t ext = safe_map_extent(map);
+    return id >= 1 && id <= ext;
+}
+
+template <typename Op>
+static bool run_single_boolean_nondestructive(
+    const TopoDS_Shape& lhs,
+    const TopoDS_Shape& rhs,
+    double fuzzy_value,
+    TopoDS_Shape& out_shape) {
+    TopTools_ListOfShape args;
+    args.Append(lhs);
+    TopTools_ListOfShape tools;
+    tools.Append(rhs);
+
+    Op op;
+    op.SetArguments(args);
+    op.SetTools(tools);
+    op.SetNonDestructive(Standard_True);
+    op.SetRunParallel(Standard_True);
+    if (fuzzy_value > 0.0) {
+        op.SetFuzzyValue(fuzzy_value);
+    }
+    op.Build();
+    if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull()) {
+        return false;
+    }
+    out_shape = op.Shape();
+    return true;
+}
+
 template <typename Op>
 static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
     const TopoDS_Shape& a,
@@ -979,7 +1016,7 @@ std::unique_ptr<ShapeHandle> delete_faces_shape(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int n_faces = face_map.Extent();
+        const uint32_t n_faces = safe_map_extent(face_map);
         if (n_faces == 0) {
             throw std::runtime_error("E_INVALID_INPUT|DeleteFaces: shape has no faces");
         }
@@ -987,7 +1024,7 @@ std::unique_ptr<ShapeHandle> delete_faces_shape(
         std::vector<uint32_t> unique_ids;
         unique_ids.reserve(face_ids.size());
         for (uint32_t fid : face_ids) {
-            if (fid < 1 || static_cast<int>(fid) > n_faces) {
+            if (fid < 1 || fid > n_faces) {
                 throw std::runtime_error(
                     "E_INVALID_INPUT|DeleteFaces: face_id " + std::to_string(fid) +
                     " out of bounds (1..=" + std::to_string(n_faces) + ")");
@@ -1021,6 +1058,7 @@ static TopoDS_Shape build_axial_annular_solid(
     const gp_Pnt& axis_loc,
     const gp_Dir& axis_dir,
     const gp_Dir& ref_x_dir,
+    const gp_Dir& ref_y_dir,
     double r_inner,
     double r_outer,
     double z_min,
@@ -1029,8 +1067,19 @@ static TopoDS_Shape build_axial_annular_solid(
     double u_max) {
     gp_Vec z_vec(axis_dir);
     gp_Vec x_vec(ref_x_dir);
-    gp_Vec y_vec = z_vec.Crossed(x_vec);
+    gp_Vec y_vec(ref_y_dir);
+    if (y_vec.Magnitude() < 1e-9) {
+        y_vec = z_vec.Crossed(x_vec);
+    }
     y_vec.Normalize();
+
+    // Respect left-handed (mirrored) gp_Ax3 frames: u runs from XDir toward YDir,
+    // so right-handed revolution around (X x Y) sweeps strictly in +u direction.
+    gp_Vec revol_vec = x_vec.Crossed(y_vec);
+    if (revol_vec.Magnitude() < 1e-9) {
+        revol_vec = z_vec;
+    }
+    gp_Dir revol_dir(revol_vec);
 
     double u_span = u_max - u_min;
     bool full_rev = (!std::isfinite(u_span) || u_span >= 2.0 * M_PI - 1e-3);
@@ -1060,7 +1109,7 @@ static TopoDS_Shape build_axial_annular_solid(
     if (!mk_face.IsDone()) {
         throw std::runtime_error("E_OPERATION_FAILED|move_face annular profile face failed");
     }
-    gp_Ax1 axis(axis_loc, axis_dir);
+    gp_Ax1 axis(axis_loc, revol_dir);
     BRepPrimAPI_MakeRevol revol(mk_face.Face(), axis, rev_angle, Standard_True);
     revol.Build();
     if (!revol.IsDone() || revol.Shape().IsNull()) {
@@ -1088,8 +1137,8 @@ std::unique_ptr<ShapeHandle> move_face_shape(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int n_faces = face_map.Extent();
-        if (face_id < 1 || static_cast<int>(face_id) > n_faces) {
+        const uint32_t n_faces = safe_map_extent(face_map);
+        if (face_id < 1 || face_id > n_faces) {
             throw std::runtime_error(
                 "E_INVALID_INPUT|MoveFace: face_id " + std::to_string(face_id) +
                 " out of bounds (1..=" + std::to_string(n_faces) + ")");
@@ -1148,6 +1197,7 @@ std::unique_ptr<ShapeHandle> move_face_shape(
             gp_Pnt axis_loc = cyl.Location();
             gp_Dir axis_dir = cyl.Axis().Direction();
             gp_Dir x_dir = cyl.XAxis().Direction();
+            gp_Dir y_dir = cyl.YAxis().Direction();
             gp_Vec ax_vec(axis_dir);
 
             double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
@@ -1182,8 +1232,6 @@ std::unique_ptr<ShapeHandle> move_face_shape(
             double z_min = vmin;
             double z_max = vmax;
             double height = z_max - z_min;
-            double u_span = umax - umin;
-            bool full_cyl = (!std::isfinite(u_span) || u_span >= 2.0 * M_PI - 1e-3);
 
             if (offset_mm > 0.0) {
                 // Adding material (FUSE): exact axial span [z_min, z_max] with tiny radial overlap into existing body
@@ -1191,35 +1239,23 @@ std::unique_ptr<ShapeHandle> move_face_shape(
                 double r_in = is_internal ? r_new : std::max(0.01, r_old - eps_rad);
                 double r_out = is_internal ? (r_old + eps_rad) : r_new;
                 TopoDS_Shape sleeve = build_axial_annular_solid(
-                    axis_loc, axis_dir, x_dir, r_in, r_out, z_min, z_max, umin, umax);
+                    axis_loc, axis_dir, x_dir, y_dir, r_in, r_out, z_min, z_max, umin, umax);
                 return run_boolean_with_healing<BRepAlgoAPI_Fuse>(shape.shape, sleeve, "MoveFaceCylPush");
             } else {
-                // Removing material (CUT): try exact axial span first (preserves shoulders & blind holes),
-                // then fall back to tiny axial margin if coplanar caps resist cutting.
+                // Removing material (CUT): always cut an annular sleeve (never a full cylinder from 0..R_new)
+                // so coaxial inner pins/bosses inside an expanded bore are never destroyed.
+                // Try exact axial span first (preserves shoulders & blind holes), then fall back to tiny axial margin.
                 auto build_cyl_cutter = [&](double z_margin) -> TopoDS_Shape {
                     double za = z_min - z_margin;
                     double zb = z_max + z_margin;
-                    if (is_internal && full_cyl) {
-                        gp_Pnt base_pt(
-                            axis_loc.X() + ax_vec.X() * za,
-                            axis_loc.Y() + ax_vec.Y() * za,
-                            axis_loc.Z() + ax_vec.Z() * za);
-                        gp_Ax2 ax2(base_pt, axis_dir, x_dir);
-                        BRepPrimAPI_MakeCylinder mk(ax2, r_new, zb - za);
-                        mk.Build();
-                        if (!mk.IsDone() || mk.Shape().IsNull()) {
-                            throw std::runtime_error("E_OPERATION_FAILED|MoveFace internal cutter cylinder failed");
-                        }
-                        return mk.Shape();
-                    }
                     double over_rad = is_internal
                         ? 0.0
                         : std::max(0.5, (r_old - r_new) * 0.5);
-                    double eps_in = is_internal ? std::min(1e-2, r_old * 0.2) : 0.0;
+                    double eps_in = is_internal ? std::min(1e-2, r_old * 0.05) : 0.0;
                     double r_in = is_internal ? std::max(0.01, r_old - eps_in) : r_new;
                     double r_out = is_internal ? r_new : (r_old + over_rad);
                     return build_axial_annular_solid(
-                        axis_loc, axis_dir, x_dir, r_in, r_out, za, zb, umin, umax);
+                        axis_loc, axis_dir, x_dir, y_dir, r_in, r_out, za, zb, umin, umax);
                 };
 
                 try {
@@ -1257,8 +1293,8 @@ std::unique_ptr<ShapeHandle> split_face_shape(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int n_faces = face_map.Extent();
-        if (face_id < 1 || static_cast<int>(face_id) > n_faces) {
+        const uint32_t n_faces = safe_map_extent(face_map);
+        if (face_id < 1 || face_id > n_faces) {
             throw std::runtime_error(
                 "E_INVALID_INPUT|SplitFace: face_id " + std::to_string(face_id) +
                 " out of bounds (1..=" + std::to_string(n_faces) + ")");
@@ -1457,6 +1493,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
 
         BRepFilletAPI_MakeFillet mk(shape.shape);
         int added = 0;
+        const uint32_t n_edges = safe_map_extent(edge_map);
         if (edge_ids.empty()) {
             for (int i = 1; i <= edge_map.Extent(); ++i) {
                 const TopoDS_Edge& edge = TopoDS::Edge(edge_map(i));
@@ -1467,7 +1504,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
             }
         } else {
             for (uint32_t eid : edge_ids) {
-                if (eid >= 1 && static_cast<int>(eid) <= edge_map.Extent()) {
+                if (eid >= 1 && eid <= n_edges) {
                     const TopoDS_Edge& edge = TopoDS::Edge(edge_map(static_cast<int>(eid)));
                     if (is_sharp_edge(edge)) {
                         mk.Add(radius, edge);
@@ -1478,7 +1515,7 @@ std::unique_ptr<ShapeHandle> apply_fillet(
         }
 
         if (added == 0) {
-            return finalize_solid(shape.shape, "Fillet");
+            throw std::runtime_error("E_INVALID_INPUT|No valid edges found for fillet");
         }
         mk.Build();
         if (!mk.IsDone()) {
@@ -1509,9 +1546,10 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
 
         BRepFilletAPI_MakeChamfer mk(shape.shape);
         int added = 0;
-        auto add_edge = [&](int idx) {
-            if (idx < 1 || idx > edge_map.Extent()) return;
-            const TopoDS_Edge& edge = TopoDS::Edge(edge_map(idx));
+        const uint32_t n_edges = safe_map_extent(edge_map);
+        auto add_edge = [&](uint32_t eid) {
+            if (eid < 1 || eid > n_edges) return;
+            const TopoDS_Edge& edge = TopoDS::Edge(edge_map(static_cast<int>(eid)));
             if (BRep_Tool::Degenerated(edge)) return;
             if (edge_faces.Contains(edge)) {
                 const TopTools_ListOfShape& faces = edge_faces.FindFromKey(edge);
@@ -1523,17 +1561,17 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
         };
 
         if (edge_ids.empty()) {
-            for (int i = 1; i <= edge_map.Extent(); ++i) {
+            for (uint32_t i = 1; i <= n_edges; ++i) {
                 add_edge(i);
             }
         } else {
             for (uint32_t eid : edge_ids) {
-                add_edge(static_cast<int>(eid));
+                add_edge(eid);
             }
         }
 
         if (added == 0) {
-            return finalize_solid(shape.shape, "Chamfer");
+            throw std::runtime_error("E_INVALID_INPUT|No valid edges found for chamfer");
         }
         mk.Build();
         if (!mk.IsDone()) {
@@ -1567,8 +1605,9 @@ std::unique_ptr<ShapeHandle> apply_shell(
         }
 
         TopTools_ListOfShape faces_to_remove;
+        const uint32_t n_faces = safe_map_extent(face_map);
         for (uint32_t fid : remove_face_ids) {
-            if (fid >= 1 && static_cast<int>(fid) <= face_map.Extent()) {
+            if (fid >= 1 && fid <= n_faces) {
                 faces_to_remove.Append(face_map(static_cast<int>(fid)));
             }
         }
@@ -1673,13 +1712,11 @@ std::unique_ptr<ShapeHandle> mirror_shape(
         if (!fuse_with_original) {
             return finalize_solid(mirrored, "Mirror");
         }
-        BRepAlgoAPI_Fuse fuse(shape.shape, mirrored);
-        fuse.SetFuzzyValue(1e-4);
-        fuse.Build();
-        if (!fuse.IsDone() || fuse.HasErrors()) {
+        TopoDS_Shape fused;
+        if (!run_single_boolean_nondestructive<BRepAlgoAPI_Fuse>(shape.shape, mirrored, 1e-4, fused)) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Mirror + Fuse failed");
         }
-        return finalize_solid(fuse.Shape(), "MirrorFuse");
+        return finalize_solid(fused, "MirrorFuse");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Mirror error: ") + occt_err_msg(ex));
     }
@@ -1812,11 +1849,10 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
                 if (!pipe_inner.IsDone() || pipe_inner.Shape().IsNull()) {
                     return false;
                 }
-                BRepAlgoAPI_Cut hollow(result, pipe_inner.Shape());
-                hollow.SetFuzzyValue(1e-4);
-                hollow.Build();
-                if (hollow.IsDone() && !hollow.HasErrors() && !hollow.Shape().IsNull()) {
-                    result = hollow.Shape();
+                TopoDS_Shape cut_res;
+                if (run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+                        result, pipe_inner.Shape(), 1e-4, cut_res)) {
+                    result = cut_res;
                     return true;
                 }
                 return false;
@@ -2139,7 +2175,10 @@ std::unique_ptr<ShapeHandle> circular_pattern_shape(
             return finalize_solid(shape.shape, "CircularPattern");
         }
         gp_Ax1 axis(gp_Pnt(ax_ox, ax_oy, ax_oz), gp_Dir(ax_dx, ax_dy, ax_dz));
-        double step_rad = (total_angle_deg * M_PI / 180.0) / static_cast<double>(count);
+        double denom = (std::abs(std::abs(total_angle_deg) - 360.0) > 1e-4 && count > 1)
+            ? static_cast<double>(count - 1)
+            : static_cast<double>(count);
+        double step_rad = (total_angle_deg * M_PI / 180.0) / denom;
 
         std::vector<TopoDS_Shape> instances;
         instances.reserve(static_cast<size_t>(count - 1));
@@ -2581,95 +2620,105 @@ TessellationResult tessellate_shape(
             }
         }
         for (int e_idx = 1; e_idx <= edge_map.Extent(); ++e_idx) {
-            const TopoDS_Edge& edge = TopoDS::Edge(edge_map(e_idx));
-            if (BRep_Tool::Degenerated(edge)) {
-                continue;
-            }
-            // Skip periodic cylindrical UV seam edges so cylinders look crisp like SolidWorks
-            if (edge_faces_map.Contains(edge)) {
-                const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
-                if (fl.Extent() == 1 || (fl.Extent() == 2 && fl.First().IsSame(fl.Last()))) {
+            try {
+                const TopoDS_Edge& edge = TopoDS::Edge(edge_map(e_idx));
+                if (BRep_Tool::Degenerated(edge)) {
                     continue;
                 }
-            }
-            BRepAdaptor_Curve curve(edge);
-            double first = curve.FirstParameter();
-            double last = curve.LastParameter();
-            if (!std::isfinite(first) || !std::isfinite(last)) {
-                continue;
-            }
-
-            EdgeMeta emeta{};
-            emeta.id = static_cast<uint32_t>(e_idx);
-            GProp_GProps lprops;
-            BRepGProp::LinearProperties(edge, lprops);
-            emeta.length = lprops.Mass();
-            gp_Pnt mid;
-            gp_Vec tang;
-            curve.D1(0.5 * (first + last), mid, tang);
-            emeta.mx = static_cast<float>(mid.X());
-            emeta.my = static_cast<float>(mid.Y());
-            emeta.mz = static_cast<float>(mid.Z());
-            double tmag = tang.Magnitude();
-            if (tmag > 1e-12) {
-                tang /= tmag;
-                emeta.tx = static_cast<float>(tang.X());
-                emeta.ty = static_cast<float>(tang.Y());
-                emeta.tz = static_cast<float>(tang.Z());
-            }
-            switch (curve.GetType()) {
-                case GeomAbs_Line: emeta.curve_type = 0; break;
-                case GeomAbs_Circle: emeta.curve_type = 1; break;
-                case GeomAbs_Ellipse: emeta.curve_type = 2; break;
-                case GeomAbs_BSplineCurve:
-                case GeomAbs_BezierCurve: emeta.curve_type = 3; break;
-                default: emeta.curve_type = 4; break;
-            }
-            emeta.is_circular = (curve.GetType() == GeomAbs_Circle);
-            emeta.radius = emeta.is_circular ? curve.Circle().Radius() : 0.0;
-            Bnd_Box ebox;
-            BRepBndLib::Add(edge, ebox, false);
-            if (!ebox.IsVoid()) {
-                double x0, y0, z0, x1, y1, z1;
-                ebox.Get(x0, y0, z0, x1, y1, z1);
-                emeta.bmin_x = static_cast<float>(x0);
-                emeta.bmin_y = static_cast<float>(y0);
-                emeta.bmin_z = static_cast<float>(z0);
-                emeta.bmax_x = static_cast<float>(x1);
-                emeta.bmax_y = static_cast<float>(y1);
-                emeta.bmax_z = static_cast<float>(z1);
-            }
-            if (edge_faces_map.Contains(edge)) {
-                const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
-                for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
-                    int fidx = face_map.FindIndex(it.Value());
-                    if (fidx <= 0) continue;
-                    uint32_t uid = static_cast<uint32_t>(fidx);
-                    if (emeta.face_a == 0) {
-                        emeta.face_a = uid;
-                    } else if (emeta.face_b == 0 && uid != emeta.face_a) {
-                        emeta.face_b = uid;
-                        break;
+                // Skip periodic cylindrical UV seam edges so cylinders look crisp like SolidWorks
+                if (edge_faces_map.Contains(edge)) {
+                    const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
+                    if (fl.Extent() == 1 || (fl.Extent() == 2 && fl.First().IsSame(fl.Last()))) {
+                        continue;
                     }
                 }
-            }
-            out.edges.push_back(emeta);
-
-            GCPnts_UniformDeflection disc(curve, linear_deflection * 0.5, true);
-            if (disc.IsDone() && disc.NbPoints() >= 2) {
-                int np = disc.NbPoints();
-                for (int k = 1; k < np; ++k) {
-                    gp_Pnt p0 = disc.Value(k);
-                    gp_Pnt p1 = disc.Value(k + 1);
-                    out.edge_positions.push_back(static_cast<float>(p0.X()));
-                    out.edge_positions.push_back(static_cast<float>(p0.Y()));
-                    out.edge_positions.push_back(static_cast<float>(p0.Z()));
-                    out.edge_positions.push_back(static_cast<float>(p1.X()));
-                    out.edge_positions.push_back(static_cast<float>(p1.Y()));
-                    out.edge_positions.push_back(static_cast<float>(p1.Z()));
-                    out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
-                    out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                TopLoc_Location edge_loc;
+                Standard_Real c_first = 0.0, c_last = 0.0;
+                Handle(Geom_Curve) geom_curve = BRep_Tool::Curve(edge, edge_loc, c_first, c_last);
+                if (geom_curve.IsNull()) {
+                    continue;
                 }
+                BRepAdaptor_Curve curve(edge);
+                double first = curve.FirstParameter();
+                double last = curve.LastParameter();
+                if (!std::isfinite(first) || !std::isfinite(last)) {
+                    continue;
+                }
+
+                EdgeMeta emeta{};
+                emeta.id = static_cast<uint32_t>(e_idx);
+                GProp_GProps lprops;
+                BRepGProp::LinearProperties(edge, lprops);
+                emeta.length = lprops.Mass();
+                gp_Pnt mid;
+                gp_Vec tang;
+                curve.D1(0.5 * (first + last), mid, tang);
+                emeta.mx = static_cast<float>(mid.X());
+                emeta.my = static_cast<float>(mid.Y());
+                emeta.mz = static_cast<float>(mid.Z());
+                double tmag = tang.Magnitude();
+                if (tmag > 1e-12) {
+                    tang /= tmag;
+                    emeta.tx = static_cast<float>(tang.X());
+                    emeta.ty = static_cast<float>(tang.Y());
+                    emeta.tz = static_cast<float>(tang.Z());
+                }
+                switch (curve.GetType()) {
+                    case GeomAbs_Line: emeta.curve_type = 0; break;
+                    case GeomAbs_Circle: emeta.curve_type = 1; break;
+                    case GeomAbs_Ellipse: emeta.curve_type = 2; break;
+                    case GeomAbs_BSplineCurve:
+                    case GeomAbs_BezierCurve: emeta.curve_type = 3; break;
+                    default: emeta.curve_type = 4; break;
+                }
+                emeta.is_circular = (curve.GetType() == GeomAbs_Circle);
+                emeta.radius = emeta.is_circular ? curve.Circle().Radius() : 0.0;
+                Bnd_Box ebox;
+                BRepBndLib::Add(edge, ebox, false);
+                if (!ebox.IsVoid()) {
+                    double x0, y0, z0, x1, y1, z1;
+                    ebox.Get(x0, y0, z0, x1, y1, z1);
+                    emeta.bmin_x = static_cast<float>(x0);
+                    emeta.bmin_y = static_cast<float>(y0);
+                    emeta.bmin_z = static_cast<float>(z0);
+                    emeta.bmax_x = static_cast<float>(x1);
+                    emeta.bmax_y = static_cast<float>(y1);
+                    emeta.bmax_z = static_cast<float>(z1);
+                }
+                if (edge_faces_map.Contains(edge)) {
+                    const TopTools_ListOfShape& fl = edge_faces_map.FindFromKey(edge);
+                    for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                        int fidx = face_map.FindIndex(it.Value());
+                        if (fidx <= 0) continue;
+                        uint32_t uid = static_cast<uint32_t>(fidx);
+                        if (emeta.face_a == 0) {
+                            emeta.face_a = uid;
+                        } else if (emeta.face_b == 0 && uid != emeta.face_a) {
+                            emeta.face_b = uid;
+                            break;
+                        }
+                    }
+                }
+                out.edges.push_back(emeta);
+
+                GCPnts_UniformDeflection disc(curve, linear_deflection * 0.5, true);
+                if (disc.IsDone() && disc.NbPoints() >= 2) {
+                    int np = disc.NbPoints();
+                    for (int k = 1; k < np; ++k) {
+                        gp_Pnt p0 = disc.Value(k);
+                        gp_Pnt p1 = disc.Value(k + 1);
+                        out.edge_positions.push_back(static_cast<float>(p0.X()));
+                        out.edge_positions.push_back(static_cast<float>(p0.Y()));
+                        out.edge_positions.push_back(static_cast<float>(p0.Z()));
+                        out.edge_positions.push_back(static_cast<float>(p1.X()));
+                        out.edge_positions.push_back(static_cast<float>(p1.Y()));
+                        out.edge_positions.push_back(static_cast<float>(p1.Z()));
+                        out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                        out.edge_segment_ids.push_back(static_cast<uint32_t>(e_idx));
+                    }
+                }
+            } catch (const Standard_Failure&) {
+                continue;
             }
         }
 
@@ -3011,9 +3060,16 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             std::string fallback_name = "Part_" + std::to_string(part_idx);
             std::string clean_name = sanitize_step_name(part.name, fallback_name);
 
+            // Deep-copy each part's TopoDS_Shape so distinct assembly parts sharing an
+            // identical TShape never collide on the same XCAF label and overwrite names/colors.
+            BRepBuilderAPI_Copy unique_copy(flat, Standard_True);
+            TopoDS_Shape unique_shape = (unique_copy.IsDone() && !unique_copy.Shape().IsNull())
+                ? unique_copy.Shape()
+                : flat;
+
             // makeAssembly = Standard_False keeps multi-body parts as single leaf parts
             // instead of expanding into anonymous nested sub-assemblies.
-            TDF_Label part_label = shape_tool->AddShape(flat, Standard_False);
+            TDF_Label part_label = shape_tool->AddShape(unique_shape, Standard_False);
             TDataStd_Name::Set(part_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
 
             Quantity_Color col(
@@ -3481,12 +3537,11 @@ CollisionResult check_collision(
             res.pb_x = pb.X(); res.pb_y = pb.Y(); res.pb_z = pb.Z();
         }
         if (res.min_distance_mm < 1e-2) {
-            BRepAlgoAPI_Common common(a.shape, b.shape);
-            common.SetFuzzyValue(1e-5);
-            common.Build();
-            if (common.IsDone() && !common.HasErrors() && !common.Shape().IsNull()) {
+            TopoDS_Shape common_shape;
+            if (run_single_boolean_nondestructive<BRepAlgoAPI_Common>(
+                    a.shape, b.shape, 1e-5, common_shape)) {
                 GProp_GProps vprops;
-                BRepGProp::VolumeProperties(common.Shape(), vprops);
+                BRepGProp::VolumeProperties(common_shape, vprops);
                 double vol = std::isfinite(vprops.Mass()) ? std::abs(vprops.Mass()) : 0.0;
                 if (vol > 1e-2) {
                     res.interferes = true;
@@ -3518,40 +3573,50 @@ static void collect_hlr_segments(
     }
     BRepLib::BuildCurves3d(compound);
     for (TopExp_Explorer exp(compound, TopAbs_EDGE); exp.More(); exp.Next()) {
-        TopoDS_Edge edge = TopoDS::Edge(exp.Current());
-        if (BRep_Tool::Degenerated(edge)) {
-            continue;
-        }
-        BRepAdaptor_Curve curve(edge);
-        if (!curve.Is3DCurve()) {
-            continue;
-        }
-        GCPnts_UniformDeflection disc(curve, std::max(0.05, deflection), true);
-        if (!disc.IsDone() || disc.NbPoints() < 2) {
-            continue;
-        }
-        int np = disc.NbPoints();
-        for (int k = 1; k < np; ++k) {
-            gp_Pnt p0 = disc.Value(k);
-            gp_Pnt p1 = disc.Value(k + 1);
-            double x0 = p0.X(), y0 = p0.Y();
-            double x1 = p1.X(), y1 = p1.Y();
-            if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+        try {
+            TopoDS_Edge edge = TopoDS::Edge(exp.Current());
+            if (BRep_Tool::Degenerated(edge)) {
                 continue;
             }
-            out_xy.push_back(static_cast<float>(x0));
-            out_xy.push_back(static_cast<float>(y0));
-            out_xy.push_back(static_cast<float>(x1));
-            out_xy.push_back(static_cast<float>(y1));
-            if (!any_pt) {
-                min_x = max_x = x0;
-                min_y = max_y = y0;
-                any_pt = true;
+            TopLoc_Location edge_loc;
+            Standard_Real c_first = 0.0, c_last = 0.0;
+            Handle(Geom_Curve) geom_curve = BRep_Tool::Curve(edge, edge_loc, c_first, c_last);
+            if (geom_curve.IsNull()) {
+                continue;
             }
-            min_x = std::min({min_x, x0, x1});
-            max_x = std::max({max_x, x0, x1});
-            min_y = std::min({min_y, y0, y1});
-            max_y = std::max({max_y, y0, y1});
+            BRepAdaptor_Curve curve(edge);
+            if (!curve.Is3DCurve()) {
+                continue;
+            }
+            GCPnts_UniformDeflection disc(curve, std::max(0.05, deflection), true);
+            if (!disc.IsDone() || disc.NbPoints() < 2) {
+                continue;
+            }
+            int np = disc.NbPoints();
+            for (int k = 1; k < np; ++k) {
+                gp_Pnt p0 = disc.Value(k);
+                gp_Pnt p1 = disc.Value(k + 1);
+                double x0 = p0.X(), y0 = p0.Y();
+                double x1 = p1.X(), y1 = p1.Y();
+                if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+                    continue;
+                }
+                out_xy.push_back(static_cast<float>(x0));
+                out_xy.push_back(static_cast<float>(y0));
+                out_xy.push_back(static_cast<float>(x1));
+                out_xy.push_back(static_cast<float>(y1));
+                if (!any_pt) {
+                    min_x = max_x = x0;
+                    min_y = max_y = y0;
+                    any_pt = true;
+                }
+                min_x = std::min({min_x, x0, x1});
+                max_x = std::max({max_x, x0, x1});
+                min_y = std::min({min_y, y0, y1});
+                max_y = std::max({max_y, y0, y1});
+            }
+        } catch (const Standard_Failure&) {
+            continue;
         }
     }
 }
@@ -3669,9 +3734,10 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
 
         BRepFilletAPI_MakeChamfer mk(shape.shape);
         int added = 0;
-        auto add_edge = [&](int idx) {
-            if (idx < 1 || idx > edge_map.Extent()) return;
-            const TopoDS_Edge& e = TopoDS::Edge(edge_map(idx));
+        const uint32_t n_edges = safe_map_extent(edge_map);
+        auto add_edge = [&](uint32_t eid) {
+            if (eid < 1 || eid > n_edges) return;
+            const TopoDS_Edge& e = TopoDS::Edge(edge_map(static_cast<int>(eid)));
             if (BRep_Tool::Degenerated(e)) return;
             if (!edge_face_map.Contains(e)) return;
             const TopTools_ListOfShape& faces = edge_face_map.FindFromKey(e);
@@ -3681,12 +3747,12 @@ std::unique_ptr<ShapeHandle> apply_chamfer_two_dist(
             }
         };
         if (edge_ids.empty()) {
-            for (int i = 1; i <= edge_map.Extent(); ++i) {
+            for (uint32_t i = 1; i <= n_edges; ++i) {
                 add_edge(i);
             }
         } else {
             for (uint32_t id : edge_ids) {
-                add_edge(static_cast<int>(id));
+                add_edge(id);
             }
         }
         if (added == 0) {
@@ -3714,11 +3780,10 @@ FaceFrameResult get_planar_face_frame(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int idx = static_cast<int>(face_id);
-        if (idx < 1 || idx > face_map.Extent()) {
+        if (!valid_map_id(face_id, face_map)) {
             return res;
         }
-        const TopoDS_Face& face = TopoDS::Face(face_map(idx));
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<int>(face_id)));
         BRepAdaptor_Surface surf(face);
         if (surf.GetType() != GeomAbs_Plane) {
             return res;
@@ -3780,11 +3845,10 @@ FaceFrameResult get_cylindrical_face_tangent(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int idx = static_cast<int>(face_id);
-        if (idx < 1 || idx > face_map.Extent()) {
+        if (!valid_map_id(face_id, face_map)) {
             return res;
         }
-        const TopoDS_Face& face = TopoDS::Face(face_map(idx));
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<int>(face_id)));
         BRepAdaptor_Surface surf(face);
         if (surf.GetType() != GeomAbs_Cylinder) {
             return res;
@@ -3880,13 +3944,11 @@ FaceMeasureFfiResult measure_min_distance(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int idx_a = static_cast<int>(face_a);
-        int idx_b = static_cast<int>(face_b);
-        if (idx_a < 1 || idx_a > face_map.Extent() || idx_b < 1 || idx_b > face_map.Extent()) {
+        if (!valid_map_id(face_a, face_map) || !valid_map_id(face_b, face_map)) {
             return res;
         }
-        const TopoDS_Face& fa = TopoDS::Face(face_map(idx_a));
-        const TopoDS_Face& fb = TopoDS::Face(face_map(idx_b));
+        const TopoDS_Face& fa = TopoDS::Face(face_map(static_cast<int>(face_a)));
+        const TopoDS_Face& fb = TopoDS::Face(face_map(static_cast<int>(face_b)));
 
         BRepExtrema_DistShapeShape dist(fa, fb);
         if (!dist.IsDone() || dist.NbSolution() == 0) {
@@ -4003,35 +4065,51 @@ HlrProjectionResult section_slice_2d(
         bool any_pt = false;
         double defl = std::max(deflection, 0.05);
         for (TopExp_Explorer exp(sec.Shape(), TopAbs_EDGE); exp.More(); exp.Next()) {
-            const TopoDS_Edge& edge = TopoDS::Edge(exp.Current());
-            BRepAdaptor_Curve curve(edge);
-            GCPnts_UniformDeflection disc(curve, defl);
-            if (!disc.IsDone() || disc.NbPoints() < 2) {
-                continue;
-            }
-            for (int k = 1; k < disc.NbPoints(); ++k) {
-                gp_Pnt p0 = disc.Value(k);
-                gp_Pnt p1 = disc.Value(k + 1);
-                gp_Vec d0(origin, p0);
-                gp_Vec d1(origin, p1);
-                double x0 = d0.Dot(uvec), y0 = d0.Dot(vvec);
-                double x1 = d1.Dot(uvec), y1 = d1.Dot(vvec);
-                if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+            try {
+                const TopoDS_Edge& edge = TopoDS::Edge(exp.Current());
+                if (BRep_Tool::Degenerated(edge)) {
                     continue;
                 }
-                out.visible_xy.push_back(static_cast<float>(x0));
-                out.visible_xy.push_back(static_cast<float>(y0));
-                out.visible_xy.push_back(static_cast<float>(x1));
-                out.visible_xy.push_back(static_cast<float>(y1));
-                if (!any_pt) {
-                    min_x = max_x = x0;
-                    min_y = max_y = y0;
-                    any_pt = true;
+                TopLoc_Location edge_loc;
+                Standard_Real c_first = 0.0, c_last = 0.0;
+                Handle(Geom_Curve) geom_curve = BRep_Tool::Curve(edge, edge_loc, c_first, c_last);
+                if (geom_curve.IsNull()) {
+                    continue;
                 }
-                min_x = std::min({min_x, x0, x1});
-                max_x = std::max({max_x, x0, x1});
-                min_y = std::min({min_y, y0, y1});
-                max_y = std::max({max_y, y0, y1});
+                BRepAdaptor_Curve curve(edge);
+                if (!curve.Is3DCurve()) {
+                    continue;
+                }
+                GCPnts_UniformDeflection disc(curve, defl);
+                if (!disc.IsDone() || disc.NbPoints() < 2) {
+                    continue;
+                }
+                for (int k = 1; k < disc.NbPoints(); ++k) {
+                    gp_Pnt p0 = disc.Value(k);
+                    gp_Pnt p1 = disc.Value(k + 1);
+                    gp_Vec d0(origin, p0);
+                    gp_Vec d1(origin, p1);
+                    double x0 = d0.Dot(uvec), y0 = d0.Dot(vvec);
+                    double x1 = d1.Dot(uvec), y1 = d1.Dot(vvec);
+                    if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) < 1e-6) {
+                        continue;
+                    }
+                    out.visible_xy.push_back(static_cast<float>(x0));
+                    out.visible_xy.push_back(static_cast<float>(y0));
+                    out.visible_xy.push_back(static_cast<float>(x1));
+                    out.visible_xy.push_back(static_cast<float>(y1));
+                    if (!any_pt) {
+                        min_x = max_x = x0;
+                        min_y = max_y = y0;
+                        any_pt = true;
+                    }
+                    min_x = std::min({min_x, x0, x1});
+                    max_x = std::max({max_x, x0, x1});
+                    min_y = std::min({min_y, y0, y1});
+                    max_y = std::max({max_y, y0, y1});
+                }
+            } catch (const Standard_Failure&) {
+                continue;
             }
         }
         out.min_x = min_x;
@@ -4114,11 +4192,12 @@ std::unique_ptr<ShapeHandle> section_half_space(
         gp_Ax2 ax2(gp_Pnt(box_origin.X(), box_origin.Y(), box_origin.Z()), ndir, gp_Dir(uvec));
         TopoDS_Shape clip_box = BRepPrimAPI_MakeBox(ax2, 2.0 * span, 2.0 * span, span).Shape();
 
-        BRepAlgoAPI_Cut cut(shape.shape, clip_box);
-        if (!cut.IsDone() || cut.Shape().IsNull()) {
+        TopoDS_Shape cut_shape;
+        if (!run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+                shape.shape, clip_box, 0.0, cut_shape)) {
             throw std::runtime_error("E_OP_FAILED|OpenCASCADE Schnittoperation fehlgeschlagen");
         }
-        return finalize_solid(cut.Shape(), "section_half_space");
+        return finalize_solid(cut_shape, "section_half_space");
     } catch (const Standard_Failure& e) {
         throw std::runtime_error(std::string("E_OP_FAILED|") + occt_err_msg(e));
     }
@@ -4308,14 +4387,12 @@ std::unique_ptr<ShapeHandle> apply_helical_thread(
             z_dir,
             static_cast<int>(std::ceil(total_turns * 16.0)));
 
-        BRepAlgoAPI_Cut cut(shape.shape, cutter);
-        cut.SetFuzzyValue(1e-4);
-        cut.SetRunParallel(true);
-        cut.Build();
-        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+        TopoDS_Shape cut_shape;
+        if (!run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+                shape.shape, cutter, 1e-4, cut_shape)) {
             throw std::runtime_error("E_BOOLEAN_FAILED|HelicalThread boolean cut failed");
         }
-        return finalize_solid(cut.Shape(), "HelicalThread");
+        return finalize_solid(cut_shape, "HelicalThread");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT HelicalThread error: ") + occt_err_msg(ex));
     }
@@ -4379,10 +4456,16 @@ static TopoDS_Shape make_knurl_groove_cutter(
     }
 
     double du_total = std::tan(angle_rad) * (length_mm / radius);
+    double turns = std::abs(du_total) / (2.0 * M_PI);
+    constexpr double kMaxKnurlHelixTurns = 200.0;
+    if (!std::isfinite(turns) || turns > kMaxKnurlHelixTurns) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|Knurl helix turns exceed safe maximum (<= 200 turns)");
+    }
     TopoDS_Wire spine_wire = build_helix_wire(
         origin, z_dir, x_vec, radius, 0.0, length_mm, du_total, 2.0 * M_PI);
 
-    int segs = std::max(32, static_cast<int>(std::ceil(std::abs(du_total) / (2.0 * M_PI) * 16.0)));
+    int segs = std::max(32, static_cast<int>(std::ceil(turns * 16.0)));
     return sweep_helical_cutter(spine_wire, poly.Wire(), z_dir, segs);
 }
 
@@ -4409,14 +4492,12 @@ static TopoDS_Shape cut_knurl_pass(
         }
     }
 
-    BRepAlgoAPI_Cut cut(base_shape, comp);
-    cut.SetFuzzyValue(1e-4);
-    cut.SetRunParallel(true);
-    cut.Build();
-    if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+    TopoDS_Shape cut_shape;
+    if (!run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+            base_shape, comp, 1e-4, cut_shape)) {
         throw std::runtime_error("E_BOOLEAN_FAILED|Knurl boolean cut failed");
     }
-    return cut.Shape();
+    return cut_shape;
 }
 
 std::unique_ptr<ShapeHandle> apply_knurl(
@@ -4450,6 +4531,18 @@ std::unique_ptr<ShapeHandle> apply_knurl(
     }
     if (pattern_code > 3) {
         throw std::runtime_error("E_INVALID_INPUT|Knurl pattern_code must be 0..=3");
+    }
+    if (pattern_code != 0) {
+        // Guard helical knurl turns (<= 200 turns) to prevent unbounded helix/sweep DoS.
+        constexpr double kMaxKnurlHelixTurns = 200.0;
+        const double radius = diameter_mm * 0.5;
+        const double max_len = (pattern_code == 1) ? (length_mm + 0.01) : length_mm;
+        const double turns =
+            std::abs(std::tan(30.0 * M_PI / 180.0) * (max_len / radius)) / (2.0 * M_PI);
+        if (!std::isfinite(turns) || turns > kMaxKnurlHelixTurns) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|Knurl helix turns exceed safe maximum (<= 200 turns)");
+        }
     }
 
     try {
@@ -4599,13 +4692,12 @@ std::unique_ptr<ShapeHandle> apply_revolved_groove(
             ring_cutter.Reverse();
         }
 
-        BRepAlgoAPI_Cut cut(shape.shape, ring_cutter);
-        cut.SetFuzzyValue(1e-4);
-        cut.Build();
-        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
+        TopoDS_Shape cut_shape;
+        if (!run_single_boolean_nondestructive<BRepAlgoAPI_Cut>(
+                shape.shape, ring_cutter, 1e-4, cut_shape)) {
             throw std::runtime_error("E_BOOLEAN_FAILED|RevolvedGroove boolean cut failed");
         }
-        return finalize_solid(cut.Shape(), "RevolvedGroove");
+        return finalize_solid(cut_shape, "RevolvedGroove");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvedGroove error: ") + occt_err_msg(ex));
     }
@@ -4716,71 +4808,81 @@ static rust::Vec<ProjectedCurveFfi> project_edge_list_to_plane(
     };
 
     for (const TopoDS_Edge& edge : edges) {
-        if (edge.IsNull() || BRep_Tool::Degenerated(edge)) {
-            continue;
-        }
-        BRepAdaptor_Curve curve(edge);
-        double u0 = curve.FirstParameter();
-        double u1 = curve.LastParameter();
-        if (!std::isfinite(u0) || !std::isfinite(u1) || std::abs(u1 - u0) < 1e-9) {
-            continue;
-        }
-
-        GeomAbs_CurveType ctype = curve.GetType();
-        if (ctype == GeomAbs_Line) {
-            auto [x0, y0] = proj2d(curve.Value(u0));
-            auto [x1, y1] = proj2d(curve.Value(u1));
-            double len = std::hypot(x1 - x0, y1 - y0);
-            if (std::isfinite(len) && len >= kMinLen) {
-                ProjectedCurveFfi seg{};
-                seg.kind = 0;
-                seg.x0 = x0;
-                seg.y0 = y0;
-                seg.x1 = x1;
-                seg.y1 = y1;
-                push_unique(seg);
+        try {
+            if (edge.IsNull() || BRep_Tool::Degenerated(edge)) {
+                continue;
             }
-        } else if (ctype == GeomAbs_Circle) {
-            gp_Circ circ = curve.Circle();
-            double radius = circ.Radius();
-            gp_Dir cnorm = circ.Axis().Direction();
-            if (std::isfinite(radius) && radius >= kMinLen &&
-                std::abs(cnorm.Dot(n_dir)) > 0.999999) {
-                if (std::abs(u1 - u0) > 2.0 * M_PI - 1e-3) {
-                    auto [cx, cy] = proj2d(circ.Location());
-                    if (std::isfinite(cx) && std::isfinite(cy)) {
-                        ProjectedCurveFfi c{};
-                        c.kind = 1;
-                        c.x0 = cx;
-                        c.y0 = cy;
-                        c.x1 = radius;
-                        push_unique(c);
+            TopLoc_Location edge_loc;
+            Standard_Real c_first = 0.0, c_last = 0.0;
+            Handle(Geom_Curve) geom_curve = BRep_Tool::Curve(edge, edge_loc, c_first, c_last);
+            if (geom_curve.IsNull()) {
+                continue;
+            }
+            BRepAdaptor_Curve curve(edge);
+            double u0 = curve.FirstParameter();
+            double u1 = curve.LastParameter();
+            if (!std::isfinite(u0) || !std::isfinite(u1) || std::abs(u1 - u0) < 1e-9) {
+                continue;
+            }
+
+            GeomAbs_CurveType ctype = curve.GetType();
+            if (ctype == GeomAbs_Line) {
+                auto [x0, y0] = proj2d(curve.Value(u0));
+                auto [x1, y1] = proj2d(curve.Value(u1));
+                double len = std::hypot(x1 - x0, y1 - y0);
+                if (std::isfinite(len) && len >= kMinLen) {
+                    ProjectedCurveFfi seg{};
+                    seg.kind = 0;
+                    seg.x0 = x0;
+                    seg.y0 = y0;
+                    seg.x1 = x1;
+                    seg.y1 = y1;
+                    push_unique(seg);
+                }
+            } else if (ctype == GeomAbs_Circle) {
+                gp_Circ circ = curve.Circle();
+                double radius = circ.Radius();
+                gp_Dir cnorm = circ.Axis().Direction();
+                if (std::isfinite(radius) && radius >= kMinLen &&
+                    std::abs(cnorm.Dot(n_dir)) > 0.999999) {
+                    if (std::abs(u1 - u0) > 2.0 * M_PI - 1e-3) {
+                        auto [cx, cy] = proj2d(circ.Location());
+                        if (std::isfinite(cx) && std::isfinite(cy)) {
+                            ProjectedCurveFfi c{};
+                            c.kind = 1;
+                            c.x0 = cx;
+                            c.y0 = cy;
+                            c.x1 = radius;
+                            push_unique(c);
+                        }
+                    } else {
+                        auto [x0, y0] = proj2d(curve.Value(u0));
+                        auto [xm, ym] = proj2d(curve.Value(0.5 * (u0 + u1)));
+                        auto [x1, y1] = proj2d(curve.Value(u1));
+                        double d0m = std::hypot(xm - x0, ym - y0);
+                        double dm1 = std::hypot(x1 - xm, y1 - ym);
+                        if (std::isfinite(d0m) && std::isfinite(dm1) &&
+                            d0m >= kMinLen && dm1 >= kMinLen) {
+                            ProjectedCurveFfi arc{};
+                            arc.kind = 2;
+                            arc.x0 = x0;
+                            arc.y0 = y0;
+                            arc.xm = xm;
+                            arc.ym = ym;
+                            arc.x1 = x1;
+                            arc.y1 = y1;
+                            push_unique(arc);
+                        }
                     }
                 } else {
-                    auto [x0, y0] = proj2d(curve.Value(u0));
-                    auto [xm, ym] = proj2d(curve.Value(0.5 * (u0 + u1)));
-                    auto [x1, y1] = proj2d(curve.Value(u1));
-                    double d0m = std::hypot(xm - x0, ym - y0);
-                    double dm1 = std::hypot(x1 - xm, y1 - ym);
-                    if (std::isfinite(d0m) && std::isfinite(dm1) &&
-                        d0m >= kMinLen && dm1 >= kMinLen) {
-                        ProjectedCurveFfi arc{};
-                        arc.kind = 2;
-                        arc.x0 = x0;
-                        arc.y0 = y0;
-                        arc.xm = xm;
-                        arc.ym = ym;
-                        arc.x1 = x1;
-                        arc.y1 = y1;
-                        push_unique(arc);
-                    }
+                    double defl = std::clamp(radius * 0.01, 0.01, 0.05);
+                    emit_discretized(curve, u0, u1, defl);
                 }
             } else {
-                double defl = std::clamp(radius * 0.01, 0.01, 0.05);
-                emit_discretized(curve, u0, u1, defl);
+                emit_discretized(curve, u0, u1, 0.05);
             }
-        } else {
-            emit_discretized(curve, u0, u1, 0.05);
+        } catch (const Standard_Failure&) {
+            continue;
         }
     }
 
@@ -4801,11 +4903,10 @@ rust::Vec<ProjectedCurveFfi> project_face_boundary_2d(
     try {
         TopTools_IndexedMapOfShape face_map;
         TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
-        int fidx = static_cast<int>(face_id);
-        if (fidx < 1 || fidx > face_map.Extent()) {
+        if (!valid_map_id(face_id, face_map)) {
             return rust::Vec<ProjectedCurveFfi>();
         }
-        const TopoDS_Face& face = TopoDS::Face(face_map(fidx));
+        const TopoDS_Face& face = TopoDS::Face(face_map(static_cast<int>(face_id)));
         TopTools_IndexedMapOfShape face_edges;
         TopExp::MapShapes(face, TopAbs_EDGE, face_edges);
 
@@ -4843,10 +4944,10 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
 
         std::vector<TopoDS_Edge> edges;
         edges.reserve(edge_ids.size());
+        const uint32_t n_edges = safe_map_extent(edge_map);
         for (uint32_t eid : edge_ids) {
-            int idx = static_cast<int>(eid);
-            if (idx >= 1 && idx <= edge_map.Extent()) {
-                edges.push_back(TopoDS::Edge(edge_map(idx)));
+            if (eid >= 1 && eid <= n_edges) {
+                edges.push_back(TopoDS::Edge(edge_map(static_cast<int>(eid))));
             }
         }
         return project_edge_list_to_plane(

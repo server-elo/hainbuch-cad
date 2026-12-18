@@ -324,8 +324,12 @@ pub fn recognize_brep_features(
                     // A fillet blend is a partial cylindrical strip (typically ~90 deg = PI/2),
                     // NOT a full 360-degree bore or shaft.
                     let sweep_rad = face.area_mm2 / (face.radius_mm * height);
-                    let has_angled_neighbors =
-                        neighbors_span_distinct_orientations(neighbors, &face_by_id, axis);
+                    let has_angled_neighbors = neighbors_span_distinct_orientations(
+                        neighbors,
+                        &face_by_id,
+                        axis,
+                        f32_to_f64_3(face.centroid),
+                    );
                     if sweep_rad > 0.2 && sweep_rad < 3.4 && has_angled_neighbors {
                         fillet_face_ids.insert(face.id);
                         fillets.push(RecognizedFillet {
@@ -780,6 +784,7 @@ fn neighbors_span_distinct_orientations(
     neighbors: &[u32],
     face_by_id: &HashMap<u32, &FaceInfo>,
     cyl_axis: [f64; 3],
+    face_centroid: [f64; 3],
 ) -> bool {
     let mut dirs: Vec<[f64; 3]> = Vec::new();
     for &nid in neighbors {
@@ -793,8 +798,34 @@ fn neighbors_span_distinct_orientations(
                 dirs.push(n);
             }
         } else if nb.is_cylindrical {
-            // Neighboring cylinder with roughly parallel axis (e.g. keyway wall vs cylinder)
-            dirs.push(normalize3(f32_to_f64_3(nb.centroid)));
+            // Compute translation-invariant surface orientation relative to the fillet centroid /
+            // neighbor cylinder axis (never relative to world origin [0, 0, 0]).
+            let nb_axis = normalize3(f32_to_f64_3(nb.normal));
+            if dot3(nb_axis, cyl_axis).abs() > 0.85 {
+                let rel = sub3(face_centroid, f32_to_f64_3(nb.axis_origin));
+                let axial = dot3(rel, nb_axis);
+                let radial = [
+                    rel[0] - nb_axis[0] * axial,
+                    rel[1] - nb_axis[1] * axial,
+                    rel[2] - nb_axis[2] * axial,
+                ];
+                if dot3(radial, radial).sqrt() > 1e-5 {
+                    dirs.push(normalize3(radial));
+                } else {
+                    let delta = sub3(f32_to_f64_3(nb.centroid), face_centroid);
+                    let d_ax = dot3(delta, cyl_axis);
+                    let perp = [
+                        delta[0] - cyl_axis[0] * d_ax,
+                        delta[1] - cyl_axis[1] * d_ax,
+                        delta[2] - cyl_axis[2] * d_ax,
+                    ];
+                    if dot3(perp, perp).sqrt() > 1e-5 {
+                        dirs.push(normalize3(perp));
+                    }
+                }
+            } else {
+                dirs.push(nb_axis);
+            }
         }
     }
     for i in 0..dirs.len() {
@@ -1084,6 +1115,31 @@ mod tests {
             rep_c.chamfers.iter().any(|c| (c.angle_deg - 45.0).abs() > 10.0),
             "asymmetric chamfer must report real angle (~26.6 or ~63.4 deg), not averaged 45 deg: {:?}",
             rep_c.chamfers
+        );
+    }
+
+    #[test]
+    fn v481_fillet_recognition_is_translation_invariant() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.3);
+        let solid_orig = out.solid.as_ref().expect("flange solid");
+        let rep_orig = recognize_brep_features(solid_orig, &out.mesh, &[]);
+        assert!(
+            !rep_orig.fillets.is_empty(),
+            "expected fillets on origin-centered flange"
+        );
+
+        let shifted = solid_orig
+            .transformed([650.0, -420.0, 880.0], [0.0; 3])
+            .expect("translate solid far from origin");
+        let shifted_mesh = shifted.tessellate(0.3, 0.3);
+        let rep_shifted = recognize_brep_features(&shifted, &shifted_mesh, &[]);
+        assert_eq!(
+            rep_shifted.fillets.len(),
+            rep_orig.fillets.len(),
+            "fillet recognition must be translation-invariant (orig={}, shifted={})",
+            rep_orig.fillets.len(),
+            rep_shifted.fillets.len()
         );
     }
 }

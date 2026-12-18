@@ -151,7 +151,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "4.7.0"
+              $ver = "4.8.1"
             }
           }
           Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
@@ -195,12 +195,13 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.7.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.8.1")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
           APP_DIR="dist/Hainbuch CAD.app"
-          rm -rf "$APP_DIR" dist/Hainbuch-CAD-macOS-arm64.dmg
+          DMG_STAGE="dist/dmg-stage"
+          rm -rf "$APP_DIR" "$DMG_STAGE" dist/Hainbuch-CAD-macOS-arm64.dmg
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
 
           cp target/release/hainbuch-cad "$APP_DIR/Contents/MacOS/HainbuchCAD"
@@ -393,26 +394,46 @@ jobs:
           print(f"Bundled and relocated {len(bundled)} Homebrew/OCCT/Gmsh dylibs into Contents/Frameworks/")
 
           # Strict relocation verification BEFORE codesign:
-          # Guarantee ZERO unrelocated /opt/homebrew/ or /usr/local/ paths remain in any binary or dylib.
+          # Reject ANY non-system reference outside /usr/lib/, /System/Library/, or
+          # @executable_path/../Frameworks/, AND verify every referenced Frameworks dylib exists.
+          fw_prefix = "@executable_path/../Frameworks/"
           leaks = []
+          missing_fw = []
           verify_targets = [
               os.path.join(macos_dir, name)
               for name in sorted(os.listdir(macos_dir))
               if os.path.isfile(os.path.join(macos_dir, name))
           ]
-          verify_targets.extend(sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))))
+          verify_targets.extend(
+              os.path.join(fw_dir, name)
+              for name in sorted(os.listdir(fw_dir))
+              if os.path.isfile(os.path.join(fw_dir, name))
+          )
           for target in verify_targets:
+              rel_target = os.path.relpath(target, app_dir)
               for dep in list_deps(target):
-                  if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
-                      leaks.append((os.path.relpath(target, app_dir), dep))
-          if leaks:
-              print("ERROR: Unrelocated Homebrew or /usr/local dylib references found before codesign:")
-              for rel_target, dep in leaks:
-                  print(f"  {rel_target} -> {dep}")
+                  if is_system_lib(dep):
+                      continue
+                  if dep.startswith(fw_prefix):
+                      fw_name = dep[len(fw_prefix):]
+                      fw_path = os.path.join(fw_dir, fw_name)
+                      if not fw_name or not os.path.isfile(fw_path):
+                          missing_fw.append((rel_target, dep, fw_path))
+                  else:
+                      leaks.append((rel_target, dep))
+          if leaks or missing_fw:
+              if leaks:
+                  print("ERROR: Unrelocated or disallowed dylib references found before codesign:")
+                  for rel_target, dep in leaks:
+                      print(f"  {rel_target} -> {dep}")
+              if missing_fw:
+                  print("ERROR: Missing Frameworks dylibs referenced via @executable_path/../Frameworks/:")
+                  for rel_target, dep, fw_path in missing_fw:
+                      print(f"  {rel_target} -> {dep} (missing {fw_path})")
               raise SystemExit(1)
           print(
               f"Verified {len(verify_targets)} macOS binaries/dylibs via otool -L: "
-              "0 unrelocated /opt/homebrew or /usr/local paths"
+              "0 unrelocated/disallowed references, 0 missing Frameworks dylibs"
           )
 
           for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
@@ -424,9 +445,13 @@ jobs:
           subprocess.check_call(["codesign", "--force", "--deep", "--sign", "-", app_dir])
           PY
 
+          mkdir -p "$DMG_STAGE"
+          cp -Rp "$APP_DIR" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
           hdiutil create \
             -volname "Hainbuch CAD" \
-            -srcfolder "$APP_DIR" \
+            -srcfolder "$DMG_STAGE" \
             -ov \
             -format UDZO \
             dist/Hainbuch-CAD-macOS-arm64.dmg
@@ -508,6 +533,7 @@ jobs:
               "ld-linux",
               "libc.so",
               "libm.so",
+              "libmvec.so",
               "libdl.so",
               "librt.so",
               "libpthread.so",
@@ -526,6 +552,8 @@ jobs:
               "libXrandr",
               "libXfixes",
               "libXrender",
+              "libXft",
+              "libXinerama",
               "libxcb",
               "libwayland",
               "libxkbcommon",
@@ -533,13 +561,22 @@ jobs:
               "libgdk-3",
               "libgio-2.0",
               "libgobject-2.0",
+              "libgmodule-2.0",
               "libglib-2.0",
               "libatk",
               "libcairo",
               "libpango",
+              "libharfbuzz",
+              "libpixman",
+              "libepoxy",
               "libgdk_pixbuf",
               "libfontconfig",
               "libfreetype",
+              "libpcre",
+              "libffi",
+              "libuuid",
+              "libudev",
+              "libsystemd",
               "libdbus-1",
               "libasound",
               "libpulse",

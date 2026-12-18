@@ -1025,6 +1025,10 @@ impl FeatureNode {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartDocument {
     #[serde(default = "legacy_schema_version")]
@@ -1042,6 +1046,13 @@ pub struct PartDocument {
     /// ensuring switching configurations cleanly resets previous overrides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_baseline_parameters: Vec<GlobalParameter>,
+    /// Baseline material snapshotted before configuration overrides are applied,
+    /// ensuring switching to a configuration without a material override restores the original material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_baseline_material: Option<MaterialKind>,
+    /// Tracks whether the configuration baseline (including possibly empty parameter list) has been captured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub config_baseline_captured: bool,
     #[serde(default)]
     pub parameters: Vec<GlobalParameter>,
     #[serde(default)]
@@ -1330,6 +1341,8 @@ impl PartDocument {
             configurations: Vec::new(),
             active_configuration: None,
             config_baseline_parameters: Vec::new(),
+            config_baseline_material: None,
+            config_baseline_captured: false,
             parameters: Vec::new(),
             parameter_bindings: Vec::new(),
             standard_plane_visibility: default_std_plane_visibility(),
@@ -1808,8 +1821,10 @@ impl PartDocument {
     }
 
     pub fn save_configuration(&mut self, name: impl Into<String>) {
-        if self.config_baseline_parameters.is_empty() && self.active_configuration.is_none() {
+        if !self.config_baseline_captured && self.active_configuration.is_none() {
             self.config_baseline_parameters = self.parameters.clone();
+            self.config_baseline_material = Some(self.material);
+            self.config_baseline_captured = true;
         }
         let name = name.into();
         let suppressed_features: Vec<FeatureId> = self
@@ -1843,8 +1858,12 @@ impl PartDocument {
         let Some(cfg) = self.configurations.iter().find(|c| c.name == name).cloned() else {
             return false;
         };
-        if self.config_baseline_parameters.is_empty() && self.active_configuration.is_none() {
+        if !self.config_baseline_captured && self.active_configuration.is_none() {
             self.config_baseline_parameters = self.parameters.clone();
+            self.config_baseline_material = Some(self.material);
+            self.config_baseline_captured = true;
+        } else if self.config_baseline_material.is_none() {
+            self.config_baseline_material = Some(self.material);
         }
         for feat in &mut self.features {
             feat.suppressed = cfg.suppressed_features.contains(&feat.id);
@@ -1865,8 +1884,9 @@ impl PartDocument {
             }
         }
         // Cleanly reset parameters to baseline before applying target configuration overrides
-        // so previous configuration overrides never leak into the next configuration.
-        if !self.config_baseline_parameters.is_empty() {
+        // so previous configuration overrides never leak into the next configuration (even when
+        // the baseline parameter list was initially empty).
+        if self.config_baseline_captured || !self.config_baseline_parameters.is_empty() {
             self.parameters = self.config_baseline_parameters.clone();
         }
         // Apply per-configuration parameter expression overrides.
@@ -1877,9 +1897,11 @@ impl PartDocument {
                 self.parameters.push(GlobalParameter::new(pname, pexpr));
             }
         }
-        // Apply per-configuration material override if present.
+        // Apply per-configuration material override, or cleanly restore baseline material.
         if let Some(mat) = cfg.material_override {
             self.material = mat;
+        } else if let Some(base_mat) = self.config_baseline_material {
+            self.material = base_mat;
         }
         self.active_configuration = Some(cfg.name);
         true
@@ -2343,6 +2365,7 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::Thread { length_mm, .. }, "length_mm") => *length_mm = val,
         (FeatureKind::Thread { x_mm, .. }, "x_mm") => *x_mm = val,
         (FeatureKind::Thread { y_mm, .. }, "y_mm") => *y_mm = val,
+        (FeatureKind::Thread { plane, .. }, "offset_mm") => plane.offset_mm = val,
         (FeatureKind::Knurl { pitch_mm, .. }, "pitch_mm") => *pitch_mm = val,
         (FeatureKind::Knurl { length_mm, .. }, "length_mm") => *length_mm = val,
         (FeatureKind::Knurl { offset_mm, .. }, "offset_mm") => *offset_mm = val,
@@ -5993,6 +6016,36 @@ fn extend_sweep_cutter_spine(spine_points: &[[f64; 3]], ext_mm: f64) -> Vec<[f64
     out
 }
 
+fn mesh_axial_bounds_along(
+    mesh: &RenderMesh,
+    origin: [f64; 3],
+    unit_dir: [f64; 3],
+) -> Option<(f64, f64)> {
+    if mesh.positions.is_empty() {
+        return None;
+    }
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for pos in &mesh.positions {
+        let t = (pos[0] as f64 - origin[0]) * unit_dir[0]
+            + (pos[1] as f64 - origin[1]) * unit_dir[1]
+            + (pos[2] as f64 - origin[2]) * unit_dir[2];
+        if t.is_finite() {
+            if t < t_min {
+                t_min = t;
+            }
+            if t > t_max {
+                t_max = t;
+            }
+        }
+    }
+    if t_min.is_finite() && t_max.is_finite() && t_max > t_min + 1e-5 {
+        Some((t_min, t_max))
+    } else {
+        None
+    }
+}
+
 /// Unified explicit + mirrored + patterned thread and knurl resolver shared by 2D drawings
 /// and CAM toolpath generation.
 pub fn collect_resolved_explicit_threads_and_knurls(
@@ -6007,7 +6060,24 @@ pub fn collect_resolved_explicit_threads_and_knurls(
         .unwrap_or(part_doc.features.len())
         .min(part_doc.features.len());
 
-    for feat in &part_doc.features[..limit] {
+    // Apply active parameter_bindings using resolved document parameters so parametric
+    // diameter/depth/pitch/position bindings are reflected identically in 2D drawings & CAM.
+    let eval_features: Vec<FeatureNode> = if part_doc.parameter_bindings.is_empty() {
+        part_doc.features[..limit].to_vec()
+    } else {
+        let (resolved_parameters, _) = resolve_parameters(&part_doc.parameters);
+        let mut cloned = part_doc.features[..limit].to_vec();
+        for b in &part_doc.parameter_bindings {
+            if let Ok(val) = eval_expression(&b.expr, &resolved_parameters) {
+                if let Some(node) = cloned.iter_mut().find(|f| f.id == b.feature_id) {
+                    let _ = apply_feature_field(&mut node.kind, &b.field, val);
+                }
+            }
+        }
+        cloned
+    };
+
+    for feat in &eval_features {
         if feat.suppressed {
             continue;
         }
@@ -6036,6 +6106,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 nominal_dia_mm,
                 pitch_mm,
                 length_mm,
+                through_all,
                 is_internal,
                 left_hand,
                 modeled_3d,
@@ -6048,25 +6119,93 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 } else {
                     None
                 };
-                let (origin, dir, resolved_internal) = if let Some(f) = face {
-                    (
-                        [
+                // Emit thread midpoint (center of threaded axial interval) so CAM's
+                // entry = axis_origin + 0.5 * depth * u matches the actual entry face!
+                let (origin, dir, resolved_len, resolved_internal) = if let Some(f) = face {
+                    if let Some((axis_ref, unit_dir, t_min, t_max)) =
+                        crate::threads::cylinder_face_axial_interval(f, mesh)
+                    {
+                        let span = (t_max - t_min).max(*pitch_mm * 0.5);
+                        let eff_len = if *through_all || *length_mm <= 0.0 {
+                            span
+                        } else {
+                            (*length_mm).min(span).max(*pitch_mm * 0.5)
+                        };
+                        let t_mid = t_min + 0.5 * eff_len;
+                        (
+                            [
+                                axis_ref[0] + unit_dir[0] * t_mid,
+                                axis_ref[1] + unit_dir[1] * t_mid,
+                                axis_ref[2] + unit_dir[2] * t_mid,
+                            ],
+                            unit_dir,
+                            eff_len,
+                            f.is_internal,
+                        )
+                    } else {
+                        let f_orig = [
                             f.axis_origin[0] as f64,
                             f.axis_origin[1] as f64,
                             f.axis_origin[2] as f64,
-                        ],
-                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
-                        f.is_internal,
-                    )
+                        ];
+                        let f_dir = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
+                        let eff_len = (*length_mm).max(*pitch_mm * 0.5);
+                        (
+                            [
+                                f_orig[0] + f_dir[0] * (0.5 * eff_len),
+                                f_orig[1] + f_dir[1] * (0.5 * eff_len),
+                                f_orig[2] + f_dir[2] * (0.5 * eff_len),
+                            ],
+                            f_dir,
+                            eff_len,
+                            f.is_internal,
+                        )
+                    }
                 } else {
                     let pf = plane.to_frame();
-                    (
-                        pf.to_world(*x_mm, *y_mm).to_array(),
-                        pf.normal,
-                        *is_internal,
-                    )
+                    let world_pt = pf.to_world(*x_mm, *y_mm).to_array();
+                    let n = pf.normal;
+                    let (mid, eff_len) = if *through_all {
+                        if let Some((t_lo, t_hi)) = mesh_axial_bounds_along(mesh, world_pt, n) {
+                            let t_mid = 0.5 * (t_lo + t_hi);
+                            let len = (t_hi - t_lo).clamp(*pitch_mm * 0.5, 500.0);
+                            (
+                                [
+                                    world_pt[0] + n[0] * t_mid,
+                                    world_pt[1] + n[1] * t_mid,
+                                    world_pt[2] + n[2] * t_mid,
+                                ],
+                                len,
+                            )
+                        } else {
+                            let len = (*length_mm).max(*pitch_mm * 0.5);
+                            (
+                                [
+                                    world_pt[0] + n[0] * (0.5 * len),
+                                    world_pt[1] + n[1] * (0.5 * len),
+                                    world_pt[2] + n[2] * (0.5 * len),
+                                ],
+                                len,
+                            )
+                        }
+                    } else {
+                        let len = (*length_mm).max(*pitch_mm * 0.5);
+                        (
+                            [
+                                world_pt[0] + n[0] * (0.5 * len),
+                                world_pt[1] + n[1] * (0.5 * len),
+                                world_pt[2] + n[2] * (0.5 * len),
+                            ],
+                            len,
+                        )
+                    };
+                    (mid, n, eff_len, *is_internal)
                 };
                 let core_dia = lookup_thread_spec(designation)
+                    .filter(|s| {
+                        (s.nominal_dia_mm - *nominal_dia_mm).abs() < 0.05
+                            && (s.pitch_mm - *pitch_mm).abs() < 0.05
+                    })
                     .map(|s| s.core_drill_mm)
                     .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
                 let eff_left_hand = *left_hand || designation.to_ascii_uppercase().contains("LH");
@@ -6076,7 +6215,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     *nominal_dia_mm,
                     *pitch_mm,
                     core_dia,
-                    *length_mm,
+                    resolved_len,
                     origin,
                     dir,
                     resolved_internal,
@@ -6090,6 +6229,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 y_mm,
                 diameter_mm,
                 depth_mm,
+                through_all,
                 thread_designation: Some(desig),
                 modeled_thread_3d,
                 ..
@@ -6099,9 +6239,40 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     .map(|s| s.nominal_dia_mm)
                     .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
                 let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
-                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
+                let core = spec
+                    .filter(|s| {
+                        (*diameter_mm - s.core_drill_mm).abs() < 0.05
+                            || (*diameter_mm - s.nominal_dia_mm).abs() < 0.05
+                    })
+                    .map(|s| s.core_drill_mm)
+                    .unwrap_or(*diameter_mm);
                 let pf = plane.to_frame();
-                let origin = pf.to_world(*x_mm, *y_mm).to_array();
+                let world_pt = pf.to_world(*x_mm, *y_mm).to_array();
+                let n = pf.normal;
+                let (origin, eff_depth) = if *through_all {
+                    if let Some((t_lo, t_hi)) = mesh_axial_bounds_along(mesh, world_pt, n) {
+                        let t_mid = 0.5 * (t_lo + t_hi);
+                        (
+                            [
+                                world_pt[0] + n[0] * t_mid,
+                                world_pt[1] + n[1] * t_mid,
+                                world_pt[2] + n[2] * t_mid,
+                            ],
+                            (t_hi - t_lo).max(1.0),
+                        )
+                    } else {
+                        (world_pt, *depth_mm)
+                    }
+                } else {
+                    (
+                        [
+                            world_pt[0] + n[0] * (0.5 * *depth_mm),
+                            world_pt[1] + n[1] * (0.5 * *depth_mm),
+                            world_pt[2] + n[2] * (0.5 * *depth_mm),
+                        ],
+                        *depth_mm,
+                    )
+                };
                 let left_hand = desig.to_ascii_uppercase().contains("LH");
                 threads.push(DetectedThread::explicit(
                     0,
@@ -6109,9 +6280,9 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     nom,
                     pitch,
                     core,
-                    *depth_mm,
+                    eff_depth,
                     origin,
-                    pf.normal,
+                    n,
                     true,
                     left_hand,
                     *modeled_thread_3d,
@@ -9344,6 +9515,116 @@ mod tests {
             (sw_out.mass_props.volume_mm3 - expected_vol).abs() < 50.0,
             "expected clean through channel vol ~{expected_vol:.1}, got {:.1}",
             sw_out.mass_props.volume_mm3
+        );
+    }
+
+    #[test]
+    fn v481_thread_parameter_bindings_midpoint_and_config_material_empty_baseline_restore() {
+        // 1. collect_resolved_explicit_threads_and_knurls applies parameter_bindings & emits midpoint
+        let mut doc = PartDocument::empty("ParamThreadMidpoint");
+        doc.set_parameter("TH_DIA", "12.0", "mm", "");
+        doc.set_parameter("TH_PITCH", "1.75", "mm", "");
+        doc.set_parameter("TH_LEN", "20.0", "mm", "");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 50.0, 50.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Blk",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 40.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Horizontal thread on Front plane offset=5.0 (+Z normal), starting at Z=5.0 with bound length=20.0
+        // => threaded axial interval is Z=[5.0, 25.0], so midpoint MUST be Z=15.0!
+        let th_id = doc.push_feature(
+            "ParamThread",
+            FeatureKind::Thread {
+                face_id: 0,
+                face_signature: None,
+                plane: PlaneRef::new(BasePlane::Front, 5.0),
+                x_mm: 0.0,
+                y_mm: 20.0,
+                designation: "M8".into(),
+                nominal_dia_mm: 8.0,
+                pitch_mm: 1.25,
+                length_mm: 10.0,
+                through_all: false,
+                is_internal: true,
+                left_hand: false,
+                modeled_3d: false,
+                add_chamfer_lead: false,
+            },
+        );
+        doc.bind_parameter(th_id, "nominal_dia_mm", "TH_DIA");
+        doc.bind_parameter(th_id, "pitch_mm", "TH_PITCH");
+        doc.bind_parameter(th_id, "length_mm", "TH_LEN");
+
+        let out = doc.rebuild(0.35);
+        assert!(!out.has_errors(), "rebuild errors: {:?}", out.diagnostics);
+        let (threads, _) = collect_resolved_explicit_threads_and_knurls(&doc, &out.mesh);
+        assert_eq!(threads.len(), 1);
+        let th = &threads[0];
+        assert!(
+            (th.nominal_dia_mm - 12.0).abs() < 1e-6,
+            "bound nominal_dia_mm must be 12.0, got {}",
+            th.nominal_dia_mm
+        );
+        assert!(
+            (th.pitch_mm - 1.75).abs() < 1e-6,
+            "bound pitch_mm must be 1.75, got {}",
+            th.pitch_mm
+        );
+        assert!(
+            (th.length_mm - 20.0).abs() < 1e-6,
+            "bound length_mm must be 20.0, got {}",
+            th.length_mm
+        );
+        assert!(
+            (th.axis_origin[2] - 15.0).abs() < 1e-6,
+            "thread axis_origin must be at axial midpoint Z=15.0 (not entry Z=5.0), got {:?}",
+            th.axis_origin
+        );
+
+        // 2. activate_configuration restores baseline material AND resets empty baseline parameters cleanly
+        let mut cfg_doc = PartDocument::empty("EmptyBaselineConfigTest");
+        cfg_doc.material = MaterialKind::Aluminum6061;
+        assert!(cfg_doc.parameters.is_empty());
+        cfg_doc.configurations.push(PartConfiguration {
+            name: "TitaniumOverride".into(),
+            suppressed_features: Vec::new(),
+            parameter_overrides: HashMap::from([("TEMP_P".into(), "42.0".into())]),
+            material_override: Some(MaterialKind::TitaniumTi6Al4V),
+        });
+        cfg_doc.configurations.push(PartConfiguration {
+            name: "DefaultNoOverrides".into(),
+            suppressed_features: Vec::new(),
+            parameter_overrides: HashMap::new(),
+            material_override: None,
+        });
+        assert!(cfg_doc.activate_configuration("TitaniumOverride"));
+        assert_eq!(cfg_doc.material, MaterialKind::TitaniumTi6Al4V);
+        assert_eq!(cfg_doc.parameters.len(), 1);
+
+        assert!(cfg_doc.activate_configuration("DefaultNoOverrides"));
+        assert_eq!(
+            cfg_doc.material,
+            MaterialKind::Aluminum6061,
+            "baseline material must be restored when target config has material_override=None"
+        );
+        assert!(
+            cfg_doc.parameters.is_empty(),
+            "empty baseline parameters must be restored cleanly without leaking TEMP_P: {:?}",
+            cfg_doc.parameters
         );
     }
 }

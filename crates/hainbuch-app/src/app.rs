@@ -100,6 +100,7 @@ pub struct HainbuchCadApp {
     show_unsaved_close_confirm: bool,
     allow_close_without_save: bool,
     active_project_temp_dir: Option<std::path::PathBuf>,
+    retired_project_temp_dirs: Vec<std::path::PathBuf>,
     status_toast: String,
     gpu_backend_name: String,
 }
@@ -152,9 +153,43 @@ fn create_unique_project_extract_dir() -> std::path::PathBuf {
     dir
 }
 
+fn path_is_inside_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    if let (Ok(canon_path), Ok(canon_dir)) =
+        (std::fs::canonicalize(path), std::fs::canonicalize(dir))
+    {
+        return canon_path.starts_with(&canon_dir);
+    }
+    false
+}
+
+fn part_doc_references_dir(doc: &PartDocument, dir: &std::path::Path) -> bool {
+    doc.features.iter().any(|feat| {
+        if let FeatureKind::ImportedStep { path } = &feat.kind {
+            path_is_inside_dir(path, dir)
+        } else {
+            false
+        }
+    })
+}
+
+fn assembly_doc_references_dir(
+    asm: &hainbuch_core::assembly::AssemblyDocument,
+    dir: &std::path::Path,
+) -> bool {
+    use hainbuch_core::assembly::ComponentSource;
+    asm.components.iter().any(|comp| match &comp.source {
+        ComponentSource::StepFile { path } => path_is_inside_dir(path, dir),
+        ComponentSource::EmbeddedPart(part) => part_doc_references_dir(part, dir),
+        ComponentSource::SubAssembly(sub) => assembly_doc_references_dir(sub, dir),
+    })
+}
+
 impl Drop for HainbuchCadApp {
     fn drop(&mut self) {
-        self.cleanup_project_temp_dir();
+        self.force_cleanup_all_project_temp_dirs();
     }
 }
 
@@ -323,6 +358,7 @@ impl HainbuchCadApp {
             show_unsaved_close_confirm: false,
             allow_close_without_save: false,
             active_project_temp_dir: None,
+            retired_project_temp_dirs: Vec::new(),
             status_toast: initial_toast,
             gpu_backend_name,
         };
@@ -398,26 +434,68 @@ impl HainbuchCadApp {
             show_unsaved_close_confirm: false,
             allow_close_without_save: false,
             active_project_temp_dir: None,
+            retired_project_temp_dirs: Vec::new(),
             status_toast: String::new(),
             gpu_backend_name: "headless-test".to_string(),
         }
     }
 
+    fn temp_dir_is_referenced(&self, dir: &std::path::Path) -> bool {
+        part_doc_references_dir(&self.ctrl.doc, dir)
+            || assembly_doc_references_dir(&self.workspaces.assembly.assembly, dir)
+    }
+
     fn cleanup_project_temp_dir(&mut self) {
+        if let Some(dir) = self.active_project_temp_dir.as_ref() {
+            if !self.temp_dir_is_referenced(dir) {
+                if let Some(removed) = self.active_project_temp_dir.take() {
+                    let _ = std::fs::remove_dir_all(removed);
+                }
+            }
+        }
+        let part_doc = &self.ctrl.doc;
+        let asm_doc = &self.workspaces.assembly.assembly;
+        self.retired_project_temp_dirs.retain(|dir| {
+            if part_doc_references_dir(part_doc, dir) || assembly_doc_references_dir(asm_doc, dir) {
+                true
+            } else {
+                let _ = std::fs::remove_dir_all(dir);
+                false
+            }
+        });
+    }
+
+    fn force_cleanup_all_project_temp_dirs(&mut self) {
         if let Some(dir) = self.active_project_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for dir in self.retired_project_temp_dirs.drain(..) {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     fn set_project_temp_dir(&mut self, dir: std::path::PathBuf) {
-        self.cleanup_project_temp_dir();
+        if let Some(prev) = self.active_project_temp_dir.take() {
+            if self.temp_dir_is_referenced(&prev) {
+                self.retired_project_temp_dirs.push(prev);
+            } else {
+                let _ = std::fs::remove_dir_all(prev);
+            }
+        }
+        let part_doc = &self.ctrl.doc;
+        let asm_doc = &self.workspaces.assembly.assembly;
+        self.retired_project_temp_dirs.retain(|d| {
+            if part_doc_references_dir(part_doc, d) || assembly_doc_references_dir(asm_doc, d) {
+                true
+            } else {
+                let _ = std::fs::remove_dir_all(d);
+                false
+            }
+        });
         self.active_project_temp_dir = Some(dir);
     }
 
-    /// Clears all document-scoped analysis overlays, active modal reports, section cuts,
-    /// pending commands, interactive sketch states, and any extracted `.hcproj` temp directory.
-    /// Must be called on every document switch so stale overlays never leak across parts.
-    fn clear_analysis_overlays(&mut self) {
+    fn clear_analysis_overlays_keep_temp_dir(&mut self) {
         self.workspaces.fem.clear_results();
         self.workspaces.cam.clear_results();
         self.workspaces.drawing.drawing_out = None;
@@ -432,6 +510,14 @@ impl HainbuchCadApp {
         self.banner_hover_plane = None;
         self.active_sketch_id = None;
         self.active_sketch_is_new = false;
+    }
+
+    /// Clears all document-scoped analysis overlays, active modal reports, section cuts,
+    /// pending commands, interactive sketch states, and any unreferenced `.hcproj` temp directory.
+    /// Must be called on every document switch so stale overlays never leak across parts.
+    #[cfg(test)]
+    fn clear_analysis_overlays(&mut self) {
+        self.clear_analysis_overlays_keep_temp_dir();
         self.cleanup_project_temp_dir();
     }
 
@@ -1302,8 +1388,7 @@ impl HainbuchCadApp {
                 let extract_dir = create_unique_project_extract_dir();
                 match ProjectPackage::open_hcproj(path, &extract_dir) {
                     Ok(pkg) => {
-                        self.clear_analysis_overlays();
-                        self.set_project_temp_dir(extract_dir);
+                        self.clear_analysis_overlays_keep_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
                         self.tree_state.selected_feature = None;
@@ -1320,6 +1405,7 @@ impl HainbuchCadApp {
                         }
                         self.ctrl
                             .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
+                        self.set_project_temp_dir(extract_dir);
                         self.camera
                             .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                         self.status_toast = format!(
@@ -1335,7 +1421,7 @@ impl HainbuchCadApp {
             }
             StartupFileKind::Part => match PartDocument::load_from_file(path) {
                 Ok(loaded) => {
-                    self.clear_analysis_overlays();
+                    self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
                     self.tree_state.selected_feature = None;
@@ -1344,6 +1430,7 @@ impl HainbuchCadApp {
                     self.appearance_override_rgb = None;
                     self.ctrl
                         .replace_document(loaded, Some(path.to_path_buf()), None, true);
+                    self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                     self.status_toast = format!("Geoeffnet: {}", path.display());
@@ -1353,7 +1440,7 @@ impl HainbuchCadApp {
             StartupFileKind::Assembly => {
                 match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
                     Ok(asm) => {
-                        self.clear_analysis_overlays();
+                        self.clear_analysis_overlays_keep_temp_dir();
                         self.tree_state.selected_feature = None;
                         self.selection.clear();
                         self.selected_plane = None;
@@ -1361,6 +1448,7 @@ impl HainbuchCadApp {
                         let n_comp = asm.components.len();
                         self.workspaces.assembly.load_assembly(asm);
                         self.last_published_asm_rev = self.workspaces.assembly.revision;
+                        self.cleanup_project_temp_dir();
                         self.ribbon_tab = RibbonTab::Assembly;
                         self.center_mode = CenterMode::Assembly;
                         self.status_toast = format!(
@@ -1379,7 +1467,7 @@ impl HainbuchCadApp {
                     self.status_toast = format!("CAD-Datei nicht gefunden: {}", path.display());
                     return;
                 }
-                self.clear_analysis_overlays();
+                self.clear_analysis_overlays_keep_temp_dir();
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1404,6 +1492,7 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
                 self.ctrl.replace_document(doc, None, None, true);
+                self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                 self.status_toast =
@@ -1647,7 +1736,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
-                self.clear_analysis_overlays();
+                self.clear_analysis_overlays_keep_temp_dir();
                 self.tree_state.selected_feature = None;
                 self.selection.clear();
                 self.selected_plane = None;
@@ -1658,13 +1747,14 @@ impl HainbuchCadApp {
                 self.center_mode = CenterMode::Viewport3D;
                 self.ctrl
                     .replace_document(Self::default_startup_document(), None, None, true);
+                self.cleanup_project_temp_dir();
                 Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                 self.status_toast =
                     "Neues Bauteil bereit - Waehle eine Ebene (Vorne / Oben / Rechts) oder starte eine Skizze"
                         .into();
             }
             RibbonAction::LoadSampleFlange => {
-                self.clear_analysis_overlays();
+                self.clear_analysis_overlays_keep_temp_dir();
                 self.center_mode = CenterMode::Viewport3D;
                 self.ribbon_tab = RibbonTab::Features;
                 self.tree_state.selected_feature = None;
@@ -1677,6 +1767,7 @@ impl HainbuchCadApp {
                     None,
                     true,
                 );
+                self.cleanup_project_temp_dir();
                 self.camera
                     .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                 self.status_toast = "HAINBUCH Spannflansch DN110 geladen".into();
@@ -1881,7 +1972,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
-                    self.clear_analysis_overlays();
+                    self.clear_analysis_overlays_keep_temp_dir();
                     self.center_mode = CenterMode::Viewport3D;
                     self.ribbon_tab = RibbonTab::Features;
                     self.tree_state.selected_feature = None;
@@ -1889,6 +1980,7 @@ impl HainbuchCadApp {
                     self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.ctrl.replace_document(rec, None, None, true);
+                    self.cleanup_project_temp_dir();
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                     self.status_toast = "Autosave wiederhergestellt".into();
@@ -4239,6 +4331,60 @@ impl HainbuchCadApp {
             }
         }
     }
+    fn apply_live_sync_envelope(&mut self, env: hainbuch_core::live_sync::LiveSyncEnvelope) {
+        self.clear_analysis_overlays_keep_temp_dir();
+        self.selection.clear();
+        self.selected_plane = None;
+        self.tree_state.selected_feature = None;
+
+        if let Some(asm_doc) = env.assembly {
+            let asm_name = asm_doc.name.clone();
+            let comp_count = asm_doc.components.len();
+            self.workspaces.assembly.load_assembly(asm_doc);
+            self.last_published_asm_rev = self.workspaces.assembly.revision;
+            self.cleanup_project_temp_dir();
+            self.center_mode = CenterMode::Assembly;
+            self.ribbon_tab = RibbonTab::Assembly;
+            self.status_toast = format!(
+                "MCP Live-Sync Baugruppe: {asm_name} ({comp_count} Komp.) [{}]",
+                env.event
+            );
+        } else {
+            let had_solid = self.ctrl.solid.is_some();
+            if matches!(
+                self.center_mode,
+                CenterMode::Sketch2D | CenterMode::Assembly
+            ) {
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+            }
+            let cur_file = self.ctrl.current_file.clone();
+            let cur_proj = self.ctrl.current_project_file.clone();
+            let had_unsaved = self.ctrl.dirty || self.ctrl.in_transaction();
+            self.ctrl
+                .replace_document_live_sync(env.doc, cur_file, cur_proj);
+            self.cleanup_project_temp_dir();
+            self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+            self.last_published_mesh_rev = self.ctrl.mesh_revision;
+            if env.fit_camera || (!had_solid && self.ctrl.solid.is_some()) {
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+            }
+            self.status_toast = if had_unsaved {
+                format!(
+                    "MCP Live-Sync: {} [{}] (Vorherige lokale Aenderungen per Strg+Z wiederherstellbar)",
+                    self.ctrl.doc.name, env.event
+                )
+            } else {
+                format!(
+                    "MCP Live-Sync: {} [{}] ({} Features)",
+                    self.ctrl.doc.name,
+                    env.event,
+                    self.ctrl.doc.features.len()
+                )
+            };
+        }
+    }
 }
 
 impl eframe::App for HainbuchCadApp {
@@ -4255,56 +4401,7 @@ impl eframe::App for HainbuchCadApp {
 
         // Poll live MCP-to-GUI synchronization bridge
         if let Some(env) = self.live_sync.poll_latest() {
-            self.clear_analysis_overlays();
-            self.selection.clear();
-            self.selected_plane = None;
-            self.tree_state.selected_feature = None;
-
-            if let Some(asm_doc) = env.assembly {
-                let asm_name = asm_doc.name.clone();
-                let comp_count = asm_doc.components.len();
-                self.workspaces.assembly.load_assembly(asm_doc);
-                self.last_published_asm_rev = self.workspaces.assembly.revision;
-                self.center_mode = CenterMode::Assembly;
-                self.ribbon_tab = RibbonTab::Assembly;
-                self.status_toast = format!(
-                    "MCP Live-Sync Baugruppe: {asm_name} ({comp_count} Komp.) [{}]",
-                    env.event
-                );
-            } else {
-                let had_solid = self.ctrl.solid.is_some();
-                if matches!(
-                    self.center_mode,
-                    CenterMode::Sketch2D | CenterMode::Assembly
-                ) {
-                    self.center_mode = CenterMode::Viewport3D;
-                    self.ribbon_tab = RibbonTab::Features;
-                }
-                let cur_file = self.ctrl.current_file.clone();
-                let cur_proj = self.ctrl.current_project_file.clone();
-                let had_unsaved = self.ctrl.dirty || self.ctrl.in_transaction();
-                self.ctrl
-                    .replace_document_live_sync(env.doc, cur_file, cur_proj);
-                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
-                self.last_published_mesh_rev = self.ctrl.mesh_revision;
-                if env.fit_camera || (!had_solid && self.ctrl.solid.is_some()) {
-                    self.camera
-                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                }
-                self.status_toast = if had_unsaved {
-                    format!(
-                        "MCP Live-Sync: {} [{}] (Vorherige lokale Aenderungen per Strg+Z wiederherstellbar)",
-                        self.ctrl.doc.name, env.event
-                    )
-                } else {
-                    format!(
-                        "MCP Live-Sync: {} [{}] ({} Features)",
-                        self.ctrl.doc.name,
-                        env.event,
-                        self.ctrl.doc.features.len()
-                    )
-                };
-            }
+            self.apply_live_sync_envelope(env);
             ctx.request_repaint();
         }
 
@@ -5430,5 +5527,125 @@ mod tests {
         assert!(app.active_sketch_id.is_some());
         assert_eq!(app.center_mode, CenterMode::Sketch2D);
         assert_eq!(app.workspaces.sketch.tool, SketchTool::Centerline);
+    }
+
+    #[test]
+    fn project_temp_dir_survives_hcasm_open_and_live_sync_while_referenced() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_app_temp_dir_lifetime_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create test dir");
+
+        // Create a real BREP file and pack a PartDocument referencing it into .hcproj
+        let flange = PartDocument::sample_hainbuch_flange();
+        let rebuilt = flange.rebuild(0.25);
+        let step_src = tmp.join("bauteil.brep");
+        rebuilt
+            .solid
+            .as_ref()
+            .expect("flange solid")
+            .export_brep(&step_src)
+            .expect("export brep");
+
+        let mut imported_part = PartDocument::empty("ImportProjekt");
+        imported_part.push_feature(
+            "bauteil.brep",
+            FeatureKind::ImportedStep {
+                path: step_src.clone(),
+            },
+        );
+        let hcproj_path = tmp.join("import_projekt.hcproj");
+        ProjectPackage::from_part(imported_part, None, None)
+            .save_hcproj(&hcproj_path)
+            .expect("save hcproj");
+
+        let hcasm_path = tmp.join("ext_baugruppe.hcasm");
+        hainbuch_core::assembly::AssemblyDocument::empty("ExterneBaugruppe")
+            .save_to_file(&hcasm_path)
+            .expect("save hcasm");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Start"));
+        app.open_part_or_project_path(&hcproj_path);
+        let proj_tmp = app
+            .active_project_temp_dir
+            .clone()
+            .expect("hcproj temp dir active");
+        assert!(proj_tmp.is_dir());
+        assert!(
+            part_doc_references_dir(&app.ctrl.doc, &proj_tmp),
+            "extracted hcproj part must reference its temp dir"
+        );
+
+        // 1. Opening a standalone .hcasm must keep active_project_temp_dir alive because
+        //    the open PartDocument still references the extracted STEP/BREP inside it!
+        app.open_part_or_project_path(&hcasm_path);
+        assert!(
+            proj_tmp.is_dir(),
+            "opening .hcasm must NOT delete temp dir while active PartDocument references it"
+        );
+        assert_eq!(
+            app.active_project_temp_dir.as_deref(),
+            Some(proj_tmp.as_path())
+        );
+
+        // 2. Receiving an MCP live-sync update that still references proj_tmp must keep it alive
+        let synced_doc = app.ctrl.doc.clone();
+        app.apply_live_sync_envelope(hainbuch_core::live_sync::LiveSyncEnvelope {
+            schema_version: hainbuch_core::live_sync::LIVE_SYNC_SCHEMA_VERSION,
+            seq: 10,
+            timestamp_ms: 1,
+            source: hainbuch_core::live_sync::LiveSyncSource::Mcp,
+            source_pid: std::process::id(),
+            event: "mcp_keep_ref".into(),
+            fit_camera: false,
+            doc: synced_doc,
+            assembly: None,
+        });
+        assert!(
+            proj_tmp.is_dir(),
+            "MCP live-sync keeping temp dir reference must keep temp dir alive"
+        );
+
+        // 3. Receiving an MCP live-sync assembly update while PartDocument still references proj_tmp
+        app.apply_live_sync_envelope(hainbuch_core::live_sync::LiveSyncEnvelope {
+            schema_version: hainbuch_core::live_sync::LIVE_SYNC_SCHEMA_VERSION,
+            seq: 11,
+            timestamp_ms: 2,
+            source: hainbuch_core::live_sync::LiveSyncSource::Mcp,
+            source_pid: std::process::id(),
+            event: "mcp_asm_only".into(),
+            fit_camera: false,
+            doc: PartDocument::empty("IgnoredWhenAsmPresent"),
+            assembly: Some(hainbuch_core::assembly::AssemblyDocument::empty(
+                "SyncedAsm",
+            )),
+        });
+        assert!(
+            proj_tmp.is_dir(),
+            "MCP assembly live-sync must keep temp dir alive while PartDocument references it"
+        );
+
+        // 4. Replacing PartDocument via MCP live-sync with a clean doc that has NO reference
+        //    releases and deletes proj_tmp immediately!
+        app.apply_live_sync_envelope(hainbuch_core::live_sync::LiveSyncEnvelope {
+            schema_version: hainbuch_core::live_sync::LIVE_SYNC_SCHEMA_VERSION,
+            seq: 12,
+            timestamp_ms: 3,
+            source: hainbuch_core::live_sync::LiveSyncSource::Mcp,
+            source_pid: std::process::id(),
+            event: "mcp_clean_part".into(),
+            fit_camera: false,
+            doc: PartDocument::empty("SauberesTeil"),
+            assembly: None,
+        });
+        assert!(app.active_project_temp_dir.is_none());
+        assert!(
+            !proj_tmp.exists(),
+            "temp dir must be deleted once neither PartDocument nor AssemblyDocument references it"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

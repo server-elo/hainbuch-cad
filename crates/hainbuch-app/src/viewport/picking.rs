@@ -199,8 +199,17 @@ pub fn pick_mesh_bvh(
 
         let seg_count = mesh.edge_positions.len() / 2;
         for s in 0..seg_count {
-            let a = Vec3::from_array(mesh.edge_positions[2 * s]);
-            let b = Vec3::from_array(mesh.edge_positions[2 * s + 1]);
+            let (Some(&pa), Some(&pb)) = (
+                mesh.edge_positions.get(2 * s),
+                mesh.edge_positions.get(2 * s + 1),
+            ) else {
+                continue;
+            };
+            let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
+                continue;
+            };
+            let a = Vec3::from_array(pa);
+            let b = Vec3::from_array(pb);
             let Some((sa, _)) = project_px(vp, a, viewport_w, viewport_h) else {
                 continue;
             };
@@ -217,7 +226,7 @@ pub fn pick_mesh_bvh(
                     continue;
                 }
                 best_edge_score = dist_px;
-                best_edge = Some(mesh.edge_segment_ids[2 * s]);
+                best_edge = Some(eid);
                 best_edge_pt = pt3;
             }
         }
@@ -273,7 +282,9 @@ pub fn pick_marquee(
     let mut face_any: HashSet<u32> = HashSet::new();
     let mut face_all: HashMap<u32, bool> = HashMap::new();
     for (idx, &pos) in mesh.positions.iter().enumerate() {
-        let fid = mesh.vert_face_ids[idx];
+        let Some(&fid) = mesh.vert_face_ids.get(idx) else {
+            continue;
+        };
         if fid == 0 {
             continue;
         }
@@ -301,22 +312,20 @@ pub fn pick_marquee(
     let mut edge_all: HashMap<u32, bool> = HashMap::new();
     let seg_count = mesh.edge_positions.len() / 2;
     for s in 0..seg_count {
-        let eid = mesh.edge_segment_ids[2 * s];
+        let Some(&eid) = mesh.edge_segment_ids.get(2 * s) else {
+            continue;
+        };
         if eid == 0 {
             continue;
         }
-        let pa = project_px(
-            vp,
-            Vec3::from_array(mesh.edge_positions[2 * s]),
-            viewport_w,
-            viewport_h,
-        );
-        let pb = project_px(
-            vp,
-            Vec3::from_array(mesh.edge_positions[2 * s + 1]),
-            viewport_w,
-            viewport_h,
-        );
+        let (Some(&pa_pos), Some(&pb_pos)) = (
+            mesh.edge_positions.get(2 * s),
+            mesh.edge_positions.get(2 * s + 1),
+        ) else {
+            continue;
+        };
+        let pa = project_px(vp, Vec3::from_array(pa_pos), viewport_w, viewport_h);
+        let pb = project_px(vp, Vec3::from_array(pb_pos), viewport_w, viewport_h);
         let (a_in, b_in, cross) = match (pa, pb) {
             (Some((sa, _)), Some((sb, _))) => {
                 let ia = in_box(sa);
@@ -709,5 +718,85 @@ mod tests {
             matches!(hit_cyl, Some(SketchPlaneHover::NonPlanarFace(_))),
             "ray hitting outer cylindrical wall must return NonPlanarFace, got {hit_cyl:?}"
         );
+    }
+
+    #[test]
+    fn pick_mesh_bvh_and_marquee_handle_truncated_malformed_mesh_without_panic() {
+        let malformed = RenderMesh {
+            positions: vec![[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [0.0, 10.0, 0.0]],
+            // Includes both out-of-bounds indices and trailing incomplete triangle
+            indices: vec![0, 1, 999, 0, 1, 2, 77],
+            // Intentionally shorter than positions
+            vert_face_ids: vec![5],
+            // Edge segments with truncated edge_segment_ids and odd trailing vertex
+            edge_positions: vec![
+                [-10.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, -10.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [5.0, 5.0, 0.0],
+            ],
+            edge_segment_ids: vec![11],
+            ..RenderMesh::default()
+        };
+
+        let bvh = MeshBvh::build(&malformed, 1);
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 80.0;
+        cam.set_standard_view(StandardView::Front);
+
+        let hit_all = pick_mesh_bvh(
+            &malformed,
+            &bvh,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            true,
+            SelectionFilter::All,
+        );
+        assert!(hit_all.is_some());
+
+        let _hit_edges = pick_mesh_bvh(
+            &malformed,
+            &bvh,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            true,
+            SelectionFilter::EdgesOnly,
+        );
+
+        let (faces_w, edges_w) = pick_marquee(
+            &malformed,
+            &cam,
+            800.0,
+            600.0,
+            Vec2::ZERO,
+            Vec2::new(800.0, 600.0),
+            MarqueeMode::Window,
+        );
+        assert_eq!(faces_w, vec![5]);
+        assert_eq!(edges_w, vec![11]);
+
+        // Also verify picking with a completely empty mesh never panics
+        let empty = RenderMesh::default();
+        let empty_bvh = MeshBvh::build(&empty, 2);
+        assert!(pick_mesh_bvh(
+            &empty,
+            &empty_bvh,
+            &cam,
+            0.5,
+            0.5,
+            800.0,
+            600.0,
+            true,
+            SelectionFilter::All,
+        )
+        .is_none());
     }
 }

@@ -455,40 +455,30 @@ fn extract_exterior_tet4_faces(tets: &[[usize; 4]]) -> Vec<[usize; 3]> {
         .collect()
 }
 
-/// Checks that fixed Dirichlet nodes are not collinear (which would leave an unconstrained
-/// rigid-body rotation mode about the support axis, causing a singular stiffness matrix).
-fn fixed_nodes_are_non_collinear(
-    node_coords: &[[f64; 3]],
-    fixed_dof: &[bool],
-    bbox_diag: f64,
-) -> bool {
-    let mut sum = [0.0_f64; 3];
-    let mut count = 0usize;
-    for (nid, &p) in node_coords.iter().enumerate() {
-        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
-            sum[0] += p[0];
-            sum[1] += p[1];
-            sum[2] += p[2];
-            count += 1;
-        }
-    }
-    if count < 3 {
+/// Checks that a slice of 3D support points contains at least 3 non-collinear points
+/// (preventing unconstrained rigid-body rotation modes about a support axis).
+fn points_are_non_collinear(pts: &[[f64; 3]], bbox_diag: f64) -> bool {
+    if pts.len() < 3 {
         return false;
     }
-    let inv = 1.0 / count as f64;
+    let inv = 1.0 / pts.len() as f64;
+    let mut sum = [0.0_f64; 3];
+    for p in pts {
+        sum[0] += p[0];
+        sum[1] += p[1];
+        sum[2] += p[2];
+    }
     let centroid = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
 
     let mut p0 = centroid;
     let mut best_d2 = -1.0_f64;
-    for (nid, &p) in node_coords.iter().enumerate() {
-        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
-            let d2 = (p[0] - centroid[0]).powi(2)
-                + (p[1] - centroid[1]).powi(2)
-                + (p[2] - centroid[2]).powi(2);
-            if d2 > best_d2 {
-                best_d2 = d2;
-                p0 = p;
-            }
+    for &p in pts {
+        let d2 = (p[0] - centroid[0]).powi(2)
+            + (p[1] - centroid[1]).powi(2)
+            + (p[2] - centroid[2]).powi(2);
+        if d2 > best_d2 {
+            best_d2 = d2;
+            p0 = p;
         }
     }
     if best_d2 <= 1e-24 {
@@ -497,13 +487,11 @@ fn fixed_nodes_are_non_collinear(
 
     let mut p1 = p0;
     let mut axis_d2 = -1.0_f64;
-    for (nid, &p) in node_coords.iter().enumerate() {
-        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
-            let d2 = (p[0] - p0[0]).powi(2) + (p[1] - p0[1]).powi(2) + (p[2] - p0[2]).powi(2);
-            if d2 > axis_d2 {
-                axis_d2 = d2;
-                p1 = p;
-            }
+    for &p in pts {
+        let d2 = (p[0] - p0[0]).powi(2) + (p[1] - p0[1]).powi(2) + (p[2] - p0[2]).powi(2);
+        if d2 > axis_d2 {
+            axis_d2 = d2;
+            p1 = p;
         }
     }
     let axis_len = axis_d2.sqrt();
@@ -518,18 +506,203 @@ fn fixed_nodes_are_non_collinear(
 
     let tol = (bbox_diag * 1e-4).max(1e-5);
     let tol2 = tol * tol;
-    for (nid, &p) in node_coords.iter().enumerate() {
-        if 3 * nid < fixed_dof.len() && fixed_dof[3 * nid] {
-            let v = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
-            let cx = v[1] * dir[2] - v[2] * dir[1];
-            let cy = v[2] * dir[0] - v[0] * dir[2];
-            let cz = v[0] * dir[1] - v[1] * dir[0];
-            if cx * cx + cy * cy + cz * cz > tol2 {
-                return true;
-            }
+    for &p in pts {
+        let v = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
+        let cx = v[1] * dir[2] - v[2] * dir[1];
+        let cy = v[2] * dir[0] - v[0] * dir[2];
+        let cz = v[0] * dir[1] - v[1] * dir[0];
+        if cx * cx + cy * cy + cz * cz > tol2 {
+            return true;
         }
     }
     false
+}
+
+/// Checks that fixed Dirichlet nodes are not collinear (which would leave an unconstrained
+/// rigid-body rotation mode about the support axis, causing a singular stiffness matrix).
+fn fixed_nodes_are_non_collinear(
+    node_coords: &[[f64; 3]],
+    fixed_dof: &[bool],
+    bbox_diag: f64,
+) -> bool {
+    let fixed_pts: Vec<[f64; 3]> = node_coords
+        .iter()
+        .enumerate()
+        .filter(|(nid, _)| 3 * nid < fixed_dof.len() && fixed_dof[3 * nid])
+        .map(|(_, &p)| p)
+        .collect();
+    points_are_non_collinear(&fixed_pts, bbox_diag)
+}
+
+struct ComponentFilterReport {
+    anchored_nodes: Vec<bool>,
+    unanchored_components: usize,
+    underconstrained_components: usize,
+}
+
+/// Partitions the mesh node graph into connected components and retains ONLY components
+/// that have at least 3 non-collinear fixed support nodes (preventing singular rigid-body
+/// translation or rotation modes in multi-component assemblies).
+fn filter_well_constrained_components(
+    num_nodes: usize,
+    node_coords: &[[f64; 3]],
+    node_adj: &[Vec<usize>],
+    fixed_dof: &[bool],
+    bbox_diag: f64,
+) -> ComponentFilterReport {
+    let mut seen = vec![false; num_nodes];
+    let mut anchored_nodes = vec![false; num_nodes];
+    let mut unanchored_components = 0usize;
+    let mut underconstrained_components = 0usize;
+    let mut queue = VecDeque::new();
+
+    for start in 0..num_nodes {
+        if seen[start] || node_adj[start].is_empty() {
+            continue;
+        }
+        let mut comp = Vec::new();
+        seen[start] = true;
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            for &nb in &node_adj[cur] {
+                if !seen[nb] {
+                    seen[nb] = true;
+                    queue.push_back(nb);
+                }
+            }
+        }
+        let fixed_pts: Vec<[f64; 3]> = comp
+            .iter()
+            .filter(|&&nid| 3 * nid < fixed_dof.len() && fixed_dof[3 * nid])
+            .map(|&nid| node_coords[nid])
+            .collect();
+        if fixed_pts.is_empty() {
+            unanchored_components += 1;
+        } else if !points_are_non_collinear(&fixed_pts, bbox_diag) {
+            underconstrained_components += 1;
+        } else {
+            for nid in comp {
+                anchored_nodes[nid] = true;
+            }
+        }
+    }
+
+    ComponentFilterReport {
+        anchored_nodes,
+        unanchored_components,
+        underconstrained_components,
+    }
+}
+
+/// Scale-invariant Jacobi-preconditioned Conjugate Gradient solver for SPD `K * u = rhs`.
+/// Normalizes `rhs` to unit norm before iteration and guards every iterate against `NaN`/`Inf`
+/// and relative curvature breakdown so tiny loads (e.g. `1e-3 N`) converge cleanly while
+/// non-finite iterates can never silently report convergence.
+pub(crate) fn solve_pcg_linear(
+    csr_cols: &[Vec<(usize, f64)>],
+    inv_diag: &[f64],
+    rhs: &[f64],
+    rel_tol: f64,
+    max_iters: usize,
+) -> Result<(Vec<f64>, usize), usize> {
+    let ndof = rhs.len();
+    if ndof == 0
+        || csr_cols.len() != ndof
+        || inv_diag.len() != ndof
+        || rhs.iter().any(|v| !v.is_finite())
+        || inv_diag.iter().any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return Err(0);
+    }
+    let rhs_norm_sq: f64 = rhs.iter().map(|v| v * v).sum();
+    let rhs_norm = rhs_norm_sq.sqrt();
+    if !rhs_norm.is_finite() || rhs_norm == 0.0 {
+        return Err(0);
+    }
+
+    let inv_rhs_norm = 1.0 / rhs_norm;
+    let mut u = vec![0.0_f64; ndof];
+    let mut r: Vec<f64> = rhs.iter().map(|&v| v * inv_rhs_norm).collect();
+    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
+    let mut p = z.clone();
+    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+    if !rz_old.is_finite() || rz_old <= 0.0 {
+        return Err(0);
+    }
+    let rz0 = rz_old;
+    let mut pap_ref: Option<f64> = None;
+    let mut ap = vec![0.0_f64; ndof];
+
+    for it in 1..=max_iters {
+        for i in 0..ndof {
+            let mut sum = 0.0;
+            for &(c, v) in &csr_cols[i] {
+                sum += v * p[c];
+            }
+            ap[i] = sum;
+        }
+        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+        if !pap.is_finite() || pap <= 0.0 || !rz_old.is_finite() {
+            return Err(it);
+        }
+        let ref_scale = *pap_ref.get_or_insert(pap.max(rz0));
+        if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
+            let r_cur = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if r_cur.is_finite() && r_cur < rel_tol && u.iter().all(|v| v.is_finite()) {
+                for v in &mut u {
+                    *v *= rhs_norm;
+                }
+                if u.iter().all(|v| v.is_finite()) {
+                    return Ok((u, it));
+                }
+            }
+            return Err(it);
+        }
+        let alpha = rz_old / pap;
+        if !alpha.is_finite() {
+            return Err(it);
+        }
+        let mut r_norm2 = 0.0;
+        for i in 0..ndof {
+            u[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            r_norm2 += r[i] * r[i];
+        }
+        if !r_norm2.is_finite() {
+            return Err(it);
+        }
+        if r_norm2.sqrt() < rel_tol {
+            if !u.iter().all(|v| v.is_finite()) {
+                return Err(it);
+            }
+            for v in &mut u {
+                *v *= rhs_norm;
+            }
+            if u.iter().all(|v| v.is_finite()) {
+                return Ok((u, it));
+            }
+            return Err(it);
+        }
+        let mut rz_new = 0.0;
+        for i in 0..ndof {
+            z[i] = r[i] * inv_diag[i];
+            rz_new += r[i] * z[i];
+        }
+        if !rz_new.is_finite() || rz_new < 0.0 {
+            return Err(it);
+        }
+        let beta = rz_new / rz_old;
+        if !beta.is_finite() {
+            return Err(it);
+        }
+        for i in 0..ndof {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz_old = rz_new;
+    }
+
+    Err(max_iters)
 }
 
 /// Computes consistent area-weighted nodal load weights over ONLY exterior boundary triangles
@@ -1548,33 +1721,38 @@ fn run_conformal_tet4_gmsh(
             }
         }
     }
-    let mut anchored_node = vec![false; num_nodes];
-    let mut bfs_q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored_node[nid] = true;
-            bfs_q.push_back(nid);
-        }
-    }
-    while let Some(cur) = bfs_q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored_node[nb] {
-                anchored_node[nb] = true;
-                bfs_q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
+    let anchored_node = comp_report.anchored_nodes;
     let orig_tet_count = tets.len();
     tets.retain(|tet| tet.iter().all(|&nid| anchored_node[nid]));
     if tets.len() < orig_tet_count {
-        warnings.push(format!(
-            "{} unverbundene Tet4-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
-            orig_tet_count - tets.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Tet4-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkörpermodus verhindert).",
+                orig_tet_count - tets.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Tet4-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
+                orig_tet_count - tets.len()
+            ));
+        }
     }
     if tets.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return Ok(fail_fem(
-            FemStatus::InvalidNoFixedNodes,
+            status,
             "Conformal Tet4 (Gmsh)",
             e_mpa,
             nu,
@@ -1702,13 +1880,8 @@ fn run_conformal_tet4_gmsh(
         }
     }
 
-    let mut u = vec![0.0_f64; ndof];
-    let mut r = rhs.clone();
-    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
-    let mut p = z.clone();
-    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if rhs_norm < 1e-12 {
+    if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
         return Ok(fail_fem(
             FemStatus::InvalidZeroForce,
             "Conformal Tet4 (Gmsh)",
@@ -1722,65 +1895,23 @@ fn run_conformal_tet4_gmsh(
         ));
     }
 
-    let mut ap = vec![0.0_f64; ndof];
     let max_iters = ndof.clamp(3000, 12000);
-    let mut iters = 0usize;
-    let mut converged = false;
-    for it in 1..=max_iters {
-        iters = it;
-        for i in 0..ndof {
-            let mut sum = 0.0;
-            for &(c, v) in &csr_cols[i] {
-                sum += v * p[c];
-            }
-            ap[i] = sum;
+    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+        Ok(sol) => sol,
+        Err(iters) => {
+            return Ok(fail_fem(
+                FemStatus::NotConverged,
+                "Conformal Tet4 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!("PCG-Solver nach {iters} Iterationen nicht konvergiert."),
+                warnings,
+            ));
         }
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
-            break;
-        }
-        let alpha = rz_old / pap;
-        let mut r_norm2 = 0.0;
-        for i in 0..ndof {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_norm2 += r[i] * r[i];
-        }
-        if !r_norm2.is_finite() {
-            break;
-        }
-        if r_norm2.sqrt() / rhs_norm < 1e-6 {
-            converged = true;
-            break;
-        }
-        let mut rz_new = 0.0;
-        for i in 0..ndof {
-            z[i] = r[i] * inv_diag[i];
-            rz_new += r[i] * z[i];
-        }
-        if !rz_new.is_finite() {
-            break;
-        }
-        let beta = rz_new / rz_old;
-        for i in 0..ndof {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz_old = rz_new;
-    }
-
-    if !converged {
-        return Ok(fail_fem(
-            FemStatus::NotConverged,
-            "Conformal Tet4 (Gmsh)",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            format!("PCG-Solver nach {iters} Iterationen nicht konvergiert."),
-            warnings,
-        ));
-    }
+    };
 
     // Volume-weighted 6-component stress-tensor averaging at nodes before computing Von-Mises
     let mut node_sig_sum = vec![[0.0_f64; 6]; num_nodes];
@@ -2257,33 +2388,38 @@ fn run_conformal_tet10_gmsh(
             node_adj[m].push(tet[b]);
         }
     }
-    let mut anchored_node = vec![false; num_nodes];
-    let mut bfs_q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored_node[nid] = true;
-            bfs_q.push_back(nid);
-        }
-    }
-    while let Some(cur) = bfs_q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored_node[nb] {
-                anchored_node[nb] = true;
-                bfs_q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
+    let anchored_node = comp_report.anchored_nodes;
     let orig_tet_count = tets.len();
     tets.retain(|tet| tet.iter().all(|&nid| anchored_node[nid]));
     if tets.len() < orig_tet_count {
-        warnings.push(format!(
-            "{} unverbundene Tet10-Elemente ohne Lagerkontakt entfernt.",
-            orig_tet_count - tets.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Tet10-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkörpermodus verhindert).",
+                orig_tet_count - tets.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Tet10-Elemente ohne Lagerkontakt entfernt.",
+                orig_tet_count - tets.len()
+            ));
+        }
     }
     if tets.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return Ok(fail_fem(
-            FemStatus::InvalidNoFixedNodes,
+            status,
             "Conformal Tet10 (Gmsh)",
             e_mpa,
             nu,
@@ -2462,13 +2598,8 @@ fn run_conformal_tet10_gmsh(
         }
     }
 
-    let mut u = vec![0.0_f64; ndof];
-    let mut r = rhs.clone();
-    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
-    let mut p = z.clone();
-    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if rhs_norm < 1e-12 {
+    if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
         return Ok(fail_fem(
             FemStatus::InvalidZeroForce,
             "Conformal Tet10 (Gmsh)",
@@ -2482,65 +2613,23 @@ fn run_conformal_tet10_gmsh(
         ));
     }
 
-    let mut ap = vec![0.0_f64; ndof];
     let max_iters = ndof.clamp(3000, 12000);
-    let mut iters = 0usize;
-    let mut converged = false;
-    for it in 1..=max_iters {
-        iters = it;
-        for i in 0..ndof {
-            let mut sum = 0.0;
-            for &(c, v) in &csr_cols[i] {
-                sum += v * p[c];
-            }
-            ap[i] = sum;
+    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+        Ok(sol) => sol,
+        Err(iters) => {
+            return Ok(fail_fem(
+                FemStatus::NotConverged,
+                "Conformal Tet10 (Gmsh)",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!("Tet10 PCG-Solver nach {iters} Iterationen nicht konvergiert."),
+                warnings,
+            ));
         }
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
-            break;
-        }
-        let alpha = rz_old / pap;
-        let mut r_norm2 = 0.0;
-        for i in 0..ndof {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_norm2 += r[i] * r[i];
-        }
-        if !r_norm2.is_finite() {
-            break;
-        }
-        if r_norm2.sqrt() / rhs_norm < 1e-6 {
-            converged = true;
-            break;
-        }
-        let mut rz_new = 0.0;
-        for i in 0..ndof {
-            z[i] = r[i] * inv_diag[i];
-            rz_new += r[i] * z[i];
-        }
-        if !rz_new.is_finite() {
-            break;
-        }
-        let beta = rz_new / rz_old;
-        for i in 0..ndof {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz_old = rz_new;
-    }
-
-    if !converged {
-        return Ok(fail_fem(
-            FemStatus::NotConverged,
-            "Conformal Tet10 (Gmsh)",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            format!("Tet10 PCG-Solver nach {iters} Iterationen nicht konvergiert."),
-            warnings,
-        ));
-    }
+    };
 
     // Recover nodal stress tensors via exact linear Gauss-point extrapolation + volume-weighted
     // tensor averaging across adjacent elements, and integrate global support reactions.
@@ -3082,22 +3171,14 @@ pub fn run_fem_analysis(
             node_adj[na].push(n0);
         }
     }
-    let mut anchored_node = vec![false; num_nodes];
-    let mut bfs_q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored_node[nid] = true;
-            bfs_q.push_back(nid);
-        }
-    }
-    while let Some(cur) = bfs_q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored_node[nb] {
-                anchored_node[nb] = true;
-                bfs_q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
+    let anchored_node = comp_report.anchored_nodes;
     let orig_elem_count = elems.len();
     let mut kept_elems = Vec::with_capacity(elems.len());
     let mut kept_elem_nodes = Vec::with_capacity(elem_nodes.len());
@@ -3113,14 +3194,27 @@ pub fn run_fem_analysis(
     let elem_nodes = kept_elem_nodes;
     node_map.retain(|_, nid| anchored_node[*nid]);
     if elems.len() < orig_elem_count {
-        warnings.push(format!(
-            "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
-            orig_elem_count - elems.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Voxel-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkörpermodus verhindert).",
+                orig_elem_count - elems.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
+                orig_elem_count - elems.len()
+            ));
+        }
     }
     if elems.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return fail_fem(
-            FemStatus::InvalidNoFixedNodes,
+            status,
             "Voxel Hex8",
             e_mpa,
             nu,
@@ -3275,14 +3369,9 @@ pub fn run_fem_analysis(
         }
     }
 
-    // 6. Jacobi-Preconditioned Conjugate Gradient (PCG)
-    let mut u = vec![0.0_f64; ndof];
-    let mut r = rhs.clone();
-    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
-    let mut p = z.clone();
-    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+    // 6. Scale-invariant Jacobi-Preconditioned Conjugate Gradient (PCG)
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if rhs_norm < 1e-12 {
+    if !rhs_norm.is_finite() || rhs_norm < 1e-12 {
         return fail_fem(
             FemStatus::InvalidZeroForce,
             "Voxel Hex8",
@@ -3295,66 +3384,23 @@ pub fn run_fem_analysis(
             warnings,
         );
     }
-    let mut ap = vec![0.0_f64; ndof];
     let max_iters = ndof.clamp(3000, 12000);
-    let mut iters = 0usize;
-    let mut converged = false;
-
-    for it in 1..=max_iters {
-        iters = it;
-        for i in 0..ndof {
-            let mut sum = 0.0;
-            for &(c, v) in &csr_cols[i] {
-                sum += v * p[c];
-            }
-            ap[i] = sum;
+    let (u, iters) = match solve_pcg_linear(&csr_cols, &inv_diag, &rhs, 1e-6, max_iters) {
+        Ok(sol) => sol,
+        Err(iters) => {
+            return fail_fem(
+                FemStatus::NotConverged,
+                "Voxel Hex8",
+                e_mpa,
+                nu,
+                sy_mpa,
+                mesh.positions.len(),
+                t0,
+                format!("PCG-Solver nach {iters} Iterationen nicht konvergiert."),
+                warnings,
+            );
         }
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !pap.is_finite() || pap <= 1e-24 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
-            break;
-        }
-        let alpha = rz_old / pap;
-        let mut r_norm2 = 0.0;
-        for i in 0..ndof {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_norm2 += r[i] * r[i];
-        }
-        if !r_norm2.is_finite() {
-            break;
-        }
-        if r_norm2.sqrt() / rhs_norm < 1e-6 {
-            converged = true;
-            break;
-        }
-        let mut rz_new = 0.0;
-        for i in 0..ndof {
-            z[i] = r[i] * inv_diag[i];
-            rz_new += r[i] * z[i];
-        }
-        if !rz_new.is_finite() {
-            break;
-        }
-        let beta = rz_new / rz_old;
-        for i in 0..ndof {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz_old = rz_new;
-    }
-
-    if !converged {
-        return fail_fem(
-            FemStatus::NotConverged,
-            "Voxel Hex8",
-            e_mpa,
-            nu,
-            sy_mpa,
-            mesh.positions.len(),
-            t0,
-            format!("PCG-Solver nach {iters} Iterationen nicht konvergiert."),
-            warnings,
-        );
-    }
+    };
 
     // 7. Compute stress tensors at all 8 Gauss points (±1/√3) and extrapolate trilinearly to corners
     let sqrt3 = 3.0_f64.sqrt();
@@ -3773,69 +3819,19 @@ fn solve_pcg_modal(
     max_iters: usize,
 ) -> Option<Vec<f64>> {
     let ndof = rhs.len();
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let rhs_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !rhs_norm.is_finite() || rhs_norm < 1e-30 {
+    if !rhs_norm.is_finite() {
+        return None;
+    }
+    if rhs_norm < 1e-30 {
         return Some(vec![0.0_f64; ndof]);
     }
-    let inv_rhs_norm = 1.0 / rhs_norm;
-    let mut r: Vec<f64> = rhs.iter().map(|&v| v * inv_rhs_norm).collect();
-    let mut u = vec![0.0_f64; ndof];
-    let mut z: Vec<f64> = (0..ndof).map(|i| r[i] * inv_diag[i]).collect();
-    let mut p = z.clone();
-    let mut rz_old: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-    let mut ap = vec![0.0_f64; ndof];
-
-    for _it in 1..=max_iters {
-        for i in 0..ndof {
-            let mut sum = 0.0;
-            for &(c, v) in &csr_cols[i] {
-                sum += v * p[c];
-            }
-            ap[i] = sum;
-        }
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !pap.is_finite() || pap <= 1e-30 || !rz_old.is_finite() || rz_old.abs() < 1e-30 {
-            break;
-        }
-        let alpha = rz_old / pap;
-        let mut r_norm2 = 0.0;
-        for i in 0..ndof {
-            u[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_norm2 += r[i] * r[i];
-        }
-        if !r_norm2.is_finite() {
-            return None;
-        }
-        if r_norm2.sqrt() < rel_tol {
-            for v in &mut u {
-                *v *= rhs_norm;
-            }
-            return Some(u);
-        }
-        let mut rz_new = 0.0;
-        for i in 0..ndof {
-            z[i] = r[i] * inv_diag[i];
-            rz_new += r[i] * z[i];
-        }
-        if !rz_new.is_finite() {
-            return None;
-        }
-        let beta = rz_new / rz_old;
-        for i in 0..ndof {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz_old = rz_new;
-    }
-
-    if u.iter().all(|v| v.is_finite()) {
-        for v in &mut u {
-            *v *= rhs_norm;
-        }
-        Some(u)
-    } else {
-        None
-    }
+    solve_pcg_linear(csr_cols, inv_diag, rhs, rel_tol, max_iters)
+        .ok()
+        .map(|(u, _)| u)
 }
 
 /// Cyclic Jacobi symmetric eigenvalue solver for small dense `q x q` Rayleigh-Ritz matrices.
@@ -4112,34 +4108,39 @@ fn assemble_modal_tet10(
             node_adj[m].push(tet[b]);
         }
     }
-    let mut anchored = vec![false; num_nodes];
-    let mut q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored[nid] = true;
-            q.push_back(nid);
-        }
-    }
-    while let Some(cur) = q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored[nb] {
-                anchored[nb] = true;
-                q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
     let orig = tets.len();
-    tets.retain(|t| t.iter().all(|&nid| anchored[nid]));
+    tets.retain(|t| t.iter().all(|&nid| comp_report.anchored_nodes[nid]));
     if tets.len() < orig {
-        warnings.push(format!(
-            "{} unverbundene Tet10-Elemente entfernt.",
-            orig - tets.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Tet10-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkoerpermodus verhindert).",
+                orig - tets.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Tet10-Elemente entfernt.",
+                orig - tets.len()
+            ));
+        }
     }
     if tets.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return Err((
-            FemStatus::InvalidNoFixedNodes,
-            "Abbruch: Kein zusammenhaengendes Tet10-Netz mit Lagerkontakt.".into(),
+            status,
+            "Abbruch: Kein zusammenhaengendes, statisch bestimmtes Tet10-Netz mit Lagerkontakt."
+                .into(),
             warnings,
         ));
     }
@@ -4367,34 +4368,39 @@ fn assemble_modal_tet4(
             }
         }
     }
-    let mut anchored = vec![false; num_nodes];
-    let mut q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored[nid] = true;
-            q.push_back(nid);
-        }
-    }
-    while let Some(cur) = q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored[nb] {
-                anchored[nb] = true;
-                q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
     let orig = tets.len();
-    tets.retain(|t| t.iter().all(|&nid| anchored[nid]));
+    tets.retain(|t| t.iter().all(|&nid| comp_report.anchored_nodes[nid]));
     if tets.len() < orig {
-        warnings.push(format!(
-            "{} unverbundene Tet4-Elemente entfernt.",
-            orig - tets.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Tet4-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkoerpermodus verhindert).",
+                orig - tets.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Tet4-Elemente entfernt.",
+                orig - tets.len()
+            ));
+        }
     }
     if tets.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return Err((
-            FemStatus::InvalidNoFixedNodes,
-            "Abbruch: Kein zusammenhaengendes Tet4-Netz mit Lagerkontakt.".into(),
+            status,
+            "Abbruch: Kein zusammenhaengendes, statisch bestimmtes Tet4-Netz mit Lagerkontakt."
+                .into(),
             warnings,
         ));
     }
@@ -4707,22 +4713,14 @@ fn assemble_modal_hex8(
             node_adj[na].push(n0);
         }
     }
-    let mut anchored_node = vec![false; num_nodes];
-    let mut bfs_q = VecDeque::new();
-    for nid in 0..num_nodes {
-        if fixed_dof[3 * nid] {
-            anchored_node[nid] = true;
-            bfs_q.push_back(nid);
-        }
-    }
-    while let Some(cur) = bfs_q.pop_front() {
-        for &nb in &node_adj[cur] {
-            if !anchored_node[nb] {
-                anchored_node[nb] = true;
-                bfs_q.push_back(nb);
-            }
-        }
-    }
+    let comp_report = filter_well_constrained_components(
+        num_nodes,
+        &node_coords,
+        &node_adj,
+        &fixed_dof,
+        bbox_diag,
+    );
+    let anchored_node = comp_report.anchored_nodes;
     let orig_elem_count = elems.len();
     let mut kept_elems = Vec::with_capacity(elems.len());
     let mut kept_elem_nodes = Vec::with_capacity(elem_nodes.len());
@@ -4739,15 +4737,28 @@ fn assemble_modal_hex8(
     node_map.retain(|_, nid| anchored_node[*nid]);
     let _ = (&visited, &node_map);
     if elems.len() < orig_elem_count {
-        warnings.push(format!(
-            "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt.",
-            orig_elem_count - elems.len()
-        ));
+        if comp_report.underconstrained_components > 0 {
+            warnings.push(format!(
+                "{} Voxel-Elemente aus {} unzureichend gelagerten/unverbundenen Komponenten entfernt (Starrkoerpermodus verhindert).",
+                orig_elem_count - elems.len(),
+                comp_report.unanchored_components + comp_report.underconstrained_components
+            ));
+        } else {
+            warnings.push(format!(
+                "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt.",
+                orig_elem_count - elems.len()
+            ));
+        }
     }
     if elems.is_empty() {
+        let status = if comp_report.underconstrained_components > 0 {
+            FemStatus::InvalidInsufficientSupports
+        } else {
+            FemStatus::InvalidNoFixedNodes
+        };
         return Err((
-            FemStatus::InvalidNoFixedNodes,
-            "Abbruch: Kein zusammenhaengendes Voxel-Netz mit Lagerkontakt fuer die Modalanalyse."
+            status,
+            "Abbruch: Kein zusammenhaengendes, statisch bestimmtes Voxel-Netz mit Lagerkontakt fuer die Modalanalyse."
                 .into(),
             warnings,
         ));
@@ -4894,7 +4905,7 @@ pub fn run_modal_analysis(
 
     let k = k_req.min(n_free);
     let q = (k + 4).min(2 * k).min(n_free);
-    let mut warnings = asm.warnings;
+    let warnings = asm.warnings;
 
     let m_dot = |a: &[f64], b: &[f64]| -> f64 {
         let mut s = 0.0;
@@ -5040,7 +5051,7 @@ pub fn run_modal_analysis(
     }
 
     let max_pcg_iters = ndof.clamp(4000, 15000);
-    let max_subspace_iters = 24usize;
+    let max_subspace_iters = 32usize;
     let mut prev_lambdas = vec![f64::INFINITY; k];
     let mut final_lambdas: Vec<f64> = Vec::new();
     let mut converged = false;
@@ -5146,18 +5157,33 @@ pub fn run_modal_analysis(
     }
 
     if !converged {
-        warnings.push(
-            "Hinweis: Subspace-Iteration erreichte maximale Schrittzahl (Eigenfrequenzen naeherungsweise konvergiert)."
-                .into(),
+        return fail_modal(
+            FemStatus::NotConverged,
+            asm.mesher_used,
+            t0,
+            warnings,
+            "Abbruch: Subspace-Iteration der Modalanalyse nicht konvergiert.",
         );
     }
 
     let mut modes = Vec::with_capacity(k);
-    for j in 0..k {
-        let lam = final_lambdas[j].max(0.0);
+    for (j, u_mode) in subspace.iter().enumerate().take(k) {
+        let raw_lam = final_lambdas.get(j).copied().unwrap_or(f64::NAN);
+        if !raw_lam.is_finite() || raw_lam <= 1e-12 {
+            return fail_modal(
+                FemStatus::InvalidInsufficientSupports,
+                asm.mesher_used,
+                t0,
+                warnings,
+                format!(
+                    "Abbruch: Unzureichende Lagerung — Starrkoerpermodus oder ungueltiger Eigenwert in Mode {} (lambda={raw_lam:.3e}).",
+                    j + 1
+                ),
+            );
+        }
+        let lam = raw_lam;
         let omega_rad_s = lam.sqrt();
         let frequency_hz = omega_rad_s / std::f64::consts::TAU;
-        let u_mode = &subspace[j];
 
         let mut node_amp = vec![0.0_f64; num_nodes];
         let mut max_amp = 0.0_f64;
@@ -6376,5 +6402,85 @@ mod tests {
             "AutoConformalTet4 must NOT fall back to Voxel-Hex8 on BC errors, warnings={:?}",
             res.warnings
         );
+    }
+
+    #[test]
+    fn v481_fem_pcg_tiny_load_converges_nan_rejected_and_underconstrained_component_pruned() {
+        // 1. Static FEM PCG must converge cleanly on tiny 1e-3 N load (scale-invariant tolerance)
+        let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+        for mesher in [FemMesherKind::VoxelHex8, FemMesherKind::AutoConformalTet4] {
+            let cfg = FemConfig {
+                grid_resolution: 8,
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n: [0.0, -1e-3, 0.0],
+                material: MaterialKind::AlloySteel42CrMo4,
+                mesher,
+                ..Default::default()
+            };
+            let res = run_fem_analysis(&bar, &mesh, &mp, &cfg);
+            assert_eq!(
+                res.status,
+                FemStatus::Valid,
+                "1e-3 N tiny load must converge cleanly on {mesher:?}: {:?}",
+                res.warnings
+            );
+            assert!(res.converged);
+            assert!(
+                res.max_von_mises_mpa.is_finite() && res.max_von_mises_mpa > 0.0,
+                "expected finite positive stress on 1e-3 N load, got {}",
+                res.max_von_mises_mpa
+            );
+        }
+
+        // 2. NaN / Inf entries in PCG MUST be rejected cleanly (never silently converged)
+        let csr_nan = vec![vec![(0, f64::NAN)]];
+        let inv_diag = vec![1.0];
+        let rhs_ok = vec![1.0];
+        assert!(
+            solve_pcg_linear(&csr_nan, &inv_diag, &rhs_ok, 1e-6, 100).is_err(),
+            "NaN stiffness entry must return Err, never Converged"
+        );
+        let csr_ok = vec![vec![(0, 10.0)]];
+        let rhs_nan = vec![f64::NAN];
+        assert!(
+            solve_pcg_linear(&csr_ok, &inv_diag, &rhs_nan, 1e-6, 100).is_err(),
+            "NaN rhs must return Err, never Converged"
+        );
+
+        // 3. Multi-component rigid-body detection: component 0 has 3 non-collinear fixed nodes (kept),
+        // component 1 has 2 collinear fixed nodes (under-constrained rotational rigid-body mode -> pruned!)
+        let coords = vec![
+            // Comp 0 (well-constrained triangle + apex)
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [0.0, 10.0, 0.0],
+            // Comp 1 (only 2 fixed nodes -> rigid-body rotation mode!)
+            [50.0, 0.0, 0.0],
+            [60.0, 0.0, 0.0],
+            [55.0, 10.0, 0.0],
+        ];
+        let adj = vec![
+            vec![1, 2, 3],
+            vec![0, 2, 3],
+            vec![0, 1, 3],
+            vec![0, 1, 2],
+            vec![5, 6],
+            vec![4, 6],
+            vec![4, 5],
+        ];
+        let mut fixed = vec![false; coords.len() * 3];
+        for nid in [0usize, 1, 2, 4, 5] {
+            fixed[3 * nid] = true;
+            fixed[3 * nid + 1] = true;
+            fixed[3 * nid + 2] = true;
+        }
+        let rep = filter_well_constrained_components(coords.len(), &coords, &adj, &fixed, 70.0);
+        assert_eq!(rep.underconstrained_components, 1);
+        assert!(rep.anchored_nodes[0] && rep.anchored_nodes[3]);
+        assert!(!rep.anchored_nodes[4] && !rep.anchored_nodes[6]);
     }
 }

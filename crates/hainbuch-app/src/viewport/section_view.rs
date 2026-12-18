@@ -56,6 +56,9 @@ pub struct SectionViewManager {
     // Cached sectioned mesh & cap face IDs keyed by (base_revision, params)
     cached_base_rev: u64,
     cached_key: (bool, i32, u8, bool, bool, i32, u8, bool),
+    cached_attempted: bool,
+    #[cfg(test)]
+    compute_count: u64,
     pub sectioned_mesh: Option<Arc<RenderMesh>>,
     pub sectioned_revision: u64,
     pub cap_face_ids: Vec<u32>,
@@ -113,6 +116,9 @@ impl Default for SectionViewManager {
             ],
             cached_base_rev: 0,
             cached_key: (false, 0, 0, false, false, 0, 0, false),
+            cached_attempted: false,
+            #[cfg(test)]
+            compute_count: 0,
             sectioned_mesh: None,
             sectioned_revision: 100_000,
             cap_face_ids: Vec::new(),
@@ -125,6 +131,7 @@ impl SectionViewManager {
     pub fn clear(&mut self) {
         self.enabled = false;
         self.cached_base_rev = 0;
+        self.cached_attempted = false;
         self.sectioned_mesh = None;
         self.cap_face_ids.clear();
         self.last_error = None;
@@ -157,6 +164,7 @@ impl SectionViewManager {
             self.plane1 = p.plane1;
             self.plane2 = p.plane2;
             self.enabled = true;
+            self.cached_attempted = false;
         }
     }
 
@@ -175,20 +183,30 @@ impl SectionViewManager {
             return (base_mesh.clone(), base_revision, Vec::new());
         };
         let key = self.param_key();
-        if self.cached_base_rev == base_revision
-            && self.cached_key == key
-            && self.sectioned_mesh.is_some()
+        if self.cached_base_rev == base_revision && self.cached_key == key && self.cached_attempted
         {
-            return (
-                self.sectioned_mesh.clone().unwrap(),
-                self.sectioned_revision,
-                self.cap_face_ids.clone(),
-            );
+            if let Some(mesh) = &self.sectioned_mesh {
+                return (
+                    mesh.clone(),
+                    self.sectioned_revision,
+                    self.cap_face_ids.clone(),
+                );
+            }
+            return (base_mesh.clone(), base_revision, Vec::new());
         }
 
+        // Key or mesh revision changed (or first attempt): reset and compute once for this key.
+        self.cached_attempted = false;
         self.cached_base_rev = base_revision;
         self.cached_key = key;
+        self.sectioned_mesh = None;
+        self.cap_face_ids.clear();
         self.last_error = None;
+        self.cached_attempted = true;
+        #[cfg(test)]
+        {
+            self.compute_count += 1;
+        }
 
         let mut active_planes: Vec<([f64; 3], f64)> = Vec::new();
         let mut cur = match solid.deep_copy() {
@@ -255,5 +273,84 @@ impl SectionViewManager {
         self.sectioned_revision = self.sectioned_revision.wrapping_add(1);
         self.cap_face_ids = caps.clone();
         (arc, self.sectioned_revision, caps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missed_section_cut_caches_attempt_and_avoids_recompute_on_same_key() {
+        let solid = BrepSolid::make_cylinder(20.0, 30.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder solid");
+        let base_mesh = Arc::new(solid.tessellate(0.2, 0.25));
+
+        let mut mgr = SectionViewManager {
+            enabled: true,
+            plane1: SectionPlaneCfg {
+                enabled: true,
+                axis: SectionAxis::YTop,
+                offset_mm: -500.0,
+                flip: false,
+            },
+            ..SectionViewManager::default()
+        };
+        mgr.plane2.enabled = false;
+
+        // Pick a direction/offset where the half-space completely cuts away the solid (missed cut).
+        let (mesh1, rev1, caps1) = mgr.resolve_display_mesh(Some(&solid), &base_mesh, 1);
+        if mgr.sectioned_mesh.is_some() {
+            // Try flipped direction if unflipped kept the entire solid
+            mgr.plane1.flip = true;
+            mgr.compute_count = 0;
+            let (m_flip, r_flip, c_flip) = mgr.resolve_display_mesh(Some(&solid), &base_mesh, 1);
+            assert_eq!(r_flip, 1);
+            assert!(c_flip.is_empty());
+            assert!(Arc::ptr_eq(&m_flip, &base_mesh));
+        } else {
+            assert_eq!(rev1, 1);
+            assert!(caps1.is_empty());
+            assert!(Arc::ptr_eq(&mesh1, &base_mesh));
+        }
+
+        assert!(
+            mgr.sectioned_mesh.is_none(),
+            "missed section cut must leave sectioned_mesh as None"
+        );
+        assert!(
+            mgr.cached_attempted,
+            "missed section cut must set cached_attempted = true"
+        );
+        assert_eq!(mgr.compute_count, 1);
+
+        // Repeated calls with identical key/revision must NOT re-run the failing OCCT boolean
+        for _ in 0..10 {
+            let (m_again, r_again, c_again) = mgr.resolve_display_mesh(Some(&solid), &base_mesh, 1);
+            assert_eq!(r_again, 1);
+            assert!(c_again.is_empty());
+            assert!(Arc::ptr_eq(&m_again, &base_mesh));
+        }
+        assert_eq!(
+            mgr.compute_count, 1,
+            "subsequent frames with same key must not recompute failed section cut"
+        );
+
+        // Changing parameters triggers recomputation once
+        mgr.plane1.offset_mm = 15.0;
+        mgr.plane1.flip = false;
+        let (_m2, _r2, _c2) = mgr.resolve_display_mesh(Some(&solid), &base_mesh, 1);
+        assert_eq!(mgr.compute_count, 2);
+        assert!(mgr.cached_attempted);
+
+        // Changing mesh revision triggers recomputation once
+        let (_m3, _r3, _c3) = mgr.resolve_display_mesh(Some(&solid), &base_mesh, 2);
+        assert_eq!(mgr.compute_count, 3);
+        assert!(mgr.cached_attempted);
+
+        // clear() resets cached_attempted = false
+        mgr.clear();
+        assert!(!mgr.cached_attempted);
+        assert!(!mgr.enabled);
     }
 }

@@ -332,6 +332,28 @@ impl ProjectPackage {
     }
 }
 
+fn sanitize_import_filename(raw: &str, fallback: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while s.contains("..") {
+        s = s.replace("..", "_");
+    }
+    let trimmed = s.trim_matches(|c| c == '.' || c == '_');
+    if !trimmed.is_empty() && is_safe_import_filename(trimmed) {
+        trimmed.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 fn embed_step_file(
     src_path: &mut PathBuf,
     fallback_name: String,
@@ -345,18 +367,34 @@ fn embed_step_file(
             src_path.display()
         ))
     })?;
-    let base_name = src_path
+    let raw_base = src_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_name);
-    let cnt = used_import_names.entry(base_name.clone()).or_insert(0);
-    let unique_name = if *cnt == 0 {
-        base_name
-    } else {
-        format!("{}_{}", *cnt, base_name)
+        .unwrap_or_default();
+    let safe_fallback = sanitize_import_filename(&fallback_name, "import.step");
+    let base_name = sanitize_import_filename(&raw_base, &safe_fallback);
+
+    let key_lower = base_name.to_ascii_lowercase();
+    let mut idx = *used_import_names.get(&key_lower).unwrap_or(&0);
+    let unique_name = loop {
+        let candidate = if idx == 0 {
+            base_name.clone()
+        } else {
+            format!("{idx}_{base_name}")
+        };
+        let rel_candidate_lower = format!("imports/{candidate}").to_ascii_lowercase();
+        let collides = inventory
+            .keys()
+            .any(|k| k.to_ascii_lowercase() == rel_candidate_lower)
+            || entries
+                .iter()
+                .any(|(k, _)| k.to_ascii_lowercase() == rel_candidate_lower);
+        idx += 1;
+        if !collides && is_safe_import_filename(&candidate) {
+            break candidate;
+        }
     };
-    *cnt += 1;
+    used_import_names.insert(key_lower, idx);
 
     let rel_entry = format!("imports/{unique_name}");
     inventory.insert(rel_entry.clone(), sha256_hex(&raw_bytes));
@@ -1231,6 +1269,58 @@ mod tests {
             ProjectPackage::open_hcproj(&p2, &tmp_root.join("out2")).is_err(),
             "must reject malformed history/revisions.json instead of silently defaulting"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn v481_embed_step_file_sanitizes_and_deduplicates_colliding_basenames() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("hainbuch_step_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dir_a = tmp_root.join("dir_a");
+        let dir_b = tmp_root.join("dir_b");
+        let dir_c = tmp_root.join("dir_c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let f1 = dir_a.join("1_part.step");
+        let f2 = dir_b.join("part.step");
+        let f3 = dir_c.join("part.step");
+        let f4 = dir_c.join("bad..name with spaces.step");
+        std::fs::write(&f1, b"STEP_A").unwrap();
+        std::fs::write(&f2, b"STEP_B").unwrap();
+        std::fs::write(&f3, b"STEP_C").unwrap();
+        std::fs::write(&f4, b"STEP_D").unwrap();
+
+        let mut used = BTreeMap::new();
+        let mut inv = BTreeMap::new();
+        let mut entries = Vec::new();
+        let mut p1 = f1;
+        let mut p2 = f2;
+        let mut p3 = f3;
+        let mut p4 = f4;
+        embed_step_file(&mut p1, "f1.step".into(), &mut used, &mut inv, &mut entries).unwrap();
+        embed_step_file(&mut p2, "f2.step".into(), &mut used, &mut inv, &mut entries).unwrap();
+        embed_step_file(&mut p3, "f3.step".into(), &mut used, &mut inv, &mut entries).unwrap();
+        embed_step_file(&mut p4, "f4.step".into(), &mut used, &mut inv, &mut entries).unwrap();
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            inv.len(),
+            4,
+            "all 4 embedded STEP entries must have unique ZIP paths (no collision on 1_part.step): {inv:?}"
+        );
+        for (entry_name, _) in &entries {
+            let fname = entry_name
+                .strip_prefix("imports/")
+                .expect("imports/ prefix");
+            assert!(
+                is_safe_import_filename(fname),
+                "sanitized ZIP entry must pass is_safe_import_filename: {entry_name}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

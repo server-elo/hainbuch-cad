@@ -82,7 +82,7 @@ pub struct MeshBvh {
 impl MeshBvh {
     pub fn build(mesh: &RenderMesh, revision: u64) -> Self {
         let tri_count = mesh.indices.len() / 3;
-        if tri_count == 0 {
+        if tri_count == 0 || mesh.positions.is_empty() {
             return Self {
                 nodes: Vec::new(),
                 tri_order: Vec::new(),
@@ -91,38 +91,69 @@ impl MeshBvh {
             };
         }
 
+        let mut valid_tri_indices = Vec::with_capacity(tri_count);
         let mut centroids = Vec::with_capacity(tri_count);
         let mut tri_aabbs = Vec::with_capacity(tri_count);
         for t in 0..tri_count {
-            let i0 = mesh.indices[3 * t] as usize;
-            let i1 = mesh.indices[3 * t + 1] as usize;
-            let i2 = mesh.indices[3 * t + 2] as usize;
-            let p0 = Vec3::from_array(mesh.positions[i0]);
-            let p1 = Vec3::from_array(mesh.positions[i1]);
-            let p2 = Vec3::from_array(mesh.positions[i2]);
+            let (Some(&i0), Some(&i1), Some(&i2)) = (
+                mesh.indices.get(3 * t),
+                mesh.indices.get(3 * t + 1),
+                mesh.indices.get(3 * t + 2),
+            ) else {
+                continue;
+            };
+            let (Some(&a0), Some(&a1), Some(&a2)) = (
+                mesh.positions.get(i0 as usize),
+                mesh.positions.get(i1 as usize),
+                mesh.positions.get(i2 as usize),
+            ) else {
+                continue;
+            };
+            let p0 = Vec3::from_array(a0);
+            let p1 = Vec3::from_array(a1);
+            let p2 = Vec3::from_array(a2);
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
             let mut b = Aabb::empty();
             b.grow_point(p0);
             b.grow_point(p1);
             b.grow_point(p2);
+            valid_tri_indices.push(t as u32);
             tri_aabbs.push(b);
             centroids.push((p0 + p1 + p2) * (1.0 / 3.0));
         }
 
-        let mut tri_order: Vec<u32> = (0..tri_count as u32).collect();
-        let mut nodes = Vec::with_capacity(tri_count * 2);
+        let valid_count = valid_tri_indices.len();
+        if valid_count == 0 {
+            return Self {
+                nodes: Vec::new(),
+                tri_order: Vec::new(),
+                revision,
+                triangle_count: 0,
+            };
+        }
+
+        let mut dense_order: Vec<u32> = (0..valid_count as u32).collect();
+        let mut nodes = Vec::with_capacity(valid_count * 2);
         nodes.push(BvhNode {
             bounds: Aabb::empty(),
             first: 0,
-            count: tri_count as u32,
+            count: valid_count as u32,
         });
 
-        Self::subdivide(0, 0, &mut nodes, &mut tri_order, &tri_aabbs, &centroids);
+        Self::subdivide(0, 0, &mut nodes, &mut dense_order, &tri_aabbs, &centroids);
+
+        let tri_order: Vec<u32> = dense_order
+            .into_iter()
+            .filter_map(|di| valid_tri_indices.get(di as usize).copied())
+            .collect();
 
         Self {
             nodes,
             tri_order,
             revision,
-            triangle_count: tri_count,
+            triangle_count: valid_count,
         }
     }
 
@@ -225,42 +256,67 @@ impl MeshBvh {
 
     /// Exact ray-triangle hit returning `(t_hit, face_id)` using front-to-back BVH traversal.
     pub fn raycast(&self, mesh: &RenderMesh, origin: Vec3, dir: Vec3) -> Option<(f32, u32)> {
-        if self.nodes.is_empty() {
-            return None;
-        }
+        let root = self.nodes.first()?;
 
         let mut best_t = f32::INFINITY;
         let mut best_face: Option<u32> = None;
 
         let mut stack: Vec<usize> = Vec::with_capacity(64);
-        self.nodes[0].bounds.intersect_ray(origin, dir, best_t)?;
+        root.bounds.intersect_ray(origin, dir, best_t)?;
         stack.push(0);
 
         while let Some(node_id) = stack.pop() {
-            let node = &self.nodes[node_id];
+            let Some(node) = self.nodes.get(node_id) else {
+                continue;
+            };
             if node.count > 0 {
                 let start = node.first as usize;
-                let end = start + node.count as usize;
-                for &ti in &self.tri_order[start..end] {
-                    let t3 = (ti as usize) * 3;
-                    let i0 = mesh.indices[t3] as usize;
-                    let i1 = mesh.indices[t3 + 1] as usize;
-                    let i2 = mesh.indices[t3 + 2] as usize;
-                    let p0 = Vec3::from_array(mesh.positions[i0]);
-                    let p1 = Vec3::from_array(mesh.positions[i1]);
-                    let p2 = Vec3::from_array(mesh.positions[i2]);
+                let Some(end) = start.checked_add(node.count as usize) else {
+                    continue;
+                };
+                let Some(leaf_tris) = self.tri_order.get(start..end) else {
+                    continue;
+                };
+                for &ti in leaf_tris {
+                    let Some(t3) = (ti as usize).checked_mul(3) else {
+                        continue;
+                    };
+                    let (Some(&i0), Some(&i1), Some(&i2)) = (
+                        mesh.indices.get(t3),
+                        mesh.indices.get(t3 + 1),
+                        mesh.indices.get(t3 + 2),
+                    ) else {
+                        continue;
+                    };
+                    let (Some(&a0), Some(&a1), Some(&a2)) = (
+                        mesh.positions.get(i0 as usize),
+                        mesh.positions.get(i1 as usize),
+                        mesh.positions.get(i2 as usize),
+                    ) else {
+                        continue;
+                    };
+                    let p0 = Vec3::from_array(a0);
+                    let p1 = Vec3::from_array(a1);
+                    let p2 = Vec3::from_array(a2);
                     if let Some(t) = ray_triangle(origin, dir, p0, p1, p2) {
                         if t < best_t {
                             best_t = t;
-                            best_face = Some(mesh.vert_face_ids[i0]);
+                            best_face =
+                                Some(mesh.vert_face_ids.get(i0 as usize).copied().unwrap_or(0));
                         }
                     }
                 }
             } else {
                 let c0 = node.first as usize;
-                let c1 = c0 + 1;
-                let d0 = self.nodes[c0].bounds.intersect_ray(origin, dir, best_t);
-                let d1 = self.nodes[c1].bounds.intersect_ray(origin, dir, best_t);
+                let c1 = c0.saturating_add(1);
+                let d0 = self
+                    .nodes
+                    .get(c0)
+                    .and_then(|n| n.bounds.intersect_ray(origin, dir, best_t));
+                let d1 = self
+                    .nodes
+                    .get(c1)
+                    .and_then(|n| n.bounds.intersect_ray(origin, dir, best_t));
                 match (d0, d1) {
                     (Some(t0), Some(t1)) => {
                         // Push farther child first so nearer child is popped first
@@ -358,5 +414,48 @@ mod tests {
             }
         }
         assert!(hit_count > 10, "expected >10 hits, got {hit_count}");
+    }
+
+    #[test]
+    fn bvh_build_and_raycast_handle_malformed_and_truncated_meshes_without_panic() {
+        // 1. Out-of-bounds indices, truncated vert_face_ids, non-multiple-of-3 indices, and NaN vertex
+        let malformed = RenderMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [f32::NAN, 0.0, 0.0],
+            ],
+            indices: vec![0, 1, 99, 0, 1, 3, 0, 1, 2, 42],
+            vert_face_ids: vec![], // intentionally truncated shorter than positions
+            ..RenderMesh::default()
+        };
+
+        let bvh = MeshBvh::build(&malformed, 7);
+        assert_eq!(bvh.triangle_count, 1);
+        let hit = bvh.raycast(
+            &malformed,
+            Vec3::new(2.0, 2.0, 20.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        assert!(hit.is_some());
+
+        // 2. Raycast with a stale BVH against an even more truncated mesh must not panic
+        let empty = RenderMesh::default();
+        assert!(bvh
+            .raycast(&empty, Vec3::new(2.0, 2.0, 20.0), Vec3::new(0.0, 0.0, -1.0))
+            .is_none());
+
+        // 3. Mesh where all triangles are invalid yields empty BVH cleanly
+        let all_invalid = RenderMesh {
+            positions: vec![[0.0, 0.0, 0.0]],
+            indices: vec![0, 5, 10],
+            ..RenderMesh::default()
+        };
+        let empty_bvh = MeshBvh::build(&all_invalid, 8);
+        assert_eq!(empty_bvh.triangle_count, 0);
+        assert!(empty_bvh
+            .raycast(&all_invalid, Vec3::ZERO, Vec3::Z)
+            .is_none());
     }
 }

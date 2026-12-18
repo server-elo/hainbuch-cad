@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.8.0"
+  !define PRODUCT_VERSION "4.8.1"
 !endif
 
 Name "Hainbuch CAD ${PRODUCT_VERSION}"
@@ -29,6 +29,7 @@ Unicode True
 
 Section "Hainbuch CAD (Kernprogramm)" SecMain
   SectionIn RO
+  SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File /r "..\dist\HainbuchCAD\*.*"
@@ -66,6 +67,7 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
 SectionEnd
 
 Section "Uninstall"
+  SetRegView 64
   SetShellVarContext all
   Delete "$DESKTOP\Hainbuch CAD.lnk"
   Delete "$SMPROGRAMS\Hainbuch CAD\Hainbuch CAD.lnk"
@@ -73,11 +75,19 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\Hainbuch CAD"
 
   ; Safe explicit removal so user files in a shared folder are never wiped
-  Delete "$INSTDIR\*.exe"
+  Delete "$INSTDIR\HainbuchCAD.exe"
+  Delete "$INSTDIR\hainbuch-mcp.exe"
+  Delete "$INSTDIR\hainbuch-cli.exe"
+  Delete "$INSTDIR\hainbuch-web.exe"
+  Delete "$INSTDIR\gmsh.exe"
   Delete "$INSTDIR\*.dll"
-  Delete "$INSTDIR\*.ico"
-  Delete "$INSTDIR\LICENSE-*"
+  Delete "$INSTDIR\HainbuchCAD.ico"
+  Delete "$INSTDIR\LICENSE-MIT"
+  Delete "$INSTDIR\LICENSE-APACHE"
+  Delete "$INSTDIR\LICENSE-LGPL-2.1"
+  Delete "$INSTDIR\LICENSE-GPL-2.0"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\Classes\.hcad"

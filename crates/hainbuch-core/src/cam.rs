@@ -1119,13 +1119,140 @@ fn detect_vertical_holes(mesh: &RenderMesh, _mp: &MassProperties) -> Vec<Detecte
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct TiltedEulerAngles {
+    /// Fanuc G68.2 intrinsic Z-X-Z Euler angles in degrees: R = Rz(I) * Rx(J) * Rz(K)
+    pub fanuc_i_deg: f64,
+    pub fanuc_j_deg: f64,
+    pub fanuc_k_deg: f64,
+    /// Intrinsic Z-Y-X Euler angles in degrees: R = Rz(rot_z) * Ry(rot_y) * Rx(rot_x)
+    /// Heidenhain PLANE SPATIAL: SPA = rot_x, SPB = rot_y, SPC = rot_z
+    /// Siemens CYCLE800 (_MODE=57, Z-Y-X): _A = rot_z, _B = rot_y, _C = rot_x
+    pub rot_x_deg: f64,
+    pub rot_y_deg: f64,
+    pub rot_z_deg: f64,
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-9 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn vec3_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Constructs an exact right-handed orthonormal rotation matrix `R` (rows `r[row][col]`)
+/// whose 3rd column is the normalized machine tool axis `n_mc` (`R * [0, 0, 1]^T == n_mc`),
+/// optionally aligning the 1st column to `u_mc_hint` when provided.
+pub(crate) fn build_tilted_rotation_matrix(
+    n_mc: [f64; 3],
+    u_mc_hint: Option<[f64; 3]>,
+) -> [[f64; 3]; 3] {
+    let n_len = vec3_norm(n_mc);
+    let n = if n_len > 1e-12 {
+        [n_mc[0] / n_len, n_mc[1] / n_len, n_mc[2] / n_len]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
+    let (u, v) = if let Some(uh) = u_mc_hint {
+        let d = vec3_dot(uh, n);
+        let u_perp = [uh[0] - d * n[0], uh[1] - d * n[1], uh[2] - d * n[2]];
+        let u_len = vec3_norm(u_perp);
+        if u_len > 1e-6 {
+            let u_unit = [u_perp[0] / u_len, u_perp[1] / u_len, u_perp[2] / u_len];
+            let v_unit = vec3_cross(n, u_unit);
+            (u_unit, v_unit)
+        } else {
+            canonical_tangent_frame(n)
+        }
+    } else {
+        canonical_tangent_frame(n)
+    };
+
+    [[u[0], v[0], n[0]], [u[1], v[1], n[1]], [u[2], v[2], n[2]]]
+}
+
+fn canonical_tangent_frame(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    if n[0].abs() < 0.99 {
+        let v_raw = vec3_cross(n, [1.0, 0.0, 0.0]);
+        let v_len = vec3_norm(v_raw).max(1e-12);
+        let v = [v_raw[0] / v_len, v_raw[1] / v_len, v_raw[2] / v_len];
+        let u = vec3_cross(v, n);
+        (u, v)
+    } else {
+        let u_raw = vec3_cross([0.0, 1.0, 0.0], n);
+        let u_len = vec3_norm(u_raw).max(1e-12);
+        let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+        let v = vec3_cross(n, u);
+        (u, v)
+    }
+}
+
+/// Decomposes an exact 3+2 tilted working-plane rotation matrix `R` into:
+/// - Fanuc `G68.2` intrinsic Z-X-Z Euler angles `(I, J, K)`: `R = Rz(I) * Rx(J) * Rz(K)`
+/// - Siemens `CYCLE800` (_MODE=57) & Heidenhain `PLANE SPATIAL` intrinsic Z-Y-X angles
+///   `(rot_x=SPA, rot_y=SPB, rot_z=SPC)`: `R = Rz(rot_z) * Ry(rot_y) * Rx(rot_x)`
+pub(crate) fn compute_3plus2_euler_angles(
+    n_mc: [f64; 3],
+    u_mc_hint: Option<[f64; 3]>,
+) -> TiltedEulerAngles {
+    let r = build_tilted_rotation_matrix(n_mc, u_mc_hint);
+
+    // 1. Intrinsic Z-X-Z: R = Rz(I) * Rx(J) * Rz(K)
+    //    R[0][2] =  sin(I)*sin(J), R[1][2] = -cos(I)*sin(J), R[2][2] = cos(J)
+    //    R[2][0] =  sin(J)*sin(K), R[2][1] =  sin(J)*cos(K)
+    let j_rad = r[2][2].clamp(-1.0, 1.0).acos();
+    let (i_rad, k_rad) = if j_rad.sin() > 1e-7 {
+        (r[0][2].atan2(-r[1][2]), r[2][0].atan2(r[2][1]))
+    } else {
+        (r[1][0].atan2(r[0][0]), 0.0)
+    };
+
+    // 2. Intrinsic Z-Y-X: R = Rz(C) * Ry(B) * Rx(A)
+    //    R[2][0] = -sin(B), R[2][1] = cos(B)*sin(A), R[2][2] = cos(B)*cos(A)
+    //    R[0][0] = cos(C)*cos(B), R[1][0] = sin(C)*cos(B)
+    let b_rad = (-r[2][0]).clamp(-1.0, 1.0).asin();
+    let (a_rad, c_rad) = if b_rad.cos() > 1e-7 {
+        (r[2][1].atan2(r[2][2]), r[1][0].atan2(r[0][0]))
+    } else if b_rad >= 0.0 {
+        (r[0][1].atan2(r[1][1]), 0.0)
+    } else {
+        ((-r[0][1]).atan2(r[1][1]), 0.0)
+    };
+
+    TiltedEulerAngles {
+        fanuc_i_deg: clean_zero(i_rad.to_degrees()),
+        fanuc_j_deg: clean_zero(j_rad.to_degrees()),
+        fanuc_k_deg: clean_zero(k_rad.to_degrees()),
+        rot_x_deg: clean_zero(a_rad.to_degrees()),
+        rot_y_deg: clean_zero(b_rad.to_degrees()),
+        rot_z_deg: clean_zero(c_rad.to_degrees()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct TiltedPlaneOp {
     face_id: u32,
     mc_x: f64,
     mc_y: f64,
     mc_z: f64,
-    a_deg: f64,
-    b_deg: f64,
+    euler: TiltedEulerAngles,
 }
 
 #[derive(Debug, Clone)]
@@ -1142,8 +1269,7 @@ struct TapOp {
     mc_y: f64,
     mc_z: f64,
     top_z_mc: f64,
-    a_deg: f64,
-    b_deg: f64,
+    euler: TiltedEulerAngles,
     rpm: u32,
     feed_mm_min: f64,
 }
@@ -1563,15 +1689,17 @@ pub fn generate_cam_program(
             let mn_x = u[0];
             let mn_y = -u[2];
             let mn_z = u[1];
-            let a_deg = if is_tilted {
-                (-mn_y).atan2(mn_z).to_degrees()
+            let euler = if is_tilted {
+                compute_3plus2_euler_angles([mn_x, mn_y, mn_z], None)
             } else {
-                0.0
-            };
-            let b_deg = if is_tilted {
-                mn_x.clamp(-1.0, 1.0).asin().to_degrees()
-            } else {
-                0.0
+                TiltedEulerAngles {
+                    fanuc_i_deg: 0.0,
+                    fanuc_j_deg: 0.0,
+                    fanuc_k_deg: 0.0,
+                    rot_x_deg: 0.0,
+                    rot_y_deg: 0.0,
+                    rot_z_deg: 0.0,
+                }
             };
             let depth_mm = th.length_mm.clamp(2.0, 150.0);
             let rpm = ((1000.0 * vc_tap) / (std::f64::consts::PI * th.nominal_dia_mm.max(1.0)))
@@ -1603,8 +1731,7 @@ pub fn generate_cam_program(
                 mc_y,
                 mc_z,
                 top_z_mc,
-                a_deg,
-                b_deg,
+                euler,
                 rpm,
                 feed_mm_min,
             }
@@ -1650,18 +1777,18 @@ pub fn generate_cam_program(
                         mc_x: tap.mc_x,
                         mc_y: tap.mc_y,
                         mc_z: tap.mc_z,
-                        a_deg: tap.a_deg,
-                        b_deg: tap.b_deg,
+                        euler: tap.euler,
                     });
                     em.retract(safe_y, tap.feed_mm_min, 3);
                     let _ = writeln!(
                         em.gcode,
-                        "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (GEWINDE {} #{})",
+                        "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.3} J{:.3} K{:.3} (GEWINDE {} #{})",
                         tap.mc_x,
                         tap.mc_y,
                         tap.mc_z,
-                        tap.a_deg,
-                        tap.b_deg,
+                        tap.euler.fanuc_i_deg,
+                        tap.euler.fanuc_j_deg,
+                        tap.euler.fanuc_k_deg,
                         tap.designation,
                         tap_idx_global
                     );
@@ -1677,7 +1804,10 @@ pub fn generate_cam_program(
                         if tap.left_hand { " LH" } else { "" }
                     );
                     let _ = writeln!(em.gcode, "G80");
+                    // Safe clearance retract along tilted tool axis BEFORE cancelling G69 / homing rotaries
+                    let _ = writeln!(em.gcode, "G00 Z{:.3}", safe_y.max(25.0));
                     let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
+                    em.retract(safe_y, tap.feed_mm_min, 3);
                     let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
 
                     let p_entry = [
@@ -1839,21 +1969,6 @@ pub fn generate_cam_program(
             let mn_x = nx;
             let mn_y = -nz;
             let mn_z = ny;
-            let a_deg = (-mn_y).atan2(mn_z).to_degrees();
-            let b_deg = mn_x.clamp(-1.0, 1.0).asin().to_degrees();
-
-            let cx = f.centroid[0] as f64;
-            let cy = f.centroid[1] as f64;
-            let cz = f.centroid[2] as f64;
-            let op_meta = TiltedPlaneOp {
-                face_id: f.id,
-                mc_x: cx,
-                mc_y: -cz,
-                mc_z: cy,
-                a_deg,
-                b_deg,
-            };
-            tilted_ops.push(op_meta);
 
             // Right-handed local orthonormal frame (u, v, n) lying strictly on the tilted face
             let ref_v = if ny.abs() < 0.9 {
@@ -1873,13 +1988,33 @@ pub fn generate_cam_program(
                 nz * u[0] - nx * u[2],
                 nx * u[1] - ny * u[0],
             ];
+            let u_mc = [u[0], -u[2], u[1]];
+            let euler = compute_3plus2_euler_angles([mn_x, mn_y, mn_z], Some(u_mc));
+
+            let cx = f.centroid[0] as f64;
+            let cy = f.centroid[1] as f64;
+            let cz = f.centroid[2] as f64;
+            let op_meta = TiltedPlaneOp {
+                face_id: f.id,
+                mc_x: cx,
+                mc_y: -cz,
+                mc_z: cy,
+                euler,
+            };
+            tilted_ops.push(op_meta);
 
             // Safe retract in global machine coordinates BEFORE activating tilted working plane G68.2
             em.retract(safe_y, t5.feed_mm_min, 5);
             let _ = writeln!(
                 em.gcode,
-                "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (FLAECHE #{})",
-                op_meta.mc_x, op_meta.mc_y, op_meta.mc_z, a_deg, b_deg, f.id
+                "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.3} J{:.3} K{:.3} (FLAECHE #{})",
+                op_meta.mc_x,
+                op_meta.mc_y,
+                op_meta.mc_z,
+                euler.fanuc_i_deg,
+                euler.fanuc_j_deg,
+                euler.fanuc_k_deg,
+                f.id
             );
             let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
 
@@ -2033,7 +2168,7 @@ fn postprocess_gcode(
                         let _ = writeln!(out, "{feed_word}");
                         let _ = writeln!(
                             out,
-                            "CYCLE83({rtp:.2},{rfp:.2},2.00,{dp:.2},,{dpr:.2},,0.20,1,0,1,0) ; BOHRUNG {} D{:.1} TIEFE {:.1}",
+                            "CYCLE83({rtp:.2},{rfp:.2},2.00,{dp:.2},,,{dpr:.2},0.20,1,0,1,0) ; BOHRUNG {} D{:.1} TIEFE {:.1}",
                             hole_idx + 1,
                             h.diameter_mm,
                             h.depth_mm
@@ -2056,11 +2191,16 @@ fn postprocess_gcode(
                             )
                         };
                         let sdir = if tap.left_hand { 4 } else { 3 };
+                        let signed_pitch = if tap.left_hand {
+                            -tap.pitch_mm
+                        } else {
+                            tap.pitch_mm
+                        };
                         let _ = writeln!(out, "G00 X{tx:.3} Y{ty:.3}");
                         let _ = writeln!(
                             out,
                             "CYCLE84({rtp:.2},{rfp:.2},2.00,{dp:.2},,0.20,{sdir},,{:.3},0,{},{},0,1,0,0) ; GEWINDEBOHREN {} P={:.2} F={:.1}",
-                            tap.pitch_mm,
+                            signed_pitch,
                             tap.rpm,
                             tap.rpm,
                             tap.designation,
@@ -2073,13 +2213,18 @@ fn postprocess_gcode(
                     if let Some(op) = tilted_ops.get(tilt_idx) {
                         let _ = writeln!(
                             out,
-                            "; 3+2 Anstellung Flaeche #{} (A={:.2} deg, B={:.2} deg)",
-                            op.face_id, op.a_deg, op.b_deg
+                            "; 3+2 Anstellung Flaeche #{} (Z={:.3} deg, Y={:.3} deg, X={:.3} deg)",
+                            op.face_id, op.euler.rot_z_deg, op.euler.rot_y_deg, op.euler.rot_x_deg
                         );
                         let _ = writeln!(
                             out,
-                            "CYCLE800(1,\"DMU50\",100000,57,{:.3},{:.3},{:.3},{:.2},{:.2},0.00,0,0,0,1)",
-                            op.mc_x, op.mc_y, op.mc_z, op.a_deg, op.b_deg
+                            "CYCLE800(1,\"DMU50\",100000,57,{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},0,0,0,1)",
+                            op.mc_x,
+                            op.mc_y,
+                            op.mc_z,
+                            op.euler.rot_z_deg,
+                            op.euler.rot_y_deg,
+                            op.euler.rot_x_deg
                         );
                     }
                     tilt_idx += 1;
@@ -2177,17 +2322,25 @@ fn postprocess_gcode(
                 } else if t.starts_with("G68.2 ") {
                     if let Some(op) = tilted_ops.get(tilt_idx) {
                         emit(&format!(
-                            "; 3+2 ANSTELLUNG FLAECHE #{} (SPA={:+.2} SPB={:+.2})",
-                            op.face_id, op.a_deg, op.b_deg
+                            "; 3+2 ANSTELLUNG FLAECHE #{} (SPA={:+.3} SPB={:+.3} SPC={:+.3})",
+                            op.face_id, op.euler.rot_x_deg, op.euler.rot_y_deg, op.euler.rot_z_deg
                         ));
+                        emit("CYCL DEF 7.0 DATUM SHIFT");
+                        emit(&format!("CYCL DEF 7.1 X{:+.3}", clean_zero(op.mc_x)));
+                        emit(&format!("CYCL DEF 7.2 Y{:+.3}", clean_zero(op.mc_y)));
+                        emit(&format!("CYCL DEF 7.3 Z{:+.3}", clean_zero(op.mc_z)));
                         emit(&format!(
-                            "PLANE SPATIAL SPA{:+.2} SPB{:+.2} SPC+0.00 TURN FMAX SEQ- TABLE ROT",
-                            op.a_deg, op.b_deg
+                            "PLANE SPATIAL SPA{:+.3} SPB{:+.3} SPC{:+.3} TURN FMAX SEQ- TABLE ROT",
+                            op.euler.rot_x_deg, op.euler.rot_y_deg, op.euler.rot_z_deg
                         ));
                     }
                     tilt_idx += 1;
                 } else if t.starts_with("G69") {
                     emit("PLANE RESET TURN FMAX");
+                    emit("CYCL DEF 7.0 DATUM SHIFT");
+                    emit("CYCL DEF 7.1 X+0.000");
+                    emit("CYCL DEF 7.2 Y+0.000");
+                    emit("CYCL DEF 7.3 Z+0.000");
                 } else if t.starts_with("G53.1") || t.starts_with("G00 A") {
                     // Handled natively by PLANE SPATIAL / PLANE RESET
                     continue;
@@ -2215,13 +2368,14 @@ fn postprocess_gcode(
                     if let Some(h) = drill_holes.get(hole_idx) {
                         let peck = (h.depth_mm / 3.0).clamp(2.0, 6.0);
                         let retract = (safe_y - h.top_y).max(5.0);
-                        emit("CYCL DEF 200 BOHREN ~");
-                        emit("  Q200=+2.00 ;SICHERHEITS-ABST. ~");
-                        emit(&format!("  Q201=-{:.2} ;TIEFE ~", h.depth_mm));
-                        emit(&format!("  Q206=+{:.0} ;VORSCHUB TIEFENZ. ~", drill_feed));
-                        emit(&format!("  Q202=+{:.2} ;ZUSTELL-TIEFE ~", peck));
-                        emit(&format!("  Q203=+{:.2} ;KOOR. OBERFLAECHE ~", h.top_y));
-                        emit(&format!("  Q204=+{:.2} ;2. SICHERHEITS-ABST.", retract));
+                        emit(&format!(
+                            "CYCL DEF 200 BOHREN ~\n  Q200=+2.000 ~\n  Q201={:+.3} ~\n  Q206={:+.3} ~\n  Q202={:+.3} ~\n  Q203={:+.3} ~\n  Q204={:+.3}",
+                            clean_zero(-h.depth_mm.abs()),
+                            clean_zero(drill_feed.abs()),
+                            clean_zero(peck.abs()),
+                            clean_zero(h.top_y),
+                            clean_zero(retract.abs())
+                        ));
                         emit(&format!("L X{:.3} Y{:.3} R0 FMAX M99", h.cx, -h.cz));
                     }
                     hole_idx += 1;
@@ -2242,12 +2396,13 @@ fn postprocess_gcode(
                         } else {
                             tap.pitch_mm
                         };
-                        emit("CYCL DEF 207 GEWINDEBOHREN GS ~");
-                        emit("  Q200=+2.00 ;SICHERHEITS-ABST. ~");
-                        emit(&format!("  Q201=-{:.2} ;GEWINDETIEFE ~", tap.depth_mm));
-                        emit(&format!("  Q239={q239:+.3} ;GEWINDESTEIGUNG ~"));
-                        emit(&format!("  Q203={rfp:+.2} ;KOOR. OBERFLAECHE ~"));
-                        emit(&format!("  Q204=+{retract:.2} ;2. SICHERHEITS-ABST."));
+                        emit(&format!(
+                            "CYCL DEF 207 GEWINDEBOHREN GS ~\n  Q200=+2.000 ~\n  Q201={:+.3} ~\n  Q239={:+.3} ~\n  Q203={:+.3} ~\n  Q204={:+.3}",
+                            clean_zero(-tap.depth_mm.abs()),
+                            clean_zero(q239),
+                            clean_zero(rfp),
+                            clean_zero(retract.abs())
+                        ));
                         emit(&format!(
                             "L X{tx:.3} Y{ty:.3} R0 FMAX M99 ; {} F={:.1}",
                             tap.designation, tap.feed_mm_min
@@ -3174,5 +3329,274 @@ mod tests {
             w_hh.iter().any(|w| w.contains("G53.1")),
             "validator must reject G53.1 in Heidenhain TNC, got: {w_hh:?}"
         );
+    }
+
+    #[test]
+    fn v481_cam_3plus2_euler_heidenhain_datum_klartext_siemens_cycles_and_safe_retract() {
+        fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+            let mut out = [[0.0; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+                }
+            }
+            out
+        }
+        fn rot_x(deg: f64) -> [[f64; 3]; 3] {
+            let (s, c) = deg.to_radians().sin_cos();
+            [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+        }
+        fn rot_y(deg: f64) -> [[f64; 3]; 3] {
+            let (s, c) = deg.to_radians().sin_cos();
+            [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+        }
+        fn rot_z(deg: f64) -> [[f64; 3]; 3] {
+            let (s, c) = deg.to_radians().sin_cos();
+            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+        }
+
+        // 1. Exact 3+2 Euler angle decomposition on pure-Y tilt (J != 0) & compound tilts
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let test_axes: [[f64; 3]; 5] = [
+            [s45, 0.0, s45],                        // pure +Y tilt (45 deg)
+            [-0.5, 0.0, 0.866_025_403_784_438_6],   // pure -Y tilt (30 deg)
+            [0.0, -s45, s45],                       // pure +X tilt (45 deg)
+            [0.45, -0.55, 0.703_562_363_973_514_5], // compound tilt
+            [-0.6, 0.4, 0.692_820_323_027_550_9],   // compound tilt #2
+        ];
+        for (idx, n_raw) in test_axes.iter().enumerate() {
+            let len = vec3_norm(*n_raw);
+            let n = [n_raw[0] / len, n_raw[1] / len, n_raw[2] / len];
+            let eu = compute_3plus2_euler_angles(n, None);
+            if idx <= 1 {
+                assert!(
+                    eu.fanuc_j_deg.abs() > 25.0,
+                    "pure Y-tilt #{idx} must have non-zero Fanuc J angle, got: {eu:?}"
+                );
+            }
+            // Verify Fanuc G68.2 intrinsic Z-X-Z: Rz(I) * Rx(J) * Rz(K) * [0, 0, 1]^T == n
+            let r_zxz = mat3_mul(
+                mat3_mul(rot_z(eu.fanuc_i_deg), rot_x(eu.fanuc_j_deg)),
+                rot_z(eu.fanuc_k_deg),
+            );
+            let z_zxz = [r_zxz[0][2], r_zxz[1][2], r_zxz[2][2]];
+            let err_zxz = vec3_norm([z_zxz[0] - n[0], z_zxz[1] - n[1], z_zxz[2] - n[2]]);
+            assert!(
+                err_zxz < 1e-6,
+                "Fanuc Z-X-Z mismatch for axis {n:?}: got {z_zxz:?} (err={err_zxz:.2e}), euler={eu:?}"
+            );
+
+            // Verify Siemens CYCLE800 / Heidenhain PLANE SPATIAL intrinsic Z-Y-X:
+            // Rz(rot_z) * Ry(rot_y) * Rx(rot_x) * [0, 0, 1]^T == n
+            let r_zyx = mat3_mul(
+                mat3_mul(rot_z(eu.rot_z_deg), rot_y(eu.rot_y_deg)),
+                rot_x(eu.rot_x_deg),
+            );
+            let z_zyx = [r_zyx[0][2], r_zyx[1][2], r_zyx[2][2]];
+            let err_zyx = vec3_norm([z_zyx[0] - n[0], z_zyx[1] - n[1], z_zyx[2] - n[2]]);
+            assert!(
+                err_zyx < 1e-6,
+                "Siemens/Heidenhain Z-Y-X mismatch for axis {n:?}: got {z_zyx:?} (err={err_zyx:.2e}), euler={eu:?}"
+            );
+        }
+
+        // 2. Build a part with a vertical drill hole + horizontal LH M8 thread + 45-deg chamfer
+        let mut doc = PartDocument::empty("V481CamFullTest");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "SkBase",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, -10.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Base",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "Chamfer",
+            FeatureKind::Chamfer {
+                edge_ids: Vec::new(),
+                edge_signatures: Vec::new(),
+                distance_mm: 6.0,
+            },
+        );
+        doc.push_feature(
+            "VertHole",
+            FeatureKind::HoleWizard {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, -10.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                diameter_mm: 8.0,
+                depth_mm: 20.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        // Horizontal LH M8 thread on Front plane (tilted 90 deg from vertical spindle!)
+        doc.push_feature(
+            "HorizLHM8",
+            FeatureKind::Thread {
+                face_id: 0,
+                face_signature: None,
+                plane: crate::PlaneRef::new(crate::BasePlane::Front, 16.0),
+                x_mm: 10.0,
+                y_mm: 5.0,
+                designation: "M8".into(),
+                nominal_dia_mm: 8.0,
+                pitch_mm: 1.25,
+                length_mm: 14.0,
+                through_all: false,
+                is_internal: true,
+                left_hand: true,
+                modeled_3d: false,
+                add_chamfer_lead: false,
+            },
+        );
+        let out = doc.rebuild(0.3);
+        assert!(!out.has_errors(), "rebuild errors: {:?}", out.diagnostics);
+
+        // 2a. Fanuc ISO: OP3C safe Z retract BEFORE G69 and G00 A0.0 B0.0 C0.0
+        let cam_iso = generate_cam_program(&doc, &out.mesh, &out.mass_props, &CamConfig::default());
+        let iso_lines: Vec<&str> = cam_iso.gcode.lines().map(|l| l.trim()).collect();
+        let tap_g69_pos = iso_lines
+            .iter()
+            .position(|l| l.starts_with("G69 (ENDE GEWINDE-ANSTELLUNG"))
+            .expect("OP3C must emit tilted G69 cancel");
+        let pre_g69 = iso_lines[tap_g69_pos.saturating_sub(1)];
+        assert!(
+            pre_g69.starts_with("G00 Z"),
+            "OP3C must emit safe G00 Z retract immediately BEFORE G69, got: {pre_g69}"
+        );
+        assert!(
+            iso_lines[tap_g69_pos + 1..(tap_g69_pos + 4).min(iso_lines.len())]
+                .iter()
+                .any(|l| l.contains("G00 A0.0 B0.0 C0.0")),
+            "G00 A0.0 B0.0 C0.0 must follow OP3C G69"
+        );
+
+        // 2b. Siemens 840D: CYCLE83 slot 7 FDPR (slot 6 empty) + CYCLE84 negative LH pitch
+        let cam_s = generate_cam_program(
+            &doc,
+            &out.mesh,
+            &out.mass_props,
+            &CamConfig {
+                post_processor: PostProcessor::Siemens840D,
+                ..Default::default()
+            },
+        );
+        let cyc83_line = cam_s
+            .gcode
+            .lines()
+            .find(|l| l.trim_start().starts_with("CYCLE83("))
+            .expect("Siemens CYCLE83");
+        let cyc83_args = cyc83_line
+            .split_once('(')
+            .and_then(|(_, r)| r.split_once(')'))
+            .map(|(a, _)| a)
+            .expect("CYCLE83 args");
+        let fields83: Vec<&str> = cyc83_args.split(',').collect();
+        assert!(
+            fields83.len() >= 8,
+            "expected >=8 CYCLE83 args, got: {fields83:?}"
+        );
+        assert!(
+            fields83[4].is_empty() && fields83[5].is_empty() && !fields83[6].is_empty(),
+            "CYCLE83 must leave DPR (slot 5) and FDEP (slot 6) empty and place dpr in FDPR (slot 7), got: {cyc83_line}"
+        );
+        let cyc84_line = cam_s
+            .gcode
+            .lines()
+            .find(|l| l.trim_start().starts_with("CYCLE84("))
+            .expect("Siemens CYCLE84");
+        assert!(
+            cyc84_line.contains(",-1.250,"),
+            "Siemens CYCLE84 LH thread must emit negative pitch -1.250, got: {cyc84_line}"
+        );
+
+        // 2c. Heidenhain TNC: CYCL DEF 7.0 datum shift before PLANE SPATIAL & reset after PLANE RESET,
+        // plus valid Klartext syntax for CYCL DEF 200 & 207 (no `;...~`, no `+-`, no block numbers on Q lines)
+        let cam_hh = generate_cam_program(
+            &doc,
+            &out.mesh,
+            &out.mass_props,
+            &CamConfig {
+                post_processor: PostProcessor::HeidenhainTnc,
+                ..Default::default()
+            },
+        );
+        let hh_lines: Vec<&str> = cam_hh.gcode.lines().collect();
+        let plane_idx = hh_lines
+            .iter()
+            .position(|l| l.contains("PLANE SPATIAL"))
+            .expect("Heidenhain PLANE SPATIAL");
+        assert!(
+            hh_lines[plane_idx.saturating_sub(4)..plane_idx]
+                .iter()
+                .any(|l| l.contains("CYCL DEF 7.0 DATUM SHIFT"))
+                && hh_lines[plane_idx.saturating_sub(3)..plane_idx]
+                    .iter()
+                    .any(|l| l.contains("CYCL DEF 7.1 X"))
+                && hh_lines[plane_idx.saturating_sub(2)..plane_idx]
+                    .iter()
+                    .any(|l| l.contains("CYCL DEF 7.2 Y"))
+                && hh_lines[plane_idx.saturating_sub(1)].contains("CYCL DEF 7.3 Z"),
+            "CYCL DEF 7.0/7.1/7.2/7.3 DATUM SHIFT must immediately precede PLANE SPATIAL"
+        );
+        let reset_idx = hh_lines
+            .iter()
+            .position(|l| l.contains("PLANE RESET TURN FMAX"))
+            .expect("Heidenhain PLANE RESET");
+        let after_reset = &hh_lines[reset_idx + 1..(reset_idx + 5).min(hh_lines.len())];
+        assert!(
+            after_reset.iter().any(|l| l.contains("CYCL DEF 7.0 DATUM SHIFT"))
+                && after_reset.iter().any(|l| l.contains("CYCL DEF 7.1 X+0.000"))
+                && after_reset.iter().any(|l| l.contains("CYCL DEF 7.2 Y+0.000"))
+                && after_reset.iter().any(|l| l.contains("CYCL DEF 7.3 Z+0.000")),
+            "CYCL DEF 7.0 datum shift reset to X+0 Y+0 Z+0 must follow PLANE RESET, got: {after_reset:?}"
+        );
+        assert!(cam_hh.gcode.contains("CYCL DEF 200 BOHREN ~"));
+        assert!(cam_hh.gcode.contains("CYCL DEF 207 GEWINDEBOHREN GS ~"));
+        for line in &hh_lines {
+            assert!(
+                !line.contains("+-"),
+                "Heidenhain Klartext must never contain '+-': {line}"
+            );
+            if let Some(semi) = line.find(';') {
+                assert!(
+                    !line[semi..].contains('~'),
+                    "Heidenhain continuation '~' must NEVER appear after '; comment': {line}"
+                );
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('Q') {
+                assert!(
+                    line.starts_with("  Q"),
+                    "Heidenhain Q-parameter continuation lines must not carry block numbers: {line}"
+                );
+            }
+            // Ensure no numbered line starts directly with Q-parameter
+            if let Some((num, rest)) = trimmed.split_once(' ') {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    assert!(
+                        !rest.trim_start().starts_with('Q'),
+                        "Heidenhain Q-parameter line must NOT have its own block number: {line}"
+                    );
+                }
+            }
+        }
     }
 }

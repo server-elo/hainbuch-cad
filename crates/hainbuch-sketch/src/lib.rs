@@ -791,6 +791,9 @@ impl Sketch2D {
     /// Creates an offset copy of all non-construction primitive entities (Circle, Rectangle, Slot)
     /// by `delta_mm` (positive = outward, negative = inward).
     pub fn offset_all(&mut self, delta_mm: f64) -> usize {
+        if !delta_mm.is_finite() || delta_mm.abs() > MAX_SKETCH_DIM_MM {
+            return 0;
+        }
         let snapshot = self.entities.clone();
         let mut added = 0;
         for ent in snapshot {
@@ -801,7 +804,12 @@ impl Sketch2D {
                 SketchEntity::Circle { center, radius, .. } => {
                     if let Some([cx, cy]) = self.point_coords(center) {
                         let new_r = radius + delta_mm;
-                        if new_r > 0.2 {
+                        if is_valid_coord(cx)
+                            && is_valid_coord(cy)
+                            && new_r.is_finite()
+                            && new_r > 0.2
+                            && new_r <= MAX_SKETCH_DIM_MM
+                        {
                             self.add_circle(cx, cy, new_r, false);
                             added += 1;
                         }
@@ -816,7 +824,7 @@ impl Sketch2D {
                 } => {
                     let nw = width + 2.0 * delta_mm;
                     let nh = height + 2.0 * delta_mm;
-                    if nw > 0.4 && nh > 0.4 {
+                    if nw > 0.4 && nh > 0.4 && is_valid_rectangle(cx, cy, nw, nh) {
                         self.add_rectangle(cx, cy, nw, nh, false);
                         added += 1;
                     }
@@ -830,7 +838,7 @@ impl Sketch2D {
                     ..
                 } => {
                     let nw = width + 2.0 * delta_mm;
-                    if nw > 0.4 {
+                    if nw > 0.4 && is_valid_slot(x1, y1, x2, y2, nw) {
                         self.add_slot(x1, y1, x2, y2, nw, false);
                         added += 1;
                     }
@@ -1055,6 +1063,9 @@ impl Sketch2D {
 
     /// Updates a non-fixed point's coordinates directly (used for interactive mouse dragging).
     pub fn set_point_coords(&mut self, point_id: EntityId, nx: f64, ny: f64) -> bool {
+        if !nx.is_finite() || !ny.is_finite() {
+            return false;
+        }
         for e in &mut self.entities {
             if let SketchEntity::Point {
                 id, x, y, fixed, ..
@@ -1088,6 +1099,9 @@ impl Sketch2D {
 
     /// Translates an entity (and its underlying non-fixed points) by `(dx, dy)` for live mouse dragging.
     pub fn move_entity_delta(&mut self, entity_id: EntityId, dx: f64, dy: f64) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
         let mut pts_to_move: Vec<EntityId> = Vec::new();
         for e in &mut self.entities {
             if e.id() != entity_id {
@@ -1098,8 +1112,13 @@ impl Sketch2D {
                     if *fixed {
                         return false;
                     }
-                    *x += dx;
-                    *y += dy;
+                    let nx = *x + dx;
+                    let ny = *y + dy;
+                    if !nx.is_finite() || !ny.is_finite() {
+                        return false;
+                    }
+                    *x = nx;
+                    *y = ny;
                     return true;
                 }
                 SketchEntity::Line { start, end, .. } => {
@@ -1117,15 +1136,28 @@ impl Sketch2D {
                     pts_to_move.push(*end);
                 }
                 SketchEntity::Rectangle { cx, cy, .. } => {
-                    *cx += dx;
-                    *cy += dy;
+                    let ncx = *cx + dx;
+                    let ncy = *cy + dy;
+                    if !ncx.is_finite() || !ncy.is_finite() {
+                        return false;
+                    }
+                    *cx = ncx;
+                    *cy = ncy;
                     return true;
                 }
                 SketchEntity::Slot { x1, y1, x2, y2, .. } => {
-                    *x1 += dx;
-                    *y1 += dy;
-                    *x2 += dx;
-                    *y2 += dy;
+                    let nx1 = *x1 + dx;
+                    let ny1 = *y1 + dy;
+                    let nx2 = *x2 + dx;
+                    let ny2 = *y2 + dy;
+                    if !nx1.is_finite() || !ny1.is_finite() || !nx2.is_finite() || !ny2.is_finite()
+                    {
+                        return false;
+                    }
+                    *x1 = nx1;
+                    *y1 = ny1;
+                    *x2 = nx2;
+                    *y2 = ny2;
                     return true;
                 }
             }
@@ -1473,6 +1505,9 @@ impl Sketch2D {
     /// Power-trims a line at `(click_x, click_y)`: trims ONLY the sub-segment between the two
     /// nearest intersections with other sketch entities, or removes the whole line if unobstructed.
     pub fn trim_segment_at(&mut self, line_id: EntityId, click_x: f64, click_y: f64) -> bool {
+        if !click_x.is_finite() || !click_y.is_finite() {
+            return false;
+        }
         let Some((start, end, construction)) = self.entities.iter().find_map(|e| match *e {
             SketchEntity::Line {
                 id,
@@ -2066,6 +2101,18 @@ impl Sketch2D {
                                 return 0;
                             }
                         }
+                        SketchEntity::Slot {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            width,
+                            ..
+                        } => {
+                            if !is_valid_slot(x1 + dx, y1 + dy, x2 + dx, y2 + dy, width) {
+                                return 0;
+                            }
+                        }
                         SketchEntity::Line { start, end, .. } => {
                             if let (Some(&s), Some(&e)) =
                                 (pt_snapshot.get(&start), pt_snapshot.get(&end))
@@ -2079,7 +2126,26 @@ impl Sketch2D {
                                 }
                             }
                         }
-                        _ => {}
+                        SketchEntity::Arc {
+                            center, start, end, ..
+                        } => {
+                            if let (Some(&c), Some(&s), Some(&e)) = (
+                                pt_snapshot.get(&center),
+                                pt_snapshot.get(&start),
+                                pt_snapshot.get(&end),
+                            ) {
+                                if !is_valid_coord(c[0] + dx)
+                                    || !is_valid_coord(c[1] + dy)
+                                    || !is_valid_coord(s[0] + dx)
+                                    || !is_valid_coord(s[1] + dy)
+                                    || !is_valid_coord(e[0] + dx)
+                                    || !is_valid_coord(e[1] + dy)
+                                {
+                                    return 0;
+                                }
+                            }
+                        }
+                        SketchEntity::Point { .. } => {}
                     }
                 }
             }
@@ -2093,14 +2159,26 @@ impl Sketch2D {
                 }
                 let dx = ix as f64 * spacing_x;
                 let dy = iy as f64 * spacing_y;
+                // Lazily allocate translated points only when referenced by patterned Lines/Arcs
+                // so Circle centers and construction points are never duplicated as orphans.
                 let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
-                for ent in &snapshot {
-                    if let SketchEntity::Point { id, x, y, .. } = *ent {
-                        if is_valid_coord(x + dx) && is_valid_coord(y + dy) {
-                            pt_map.insert(id, self.add_point(x + dx, y + dy, false));
-                        }
+                let get_or_translate_pt = |sk: &mut Sketch2D,
+                                           pt_map: &mut HashMap<EntityId, EntityId>,
+                                           pid: EntityId|
+                 -> Option<EntityId> {
+                    if let Some(&mapped) = pt_map.get(&pid) {
+                        return Some(mapped);
                     }
-                }
+                    let [x, y] = *pt_snapshot.get(&pid)?;
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if !is_valid_coord(nx) || !is_valid_coord(ny) {
+                        return None;
+                    }
+                    let mapped = sk.add_point(nx, ny, false);
+                    pt_map.insert(pid, mapped);
+                    Some(mapped)
+                };
                 for ent in &snapshot {
                     if ent.is_construction() {
                         continue;
@@ -2122,13 +2200,43 @@ impl Sketch2D {
                             self.add_rectangle(cx + dx, cy + dy, width, height, false);
                             added += 1;
                         }
+                        SketchEntity::Slot {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            width,
+                            ..
+                        } => {
+                            self.add_slot(x1 + dx, y1 + dy, x2 + dx, y2 + dy, width, false);
+                            added += 1;
+                        }
                         SketchEntity::Line { start, end, .. } => {
-                            if let (Some(&ns), Some(&ne)) = (pt_map.get(&start), pt_map.get(&end)) {
+                            if let (Some(ns), Some(ne)) = (
+                                get_or_translate_pt(self, &mut pt_map, start),
+                                get_or_translate_pt(self, &mut pt_map, end),
+                            ) {
                                 self.add_line(ns, ne, false);
                                 added += 1;
                             }
                         }
-                        _ => {}
+                        SketchEntity::Arc {
+                            center,
+                            start,
+                            end,
+                            ccw,
+                            ..
+                        } => {
+                            if let (Some(nc), Some(ns), Some(ne)) = (
+                                get_or_translate_pt(self, &mut pt_map, center),
+                                get_or_translate_pt(self, &mut pt_map, start),
+                                get_or_translate_pt(self, &mut pt_map, end),
+                            ) {
+                                self.add_arc(nc, ns, ne, ccw, false);
+                                added += 1;
+                            }
+                        }
+                        SketchEntity::Point { .. } => {}
                     }
                 }
             }
@@ -2200,6 +2308,44 @@ impl Sketch2D {
                             }
                         }
                     }
+                    SketchEntity::Rectangle {
+                        cx: rcx,
+                        cy: rcy,
+                        width,
+                        height,
+                        ..
+                    } => {
+                        if !is_valid_rectangle(rcx, rcy, width, height) {
+                            return 0;
+                        }
+                        let hw = width * 0.5;
+                        let hh = height * 0.5;
+                        for (kx, ky) in [
+                            (rcx - hw, rcy - hh),
+                            (rcx + hw, rcy - hh),
+                            (rcx + hw, rcy + hh),
+                            (rcx - hw, rcy + hh),
+                        ] {
+                            let (nx, ny) = rot(kx, ky);
+                            if !is_valid_coord(nx) || !is_valid_coord(ny) {
+                                return 0;
+                            }
+                        }
+                    }
+                    SketchEntity::Slot {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        width,
+                        ..
+                    } => {
+                        let (nx1, ny1) = rot(x1, y1);
+                        let (nx2, ny2) = rot(x2, y2);
+                        if !is_valid_slot(nx1, ny1, nx2, ny2, width) {
+                            return 0;
+                        }
+                    }
                     SketchEntity::Line { start, end, .. } => {
                         if let (Some(&ps), Some(&pe)) =
                             (pt_snapshot.get(&start), pt_snapshot.get(&end))
@@ -2215,7 +2361,29 @@ impl Sketch2D {
                             }
                         }
                     }
-                    _ => {}
+                    SketchEntity::Arc {
+                        center, start, end, ..
+                    } => {
+                        if let (Some(&pc), Some(&ps), Some(&pe)) = (
+                            pt_snapshot.get(&center),
+                            pt_snapshot.get(&start),
+                            pt_snapshot.get(&end),
+                        ) {
+                            let (ncx, ncy) = rot(pc[0], pc[1]);
+                            let (nsx, nsy) = rot(ps[0], ps[1]);
+                            let (nex, ney) = rot(pe[0], pe[1]);
+                            if !is_valid_coord(ncx)
+                                || !is_valid_coord(ncy)
+                                || !is_valid_coord(nsx)
+                                || !is_valid_coord(nsy)
+                                || !is_valid_coord(nex)
+                                || !is_valid_coord(ney)
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    SketchEntity::Point { .. } => {}
                 }
             }
         }
@@ -2229,15 +2397,25 @@ impl Sketch2D {
                 let ry = y - cy;
                 (cx + rx * c - ry * s, cy + rx * s + ry * c)
             };
+            // Lazily allocate rotated points only when referenced by patterned Lines/Arcs
+            // so Circle centers and construction points are never duplicated as orphans.
             let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
-            for ent in &snapshot {
-                if let SketchEntity::Point { id, x, y, .. } = *ent {
-                    let (nx, ny) = rot(x, y);
-                    if is_valid_coord(nx) && is_valid_coord(ny) {
-                        pt_map.insert(id, self.add_point(nx, ny, false));
-                    }
+            let get_or_rotate_pt = |sk: &mut Sketch2D,
+                                    pt_map: &mut HashMap<EntityId, EntityId>,
+                                    pid: EntityId|
+             -> Option<EntityId> {
+                if let Some(&mapped) = pt_map.get(&pid) {
+                    return Some(mapped);
                 }
-            }
+                let [x, y] = *pt_snapshot.get(&pid)?;
+                let (nx, ny) = rot(x, y);
+                if !is_valid_coord(nx) || !is_valid_coord(ny) {
+                    return None;
+                }
+                let mapped = sk.add_point(nx, ny, false);
+                pt_map.insert(pid, mapped);
+                Some(mapped)
+            };
             for ent in &snapshot {
                 if ent.is_construction() {
                     continue;
@@ -2250,13 +2428,81 @@ impl Sketch2D {
                             added += 1;
                         }
                     }
+                    SketchEntity::Rectangle {
+                        cx: rcx,
+                        cy: rcy,
+                        width,
+                        height,
+                        ..
+                    } => {
+                        if s.abs() < 1e-6 {
+                            let (ncx, ncy) = rot(rcx, rcy);
+                            self.add_rectangle(ncx, ncy, width, height, false);
+                            added += 1;
+                        } else if c.abs() < 1e-6 {
+                            let (ncx, ncy) = rot(rcx, rcy);
+                            self.add_rectangle(ncx, ncy, height, width, false);
+                            added += 1;
+                        } else {
+                            let hw = width * 0.5;
+                            let hh = height * 0.5;
+                            let corners = [
+                                rot(rcx - hw, rcy - hh),
+                                rot(rcx + hw, rcy - hh),
+                                rot(rcx + hw, rcy + hh),
+                                rot(rcx - hw, rcy + hh),
+                            ];
+                            let pids = [
+                                self.add_point(corners[0].0, corners[0].1, false),
+                                self.add_point(corners[1].0, corners[1].1, false),
+                                self.add_point(corners[2].0, corners[2].1, false),
+                                self.add_point(corners[3].0, corners[3].1, false),
+                            ];
+                            for i in 0..4 {
+                                self.add_line(pids[i], pids[(i + 1) % 4], false);
+                            }
+                            added += 1;
+                        }
+                    }
+                    SketchEntity::Slot {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        width,
+                        ..
+                    } => {
+                        let (nx1, ny1) = rot(x1, y1);
+                        let (nx2, ny2) = rot(x2, y2);
+                        self.add_slot(nx1, ny1, nx2, ny2, width, false);
+                        added += 1;
+                    }
                     SketchEntity::Line { start, end, .. } => {
-                        if let (Some(&ns), Some(&ne)) = (pt_map.get(&start), pt_map.get(&end)) {
+                        if let (Some(ns), Some(ne)) = (
+                            get_or_rotate_pt(self, &mut pt_map, start),
+                            get_or_rotate_pt(self, &mut pt_map, end),
+                        ) {
                             self.add_line(ns, ne, false);
                             added += 1;
                         }
                     }
-                    _ => {}
+                    SketchEntity::Arc {
+                        center,
+                        start,
+                        end,
+                        ccw,
+                        ..
+                    } => {
+                        if let (Some(nc), Some(ns), Some(ne)) = (
+                            get_or_rotate_pt(self, &mut pt_map, center),
+                            get_or_rotate_pt(self, &mut pt_map, start),
+                            get_or_rotate_pt(self, &mut pt_map, end),
+                        ) {
+                            self.add_arc(nc, ns, ne, ccw, false);
+                            added += 1;
+                        }
+                    }
+                    SketchEntity::Point { .. } => {}
                 }
             }
         }
@@ -5297,7 +5543,9 @@ fn eval_cc<T: Real>(
             let dsy = ps[1] - pc[1];
             let dex = pe[0] - pc[0];
             let dey = pe[1] - pc[1];
-            out.push((dsx * dsx + dsy * dsy) - (dex * dex + dey * dey));
+            let r_start = (dsx * dsx + dsy * dsy + T::cst(1e-18)).sqrt();
+            let r_end = (dex * dex + dey * dey + T::cst(1e-18)).sqrt();
+            out.push(r_start - r_end);
         }
     }
 }
@@ -7557,5 +7805,212 @@ mod tests {
             "rejected circular patterns must not mutate sketch"
         );
         assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 4, 360.0), 3);
+    }
+
+    #[test]
+    fn v481_arc_equal_radius_converges_accurately_at_large_radius() {
+        let mut sk = Sketch2D::new();
+        let c = sk.add_point(0.0, 0.0, true);
+        let s = sk.add_point(500.0, 0.0, true);
+        // Perturbed end point at radius 499.5 mm along +Y (500 mm large-radius arc)
+        let e = sk.add_point(0.0, 499.5, false);
+        sk.add_arc(c, s, e, true, false);
+        // Lock end.x == center.x so only end.y moves under implicit ArcEqualRadius
+        sk.add_constraint(SketchConstraint::Vertical { id: 0, a: c, b: e });
+
+        let rep = sk.solve();
+        assert_eq!(
+            rep.status,
+            SolveStatus::FullyDefined,
+            "large-radius 500 mm arc must converge to FullyDefined, got {rep:?}"
+        );
+        assert!(
+            rep.max_residual < 1e-6,
+            "max_residual must be < 1e-6 mm, got {}",
+            rep.max_residual
+        );
+        let pc = sk.point_coords(c).unwrap();
+        let ps = sk.point_coords(s).unwrap();
+        let pe = sk.point_coords(e).unwrap();
+        let r1 = (ps[0] - pc[0]).hypot(ps[1] - pc[1]);
+        let r2 = (pe[0] - pc[0]).hypot(pe[1] - pc[1]);
+        assert!(
+            (r1 - r2).abs() < 1e-6 && (r2 - 500.0).abs() < 1e-6,
+            "500 mm arc radii must match accurately: r1={r1}, r2={r2}"
+        );
+    }
+
+    #[test]
+    fn v481_linear_and_circular_pattern_preserve_arc_slot_rectangle_without_orphan_points() {
+        let count_orphaned_points = |sk: &Sketch2D| -> usize {
+            let mut referenced: HashSet<EntityId> = HashSet::new();
+            for e in &sk.entities {
+                match *e {
+                    SketchEntity::Line { start, end, .. } => {
+                        referenced.insert(start);
+                        referenced.insert(end);
+                    }
+                    SketchEntity::Circle { center, .. } => {
+                        referenced.insert(center);
+                    }
+                    SketchEntity::Arc {
+                        center, start, end, ..
+                    } => {
+                        referenced.insert(center);
+                        referenced.insert(start);
+                        referenced.insert(end);
+                    }
+                    _ => {}
+                }
+            }
+            sk.entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Point { id, .. } if !referenced.contains(id)))
+                .count()
+        };
+
+        let make_mixed_sketch = || -> Sketch2D {
+            let mut sk = Sketch2D::new();
+            sk.add_circle(10.0, 0.0, 3.0, false);
+            sk.add_rectangle(25.0, 0.0, 8.0, 4.0, false);
+            sk.add_slot(40.0, -3.0, 40.0, 3.0, 3.0, false);
+            let p0 = sk.add_point(55.0, 0.0, false);
+            let p1 = sk.add_point(60.0, 5.0, false);
+            sk.add_line(p0, p1, false);
+            let ac = sk.add_point(70.0, 0.0, false);
+            let as_ = sk.add_point(75.0, 0.0, false);
+            let ae = sk.add_point(70.0, 5.0, false);
+            sk.add_arc(ac, as_, ae, true, false);
+            // Construction centerline must NOT be patterned or leak orphan endpoints
+            sk.add_centerline(0.0, -10.0, 0.0, 10.0);
+            sk
+        };
+
+        // 1) Linear pattern (3x1)
+        let mut sk_lin = make_mixed_sketch();
+        assert_eq!(count_orphaned_points(&sk_lin), 0);
+        let added_lin = sk_lin.linear_pattern_all(3, 100.0, 1, 0.0);
+        assert_eq!(added_lin, 10, "5 non-construction entities x 2 copies = 10");
+        assert_eq!(
+            sk_lin
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Circle { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            sk_lin
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Rectangle { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            sk_lin
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Slot { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            sk_lin
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Arc { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            count_orphaned_points(&sk_lin),
+            0,
+            "linear_pattern_all must not leak orphaned center or construction points"
+        );
+
+        // 2) Circular pattern (4x around origin at 90-deg steps)
+        let mut sk_circ = make_mixed_sketch();
+        let added_circ = sk_circ.circular_pattern_all(0.0, 0.0, 4, 360.0);
+        assert_eq!(
+            added_circ, 15,
+            "5 non-construction entities x 3 copies = 15"
+        );
+        assert_eq!(
+            sk_circ
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Circle { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            sk_circ
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Rectangle { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            sk_circ
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Slot { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            sk_circ
+                .entities
+                .iter()
+                .filter(|e| matches!(e, SketchEntity::Arc { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            count_orphaned_points(&sk_circ),
+            0,
+            "circular_pattern_all must not leak orphaned center or construction points"
+        );
+
+        // 3) Arbitrary-angle circular pattern of a Rectangle (6x at 60 deg) yields 6 closed profiles
+        let mut sk_rect = Sketch2D::new();
+        sk_rect.add_rectangle(30.0, 0.0, 10.0, 4.0, false);
+        assert_eq!(sk_rect.circular_pattern_all(0.0, 0.0, 6, 360.0), 5);
+        assert_eq!(count_orphaned_points(&sk_rect), 0);
+        let profiles = sk_rect.extract_profiles();
+        assert_eq!(
+            profiles.len(),
+            6,
+            "6x rotated rectangles must extract 6 exact closed profiles"
+        );
+    }
+
+    #[test]
+    fn v481_finite_input_guards_in_offset_move_and_trim() {
+        let mut sk = Sketch2D::new();
+        let cid = sk.add_circle(10.0, 20.0, 5.0, false);
+        let p0 = sk.add_point(0.0, 0.0, false);
+        let p1 = sk.add_point(50.0, 0.0, false);
+        let lid = sk.add_line(p0, p1, false);
+        let before_count = sk.entities.len();
+
+        // offset_all rejects NaN / Inf
+        assert_eq!(sk.offset_all(f64::NAN), 0);
+        assert_eq!(sk.offset_all(f64::INFINITY), 0);
+        assert_eq!(sk.offset_all(f64::NEG_INFINITY), 0);
+        assert_eq!(sk.entities.len(), before_count);
+
+        // move_entity_delta rejects NaN / Inf without corrupting coordinates
+        assert!(!sk.move_entity_delta(cid, f64::NAN, 1.0));
+        assert!(!sk.move_entity_delta(cid, 1.0, f64::INFINITY));
+        assert!(!sk.move_entity_delta(p0, f64::NEG_INFINITY, 0.0));
+        assert_eq!(sk.point_coords(p0), Some([0.0, 0.0]));
+
+        // trim_segment_at rejects NaN / Inf without deleting the line
+        assert!(!sk.trim_segment_at(lid, f64::NAN, 0.0));
+        assert!(!sk.trim_segment_at(lid, 10.0, f64::INFINITY));
+        assert_eq!(sk.entities.len(), before_count);
     }
 }

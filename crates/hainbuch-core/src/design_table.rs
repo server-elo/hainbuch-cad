@@ -4,7 +4,8 @@
 //! overrides, `$MATERIAL` overrides, and `$SUPPRESS:<FeatureName>` suppression columns.
 
 use crate::{
-    resolve_parameters, FeatureId, GlobalParameter, MaterialKind, PartConfiguration, PartDocument,
+    eval_expression, resolve_parameters, DependencyGraph, FeatureId, GlobalParameter, MaterialKind,
+    PartConfiguration, PartDocument,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -371,8 +372,19 @@ pub fn import_configurations_csv(
             }
         }
 
-        // Validate every overridden parameter expression against the full parameter environment.
-        let mut test_params: Vec<GlobalParameter> = doc.parameters.clone();
+        // Validate every overridden parameter expression AND all downstream dependent parameters
+        // and feature parameter bindings so a CSV row cannot break rebuilds downstream.
+        let base_params: &[GlobalParameter] =
+            if doc.config_baseline_captured || !doc.config_baseline_parameters.is_empty() {
+                &doc.config_baseline_parameters
+            } else {
+                &doc.parameters
+            };
+        let (_, baseline_param_errs) = resolve_parameters(base_params);
+        let baseline_broken_names: HashSet<String> =
+            baseline_param_errs.into_iter().map(|(n, _)| n).collect();
+
+        let mut test_params: Vec<GlobalParameter> = base_params.to_vec();
         for (pname, pexpr) in &parameter_overrides {
             if let Some(existing) = test_params.iter_mut().find(|p| p.name == *pname) {
                 existing.expr = pexpr.clone();
@@ -380,14 +392,73 @@ pub fn import_configurations_csv(
                 test_params.push(GlobalParameter::new(pname, pexpr));
             }
         }
-        let (_resolved, param_errs) = resolve_parameters(&test_params);
-        if let Some((bad_name, err)) = param_errs
-            .into_iter()
-            .find(|(n, _)| parameter_overrides.contains_key(n))
-        {
+        let (resolved, param_errs) = resolve_parameters(&test_params);
+        if let Some((bad_name, err)) = param_errs.into_iter().find(|(n, _)| {
+            parameter_overrides.contains_key(n) || !baseline_broken_names.contains(n)
+        }) {
             return Err(format!(
-                "Zeile {row_num} ('{config_name}'): ungültiger Ausdruck für Parameter '{bad_name}': {err}"
+                "Zeile {row_num} ('{config_name}'): ungültiger Ausdruck oder Folge-Parameterfehler für '{bad_name}': {err}"
             ));
+        }
+
+        // Compute effective suppressed set (including parent->child cascade) for this configuration
+        let mut eff_suppressed: HashSet<FeatureId> = suppressed_features.iter().copied().collect();
+        for &sid in &suppressed_features {
+            for cid in DependencyGraph::suppression_cascade(&doc.features, sid) {
+                eff_suppressed.insert(cid);
+            }
+        }
+
+        // Validate every parameter_binding on active features against the resolved configuration parameters
+        for b in &doc.parameter_bindings {
+            if eff_suppressed.contains(&b.feature_id) {
+                continue;
+            }
+            match eval_expression(&b.expr, &resolved) {
+                Ok(val) if val.is_finite() => {
+                    let must_be_positive = matches!(
+                        b.field.as_str(),
+                        "depth_mm"
+                            | "radius_mm"
+                            | "distance_mm"
+                            | "dist1_mm"
+                            | "distance_1_mm"
+                            | "dist2_mm"
+                            | "distance_2_mm"
+                            | "thickness_mm"
+                            | "diameter_mm"
+                            | "nominal_dia_mm"
+                            | "pitch_mm"
+                            | "length_mm"
+                            | "bolt_circle_dia_mm"
+                            | "hole_dia_mm"
+                            | "height_mm"
+                            | "outer_dia_mm"
+                            | "width_mm"
+                            | "bottom_dia_mm"
+                            | "mid_dia_mm"
+                            | "top_dia_mm"
+                    );
+                    if must_be_positive && val <= 0.0 {
+                        return Err(format!(
+                            "Zeile {row_num} ('{config_name}'): Parameterbindung '{}' ({}) ergibt ungültigen Wert {val:.4} <= 0",
+                            b.field, b.expr
+                        ));
+                    }
+                }
+                Ok(val) => {
+                    return Err(format!(
+                        "Zeile {row_num} ('{config_name}'): Parameterbindung '{}' ({}) ergibt nicht-endlichen Wert ({val})",
+                        b.field, b.expr
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Zeile {row_num} ('{config_name}'): Parameterbindung '{}' ({}) fehlgeschlagen: {e}",
+                        b.field, b.expr
+                    ));
+                }
+            }
         }
 
         staged_configs.push(PartConfiguration {
@@ -503,5 +574,47 @@ Broken,100 + * ???
         let prev_count = doc_rt.configurations.len();
         assert!(import_configurations_csv(&mut doc_rt, bad_csv).is_err());
         assert_eq!(doc_rt.configurations.len(), prev_count);
+
+        // 6) Downstream parameter error (division by zero in dependent param) & invalid negative
+        // feature binding must both be rejected without mutating doc!
+        let mut dep_doc = PartDocument::empty("DownstreamCheck");
+        dep_doc.set_parameter("A", "10", "mm", "");
+        dep_doc.set_parameter("B", "100 / A", "mm", "");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sk_id = dep_doc.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let boss_id = dep_doc.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        dep_doc.bind_parameter(boss_id, "depth_mm", "A - 5");
+
+        let div0_csv = "ConfigName,A\nDivZero,0\n";
+        assert!(
+            import_configurations_csv(&mut dep_doc, div0_csv).is_err(),
+            "CSV causing downstream division-by-zero in parameter B must be rejected"
+        );
+        let neg_bind_csv = "ConfigName,A\nNegDepth,2\n";
+        assert!(
+            import_configurations_csv(&mut dep_doc, neg_bind_csv).is_err(),
+            "CSV causing bound depth_mm <= 0 must be rejected"
+        );
+        assert!(dep_doc.configurations.is_empty());
+
+        let valid_csv = "ConfigName,A\nValidRow,15\n";
+        let ok = import_configurations_csv(&mut dep_doc, valid_csv).expect("valid row");
+        assert_eq!(ok.configs_imported, 1);
     }
 }

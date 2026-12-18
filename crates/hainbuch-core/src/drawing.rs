@@ -2024,6 +2024,8 @@ fn pdf_escape(s: &str) -> String {
             'ß' => "ss",
             '–' => "-",
             'Ø' => "D",
+            '±' => "\\261",
+            '°' => "\\260",
             '(' => "\\(",
             ')' => "\\)",
             '\\' => "\\\\",
@@ -2552,12 +2554,12 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     push_obj(&format!(
         "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R >>\nendobj\n"
     ));
-    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
     push_obj(&format!(
         "5 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
         content.len()
     ));
-    push_obj("6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>\nendobj\n");
+    push_obj("6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>\nendobj\n");
 
     let xref_pos = pdf.len();
     let _ = write!(String::new(), "");
@@ -2587,6 +2589,8 @@ fn dxf_sanitize(s: &str) -> String {
             'ß' => out.push_str("ss"),
             '–' => out.push('-'),
             'Ø' => out.push_str("%%c"),
+            '±' => out.push_str("%%p"),
+            '°' => out.push_str("%%d"),
             '\n' | '\r' => out.push(' '),
             c if c.is_ascii() => out.push(c),
             _ => out.push(' '),
@@ -2709,6 +2713,23 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
     let bw = drw.sheet_width_mm - 26.0;
     let bh = drw.sheet_height_mm - 16.0;
     emit_rect(&mut dxf, "BORDER", 7, bx, by, bw, bh);
+
+    // Unverified draft header banner or immutable SHA-256 sign-off stamp (parity with SVG/PDF)
+    if !drw.approval_valid {
+        let banner_txt = if drw.config.approval.is_some() {
+            "ENTWURF / FREIGABE UNGUELTIG NACH AENDERUNG (NEUPRUEFUNG ERFORDERLICH)"
+        } else {
+            "ENTWURF / UNVERIFIZIERT (KEINE FERTIGUNGSFREIGABE)"
+        };
+        emit_text(&mut dxf, "BORDER", 1, bx + 3.0, by + 5.5, 2.8, banner_txt);
+    } else if let Some(ref sign) = drw.config.approval {
+        let short_fp: String = drw.content_fingerprint.chars().take(12).collect();
+        let stamp = format!(
+            "FERTIGUNGSFREIGABE REV. {} | {} | {} | SHA:{}",
+            sign.revision, sign.approver, sign.date_iso, short_fp
+        );
+        emit_text(&mut dxf, "BORDER", 3, bx + 3.0, by + 5.5, 2.5, &stamp);
+    }
 
     let (tb_company, tb_standard, _tb_hex, _tb_rgb, tb_extras) = resolve_title_block(&drw.config);
     let tb_w = 122.0;
@@ -4049,5 +4070,86 @@ mod tests {
             .count();
         assert_eq!(stale_tmps, 0, "atomic save must not leave .tmp files");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v481_dxf_draft_banner_and_plusminus_degree_symbols_in_dxf_and_pdf() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut drw_cfg = DrawingDocument::for_part(&doc);
+        drw_cfg.manual_dimensions.push(ManualDimension {
+            id: 1,
+            kind: ManualDimensionKind::Angle,
+            x1_mm: 50.0,
+            y1_mm: 50.0,
+            x2_mm: 80.0,
+            y2_mm: 50.0,
+            text_x_mm: 65.0,
+            text_y_mm: 45.0,
+            value_text: "45° ±0.5".into(),
+            tolerance_fit: "±0.1°".into(),
+        });
+
+        let drw_draft = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &drw_cfg,
+        );
+        assert!(!drw_draft.approval_valid);
+        let dxf_draft = export_drawing_dxf(&drw_draft);
+        assert!(
+            dxf_draft.contains("ENTWURF / UNVERIFIZIERT"),
+            "unapproved DXF must carry draft banner"
+        );
+        assert!(
+            dxf_draft.contains("45%%d %%p0.5 %%p0.1%%d"),
+            "DXF must encode degree as %%d and plus-minus as %%p, got snippet"
+        );
+
+        let pdf_bytes = export_drawing_pdf(&drw_draft);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(
+            pdf_str.contains("/Encoding /WinAnsiEncoding"),
+            "PDF fonts must specify WinAnsiEncoding"
+        );
+        assert!(
+            pdf_str.contains("45\\260 \\2610.5 \\2610.1\\260"),
+            "PDF must preserve Latin-1 degree (\\260) and plus-minus (\\261)"
+        );
+
+        // Approve drawing -> DXF banner switches from ENTWURF to FERTIGUNGSFREIGABE
+        drw_cfg.revision = "A".into();
+        drw_cfg
+            .approve_for_manufacturing(
+                "Pruefstelle",
+                "2026-12-18",
+                "Freigegeben",
+                DrawingApprovalChecklist {
+                    dimensions_verified: true,
+                    tolerances_verified: true,
+                    material_verified: true,
+                },
+                &drw_draft.model_fingerprint,
+            )
+            .expect("approve drawing");
+        let drw_ok = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &drw_cfg,
+        );
+        assert!(drw_ok.approval_valid);
+        let dxf_ok = export_drawing_dxf(&drw_ok);
+        assert!(!dxf_ok.contains("ENTWURF / UNVERIFIZIERT"));
+        assert!(
+            dxf_ok.contains("FERTIGUNGSFREIGABE REV. A"),
+            "approved DXF must emit FERTIGUNGSFREIGABE stamp"
+        );
     }
 }

@@ -296,8 +296,11 @@ mod ffi {
         fn boolean_common(a: &ShapeHandle, b: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
         fn unify_same_domain_shape(shape: &ShapeHandle) -> Result<UniquePtr<ShapeHandle>>;
 
-        fn new_shape_batch_builder() -> UniquePtr<ShapeBatchBuilder>;
-        fn add_shape_to_batch(batch: Pin<&mut ShapeBatchBuilder>, shape: &ShapeHandle);
+        fn new_shape_batch_builder() -> Result<UniquePtr<ShapeBatchBuilder>>;
+        fn add_shape_to_batch(
+            batch: Pin<&mut ShapeBatchBuilder>,
+            shape: &ShapeHandle,
+        ) -> Result<()>;
         fn fuse_many_shapes(
             base: &ShapeHandle,
             tools: &ShapeBatchBuilder,
@@ -841,18 +844,41 @@ impl PlaneFrame {
             return None;
         }
         let na = raw_na.normalize_or_zero();
-        let mut nb = raw_nb.normalize_or_zero();
+        let nb = raw_nb.normalize_or_zero();
         if na.length_squared() < 0.5 || nb.length_squared() < 0.5 {
             return None;
         }
-        if na.dot(nb) < 0.0 {
-            nb = -nb;
-        }
-        let n = (na + nb).normalize_or_zero();
+        let c = na.dot(nb);
+        let (origin, n) = if c.abs() >= 1.0 - 1e-6 {
+            // Parallel or anti-parallel planes: midpoint between origins with plane A's normal.
+            (oa * 0.5 + ob * 0.5, na)
+        } else {
+            // Non-parallel planes: exact angle bisector passing through their intersection line.
+            let line_dir = na.cross(nb);
+            let d2 = line_dir.length_squared();
+            let denom = 1.0 - c * c;
+            if !d2.is_finite() || d2 < 1e-12 || !denom.is_finite() || denom.abs() < 1e-12 {
+                return None;
+            }
+            let d_a = na.dot(oa);
+            let d_b = nb.dot(ob);
+            let alpha = (d_a - c * d_b) / denom;
+            let beta = (d_b - c * d_a) / denom;
+            let p0 = na * alpha + nb * beta;
+            let mid_ref = oa * 0.5 + ob * 0.5;
+            let origin = p0 + line_dir * (mid_ref.dot(line_dir) / d2);
+
+            let sum = na + nb;
+            let n_mid = if sum.length_squared() >= 1e-12 {
+                sum.normalize_or_zero()
+            } else {
+                (na - nb).normalize_or_zero()
+            };
+            (origin, n_mid)
+        };
         if !n.is_finite() || n.length_squared() < 0.5 {
             return None;
         }
-        let origin = oa * 0.5 + ob * 0.5;
         if !origin.is_finite() {
             return None;
         }
@@ -1265,9 +1291,9 @@ impl BrepSolid {
         if tools.is_empty() {
             return self.deep_copy();
         }
-        let mut batch = ffi::new_shape_batch_builder();
+        let mut batch = ffi::new_shape_batch_builder()?;
         for t in tools {
-            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner);
+            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner)?;
         }
         Ok(Self {
             inner: ffi::fuse_many_shapes(&self.inner, &batch)?,
@@ -1279,9 +1305,9 @@ impl BrepSolid {
         if tools.is_empty() {
             return self.deep_copy();
         }
-        let mut batch = ffi::new_shape_batch_builder();
+        let mut batch = ffi::new_shape_batch_builder()?;
         for t in tools {
-            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner);
+            ffi::add_shape_to_batch(batch.pin_mut(), &t.inner)?;
         }
         Ok(Self {
             inner: ffi::cut_many_shapes(&self.inner, &batch)?,
@@ -4693,6 +4719,246 @@ mod tests {
         assert!(
             (max_v - expected_minor).abs() < 0.15,
             "tilted circle projected minor semi-axis {max_v} should match cos(5°)*25={expected_minor}"
+        );
+    }
+
+    #[test]
+    fn v481_u32_max_ids_and_invalid_fillet_chamfer_rejected() {
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("box");
+
+        // u32::MAX must never wrap to -1 <= map.Extent() in any face/edge ID lookup
+        let err = bx
+            .delete_faces(&[u32::MAX])
+            .err()
+            .expect("delete_faces(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .move_face(u32::MAX, 2.0)
+            .err()
+            .expect("move_face(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .split_face(u32::MAX, &PlaneFrame::top().offset(10.0))
+            .err()
+            .expect("split_face(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .fillet(&[u32::MAX], 1.0)
+            .err()
+            .expect("fillet(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .chamfer(&[u32::MAX], 1.0)
+            .err()
+            .expect("chamfer(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .chamfer_two_dist(&[u32::MAX], 1.0, 2.0)
+            .err()
+            .expect("chamfer_two_dist(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .shell(&[u32::MAX], 1.0)
+            .err()
+            .expect("shell(u32::MAX) must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        assert!(bx.planar_face_frame(u32::MAX).is_none());
+        assert!(bx.cylindrical_face_tangent(u32::MAX, 0.0).is_none());
+        assert!(bx.measure_faces_distance(u32::MAX, 1).is_none());
+        assert!(bx.measure_faces_distance(1, u32::MAX).is_none());
+        assert!(bx
+            .project_face_boundary_2d(u32::MAX, PlaneFrame::top())
+            .is_empty());
+        assert!(bx
+            .project_edges_to_plane_2d(&[u32::MAX], PlaneFrame::top())
+            .is_empty());
+
+        // Out-of-bounds / invalid-only fillet & chamfer must return Err (never silent no-op)
+        let err = bx
+            .fillet(&[0, 99999], 1.0)
+            .err()
+            .expect("invalid-only fillet must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+
+        let err = bx
+            .chamfer(&[0, 99999], 1.0)
+            .err()
+            .expect("invalid-only chamfer must fail");
+        assert_eq!(err.code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn v481_midplane_non_parallel_lies_on_intersection_line_at_45_deg() {
+        // Two orthogonal cube faces: X = 10 (normal +X) and Y = 20 (normal +Y)
+        let plane_x = PlaneFrame {
+            origin: [10.0, 3.0, 4.0],
+            ..PlaneFrame::right()
+        };
+        let plane_y = PlaneFrame {
+            origin: [-5.0, 20.0, 12.0],
+            ..PlaneFrame::top()
+        };
+        let mp = PlaneFrame::midplane(&plane_x, &plane_y).expect("orthogonal midplane");
+
+        // Origin MUST lie ON BOTH planes (intersection line X=10, Y=20) with Z = avg(4, 12) = 8
+        assert!(
+            (mp.origin[0] - 10.0).abs() < 1e-9,
+            "midplane origin.x must lie on X=10, got {:?}",
+            mp.origin
+        );
+        assert!(
+            (mp.origin[1] - 20.0).abs() < 1e-9,
+            "midplane origin.y must lie on Y=20, got {:?}",
+            mp.origin
+        );
+        assert!(
+            (mp.origin[2] - 8.0).abs() < 1e-9,
+            "midplane origin.z should match midpoint projection Z=8, got {:?}",
+            mp.origin
+        );
+
+        let n = DVec3::from_array(mp.normal);
+        let u = DVec3::from_array(mp.u_axis);
+        let v = DVec3::from_array(mp.v_axis);
+        let cos45 = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (n.dot(DVec3::X) - cos45).abs() < 1e-9 && (n.dot(DVec3::Y) - cos45).abs() < 1e-9,
+            "midplane normal must bisect +X and +Y at 45 deg, got {n:?}"
+        );
+        assert!((u.length() - 1.0).abs() < 1e-9);
+        assert!((v.length() - 1.0).abs() < 1e-9);
+        assert!((n.length() - 1.0).abs() < 1e-9);
+        assert!((u.cross(v) - n).length() < 1e-9);
+
+        // Non-orthogonal angled planes (60 deg dihedral)
+        let tilted = PlaneFrame::top().offset(15.0).rotated_around_u(60.0);
+        let mp2 = PlaneFrame::midplane(&plane_x, &tilted).expect("angled midplane");
+        let o2 = DVec3::from_array(mp2.origin);
+        let na = DVec3::from_array(plane_x.normal);
+        let nb = DVec3::from_array(tilted.normal);
+        let n2 = DVec3::from_array(mp2.normal);
+        assert!(
+            na.dot(o2 - DVec3::from_array(plane_x.origin)).abs() < 1e-8,
+            "angled midplane origin must lie on plane A"
+        );
+        assert!(
+            nb.dot(o2 - DVec3::from_array(tilted.origin)).abs() < 1e-8,
+            "angled midplane origin must lie on plane B"
+        );
+        assert!(
+            (na.dot(n2) - nb.dot(n2)).abs() < 1e-9,
+            "angled midplane normal must equally bisect both normals"
+        );
+    }
+
+    #[test]
+    fn v481_partial_circular_pattern_uses_count_minus_one_spacing() {
+        // Place a 4x4x4 lug centered at (20, 2, 0) and pattern 3x over 180 deg around +Y:
+        // must land at 0 deg (+20, 2, 0), 90 deg (0, 2, -20), and 180 deg (-20, 2, 0).
+        let lug = BrepSolid::make_box([4.0, 4.0, 4.0], [18.0, 0.0, -2.0]).expect("lug");
+        let pat = lug
+            .circular_pattern([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 3, 180.0)
+            .expect("partial 180-deg circular pattern");
+        let props = pat.mass_properties();
+        assert_eq!(props.num_solids, 3);
+        assert!(
+            (props.bbox_min[0] - (-22.0)).abs() < 1e-2 && (props.bbox_max[0] - 22.0).abs() < 1e-2,
+            "180-deg 3-count pattern must span X=[-22, +22] (count-1 spacing), got bbox X=[{}, {}]",
+            props.bbox_min[0],
+            props.bbox_max[0]
+        );
+        let inside =
+            pat.classify_points_in_solid(&[[20.0, 2.0, 0.0], [0.0, 2.0, -20.0], [-20.0, 2.0, 0.0]]);
+        assert_eq!(
+            inside,
+            vec![true, true, true],
+            "all 3 instances must lie at 0, 90, 180 deg"
+        );
+    }
+
+    #[test]
+    fn v481_move_face_bore_preserves_coaxial_pin_knurl_cap_and_xcaf_shared_tshape() {
+        // 1) Concentric assembly body: base disc (R=25, y=-5..0) + outer ring (R=10..25, y=0..20)
+        //    + inner coaxial pin (R=4, y=0..20). Expanding bore R=10 -> 13 must preserve the pin!
+        let base =
+            BrepSolid::make_cylinder(25.0, 5.0, [0.0, -5.0, 0.0], [0.0, 1.0, 0.0]).expect("base");
+        let outer =
+            BrepSolid::make_cylinder(25.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("outer");
+        let bore =
+            BrepSolid::make_cylinder(10.0, 24.0, [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]).expect("bore");
+        let ring = outer.cut(&bore).expect("ring");
+        let pin =
+            BrepSolid::make_cylinder(4.0, 20.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("pin");
+        let body = base.fuse_many(&[&ring, &pin]).expect("body with pin");
+
+        let mesh = body.tessellate(0.25, 0.3);
+        let bore_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical && f.is_internal && (f.radius_mm - 10.0).abs() < 0.2)
+            .expect("internal bore face R=10");
+
+        let expanded = body
+            .move_face(bore_face.id, -3.0)
+            .expect("expand internal bore to R=13");
+        let pin_check = expanded.classify_points_in_solid(&[[0.0, 10.0, 0.0], [11.5, 10.0, 0.0]]);
+        assert_eq!(
+            pin_check,
+            vec![true, false],
+            "coaxial inner pin must survive bore expansion while R=11.5 is cleared"
+        );
+        let expected_vol = std::f64::consts::PI * 25.0_f64.powi(2) * 5.0
+            + std::f64::consts::PI * (25.0_f64.powi(2) - 13.0_f64.powi(2)) * 20.0
+            + std::f64::consts::PI * 4.0_f64.powi(2) * 20.0;
+        let actual_vol = expanded.mass_properties().volume_mm3;
+        assert!(
+            (actual_vol - expected_vol).abs() < 5.0,
+            "expanded bore + preserved pin volume mismatch: expected={expected_vol}, got={actual_vol}"
+        );
+        assert!(expanded.validate_geometry_report().is_valid);
+
+        // 2) Knurl helix turn cap (> 200 turns) cleanly rejected without DoS
+        let small_cyl =
+            BrepSolid::make_cylinder(2.0, 20.0, [0.0; 3], [0.0, 1.0, 0.0]).expect("small cylinder");
+        let knurl_err = small_cyl
+            .apply_knurl([0.0; 3], [0.0, 1.0, 0.0], 4.0, 5000.0, 1.0, 0.3, 1)
+            .err()
+            .expect("excessive helical knurl turns must be rejected");
+        assert_eq!(knurl_err.code, KernelErrorCode::InvalidInput);
+
+        // 3) XCAF assembly STEP export with two parts sharing identical BrepSolid (same TShape)
+        //    must keep both distinct names without overwriting each other!
+        let shared = BrepSolid::make_box([10.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("shared box");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hainbuch_v481_shared_tshape_{}.step",
+            std::process::id()
+        ));
+        let parts = [
+            AssemblyStepPart {
+                solid: &shared,
+                name: "Left_Jaw_Alpha".to_string(),
+                rgba: [0.9, 0.1, 0.1, 1.0],
+            },
+            AssemblyStepPart {
+                solid: &shared,
+                name: "Right_Jaw_Beta".to_string(),
+                rgba: [0.1, 0.2, 0.9, 1.0],
+            },
+        ];
+        BrepSolid::export_assembly_step(&tmp_path, "Shared_TShape_Asm", &parts)
+            .expect("shared TShape assembly STEP export");
+        let step_text = std::fs::read_to_string(&tmp_path).expect("read exported STEP");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(
+            step_text.contains("Left_Jaw_Alpha") && step_text.contains("Right_Jaw_Beta"),
+            "XCAF assembly STEP must preserve both distinct names for shared TShape parts"
         );
     }
 }

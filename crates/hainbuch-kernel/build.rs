@@ -145,7 +145,8 @@ fn main() {
     build.compile("hainbuch-occt-bridge");
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" || target_os == "linux" {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     }
 

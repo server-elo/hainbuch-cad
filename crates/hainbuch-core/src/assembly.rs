@@ -2297,6 +2297,313 @@ impl AssemblyDocument {
 /// around an arbitrary 3D axis) and evaluates exact OCCT volumetric collisions and minimum clearance
 /// at every frame.
 #[allow(clippy::too_many_arguments)]
+/// Solves 6-DOF SE(3) poses for free follower components under non-gear kinematic mates
+/// using Levenberg-Marquardt in quaternion tangent space (used per frame by `run_motion_study`).
+fn solve_kinematic_poses_lm(
+    mates: &[&AssemblyMate],
+    fixed_poses: &HashMap<ComponentId, Pose3D>,
+    free_ids: &[ComponentId],
+    init_free_poses: &[Pose3D],
+) -> (Vec<Pose3D>, f64, f64) {
+    const L_CHAR_MM: f64 = 50.0;
+    let mut free_poses = init_free_poses.to_vec();
+    let n_vars = free_ids.len() * 6;
+    if n_vars == 0 || mates.is_empty() {
+        return (free_poses, 0.0, 0.0);
+    }
+    let free_index: HashMap<ComponentId, usize> = free_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &cid)| (cid, i))
+        .collect();
+
+    let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
+        if let Some(&k) = free_index.get(&cid) {
+            poses[k]
+        } else {
+            fixed_poses[&cid]
+        }
+    };
+
+    let mate_default_axis = |kind: &MateKind| -> [f64; 3] {
+        match kind {
+            MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+            MateKind::Coincident { axis, .. }
+            | MateKind::Concentric { axis }
+            | MateKind::Distance { axis, .. }
+            | MateKind::Revolute { axis, .. }
+            | MateKind::Slider { axis, .. }
+            | MateKind::Parallel { axis }
+            | MateKind::Perpendicular { axis }
+            | MateKind::Angle { axis, .. }
+            | MateKind::LimitDistance { axis, .. }
+            | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+        }
+    };
+
+    let eval_residuals_with_bases = |poses: &[Pose3D],
+                                     frozen_bases: Option<&[([f64; 3], [f64; 3])]>|
+     -> (Vec<f64>, Vec<f64>, Vec<bool>) {
+        struct StepResBuf {
+            scaled: Vec<f64>,
+            raw: Vec<f64>,
+            is_ang: Vec<bool>,
+        }
+        impl StepResBuf {
+            fn lin(&mut self, v: f64) {
+                self.scaled.push(v);
+                self.raw.push(v);
+                self.is_ang.push(false);
+            }
+            fn ang(&mut self, v: f64) {
+                self.scaled.push(v * L_CHAR_MM);
+                self.raw.push(v);
+                self.is_ang.push(true);
+            }
+        }
+        let mut buf = StepResBuf {
+            scaled: Vec::new(),
+            raw: Vec::new(),
+            is_ang: Vec::new(),
+        };
+
+        for (mi, &mate) in mates.iter().enumerate() {
+            let pa_pose = eval_pose(poses, mate.comp_a);
+            let pb_pose = eval_pose(poses, mate.comp_b);
+            let default_axis = mate_default_axis(&mate.kind);
+            let anc_a = mate
+                .anchor_a
+                .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+            let anc_b = mate
+                .anchor_b
+                .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+            let wa_p = v3_add(pa_pose.t, pa_pose.q.rot_vec(anc_a.origin_mm));
+            let wb_p = v3_add(pb_pose.t, pb_pose.q.rot_vec(anc_b.origin_mm));
+            let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+            let wb_n = v3_norm(pb_pose.q.rot_vec(anc_b.axis));
+            let (ua, va) = if let Some(fb) = frozen_bases {
+                let u0 = fb[mi].0;
+                let d = v3_dot(u0, wa_n);
+                let u_proj = [
+                    u0[0] - d * wa_n[0],
+                    u0[1] - d * wa_n[1],
+                    u0[2] - d * wa_n[2],
+                ];
+                let u_len = v3_dot(u_proj, u_proj).sqrt();
+                if u_len > 1e-8 {
+                    let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len];
+                    (u, v3_cross(wa_n, u))
+                } else {
+                    ortho_basis(wa_n)
+                }
+            } else {
+                ortho_basis(wa_n)
+            };
+            let dp = v3_sub(wb_p, wa_p);
+
+            match &mate.kind {
+                MateKind::Rigid { offset_mm } => {
+                    let target = v3_add(wa_p, pa_pose.q.rot_vec(*offset_mm));
+                    let err_p = v3_sub(wb_p, target);
+                    for &e in &err_p {
+                        buf.lin(e);
+                    }
+                    let q_rel = pa_pose.q.conjugate().mul(pb_pose.q);
+                    let rv = q_rel.to_rotvec();
+                    for &r in &rv {
+                        buf.ang(r);
+                    }
+                }
+                MateKind::Coincident { offset_mm, .. } => {
+                    buf.lin(v3_dot(dp, wa_n) - *offset_mm);
+                    let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                    buf.ang(ea);
+                    buf.ang(eb);
+                }
+                MateKind::Concentric { .. } => {
+                    buf.lin(v3_dot(dp, ua));
+                    buf.lin(v3_dot(dp, va));
+                    let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                    buf.ang(ea);
+                    buf.ang(eb);
+                }
+                MateKind::Distance { distance_mm, .. } => {
+                    buf.lin(v3_dot(dp, wa_n) - *distance_mm);
+                }
+                MateKind::Revolute {
+                    axial_offset_mm, ..
+                } => {
+                    buf.lin(v3_dot(dp, ua));
+                    buf.lin(v3_dot(dp, va));
+                    buf.lin(v3_dot(dp, wa_n) - *axial_offset_mm);
+                    let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                    buf.ang(ea);
+                    buf.ang(eb);
+                }
+                MateKind::Slider { angle_deg, .. } => {
+                    buf.lin(v3_dot(dp, ua));
+                    buf.lin(v3_dot(dp, va));
+                    let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                    buf.ang(ea);
+                    buf.ang(eb);
+                    let rel_rad =
+                        twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+                    buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
+                }
+                MateKind::Parallel { .. } => {
+                    let [ea, eb] = axis_align_err(wa_n, wb_n, ua, va);
+                    buf.ang(ea);
+                    buf.ang(eb);
+                }
+                MateKind::Perpendicular { .. } => {
+                    buf.ang(v3_dot(wa_n, wb_n).clamp(-1.0, 1.0).asin());
+                }
+                MateKind::Angle { angle_deg, .. } => {
+                    let rel_rad =
+                        twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis);
+                    buf.ang(wrap_rad(rel_rad - angle_deg.to_radians()));
+                }
+                MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                    let rel = v3_dot(dp, wa_n);
+                    if rel < *min_mm {
+                        buf.lin(rel - *min_mm);
+                    } else if rel > *max_mm {
+                        buf.lin(rel - *max_mm);
+                    } else {
+                        buf.lin(0.0);
+                    }
+                }
+                MateKind::GearRatio { ratio, .. } => {
+                    let ta = shaft_spin_angle(pa_pose.q, anc_a.axis);
+                    let tb = shaft_spin_angle(pb_pose.q, anc_b.axis);
+                    buf.ang(wrap_rad(tb + ta * (*ratio)));
+                }
+            }
+        }
+        (buf.scaled, buf.raw, buf.is_ang)
+    };
+
+    let apply_tangent_step = |base: &[Pose3D], dx: &[f64]| -> Vec<Pose3D> {
+        let mut out = base.to_vec();
+        for k in 0..base.len() {
+            out[k].t[0] += dx[6 * k];
+            out[k].t[1] += dx[6 * k + 1];
+            out[k].t[2] += dx[6 * k + 2];
+            let w = [
+                dx[6 * k + 3] / L_CHAR_MM,
+                dx[6 * k + 4] / L_CHAR_MM,
+                dx[6 * k + 5] / L_CHAR_MM,
+            ];
+            out[k].q = Quat::from_rotvec(w).mul(out[k].q).normalized();
+        }
+        out
+    };
+
+    let mut lambda = 1e-4_f64;
+    for _iter in 0..45 {
+        let (r_cur, _, _) = eval_residuals_with_bases(&free_poses, None);
+        let m = r_cur.len();
+        if m == 0 {
+            break;
+        }
+        let max_r = r_cur.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_r < 1e-8 {
+            break;
+        }
+        let cost_cur: f64 = r_cur.iter().map(|v| v * v).sum();
+
+        let frozen_bases: Vec<([f64; 3], [f64; 3])> = mates
+            .iter()
+            .map(|&mate| {
+                let pa_pose = eval_pose(&free_poses, mate.comp_a);
+                let default_axis = mate_default_axis(&mate.kind);
+                let anc_a = mate
+                    .anchor_a
+                    .unwrap_or(MateAnchor::new([0.0; 3], default_axis));
+                let wa_n = v3_norm(pa_pose.q.rot_vec(anc_a.axis));
+                ortho_basis(wa_n)
+            })
+            .collect();
+        let eps = 1e-6_f64;
+        let mut jac = vec![0.0_f64; m * n_vars];
+        let mut dx = vec![0.0_f64; n_vars];
+        for c in 0..n_vars {
+            dx[c] = eps;
+            let pp = apply_tangent_step(&free_poses, &dx);
+            dx[c] = -eps;
+            let pm = apply_tangent_step(&free_poses, &dx);
+            dx[c] = 0.0;
+            let (rp, _, _) = eval_residuals_with_bases(&pp, Some(&frozen_bases));
+            let (rm, _, _) = eval_residuals_with_bases(&pm, Some(&frozen_bases));
+            let inv_2eps = 0.5 / eps;
+            for row in 0..m.min(rp.len()).min(rm.len()) {
+                jac[row * n_vars + c] = (rp[row] - rm[row]) * inv_2eps;
+            }
+        }
+
+        let mut h_mat = vec![0.0_f64; n_vars * n_vars];
+        let mut g_vec = vec![0.0_f64; n_vars];
+        for i in 0..n_vars {
+            let mut gs = 0.0;
+            for row in 0..m {
+                gs -= jac[row * n_vars + i] * r_cur[row];
+            }
+            g_vec[i] = gs;
+            for j in i..n_vars {
+                let mut s = 0.0;
+                for row in 0..m {
+                    s += jac[row * n_vars + i] * jac[row * n_vars + j];
+                }
+                h_mat[i * n_vars + j] = s;
+                h_mat[j * n_vars + i] = s;
+            }
+            h_mat[i * n_vars + i] += lambda;
+        }
+
+        let Some(mut dq) = solve_dense_linear(&mut h_mat, &mut g_vec, n_vars) else {
+            lambda = (lambda * 10.0).min(1e8);
+            continue;
+        };
+        let max_dq = dq.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_dq < 1e-10 {
+            break;
+        }
+        for k in 0..free_ids.len() {
+            let w_norm = (dq[6 * k + 3].powi(2) + dq[6 * k + 4].powi(2) + dq[6 * k + 5].powi(2))
+                .sqrt()
+                / L_CHAR_MM;
+            if w_norm > 0.7 {
+                let s = 0.7 / w_norm;
+                dq[6 * k + 3] *= s;
+                dq[6 * k + 4] *= s;
+                dq[6 * k + 5] *= s;
+            }
+        }
+        let poses_try = apply_tangent_step(&free_poses, &dq);
+        let (r_try, _, _) = eval_residuals_with_bases(&poses_try, None);
+        let cost_try: f64 = r_try.iter().map(|v| v * v).sum();
+        if cost_try < cost_cur {
+            free_poses = poses_try;
+            lambda = (lambda * 0.3).max(1e-10);
+        } else {
+            lambda = (lambda * 5.0).min(1e8);
+        }
+    }
+
+    let (_, r_raw, is_ang) = eval_residuals_with_bases(&free_poses, None);
+    let mut lin_res_mm = 0.0_f64;
+    let mut ang_res_deg = 0.0_f64;
+    for (v, &ang) in r_raw.iter().zip(is_ang.iter()) {
+        if ang {
+            ang_res_deg = ang_res_deg.max(v.abs().to_degrees());
+        } else {
+            lin_res_mm = lin_res_mm.max(v.abs());
+        }
+    }
+    (free_poses, lin_res_mm, ang_res_deg)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_motion_study(
     doc: &AssemblyDocument,
     component_id: &str,
@@ -2501,6 +2808,74 @@ pub fn run_motion_study(
         moving_comp_ids.insert(g.comp_id);
     }
 
+    // Discover non-gear kinematically coupled follower components reachable from driven/geared
+    // components via active non-GearRatio mates (Rigid, Coincident, Concentric, Distance,
+    // Revolute, Slider, Parallel, Perpendicular, Angle, LimitDistance).
+    let mut kinematic_follower_ids: Vec<ComponentId> = Vec::new();
+    {
+        let mut kin_visited: HashSet<ComponentId> = moving_comp_ids.clone();
+        let mut q_kin: VecDeque<ComponentId> = moving_comp_ids.iter().copied().collect();
+        while let Some(cur_id) = q_kin.pop_front() {
+            for mate in &base_doc.mates {
+                if mate.suppressed || matches!(mate.kind, MateKind::GearRatio { .. }) {
+                    continue;
+                }
+                let nbr_id = if mate.comp_a == cur_id {
+                    mate.comp_b
+                } else if mate.comp_b == cur_id {
+                    mate.comp_a
+                } else {
+                    continue;
+                };
+                if kin_visited.contains(&nbr_id) || *comp_fixed_map.get(&nbr_id).unwrap_or(&false) {
+                    continue;
+                }
+                let Some(&nbr_idx) = comp_id_to_idx.get(&nbr_id) else {
+                    continue;
+                };
+                if nbr_idx >= base_out.component_parts.len() {
+                    continue;
+                }
+                kin_visited.insert(nbr_id);
+                kinematic_follower_ids.push(nbr_id);
+                moving_comp_ids.insert(nbr_id);
+                q_kin.push_back(nbr_id);
+            }
+        }
+    }
+    let kinematic_follower_set: HashSet<ComponentId> =
+        kinematic_follower_ids.iter().copied().collect();
+    let active_comp_set: HashSet<ComponentId> = base_out.components.iter().map(|c| c.id).collect();
+    let kinematic_mates: Vec<&AssemblyMate> = base_doc
+        .mates
+        .iter()
+        .filter(|m| {
+            !m.suppressed
+                && !matches!(m.kind, MateKind::GearRatio { .. })
+                && active_comp_set.contains(&m.comp_a)
+                && active_comp_set.contains(&m.comp_b)
+                && (kinematic_follower_set.contains(&m.comp_a)
+                    || kinematic_follower_set.contains(&m.comp_b))
+        })
+        .collect();
+    let base_poses: HashMap<ComponentId, Pose3D> = base_out
+        .components
+        .iter()
+        .map(|c| {
+            (
+                c.id,
+                Pose3D {
+                    t: c.translation_mm,
+                    q: Quat::from_euler_xyz_deg(c.rotation_deg),
+                },
+            )
+        })
+        .collect();
+    let mut prev_kin_poses: Vec<Pose3D> = kinematic_follower_ids
+        .iter()
+        .map(|cid| base_poses[cid])
+        .collect();
+
     // Precompute static component bounding boxes & baseline static-vs-static interference/clearance
     let static_bboxes: Vec<([f64; 3], [f64; 3])> = base_out
         .component_parts
@@ -2546,24 +2921,34 @@ pub fn run_motion_study(
         };
         let value = start_val + (end_val - start_val) * frac;
 
-        let swept_res = match kind {
+        let base_driver_pose = base_poses[&target_comp_id];
+        let (swept_res, driver_step_pose) = match kind {
             MotionKind::TranslateMm => {
                 let delta = [dir[0] * value, dir[1] * value, dir[2] * value];
-                if is_zero_vec3(delta) {
+                let step_pose = Pose3D {
+                    t: v3_add(base_driver_pose.t, delta),
+                    q: base_driver_pose.q,
+                };
+                let res = if is_zero_vec3(delta) {
                     base_solid.deep_copy()
                 } else {
                     base_solid.transformed(delta, [0.0; 3])
-                }
+                };
+                (res, step_pose)
             }
             MotionKind::RotateDeg => {
                 if value.abs() < 1e-9 {
-                    base_solid.deep_copy()
+                    (base_solid.deep_copy(), base_driver_pose)
                 } else {
                     let rad = value.to_radians();
                     let q_rot = Quat::from_rotvec([dir[0] * rad, dir[1] * rad, dir[2] * rad]);
                     let euler = q_rot.to_euler_xyz_deg();
                     let t = v3_sub(axis_origin, q_rot.rot_vec(axis_origin));
-                    base_solid.transformed(t, euler)
+                    let step_pose = Pose3D {
+                        t: v3_add(t, q_rot.rot_vec(base_driver_pose.t)),
+                        q: q_rot.mul(base_driver_pose.q).normalized(),
+                    };
+                    (base_solid.transformed(t, euler), step_pose)
                 }
             }
         };
@@ -2582,7 +2967,7 @@ pub fn run_motion_study(
         // Transform GearRatio-coupled follower solids using exact Swing-Twist shaft spin measurement
         type MovingSolidEntry = (BrepSolid, ([f64; 3], [f64; 3]), String);
         let mut moving_map: HashMap<usize, MovingSolidEntry> =
-            HashMap::with_capacity(1 + coupled_gears.len());
+            HashMap::with_capacity(1 + coupled_gears.len() + kinematic_follower_ids.len());
         moving_map.insert(
             target_idx,
             (
@@ -2591,6 +2976,13 @@ pub fn run_motion_study(
                 comp_name.clone(),
             ),
         );
+        let mut fixed_poses_step = if !kinematic_follower_ids.is_empty() {
+            let mut m = base_poses.clone();
+            m.insert(target_comp_id, driver_step_pose);
+            m
+        } else {
+            HashMap::new()
+        };
         if kind == MotionKind::RotateDeg && !coupled_gears.is_empty() {
             let rad_total = value.to_radians();
             let n_sub = ((rad_total.abs() / std::f64::consts::FRAC_PI_4).ceil() as usize).max(1);
@@ -2609,8 +3001,9 @@ pub fn run_motion_study(
                 }
                 let theta_g = accum_spin * g.total_ratio;
                 let g_base = &base_out.component_parts[g.comp_idx].solid;
-                let g_res = if theta_g.abs() < 1e-9 {
-                    g_base.deep_copy()
+                let g_pose0 = base_poses[&g.comp_id];
+                let (g_res, g_step_pose) = if theta_g.abs() < 1e-9 {
+                    (g_base.deep_copy(), g_pose0)
                 } else {
                     let q_g = Quat::from_rotvec([
                         g.world_axis[0] * theta_g,
@@ -2619,8 +3012,15 @@ pub fn run_motion_study(
                     ]);
                     let euler_g = q_g.to_euler_xyz_deg();
                     let t_g = v3_sub(g.world_origin, q_g.rot_vec(g.world_origin));
-                    g_base.transformed(t_g, euler_g)
+                    let step_pose = Pose3D {
+                        t: v3_add(t_g, q_g.rot_vec(g_pose0.t)),
+                        q: q_g.mul(g_pose0.q).normalized(),
+                    };
+                    (g_base.transformed(t_g, euler_g), step_pose)
                 };
+                if !fixed_poses_step.is_empty() {
+                    fixed_poses_step.insert(g.comp_id, g_step_pose);
+                }
                 match g_res {
                     Ok(g_solid) => {
                         let g_mp = g_solid.mass_properties();
@@ -2637,6 +3037,58 @@ pub fn run_motion_study(
                         warnings.push(format!(
                             "Schritt {step_index}: Gekoppeltes Zahnrad '{}' Transformation fehlgeschlagen ({e})",
                             base_out.component_parts[g.comp_idx].name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Solve non-gear kinematic mate followers (Rigid, Coincident, Concentric, Distance,
+        // Revolute, Slider, Parallel, Perpendicular, Angle, LimitDistance) at this motion frame.
+        if !kinematic_follower_ids.is_empty() && !kinematic_mates.is_empty() {
+            let (solved_kin, lin_res_mm, ang_res_deg) = solve_kinematic_poses_lm(
+                &kinematic_mates,
+                &fixed_poses_step,
+                &kinematic_follower_ids,
+                &prev_kin_poses,
+            );
+            if lin_res_mm > 0.5 || ang_res_deg > 1.0 {
+                warnings.push(format!(
+                    "Schritt {step_index} (Wert={value:.3}): Kinematik-Verknüpfungen nicht vollständig erfüllt (lin={lin_res_mm:.2} mm, ang={ang_res_deg:.2} deg)."
+                ));
+            }
+            prev_kin_poses = solved_kin.clone();
+            for (k, &fid) in kinematic_follower_ids.iter().enumerate() {
+                let Some(&f_idx) = comp_id_to_idx.get(&fid) else {
+                    continue;
+                };
+                let p_base = base_poses[&fid];
+                let p_step = solved_kin[k];
+                let delta_q = p_step.q.mul(p_base.q.conjugate()).normalized();
+                let delta_t = v3_sub(p_step.t, delta_q.rot_vec(p_base.t));
+                let delta_euler = delta_q.to_euler_xyz_deg();
+                let f_base_solid = &base_out.component_parts[f_idx].solid;
+                let f_res = if is_zero_vec3(delta_t) && is_zero_vec3(delta_euler) {
+                    f_base_solid.deep_copy()
+                } else {
+                    f_base_solid.transformed(delta_t, delta_euler)
+                };
+                match f_res {
+                    Ok(f_solid) => {
+                        let f_mp = f_solid.mass_properties();
+                        moving_map.insert(
+                            f_idx,
+                            (
+                                f_solid,
+                                (f_mp.bbox_min, f_mp.bbox_max),
+                                base_out.component_parts[f_idx].name.clone(),
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Schritt {step_index}: Kinematik-Folgeteil '{}' Transformation fehlgeschlagen ({e})",
+                            base_out.component_parts[f_idx].name
                         ));
                     }
                 }
@@ -4906,6 +5358,99 @@ mod tests {
         assert!(
             bad_nan.validate().is_err(),
             "non-finite translation must be rejected"
+        );
+    }
+
+    #[test]
+    fn v481_motion_study_respects_non_gear_kinematic_mates() {
+        let mut cube = PartDocument::empty("Block20");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+        let sk_id = cube.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        cube.push_feature(
+            "Box",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        // Driver at X=0, rigidly mated Follower at X=+30, stationary Obstacle at X=+60 (10 mm gap from Follower).
+        // Translating Driver along +X by +20 mm MUST move Follower by +20 mm into Obstacle!
+        let mut asm = AssemblyDocument::empty("KinematicFollowerMotion");
+        let drv = asm.add_part_component(
+            "Driver",
+            "D-1",
+            cube.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        let fol = asm.add_part_component(
+            "Follower",
+            "F-1",
+            cube.clone(),
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.4, 0.7, 0.4],
+        );
+        let _obs = asm.add_part_component(
+            "Obstacle",
+            "O-1",
+            cube,
+            [60.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.9, 0.2, 0.2],
+        );
+        asm.add_mate(
+            "RigidLink",
+            drv,
+            fol,
+            MateKind::Rigid {
+                offset_mm: [30.0, 0.0, 0.0],
+            },
+        );
+
+        let mot = run_motion_study(
+            &asm,
+            "Driver",
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            MotionKind::TranslateMm,
+            0.0,
+            20.0,
+            5,
+        );
+        assert!(
+            !mot.frames[0].has_collision,
+            "baseline frame must be collision-free"
+        );
+        assert!(
+            mot.any_collision,
+            "kinematically mated Follower must move with Driver and collide with Obstacle"
+        );
+        assert!(
+            mot.frames
+                .last()
+                .unwrap()
+                .colliding_pairs
+                .iter()
+                .any(|(a, b)| (a == "Follower" && b == "Obstacle")
+                    || (a == "Obstacle" && b == "Follower")),
+            "expected Follower <-> Obstacle collision, got {:?}",
+            mot.frames.last().unwrap().colliding_pairs
         );
     }
 }

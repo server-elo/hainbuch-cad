@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v4.8.1] - 2026-12-18
+
+### Security
+- **Web CAD API Local File Read Prevention (`hainbuch-web`):**
+  - Validated every embedded `ImportedStep { path }` in `POST /api/doc` and recursive `ComponentSource::StepFile { path }` in `POST /api/assembly`, allowing only paths already present in the active document or canonicalized strictly inside the server's private `POST /api/import` `PrivateTempDir`, and rejecting arbitrary host filesystem paths with `403 Forbidden` (`forbidden_step_path`).
+- **Web SVG Preview Sanitizer XSS Fix (`hainbuch-web`):**
+  - Normalized XML tag comparison in `sanitizeSvgPreview` via `(el.localName || el.tagName || '').toLowerCase()` so case-sensitive `<foreignObject>` elements in `image/svg+xml` are reliably stripped.
+- **MCP CLI Strict Flag Validation (`hainbuch-agent`):**
+  - Extracted `parse_mcp_cli_args` to reject unknown flags (e.g., typoed `--workspace_root`) and missing values after `--workspace-root` or `--open` with stderr diagnostics and exit code `2`, preventing accidental unsandboxed startup.
+
+### Fixed
+- **OCCT FFI Exception Safety, Bounds Checks & Non-Destructive Booleans (`hainbuch-kernel`, `hainbuch-sketch`):**
+  - Converted throwing `cxx` FFI entry points (`new_shape_batch_builder`, `add_shape_to_batch`, and assembly STEP builders) to return `Result<...>` so C++ exceptions never cross `noexcept` FFI boundaries (`std::terminate()`).
+  - Replaced signed `int` map-extent casts across `TopTools_IndexedMapOfShape` lookups with safe unsigned bounds checks so `u32::MAX` IDs are cleanly rejected, and made `apply_fillet`/`apply_chamfer` return explicit `E_INVALID_INPUT` errors when zero valid edges are selected instead of silently returning an unmodified solid.
+  - Replaced all 2-argument destructive OCCT `BRepAlgoAPI_Fuse`/`Cut`/`Common` calls with `SetNonDestructive(Standard_True)` builders to avoid double-execution and in-place tolerance mutation.
+  - Fixed `PlaneFrame::midplane` for non-parallel planes to compute the exact bisector plane passing through the intersection line of both planes.
+  - Hardened OCCT curve extraction with per-edge `try/catch` and `IsNull()` guards, switched `move_face_shape` internal bore expansion to an annular sleeve cut (preserving coaxial inner pins), capped knurl helix turns (`<= 200`), fixed partial 3D circular pattern angular spacing (`count - 1`), copied shared XCAF STEP shapes with `BRepBuilderAPI_Copy`, and switched `build.rs` to `CARGO_CFG_TARGET_OS`.
+  - Fixed `ArcEqualRadius` residual scaling (`r1 - r2` in `mm`), added `Arc`/`Slot`/`Rectangle` support to `linear_pattern_all` and `circular_pattern_all`, and added `is_finite()` input guards in `hainbuch-sketch`.
+- **CAM 3+2/5-Axis Kinematics, FEM PCG & Core Engineering (`hainbuch-core`):**
+  - Implemented exact orthonormal 3+2 tilted-plane Euler decomposition for Fanuc `G68.2` intrinsic Z-X-Z (`I, J, K`) and Siemens `CYCLE800` / Heidenhain `PLANE SPATIAL` intrinsic Z-Y-X (`SPA, SPB, SPC`).
+  - Added Heidenhain `CYCL DEF 7.0 DATUM SHIFT` before `PLANE SPATIAL` and zero-datum reset after `PLANE RESET`, and fixed `CYCL DEF 200`/`207` Klartext continuation syntax (`~` placement, no block numbers on `Q`-parameter lines, clean signed formatting without `+-`).
+  - Fixed Siemens `CYCLE83` relative peck depth slot 7 (`FDPR`), emitted negative pitch `-pitch` for left-hand `CYCLE84` rigid tapping, and added mandatory safe Z clearance retract before `G69` and rotary axis homing in `OP3C`.
+  - Replaced absolute `1e-24` PCG breakdown thresholds across Voxel-Hex8, Tet4, and Tet10 FEM solvers with scale-invariant relative tolerances and explicit `is_finite()` `NaN`/`Inf` rejection so small loads (`1e-3 N`) converge cleanly, alongside multi-component rigid-body and modal convergence checks.
+  - Applied active `parameter_bindings` and emitted axial thread midpoints in `collect_resolved_explicit_threads_and_knurls`.
+  - Improved configuration material/baseline restoration, transitive DAG parent links across suppressed features, DXF approval/draft banner and `%%p`/`%%d` (plus PDF Latin-1 `±`/`°`) symbol preservation, deduplicated `.hcproj` `embed_step_file` ZIP entries, translation-invariant fillet recognition in `featureworks`, CSV design-table validation, and kinematic mate handling in `run_motion_study`.
+- **Desktop App Stability & Web UI State Guards (`hainbuch-app`, `hainbuch-web`):**
+  - Fixed 60-FPS GUI freeze on missed or failing OCCT section cuts by caching `cached_attempted` per `(mesh_revision, plane params)` key and resetting on parameter, revision, or `clear()` changes.
+  - Replaced all unchecked mesh slice indexing in `MeshBvh` and `pick_mesh_bvh`/`pick_marquee` with bounds-checked `.get(...)` lookups so malformed, partial, or empty meshes never panic.
+  - Preserved extracted `.hcproj` temporary directories while still referenced by either the active `PartDocument` or `AssemblyDocument` across `.hcasm` opens and MCP live-sync updates, and prevented `live_sync_watcher` from advancing `last_meta`/`watch_seq` on transient mid-write read/parse failures.
+  - Added `featureKindKey` support for unit variant `FeatureKind::DeepHeal` (`"Geometrie heilen"`), backend revision guards on cached section/assembly/drawing/CAM builds, frontend `femReqSeq` request-sequence guarding, and vertex-count-safe `clearFemOverlay()` in `hainbuch-web`.
+
+### Changed
+- **macOS `.dmg` Layout, Full `otool` Audit, Linux `libmvec` Portability & NSIS Hardening (`.github/workflows/build-windows.yml`, `installer/hainbuch-cad.nsi`):**
+  - Staged `Hainbuch CAD.app` together with an `/Applications` symlink inside `dist/dmg-stage/` so opening `Hainbuch-CAD-macOS-arm64.dmg` presents a standard drag-to-Applications layout.
+  - Hardened macOS pre-`codesign` `otool -L` verification to reject any non-system dylib reference outside `/usr/lib/`, `/System/Library/`, or `@executable_path/../Frameworks/` and assert every referenced Frameworks dylib exists in `Contents/Frameworks/`.
+  - Expanded Linux `SYSTEM_LIB_PREFIXES` with `libmvec.so`, `libgmodule-2.0`, `libharfbuzz`, `libpixman`, `libepoxy`, `libXft`, `libXinerama`, `libpcre`, `libffi`, `libuuid`, `libudev`, and `libsystemd` so glibc-coupled host desktop libraries are never copied into `lib/`.
+  - Hardened `installer/hainbuch-cad.nsi` with `SetRegView 64` in Install and Uninstall sections, explicit per-file `Delete` entries replacing wildcard `*.exe`/`*.ico`/`LICENSE-*` deletions, and updated default `PRODUCT_VERSION` to `4.8.1`.
+
+---
+
 ## [v4.8.0] - 2026-12-18
 
 ### Added

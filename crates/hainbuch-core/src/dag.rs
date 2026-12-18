@@ -18,7 +18,19 @@ impl DependencyGraph {
         let mut children: HashMap<FeatureId, Vec<FeatureId>> = HashMap::new();
         let existing_ids: HashSet<FeatureId> = features.iter().map(|f| f.id).collect();
 
-        let mut last_solid_id: Option<FeatureId> = None;
+        let mut last_active_solid_id: Option<FeatureId> = None;
+        let mut pending_suppressed_solids: Vec<FeatureId> = Vec::new();
+        let push_solid_parents =
+            |p: &mut Vec<FeatureId>,
+             last_active: Option<FeatureId>,
+             suppressed_solids: &[FeatureId]| {
+                if let Some(base) = last_active {
+                    p.push(base);
+                }
+                for &sid in suppressed_solids {
+                    p.push(sid);
+                }
+            };
 
         for node in features {
             let mut p = Vec::new();
@@ -36,9 +48,7 @@ impl DependencyGraph {
                 }
                 FeatureKind::SketchOnFace { .. } => {
                     produces_solid = false;
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::ExtrudeBoss { sketch_id, .. }
                 | FeatureKind::RevolveBoss { sketch_id, .. }
@@ -47,9 +57,7 @@ impl DependencyGraph {
                     if existing_ids.contains(sketch_id) {
                         p.push(*sketch_id);
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::ExtrudeCut { sketch_id, .. }
                 | FeatureKind::RevolveCut { sketch_id, .. } => {
@@ -57,9 +65,7 @@ impl DependencyGraph {
                     if existing_ids.contains(sketch_id) {
                         p.push(*sketch_id);
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::MultiSketchLoft { sketch_ids, .. } => {
                     produces_solid = true;
@@ -68,9 +74,7 @@ impl DependencyGraph {
                             p.push(*sid);
                         }
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::CircularBodyPattern { axis_ref, .. } => {
                     produces_solid = true;
@@ -79,9 +83,7 @@ impl DependencyGraph {
                             p.push(*aid);
                         }
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::HoleWizard { .. }
                 | FeatureKind::CircularHolePattern { .. }
@@ -100,9 +102,7 @@ impl DependencyGraph {
                 | FeatureKind::MoveFace { .. }
                 | FeatureKind::DeepHeal => {
                     produces_solid = true;
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::SplitFace {
                     plane_feature_id, ..
@@ -113,9 +113,7 @@ impl DependencyGraph {
                             p.push(*pid);
                         }
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::BooleanCombine {
                     secondary_sketch_id,
@@ -125,17 +123,13 @@ impl DependencyGraph {
                     if existing_ids.contains(secondary_sketch_id) {
                         p.push(*secondary_sketch_id);
                     }
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::LoftConic { .. }
                 | FeatureKind::SweepPipe { .. }
                 | FeatureKind::ImportedStep { .. } => {
                     produces_solid = true;
-                    if let Some(base) = last_solid_id {
-                        p.push(base);
-                    }
+                    push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::RefPlane { definition, .. } => {
                     produces_solid = false;
@@ -151,9 +145,11 @@ impl DependencyGraph {
                         Some(RefPlaneDef::ParallelToFace { .. })
                         | Some(RefPlaneDef::MidplaneBetweenFaces { .. })
                         | Some(RefPlaneDef::TangentToCylinder { .. }) => {
-                            if let Some(base) = last_solid_id {
-                                p.push(base);
-                            }
+                            push_solid_parents(
+                                &mut p,
+                                last_active_solid_id,
+                                &pending_suppressed_solids,
+                            );
                         }
                         _ => {}
                     }
@@ -171,11 +167,15 @@ impl DependencyGraph {
             parents.insert(node.id, p);
             children.entry(node.id).or_default();
 
-            if produces_solid
-                && !node.suppressed
-                && (Self::creates_base_solid(&node.kind) || last_solid_id.is_some())
-            {
-                last_solid_id = Some(node.id);
+            let has_prior_solid =
+                last_active_solid_id.is_some() || !pending_suppressed_solids.is_empty();
+            if produces_solid && (Self::creates_base_solid(&node.kind) || has_prior_solid) {
+                if node.suppressed {
+                    pending_suppressed_solids.push(node.id);
+                } else {
+                    last_active_solid_id = Some(node.id);
+                    pending_suppressed_solids.clear();
+                }
             }
         }
 
@@ -648,6 +648,19 @@ mod tests {
         assert!(
             DependencyGraph::can_delete(&doc.features, boss_id).is_err(),
             "deleting sole base solid must be blocked even when downstream body-mods are suppressed"
+        );
+        // Transitive topological parent links across suppressed intermediate feature (Hole) MUST be preserved!
+        assert!(
+            DependencyGraph::can_delete(&doc.features, hole_id).is_err(),
+            "deleting suppressed intermediate feature Hole must remain blocked while EdgeFillet depends on it"
+        );
+        assert!(
+            DependencyGraph::can_move(&doc.features, fillet_id, 2).is_err(),
+            "moving EdgeFillet before suppressed intermediate Hole must remain blocked"
+        );
+        assert!(
+            DependencyGraph::can_move(&doc.features, hole_id, 3).is_err(),
+            "moving suppressed intermediate Hole after EdgeFillet must remain blocked"
         );
     }
 }

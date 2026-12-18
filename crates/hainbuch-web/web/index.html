@@ -1479,27 +1479,26 @@ function sanitizeSvgPreview(rawSvg) {
     return null;
   }
   const svgEl = parsed.documentElement;
-  if (!svgEl || svgEl.tagName.toLowerCase() !== 'svg') {
+  if (!svgEl || (svgEl.localName || svgEl.tagName || '').toLowerCase() !== 'svg') {
     return null;
   }
-  const forbiddenTags = ['script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta'];
-  for (const tag of forbiddenTags) {
-    for (const el of Array.from(svgEl.getElementsByTagName(tag))) {
-      el.remove();
-    }
-    for (const el of Array.from(svgEl.getElementsByTagNameNS('*', tag))) {
+  const forbiddenTags = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta']);
+  for (const el of Array.from(svgEl.querySelectorAll('*'))) {
+    const tag = (el.localName || el.tagName || '').toLowerCase();
+    if (forbiddenTags.has(tag)) {
       el.remove();
     }
   }
   const allNodes = [svgEl, ...Array.from(svgEl.querySelectorAll('*'))];
   for (const node of allNodes) {
     for (const attr of Array.from(node.attributes)) {
-      const name = attr.name.toLowerCase();
+      const name = (attr.name || '').toLowerCase();
+      const local = (attr.localName || attr.name || '').toLowerCase();
       const val = attr.value.trim().toLowerCase();
-      if (name.startsWith('on')) {
+      if (name.startsWith('on') || local.startsWith('on')) {
         node.removeAttribute(attr.name);
       } else if (
-        (name === 'href' || name === 'xlink:href' || name === 'src') &&
+        (name === 'href' || name === 'xlink:href' || local === 'href' || name === 'src' || local === 'src') &&
         (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html'))
       ) {
         node.removeAttribute(attr.name);
@@ -1546,6 +1545,10 @@ function clampRollbackCount(doc) {
   const len = Array.isArray(doc.features) ? doc.features.length : 0;
   if (doc.rollback_count > len) doc.rollback_count = len;
   else if (doc.rollback_count < 0) doc.rollback_count = 0;
+}
+
+function featureKindKey(kind) {
+  return typeof kind === 'string' ? kind : Object.keys(kind || {})[0];
 }
 
 const vp = document.getElementById('viewport');
@@ -1758,6 +1761,7 @@ let camReqSeq = 0;
 let presetReqSeq = 0;
 let sectionReqSeq = 0;
 let docReqSeq = 0;
+let femReqSeq = 0;
 
 let currentFem = null;
 let basePositionsBackup = null;
@@ -2553,7 +2557,8 @@ function clearGeometrySelection() {
 
 function manipSpecForFeature(f) {
   if (!f || !currentState?.doc || f.suppressed) return null;
-  const kKey = Object.keys(f.kind)[0], k = f.kind[kKey];
+  const kKey = featureKindKey(f.kind), k = (f.kind && typeof f.kind === 'object') ? f.kind[kKey] : null;
+  if (!k) return null;
   if (kKey === 'ExtrudeBoss' || kKey === 'ExtrudeCut') {
     const skNode = currentState.doc.features.find(x => x.id === k.sketch_id && x.kind.Sketch);
     if (!skNode) return null;
@@ -2644,6 +2649,10 @@ function updateScene(state, fit = false) {
   currentState = state;
   if (solidMesh) { scene.remove(solidMesh); solidMesh.geometry.dispose(); solidMesh.material.dispose(); solidMesh = null; }
   if (edgeLines) { scene.remove(edgeLines); edgeLines.geometry.dispose(); edgeLines.material.dispose(); edgeLines = null; }
+  basePositionsBackup = null;
+  baseColorsBackup = null;
+  currentFem = null;
+  document.getElementById('fem-legend').classList.remove('visible');
 
   const m = state.mesh;
   const sec = state.section || { enabled: false, axis: 'Z', offset_mm: 0 };
@@ -2780,6 +2789,7 @@ function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeo
 async function pushDocNow() {
   if (!currentState) return;
   clampRollbackCount(currentState.doc);
+  femReqSeq++;
   const reqSeq = ++docReqSeq;
   const r = await fetch('/api/doc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentState.doc) });
   if (!r.ok || reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
@@ -2789,7 +2799,7 @@ async function pushDocNow() {
 }
 
 function featureIconSvg(kind) {
-  const k = Object.keys(kind)[0];
+  const k = featureKindKey(kind);
   const map = {
     Sketch: '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="10" height="10" rx="1" fill="rgba(21,94,194,0.16)" stroke="#155ec2" stroke-width="1.3"/><path d="M8 10l5-5 1.5 1.5-5 5H8z" fill="#c8102e"/></svg>',
     ExtrudeBoss: '<svg viewBox="0 0 16 16"><polygon points="2,7 8,4 14,7 8,10" fill="#e2e8f0" stroke="#1e293b" stroke-width="1.1"/><polygon points="2,7 8,10 8,14 2,11" fill="#cbd5e1" stroke="#1e293b" stroke-width="1.1"/><polygon points="14,7 8,10 8,14 14,11" fill="#94a3b8" stroke="#1e293b" stroke-width="1.1"/><path d="M8 6.5V1.5M6 3.5L8 1.5l2 2" fill="none" stroke="#15803d" stroke-width="1.5"/></svg>',
@@ -2809,6 +2819,7 @@ function featureIconSvg(kind) {
     Rib: '<svg viewBox="0 0 16 16"><path d="M3 13V3h2v10h8v1H3z" fill="#cbd5e1" stroke="#1e293b" stroke-width="1"/><polygon points="5,5 12,12 9.5,12 5,7.5" fill="rgba(217,119,6,0.35)" stroke="#b45309" stroke-width="1"/></svg>',
     MultiSketchLoft: '<svg viewBox="0 0 16 16"><polygon points="2.5,12.5 5,3.5 11,3.5 13.5,12.5" fill="rgba(21,94,194,0.18)" stroke="#155ec2" stroke-width="1.2"/></svg>',
     ImportedStep: '<svg viewBox="0 0 16 16"><path d="M3 2h7l3 3v9H3z" fill="#cbd5e1" stroke="#1e293b" stroke-width="1.1"/><rect x="2.5" y="8.5" width="11" height="4.5" rx="1" fill="#155ec2"/></svg>',
+    DeepHeal: '<svg viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="2.5" fill="rgba(21,128,61,0.14)" stroke="#15803d" stroke-width="1.2"/><path d="M8 4.5v7M4.5 8h7" stroke="#c8102e" stroke-width="2" stroke-linecap="round"/></svg>',
     RefPlane: '<svg viewBox="0 0 16 16"><polygon points="2,11 6,3.5 14,5.5 10,13" fill="rgba(21,94,194,0.22)" stroke="#155ec2" stroke-width="1.2"/></svg>',
     RefAxis: '<svg viewBox="0 0 16 16"><line x1="8" y1="1.5" x2="8" y2="14.5" stroke="#155ec2" stroke-width="1.4" stroke-dasharray="3 1.5 1 1.5"/><circle cx="8" cy="8" r="1.8" fill="#c8102e"/></svg>',
     RefPoint: '<svg viewBox="0 0 16 16"><path d="M8 2v4M8 10v4M2 8h4M10 8h4" stroke="#155ec2" stroke-width="1.2"/><circle cx="8" cy="8" r="2" fill="#c8102e"/></svg>',
@@ -2816,7 +2827,7 @@ function featureIconSvg(kind) {
   return map[k] || '<svg viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="#cbd5e1" stroke="#1e293b" stroke-width="1.2"/></svg>';
 }
 function kindLabelDe(k) {
-  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import', RefPlane:'Bezugsebene', RefAxis:'Bezugsachse', RefPoint:'Bezugspunkt' })[k] || k;
+  return ({ Sketch:'Skizze', ExtrudeBoss:'Linear austragen', ExtrudeCut:'Ausgetragener Schnitt', HoleWizard:'ISO-Bohrung', CircularHolePattern:'Lochkreis', Fillet:'Verrundung', Chamfer:'Fase', Shell:'Wandung', LoftConic:'Ausformung', RevolveBoss:'Rotation', MirrorBody:'Spiegeln', SweepPipe:'3D-Sweep / Rohr', Draft:'Formschräge', LinearPattern:'Lineares Muster', CircularBodyPattern:'Kreismuster', Rib:'Verstärkungsrippe', MultiSketchLoft:'Multi-Skizzen-Loft', ImportedStep:'STEP-Import', DeepHeal:'Geometrie heilen', RefPlane:'Bezugsebene', RefAxis:'Bezugsachse', RefPoint:'Bezugspunkt' })[k] || k;
 }
 function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.id === selectedFeatureId) || null; }
 
@@ -2919,7 +2930,7 @@ function renderUI() {
     const cb = document.createElement('input');
     cb.type = 'checkbox'; cb.checked = !f.suppressed; cb.style.accentColor = '#c8102e';
     cb.onclick = (e) => { e.stopPropagation(); pushUndoSnapshot(); f.suppressed = !cb.checked; pushDocNow(); };
-    const code = document.createElement('span'); code.className = 'feat-ico'; code.innerHTML = featureIconSvg(f.kind); code.title = kindLabelDe(Object.keys(f.kind)[0]);
+    const code = document.createElement('span'); code.className = 'feat-ico'; code.innerHTML = featureIconSvg(f.kind); code.title = kindLabelDe(featureKindKey(f.kind));
     const lbl = document.createElement('span'); lbl.textContent = f.name; lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
     lbl.ondblclick = (e) => {
       e.stopPropagation();
@@ -3081,11 +3092,20 @@ function renderProps() {
     box.textContent = 'Wähle eine Ebene oder Bauteilfläche im 3D-Raum zum Skizzieren, oder klicke ein Feature im Modellbaum.';
     return;
   }
-  const kindKey = Object.keys(f.kind)[0], k = f.kind[kindKey];
+  const kindKey = featureKindKey(f.kind), k = (f.kind && typeof f.kind === 'object') ? f.kind[kindKey] : null;
   const title = document.createElement('div');
   title.style.cssText = 'font-weight:700;font-size:12.5px;margin-bottom:10px;color:var(--text);padding-bottom:6px;border-bottom:1px solid var(--border)';
   title.textContent = `${f.name} — ${kindLabelDe(kindKey)}`;
   box.appendChild(title);
+
+  if (kindKey === 'DeepHeal') {
+    const info = document.createElement('div');
+    info.style.cssText = 'font-size:11px;color:var(--text-3);line-height:1.45';
+    info.textContent = 'Automatische mehrstufige Geometrieheilung (Toleranz-Fix, Flächen-Nähen & Solid-Rekonstruktion).';
+    box.appendChild(info);
+    return;
+  }
+  if (!k) return;
 
   if (kindKey === 'Sketch') {
     k.plane.angle_deg = k.plane.angle_deg || 0;
@@ -3492,7 +3512,7 @@ renderer.domElement.addEventListener('pointerup', e => {
 
   const hud = document.getElementById('pick-hud');
   const multi = e.ctrlKey || e.metaKey || e.shiftKey;
-  const activeFeat = activeFeatureNode(), activeKey = activeFeat ? Object.keys(activeFeat.kind)[0] : null;
+  const activeFeat = activeFeatureNode(), activeKey = activeFeat ? featureKindKey(activeFeat.kind) : null;
 
   const pickedEdge = pick3DEdge(e.clientX, e.clientY, (activeKey === 'Fillet' || activeKey === 'Chamfer') ? 14 : 7);
   if (pickedEdge && !measureMode) {
@@ -3906,6 +3926,7 @@ async function loadPreset(ep) {
   const reqSeq = ++presetReqSeq;
   const myDocSeq = ++docReqSeq;
   sectionReqSeq++;
+  femReqSeq++;
   clearCamOverlay();
   currentCam = null;
   exitSketchMode(); hideContextMenu();
@@ -3942,7 +3963,8 @@ document.getElementById('v-edges').onclick = (e) => { showEdges = !showEdges; e.
 document.getElementById('v-planes').onclick = (e) => { showPlanes = !showPlanes; e.currentTarget.classList.toggle('active', showPlanes); planesGroup.visible = showPlanes; };
 document.getElementById('v-wire').onclick = (e) => { wireframeOnly = !wireframeOnly; e.currentTarget.classList.toggle('active', wireframeOnly); if (solidMesh) solidMesh.visible = !wireframeOnly; if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
 
-async function pushSectionNow() {
+async function pushSectionNow(invalidateFem = true) {
+  if (invalidateFem) femReqSeq++;
   const reqSeq = ++sectionReqSeq;
   const r = await fetch('/api/section', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sectionConfig) });
   if (!r.ok || reqSeq !== sectionReqSeq) return;
@@ -4134,8 +4156,8 @@ function renderAssemblyDrawer(asm) {
     const top = document.createElement('div'); top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-weight:600';
     top.textContent = m.name;
     card.appendChild(top);
-    const kindKey = Object.keys(m.kind)[0], kv = m.kind[kindKey];
-    if (kindKey === 'Distance' || kindKey === 'Slider' || kindKey === 'Revolute') {
+    const kindKey = featureKindKey(m.kind), kv = (m.kind && typeof m.kind === 'object') ? m.kind[kindKey] : null;
+    if (kv && (kindKey === 'Distance' || kindKey === 'Slider' || kindKey === 'Revolute')) {
       const fld = kindKey === 'Distance' ? 'distance_mm' : (kindKey === 'Slider' ? 'travel_mm' : 'angle_deg');
       const unit = kindKey === 'Revolute' ? '°' : 'mm';
       const min = kindKey === 'Revolute' ? -180 : -60, max = kindKey === 'Revolute' ? 180 : 100;
@@ -4240,14 +4262,16 @@ function jetColor(t) {
 }
 
 function applyFemOverlay() {
-  if (!solidMesh || !currentFem || !basePositionsBackup) return;
+  if (!solidMesh || !solidMesh.geometry || !currentFem || !basePositionsBackup || !baseColorsBackup) return;
   const geom = solidMesh.geometry;
   const posAttr = geom.getAttribute('position');
   const colAttr = geom.getAttribute('color');
+  if (!posAttr || !colAttr || posAttr.array.length !== basePositionsBackup.length || colAttr.array.length !== baseColorsBackup.length) return;
   const scale = parseFloat(document.getElementById('fem-scale').value) || 0;
   const maxVm = Math.max(currentFem.max_von_mises_mpa, 1e-4);
-  const vms = currentFem.vertex_von_mises_mpa;
-  const disps = currentFem.vertex_displacements;
+  const vms = currentFem.vertex_von_mises_mpa || [];
+  const disps = currentFem.vertex_displacements || [];
+  if (vms.length !== posAttr.count || disps.length !== posAttr.count) return;
   for (let i = 0; i < posAttr.count; i++) {
     const d = disps[i] || [0, 0, 0];
     posAttr.setXYZ(i, basePositionsBackup[3*i] + d[0]*scale, basePositionsBackup[3*i+1] + d[1]*scale, basePositionsBackup[3*i+2] + d[2]*scale);
@@ -4259,19 +4283,35 @@ function applyFemOverlay() {
 }
 
 function clearFemOverlay() {
+  femReqSeq++;
   currentFem = null;
   document.getElementById('fem-legend').classList.remove('visible');
-  if (solidMesh && basePositionsBackup && baseColorsBackup) {
-    solidMesh.geometry.getAttribute('position').array.set(basePositionsBackup);
-    solidMesh.geometry.getAttribute('color').array.set(baseColorsBackup);
-    solidMesh.geometry.getAttribute('position').needsUpdate = true;
-    solidMesh.geometry.getAttribute('color').needsUpdate = true;
+  if (solidMesh && solidMesh.geometry && basePositionsBackup && baseColorsBackup) {
+    const posAttr = solidMesh.geometry.getAttribute('position');
+    const colAttr = solidMesh.geometry.getAttribute('color');
+    if (posAttr && posAttr.array && posAttr.array.length === basePositionsBackup.length) {
+      posAttr.array.set(basePositionsBackup);
+      posAttr.needsUpdate = true;
+    }
+    if (colAttr && colAttr.array && colAttr.array.length === baseColorsBackup.length) {
+      colAttr.array.set(baseColorsBackup);
+      colAttr.needsUpdate = true;
+    }
   }
 }
 
 document.getElementById('btn-fem-run').onclick = async () => {
+  const reqSeq = ++femReqSeq;
   const sumEl = document.getElementById('fem-summary');
   sumEl.innerHTML = '<span style="font-size:11px;font-weight:600">Löse 3D-FEM-Steifigkeitsmatrix (PCG)…</span>';
+  if (sectionConfig.enabled) {
+    sectionConfig.enabled = false;
+    document.getElementById('v-sec').classList.remove('active');
+    document.getElementById('btn-eval-section').classList.remove('active');
+    document.getElementById('section-hud').style.display = 'none';
+    await pushSectionNow(false);
+    if (reqSeq !== femReqSeq) return;
+  }
   const cfg = {
     grid_resolution: 11,
     fixed_side: document.getElementById('fem-fixed').value,
@@ -4280,14 +4320,17 @@ document.getElementById('btn-fem-run').onclick = async () => {
     material: document.getElementById('fem-mat').value,
   };
   const r = await fetch('/api/fem/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  if (reqSeq !== femReqSeq) return;
   if (!r.ok) { sumEl.textContent = 'FEM-Fehler: kein 3D-Bauteil.'; return; }
-  currentFem = await r.json();
-  if (currentFem.status && currentFem.status !== 'Valid') {
+  const femData = await r.json();
+  if (reqSeq !== femReqSeq) return;
+  if (femData.status && femData.status !== 'Valid') {
     clearFemOverlay();
-    const errMsg = (currentFem.errors && currentFem.errors[0]) || currentFem.status;
+    const errMsg = (femData.errors && femData.errors[0]) || femData.status;
     sumEl.innerHTML = `<span style="font-size:11px;font-weight:700;color:var(--red)">FEM-Abbruch: ${escapeHtmlGlobal(errMsg)}</span>`;
     return;
   }
+  currentFem = femData;
   applyFemOverlay();
   const sfColor = currentFem.min_safety_factor < 1.5 ? 'var(--red)' : '#15803d';
   sumEl.innerHTML = `<span class="tnum" style="font-size:11px;font-weight:600">Max σ<sub>vM</sub>: <b>${escapeHtmlGlobal(fmtDe(currentFem.max_von_mises_mpa, 1))} MPa</b> · Max u: <b>${escapeHtmlGlobal(fmtDe(currentFem.max_displacement_mm, 4))} mm</b> · SF: <b style="color:${sfColor}">${escapeHtmlGlobal(fmtDe(currentFem.min_safety_factor, 2))}</b> (${escapeHtmlGlobal(Math.round(currentFem.elapsed_ms))} ms)</span>`;
@@ -4407,6 +4450,7 @@ if (btnCadImport && inputCadImport) {
     const myDocSeq = ++docReqSeq;
     presetReqSeq++;
     sectionReqSeq++;
+    femReqSeq++;
     clearCamOverlay();
     currentCam = null;
     const buf = await file.arrayBuffer();
