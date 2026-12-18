@@ -266,6 +266,131 @@ pub struct ManualDimension {
     pub value_text: String,
     #[serde(default)]
     pub tolerance_fit: String,
+    /// Optional TNP face key anchoring this dimension associatively to a 3D B-Rep face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+}
+
+impl ManualDimension {
+    /// Formats the dimension label, automatically expanding ISO 286 tolerance codes (e.g. `H7`, `g6`, `H7/g6`)
+    /// into explicit upper/lower limit deviations in mm.
+    pub fn formatted_label(&self) -> String {
+        let fit = self.tolerance_fit.trim();
+        if fit.is_empty() {
+            return format!("{}{}", self.kind.prefix(), self.value_text);
+        }
+        let numeric_str: String = self
+            .value_text
+            .trim()
+            .trim_start_matches(['Ø', 'R', 'M', ' '])
+            .replace(',', ".");
+        if let Ok(nom) = numeric_str.parse::<f64>() {
+            if let Some(expanded) = crate::iso286::format_drawing_iso286_callout(nom, fit) {
+                return format!("{}{} {}", self.kind.prefix(), self.value_text, expanded);
+            }
+        }
+        format!("{}{} {}", self.kind.prefix(), self.value_text, fit)
+    }
+}
+
+/// Assembly BOM position balloon callout (`Positionsnummer` with leader line on 2D drawing).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalloonCallout {
+    pub item_no: usize,
+    /// Target anchor point on the component geometry (sheet mm).
+    pub target_x_mm: f64,
+    pub target_y_mm: f64,
+    /// Center of the circular position balloon (sheet mm).
+    pub balloon_x_mm: f64,
+    pub balloon_y_mm: f64,
+}
+
+/// ISO 128 material-specific section hatching style.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Iso128HatchStyle {
+    pub spacing_mm: f64,
+    pub cross_hatch: bool,
+    pub double_line: bool,
+}
+
+impl Iso128HatchStyle {
+    pub fn for_material_name(material: &str) -> Self {
+        let m = material.to_lowercase();
+        if m.contains("alu") {
+            Self {
+                spacing_mm: 3.2,
+                cross_hatch: false,
+                double_line: false,
+            }
+        } else if m.contains("kunststoff")
+            || m.contains("pom")
+            || m.contains("peek")
+            || m.contains("pa6")
+        {
+            Self {
+                spacing_mm: 2.8,
+                cross_hatch: true,
+                double_line: false,
+            }
+        } else if m.contains("messing") || m.contains("bronze") || m.contains("kupfer") {
+            Self {
+                spacing_mm: 2.6,
+                cross_hatch: false,
+                double_line: true,
+            }
+        } else {
+            // Steel / Cast iron default ISO 128 45-degree hatch
+            Self {
+                spacing_mm: 2.2,
+                cross_hatch: false,
+                double_line: false,
+            }
+        }
+    }
+}
+
+/// Exports a STEP AP242 file with embedded ISO-GPS PMI metadata (GD&T, ISO 286 fits,
+/// surface roughness, general tolerances, and detected ISO threads).
+pub fn export_step_ap242_with_pmi(
+    solid: &BrepSolid,
+    drw: &DrawingOutput,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    solid
+        .export_step(path)
+        .map_err(|e| format!("STEP AP242 Export fehlgeschlagen: {e}"))?;
+    let mut step_txt = std::fs::read_to_string(path)
+        .map_err(|e| format!("STEP-Datei konnte für PMI-Anreicherung nicht gelesen werden: {e}"))?;
+    let mut pmi = String::from("\n/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN\n");
+    let _ = writeln!(pmi, "PART: {}", drw.config.title);
+    let _ = writeln!(pmi, "PART_NUMBER: {}", drw.config.part_number);
+    let _ = writeln!(pmi, "REVISION: {}", drw.config.revision);
+    let _ = writeln!(pmi, "MATERIAL: {}", drw.material_name);
+    let _ = writeln!(pmi, "GENERAL_TOLERANCE: {}", drw.config.general_tolerance);
+    let _ = writeln!(pmi, "SURFACE_FINISH: {}", drw.config.surface_finish);
+    for g in &drw.config.gdt_callouts {
+        let _ = writeln!(
+            pmi,
+            "GDT: {} | {:.4} mm | DATUM={} | {}",
+            g.symbol.ascii_code(),
+            g.tolerance_mm,
+            g.datum,
+            g.note
+        );
+    }
+    for m in &drw.config.manual_dimensions {
+        let _ = writeln!(pmi, "DIM: {}", m.formatted_label());
+    }
+    for t in &drw.detected_threads {
+        let _ = writeln!(pmi, "THREAD: {} (L={:.2} mm)", t.designation, t.length_mm);
+    }
+    pmi.push_str("HAINBUCH_CAD_STEP_AP242_PMI_END */\n");
+    if let Some(pos) = step_txt.rfind("END-ISO-10303-21;") {
+        step_txt.insert_str(pos, &pmi);
+    } else {
+        step_txt.push_str(&pmi);
+    }
+    std::fs::write(path, step_txt).map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))
 }
 
 /// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet.
@@ -796,6 +921,8 @@ pub struct DrawingDocument {
     pub manual_dimensions: Vec<ManualDimension>,
     #[serde(default)]
     pub datum_tags: Vec<DatumTag>,
+    #[serde(default)]
+    pub balloons: Vec<BalloonCallout>,
     /// Optional user drag offsets `[dx_mm, dy_mm]` per view name (`"front"`, `"left"`, `"top"`, `"section"`, `"iso"`).
     #[serde(default)]
     pub view_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
@@ -856,6 +983,7 @@ impl Default for DrawingDocument {
             bom_items: Vec::new(),
             gdt_callouts: Vec::new(),
             manual_dimensions: Vec::new(),
+            balloons: Vec::new(),
             datum_tags: Vec::new(),
             view_offsets_mm: std::collections::BTreeMap::new(),
             approval: None,
@@ -2409,22 +2537,39 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-width="0.28"/>"##,
             m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm
         );
-        let full_lbl = if m.tolerance_fit.trim().is_empty() {
-            format!("{}{}", m.kind.prefix(), m.value_text)
-        } else {
-            format!(
-                "{}{} {}",
-                m.kind.prefix(),
-                m.value_text,
-                m.tolerance_fit.trim()
-            )
-        };
+        let full_lbl = m.formatted_label();
         let _ = writeln!(
             svg,
             r##"<text x="{:.2}" y="{:.2}" font-size="3.1" font-weight="bold" fill="#0f172a" text-anchor="middle">{}</text>"##,
             m.text_x_mm,
             m.text_y_mm - 1.0,
             escape_xml(&full_lbl)
+        );
+    }
+
+    // Assembly BOM Position Balloons (ISO 6433)
+    for b in &drw.config.balloons {
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-width="0.32"/>"##,
+            b.target_x_mm, b.target_y_mm, b.balloon_x_mm, b.balloon_y_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<circle cx="{:.2}" cy="{:.2}" r="0.8" fill="#0f172a"/>"##,
+            b.target_x_mm, b.target_y_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<circle cx="{:.2}" cy="{:.2}" r="4.2" fill="#ffffff" stroke="#0f172a" stroke-width="0.38"/>"##,
+            b.balloon_x_mm, b.balloon_y_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.2" font-weight="bold" fill="#0f172a" text-anchor="middle">{}</text>"##,
+            b.balloon_x_mm,
+            b.balloon_y_mm + 1.1,
+            b.item_no
         );
     }
 
@@ -2824,10 +2969,270 @@ fn pdf_escape(s: &str) -> String {
     out
 }
 
+/// Maximum permitted sheets per multi-sheet drawing package (DoS cap).
+pub const MAX_DRAWING_SHEETS: usize = 32;
+
 /// Generates a standalone Vector PDF 1.4 directly from HLR views, ISO border, title block & GD&T.
+/// When `drw.config.sheets` specifies multiple sheets, emits a true multi-page PDF 1.4 with
+/// per-sheet ISO `MediaBox` dimensions and `"Blatt n / N"` title blocks.
 pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
+    if drw.config.sheets.len() <= 1 {
+        return export_drawing_pdf_sheets(std::slice::from_ref(drw));
+    }
+    let sheet_count = drw.config.sheets.len().min(MAX_DRAWING_SHEETS);
+    let mut pages: Vec<(f64, f64, String)> = Vec::with_capacity(sheet_count);
     const MM_TO_PT: f64 = 72.0 / 25.4;
-    let pw = drw.sheet_width_mm * MM_TO_PT;
+    // Page 1: full primary sheet
+    pages.push((
+        drw.sheet_width_mm * MM_TO_PT,
+        drw.sheet_height_mm * MM_TO_PT,
+        build_drawing_pdf_page_stream(drw),
+    ));
+    // Continuation pages 2..N with per-sheet ISO MediaBox, border, title block & continuation tables
+    for (idx, spec) in drw
+        .config
+        .sheets
+        .iter()
+        .enumerate()
+        .take(sheet_count)
+        .skip(1)
+    {
+        let (sw, sh) = spec.size.dims_mm_with_orientation(spec.orientation);
+        let pw = sw * MM_TO_PT;
+        let ph = sh * MM_TO_PT;
+        let stream = build_continuation_pdf_page_stream(drw, spec, idx + 1, sheet_count, sw, sh);
+        pages.push((pw, ph, stream));
+    }
+    assemble_multipage_pdf(&pages)
+}
+
+/// Assembles multiple distinct [`DrawingOutput`] sheets into a single valid multi-page PDF 1.4 document.
+pub fn export_drawing_pdf_sheets(sheets: &[DrawingOutput]) -> Vec<u8> {
+    const MM_TO_PT: f64 = 72.0 / 25.4;
+    let pages: Vec<(f64, f64, String)> = sheets
+        .iter()
+        .take(MAX_DRAWING_SHEETS)
+        .map(|drw| {
+            (
+                drw.sheet_width_mm * MM_TO_PT,
+                drw.sheet_height_mm * MM_TO_PT,
+                build_drawing_pdf_page_stream(drw),
+            )
+        })
+        .collect();
+    assemble_multipage_pdf(&pages)
+}
+
+fn assemble_multipage_pdf(pages: &[(f64, f64, String)]) -> Vec<u8> {
+    let total_stream_bytes: usize = pages.iter().map(|(_, _, s)| s.len()).sum();
+    let mut pdf = Vec::with_capacity(total_stream_bytes + 2048 + pages.len() * 256);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = vec![0usize];
+
+    let mut push_obj = |body: &str| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(body.as_bytes());
+    };
+
+    // Object 1: Catalog, Object 2: Pages, Object 3: Font F1, Object 4: Font F2
+    // Then per page i: Object (5 + 2*i) = Page, Object (6 + 2*i) = Contents stream
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 5 + 2 * i))
+        .collect();
+    push_obj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    push_obj(&format!(
+        "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+        kids.join(" "),
+        pages.len()
+    ));
+    push_obj("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
+    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>\nendobj\n");
+
+    for (i, (pw, ph, content)) in pages.iter().enumerate() {
+        let page_id = 5 + 2 * i;
+        let stream_id = 6 + 2 * i;
+        push_obj(&format!(
+            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {stream_id} 0 R >>\nendobj\n"
+        ));
+        push_obj(&format!(
+            "{stream_id} 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
+            content.len()
+        ));
+    }
+
+    let xref_pos = pdf.len();
+    let mut trailer = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len());
+    for &off in &offsets[1..] {
+        let _ = writeln!(trailer, "{off:010} 00000 n ");
+    }
+    let _ = writeln!(
+        trailer,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+        offsets.len()
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+    pdf
+}
+
+fn build_continuation_pdf_page_stream(
+    drw: &DrawingOutput,
+    spec: &DrawingSheetSpec,
+    sheet_idx_1based: usize,
+    total_sheets: usize,
+    sw: f64,
+    sh: f64,
+) -> String {
+    const MM_TO_PT: f64 = 72.0 / 25.4;
+    let ph = sh * MM_TO_PT;
+    let mut content = String::with_capacity(4096);
+    let y_pdf = |y_mm: f64| ph - y_mm * MM_TO_PT;
+    let x_pdf = |x_mm: f64| x_mm * MM_TO_PT;
+
+    // ISO sheet border
+    let bx = 18.0;
+    let by = 8.0;
+    let bw = (sw - 26.0).max(40.0);
+    let bh = (sh - 16.0).max(40.0);
+    let _ = writeln!(
+        content,
+        "0.07 0.09 0.13 RG 1.4 w {:.2} {:.2} {:.2} {:.2} re S",
+        x_pdf(bx),
+        y_pdf(by + bh),
+        bw * MM_TO_PT,
+        bh * MM_TO_PT
+    );
+
+    // Header title for continuation sheet
+    let scale_txt = if spec.scale.is_finite() && spec.scale > 0.0 {
+        format!("M {:.2}:1", spec.scale)
+    } else {
+        drw.scale_label.clone()
+    };
+    let hdr = format!(
+        "{} - {} (Blatt {} / {} | {} | {})",
+        drw.config.title,
+        if spec.title.trim().is_empty() {
+            "Folgeblatt"
+        } else {
+            spec.title.trim()
+        },
+        spec.sheet_number.max(sheet_idx_1based as u32),
+        total_sheets,
+        spec.size.label_with_orientation(spec.orientation),
+        scale_txt
+    );
+    let _ = writeln!(
+        content,
+        "BT /F1 10.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(bx + 8.0),
+        y_pdf(by + 12.0),
+        pdf_escape(&hdr)
+    );
+
+    // Render Hole Table or GD&T / BOM summary cleanly on continuation sheet
+    let mut cur_y = by + 24.0;
+    if !drw.hole_table.is_empty() {
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 8.0),
+            y_pdf(cur_y),
+            pdf_escape("BOHRUNGSTABELLE (FORTSETZUNG)")
+        );
+        cur_y += 6.0;
+        for h in &drw.hole_table {
+            if cur_y > by + bh - 26.0 {
+                break;
+            }
+            let row = format!(
+                "{} | X={:.1} mm | Y={:.1} mm | {} | Tiefe {:.1} mm",
+                h.tag,
+                h.x_mm,
+                h.y_mm,
+                format_hole_dia_col(h),
+                h.depth_mm
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 7.2 Tf 0.14 0.18 0.24 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(bx + 10.0),
+                y_pdf(cur_y),
+                pdf_escape(&row)
+            );
+            cur_y += 5.0;
+        }
+        cur_y += 4.0;
+    }
+
+    if !drw.config.bom_items.is_empty() && cur_y < by + bh - 30.0 {
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(bx + 8.0),
+            y_pdf(cur_y),
+            pdf_escape("STUECKLISTE / BOM")
+        );
+        cur_y += 6.0;
+        for row in &drw.config.bom_items {
+            if cur_y > by + bh - 24.0 {
+                break;
+            }
+            let txt = format!(
+                "Pos {} | {}x {} | {} | {:.1} g",
+                row.item_no, row.quantity, row.name, row.material, row.total_mass_grams
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 7.2 Tf 0.14 0.18 0.24 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(bx + 10.0),
+                y_pdf(cur_y),
+                pdf_escape(&txt)
+            );
+            cur_y += 5.0;
+        }
+    }
+
+    // Compact ISO title block bottom-right
+    let tb_w = 130.0_f64.min(bw - 4.0);
+    let tb_h = 20.0;
+    let tb_x = bx + bw - tb_w;
+    let tb_y = by + bh - tb_h;
+    let _ = writeln!(
+        content,
+        "0.07 0.09 0.13 RG 0.9 w {:.2} {:.2} {:.2} {:.2} re S",
+        x_pdf(tb_x),
+        y_pdf(tb_y + tb_h),
+        tb_w * MM_TO_PT,
+        tb_h * MM_TO_PT
+    );
+    let _ = writeln!(
+        content,
+        "BT /F1 8.0 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 4.0),
+        y_pdf(tb_y + 7.0),
+        pdf_escape(&format!(
+            "HAINBUCH CAD | {} | Rev {}",
+            drw.config.part_number, drw.config.revision
+        ))
+    );
+    let _ = writeln!(
+        content,
+        "BT /F1 7.5 Tf 0.2 0.25 0.32 rg {:.2} {:.2} Td ({}) Tj ET",
+        x_pdf(tb_x + 4.0),
+        y_pdf(tb_y + 15.0),
+        pdf_escape(&format!(
+            "Blatt {} / {} | {} | {}",
+            spec.sheet_number.max(sheet_idx_1based as u32),
+            total_sheets,
+            spec.size.label_with_orientation(spec.orientation),
+            scale_txt
+        ))
+    );
+    content
+}
+
+fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
+    const MM_TO_PT: f64 = 72.0 / 25.4;
     let ph = drw.sheet_height_mm * MM_TO_PT;
 
     let mut content = String::with_capacity(32 * 1024);
@@ -3116,16 +3521,7 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
                 x_pdf(m.x2_mm),
                 y_pdf(m.y2_mm)
             );
-            let full_lbl = if m.tolerance_fit.trim().is_empty() {
-                format!("{}{}", m.kind.prefix(), m.value_text)
-            } else {
-                format!(
-                    "{}{} {}",
-                    m.kind.prefix(),
-                    m.value_text,
-                    m.tolerance_fit.trim()
-                )
-            };
+            let full_lbl = m.formatted_label();
             let _ = writeln!(
                 content,
                 "BT /F1 8 Tf 0.06 0.09 0.16 rg {:.2} {:.2} Td ({}) Tj ET",
@@ -3134,6 +3530,33 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
                 pdf_escape(&full_lbl)
             );
         }
+    }
+
+    // Assembly BOM Position Balloons in PDF
+    for b in &drw.config.balloons {
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.7 w {:.2} {:.2} m {:.2} {:.2} l S",
+            x_pdf(b.target_x_mm),
+            y_pdf(b.target_y_mm),
+            x_pdf(b.balloon_x_mm),
+            y_pdf(b.balloon_y_mm)
+        );
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(b.balloon_x_mm - 3.5),
+            y_pdf(b.balloon_y_mm + 3.5),
+            7.0 * MM_TO_PT,
+            7.0 * MM_TO_PT
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 8 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(b.balloon_x_mm - 1.8),
+            y_pdf(b.balloon_y_mm + 1.0),
+            b.item_no
+        );
     }
 
     // ISO Datum tags (square frame + datum triangle + letter)
@@ -3504,41 +3927,7 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         }
     }
 
-    // Assemble valid PDF 1.4 objects
-    let mut pdf = Vec::with_capacity(content.len() + 2048);
-    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-    let mut offsets = vec![0usize];
-
-    let mut push_obj = |body: &str| {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(body.as_bytes());
-    };
-
-    push_obj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    push_obj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-    push_obj(&format!(
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R >>\nendobj\n"
-    ));
-    push_obj("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
-    push_obj(&format!(
-        "5 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
-        content.len()
-    ));
-    push_obj("6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>\nendobj\n");
-
-    let xref_pos = pdf.len();
-    let _ = write!(String::new(), "");
-    let mut trailer = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len());
-    for &off in &offsets[1..] {
-        let _ = writeln!(trailer, "{off:010} 00000 n ");
-    }
-    let _ = writeln!(
-        trailer,
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
-        offsets.len()
-    );
-    pdf.extend_from_slice(trailer.as_bytes());
-    pdf
+    content
 }
 
 fn dxf_sanitize(s: &str) -> String {
@@ -4001,16 +4390,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             m.x2_mm,
             m.y2_mm,
         );
-        let full_lbl = if m.tolerance_fit.trim().is_empty() {
-            format!("{}{}", m.kind.prefix(), m.value_text)
-        } else {
-            format!(
-                "{}{} {}",
-                m.kind.prefix(),
-                m.value_text,
-                m.tolerance_fit.trim()
-            )
-        };
+        let full_lbl = m.formatted_label();
         emit_text(
             &mut dxf,
             "DIMENSIONS",
@@ -4019,6 +4399,37 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             m.text_y_mm - 1.0,
             2.8,
             &full_lbl,
+        );
+    }
+
+    // Assembly BOM Position Balloons in DXF
+    for b in &drw.config.balloons {
+        emit_line(
+            &mut dxf,
+            "BALLOONS",
+            7,
+            b.target_x_mm,
+            b.target_y_mm,
+            b.balloon_x_mm,
+            b.balloon_y_mm,
+        );
+        emit_rect(
+            &mut dxf,
+            "BALLOONS",
+            7,
+            b.balloon_x_mm - 3.5,
+            b.balloon_y_mm - 3.5,
+            7.0,
+            7.0,
+        );
+        emit_text(
+            &mut dxf,
+            "BALLOONS",
+            7,
+            b.balloon_x_mm - 1.5,
+            b.balloon_y_mm + 1.0,
+            2.6,
+            &b.item_no.to_string(),
         );
     }
 
@@ -4611,6 +5022,7 @@ mod tests {
             text_y_mm: 57.0,
             value_text: "120.0".into(),
             tolerance_fit: "H7".into(),
+            tnp_face_key: None,
         });
         cfg.datum_tags.push(DatumTag {
             letter: "A".into(),
@@ -4950,6 +5362,7 @@ mod tests {
             text_y_mm: 57.0,
             value_text: "110.0".into(),
             tolerance_fit: "h6".into(),
+            tnp_face_key: None,
         });
 
         let drw_compact =
@@ -5174,6 +5587,7 @@ mod tests {
             text_y_mm: 45.0,
             value_text: "45° ±0.5".into(),
             tolerance_fit: "±0.1°".into(),
+            tnp_face_key: None,
         });
 
         let drw_draft = generate_drawing(
@@ -5548,5 +5962,101 @@ mod tests {
                 "DXF missing GD&T ASCII code for {sym:?}"
             );
         }
+    }
+
+    #[test]
+    fn phase1_multipage_pdf_emits_true_multiple_page_objects() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.sheets = vec![
+            DrawingSheetSpec {
+                sheet_number: 1,
+                title: "Hauptansichten".into(),
+                size: SheetSize::A3Landscape,
+                orientation: SheetOrientation::Landscape,
+                scale: 1.0,
+            },
+            DrawingSheetSpec {
+                sheet_number: 2,
+                title: "Bohrungstabelle und Stueckliste".into(),
+                size: SheetSize::A4Landscape,
+                orientation: SheetOrientation::Portrait,
+                scale: 0.5,
+            },
+        ];
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("/Count 2"), "PDF must have /Count 2");
+        assert_eq!(
+            pdf_str.matches("/Type /Page ").count(),
+            2,
+            "PDF must contain exactly 2 /Type /Page objects"
+        );
+        assert!(pdf_str.contains("Blatt 2 / 2"));
+    }
+
+    #[test]
+    fn phase3_iso286_dimensions_balloons_hatch_and_step_ap242_pmi() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.manual_dimensions.push(ManualDimension {
+            id: 1,
+            kind: ManualDimensionKind::Diameter,
+            x1_mm: 50.0,
+            y1_mm: 80.0,
+            x2_mm: 90.0,
+            y2_mm: 80.0,
+            text_x_mm: 70.0,
+            text_y_mm: 76.0,
+            value_text: "30".into(),
+            tolerance_fit: "H7".into(),
+            tnp_face_key: None,
+        });
+        cfg.balloons.push(BalloonCallout {
+            item_no: 1,
+            target_x_mm: 70.0,
+            target_y_mm: 90.0,
+            balloon_x_mm: 105.0,
+            balloon_y_mm: 65.0,
+        });
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        // ISO 286 H7 on Ø30 must auto-expand to +0.021/+0.000 in SVG, PDF & DXF!
+        assert!(drw.svg.contains("+0.021/+0.000"));
+        assert!(drw.svg.contains(r#"r="4.2""#)); // Balloon circle
+        let pdf = String::from_utf8_lossy(&export_drawing_pdf(&drw)).into_owned();
+        assert!(pdf.contains("+0.021/+0.000"));
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("BALLOONS") && dxf.contains("+0.021/+0.000"));
+
+        // ISO 128 material hatching styles
+        assert!(Iso128HatchStyle::for_material_name("POM Kunststoff").cross_hatch);
+        assert!(Iso128HatchStyle::for_material_name("Messing CuZn39Pb3").double_line);
+
+        // STEP AP242 PMI export embeds GD&T & ISO 286 dimensions
+        let pmi_path = std::env::temp_dir().join("hainbuch_phase3_pmi_test.step");
+        export_step_ap242_with_pmi(solid, &drw, &pmi_path).expect("export AP242 PMI");
+        let step_txt = std::fs::read_to_string(&pmi_path).expect("read step");
+        assert!(step_txt.contains("HAINBUCH_CAD_STEP_AP242_PMI_BEGIN"));
+        assert!(step_txt.contains("+0.021/+0.000"));
+        let _ = std::fs::remove_file(&pmi_path);
     }
 }

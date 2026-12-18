@@ -1328,6 +1328,24 @@ pub fn ui_sketch_canvas(
                     );
                 }
             }
+            SketchConstraint::EllipseRadii {
+                ellipse, rx, ry, ..
+            } => {
+                if let Some(center) = sk.entities.iter().find_map(|e| match *e {
+                    SketchEntity::Ellipse { id, center, .. } if id == ellipse => Some(center),
+                    _ => None,
+                }) {
+                    if let Some(pc) = sk.point_coords(center) {
+                        let p = to_scr(pc[0], pc[1]);
+                        draw_rel_badge(
+                            &painter,
+                            p + Vec2::new(0.0, -14.0),
+                            &format!("Rx{rx:.1}/Ry{ry:.1}"),
+                            badge_col(CAD_BLUE),
+                        );
+                    }
+                }
+            }
         }
     }
 

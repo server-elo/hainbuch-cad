@@ -22,9 +22,22 @@ struct FaceMeasureFfiResult;
 struct ProjectedCurveFfi;
 struct GeometryAuditFfiResult;
 struct DeepHealFfiResult;
+struct FaceHistoryEntryFfi;
+struct ShapeHistoryFfi;
+struct EdgeAdjacencyFfi;
+
+struct FaceHistoryRecordCpp {
+    uint32_t out_face_id = 0;
+    uint8_t role = 0;
+    uint32_t source_id = 0;
+    uint32_t split_index = 0;
+};
 
 struct ShapeHandle {
     TopoDS_Shape shape;
+    std::vector<FaceHistoryRecordCpp> face_history;
+    std::vector<uint32_t> deleted_a_faces;
+    std::vector<uint32_t> deleted_b_faces;
     ShapeHandle() = default;
     explicit ShapeHandle(const TopoDS_Shape& s) : shape(s) {}
     ~ShapeHandle();
@@ -340,6 +353,8 @@ rust::Vec<ProjectedCurveFfi> project_edges_to_plane_2d(
     double nx, double ny, double nz);
 
 GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape);
+ShapeHistoryFfi get_shape_history(const ShapeHandle& shape);
+rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape);
 
 struct AssemblyStepPartEntry {
     TopoDS_Shape shape;

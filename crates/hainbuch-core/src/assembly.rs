@@ -3281,8 +3281,14 @@ pub fn run_motion_study(
     steps: usize,
 ) -> MotionStudyReport {
     let t0 = Instant::now();
-    let n_steps = steps.max(1);
+    const MAX_MOTION_STEPS: usize = 360;
+    let n_steps = steps.clamp(1, MAX_MOTION_STEPS);
     let mut warnings = Vec::new();
+    if steps > MAX_MOTION_STEPS {
+        warnings.push(format!(
+            "Bewegungsstudie auf {MAX_MOTION_STEPS} Schritte begrenzt (angefordert: {steps})."
+        ));
+    }
 
     if !start_val.is_finite()
         || !end_val.is_finite()
@@ -6863,5 +6869,101 @@ mod tests {
             AssemblyDocument::from_json_str(&legacy_json).expect("legacy hcasm must deserialize");
         assert!(loaded_legacy.patterns.is_empty());
         assert!(loaded_legacy.components.iter().all(|c| !c.flexible));
+    }
+
+    #[test]
+    fn phase4_lightweight_assembly_deduplicates_identical_instances_via_sha256_cache() {
+        let mut asm = AssemblyDocument::empty("BoltedFlange_48x");
+        let bolt_doc = crate::toolbox::generate_toolbox_part_document(
+            &crate::toolbox::ToolboxSpec::Din912SocketScrew {
+                metric_size: 8,
+                length_mm: 25.0,
+            },
+        )
+        .expect("DIN 912 M8x25");
+        for i in 0..12 {
+            let ang = 2.0 * std::f64::consts::PI * (i as f64) / 12.0;
+            asm.add_part_component(
+                format!("Schraube_{}", i + 1),
+                "DIN912-M8x25",
+                bolt_doc.clone(),
+                [40.0 * ang.cos(), 0.0, 40.0 * ang.sin()],
+                [0.0, 0.0, 0.0],
+                false,
+                [0.65, 0.68, 0.72],
+            );
+        }
+        let lw = asm.build_lightweight(0.4);
+        assert_eq!(lw.instances.len(), 12);
+        assert_eq!(
+            lw.unique_mesh_keys, 1,
+            "12 identical DIN 912 bolts must share 1 unique content-addressed mesh for GPU instancing"
+        );
+        assert!(lw.total_mass_grams > 0.0);
+    }
+}
+
+/// GPU-instancing-ready lightweight descriptor for a single assembly component instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightweightInstanceDesc {
+    pub component_id: ComponentId,
+    pub name: String,
+    pub content_key: String,
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub mass_grams: f64,
+}
+
+/// Result of opening/building an assembly in Lightweight Mode (SHA-256 deduplicated meshes +
+/// bounding boxes ready for 1-draw-call GPU Instancing; B-Rep hydrated lazily on demand).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightweightAssemblySummary {
+    pub assembly_name: String,
+    pub instances: Vec<LightweightInstanceDesc>,
+    pub unique_mesh_keys: usize,
+    pub total_mass_grams: f64,
+    pub elapsed_ms: f64,
+}
+
+impl AssemblyDocument {
+    /// Builds a lightweight GPU-instancing manifest using the SHA-256 content-addressable cache
+    /// so duplicate standard parts (e.g. 48× DIN 912 bolts) build & tessellate **once**!
+    pub fn build_lightweight(&self, deflection_mm: f64) -> LightweightAssemblySummary {
+        let t0 = Instant::now();
+        let mut instances = Vec::new();
+        let mut unique_keys = std::collections::HashSet::new();
+        let mut total_mass = 0.0;
+
+        for comp in &self.components {
+            if comp.suppressed {
+                continue;
+            }
+            if let ComponentSource::EmbeddedPart(doc) = &comp.source {
+                if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
+                    let mass_g = art.mass_props.volume_mm3 * 1e-3 * doc.material.density_g_cm3();
+                    total_mass += mass_g;
+                    unique_keys.insert(art.content_key.clone());
+                    instances.push(LightweightInstanceDesc {
+                        component_id: comp.id,
+                        name: comp.name.clone(),
+                        content_key: art.content_key,
+                        translation_mm: comp.translation_mm,
+                        rotation_deg: comp.rotation_deg,
+                        bbox_min: art.mass_props.bbox_min,
+                        bbox_max: art.mass_props.bbox_max,
+                        mass_grams: mass_g,
+                    });
+                }
+            }
+        }
+        LightweightAssemblySummary {
+            assembly_name: self.name.clone(),
+            instances,
+            unique_mesh_keys: unique_keys.len(),
+            total_mass_grams: total_mass,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
     }
 }

@@ -320,8 +320,14 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
     lo = lo + pbr_light(n, v, fill_dir, vec3<f32>(1.05, 1.12, 1.24), albedo, metalness, rough, f0);
     lo = lo + pbr_light(n, v, rim_dir, vec3<f32>(0.72, 0.78, 0.90), albedo, metalness, rough, f0);
 
-    // Subtle hemisphere AO + procedural studio environment reflection + clearcoat grazing Fresnel
+    // Subtle hemisphere AO + screen-space cavity AO (darkens concave bores/pockets) + studio IBL
     let hemi_ao = 0.58 + 0.42 * (n.y * 0.5 + 0.5);
+    let dpdx_v = dpdx(f_in.world_pos);
+    let dpdy_v = dpdy(f_in.world_pos);
+    let dndx_v = dpdx(n);
+    let dndy_v = dpdy(n);
+    let curv = clamp(dot(dndx_v, dpdx_v) + dot(dndy_v, dpdy_v), -1.0, 1.0);
+    let cavity_ao = clamp(1.0 + curv * 0.16, 0.78, 1.06);
     let refl_dir = reflect(-v, n);
     let env_col = studio_env_sample(refl_dir);
     let env_fres = fresnel_schlick(ndotv, f0);
@@ -329,7 +335,7 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
     let env_spec = env_col * env_fres * (1.0 - rough * 0.55) * 0.58;
     let clearcoat = pow(1.0 - ndotv, 4.0) * 0.16 * env_col;
 
-    let color_lin = (env_diff + env_spec + clearcoat) * hemi_ao + lo;
+    let color_lin = ((env_diff + env_spec + clearcoat) * hemi_ao + lo) * cavity_ao;
     // Soft ACES-like filmic shoulder so bright studio highlights stay crisp without harsh clipping
     let mapped = color_lin / (color_lin + vec3<f32>(0.42));
     let final_rgb = clamp(mapped * 1.18, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1586,6 +1592,74 @@ fn build_dynamic_ref_planes(
     (lines, quads)
 }
 
+/// Per-instance GPU transform & metadata record for 1-draw-call assembly GPU Instancing
+/// (`draw_indexed(0..index_count, 0, 0..instance_count)`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[allow(dead_code)]
+pub struct InstanceRaw {
+    pub model_col0: [f32; 4],
+    pub model_col1: [f32; 4],
+    pub model_col2: [f32; 4],
+    pub model_col3: [f32; 4],
+    pub color_tint: [f32; 4],
+    pub instance_id: u32,
+    pub flags: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Packs `(instance_id, face_id)` into a single `R32Uint` GPU ID-Picking pixel (`12-bit instance`, `20-bit face`).
+#[allow(dead_code)]
+pub fn pack_gpu_pick_id(instance_id: u32, face_id: u32) -> u32 {
+    ((instance_id & 0x0FFF) << 20) | (face_id & 0x000F_FFFF)
+}
+
+/// Unpacks an `R32Uint` GPU ID-Picking pixel into `(instance_id, face_id)`.
+#[allow(dead_code)]
+pub fn unpack_gpu_pick_id(packed: u32) -> (u32, u32) {
+    ((packed >> 20) & 0x0FFF, packed & 0x000F_FFFF)
+}
+
+/// GPU Instancing + `R32Uint` Offscreen ID-Picking WGSL shader (0 ms hover/pick for large assemblies).
+#[allow(dead_code)]
+const INSTANCED_ID_PICK_SHADER: &str = r#"
+struct PickUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> pu: PickUniforms;
+
+struct PickVsIn {
+    @location(0) pos: vec3<f32>,
+    @location(2) face_id: u32,
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+    @location(8) instance_id: u32,
+};
+
+struct PickVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) packed_id: u32,
+};
+
+@vertex
+fn vs_pick(v: PickVsIn) -> PickVsOut {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    var out: PickVsOut;
+    out.clip_pos = pu.view_proj * (model * vec4<f32>(v.pos, 1.0));
+    out.packed_id = ((v.instance_id & 0x0FFFu) << 20u) | (v.face_id & 0x000FFFFFu);
+    return out;
+}
+
+@fragment
+fn fs_pick(f: PickVsOut) -> @location(0) u32 {
+    return f.packed_id;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,6 +1670,7 @@ mod tests {
             ("MESH_SHADER", MESH_SHADER),
             ("LINE_SHADER", LINE_SHADER),
             ("PLANE_QUAD_SHADER", PLANE_QUAD_SHADER),
+            ("INSTANCED_ID_PICK_SHADER", INSTANCED_ID_PICK_SHADER),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name} WGSL parse failed:\n{}", e.emit_to_string(src)));
@@ -1607,6 +1682,9 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} WGSL validation failed: {e:?}"));
         }
+        // Verify GPU ID-Picking bit-packing roundtrip
+        let packed = pack_gpu_pick_id(1532, 48123);
+        assert_eq!(unpack_gpu_pick_id(packed), (1532, 48123));
     }
 
     #[test]

@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v5.1.0] - 2026-12-19
+
+### Added
+- **Phase 1 — Stability & Audit Hardening:**
+  - True **Multi-Page Vector PDF 1.4** export (`export_drawing_pdf` / `export_drawing_pdf_sheets`) with per-sheet ISO `MediaBox` dimensions and continuation tables, plus DoS caps (`MAX_DRAWING_SHEETS`, `MAX_SHEET_HOLES`, `MAX_SPLINE_CONTROL_POINTS`, `MAX_MOTION_STEPS`, pattern count bounds).
+  - Full **`EllipseRadii`** constraint support in `hainbuch-sketch` so 2D ellipses cleanly reach `FullyDefined` (`0 DOF`).
+  - Sheet-metal holes cut strictly before flange fusion, plus automatic **flange-to-flange collision** and overlapping-hole detection (`detect_flange_collisions`).
+  - Complete `cad_edit_feature` & equation parameter-binding support for `SheetMetal`, `TextEngrave`, `ThickenSurface`, and `FillPatch`.
+  - Cleaner startup UX: empty new parts immediately open in **3D Plane Selection Mode** (`Vorne / Oben / Rechts`) without cluttering the left FeatureManager tree with standard planes.
+- **Phase 2 — Core Engineering & Mathematical Foundation:**
+  - **OCCT `BRepTools_History` Topological Naming (TNP)** (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`, `crates/hainbuch-core/src/tnp.rs`): captures exact OCCT `Modified()`, `Generated()`, and `IsRemoved()` provenance across Extrude, Revolve, Booleans (composed with `ShapeUpgrade_UnifySameDomain::History()`), Fillet, Chamfer, and Shell, plus canonical edge-face adjacency keys surviving 3× resizes and face splits.
+  - **Direct Sparse Cholesky ($LDL^T$) FEM Solver & NAFEMS Verification** (`crates/hainbuch-core/src/fem_direct.rs`): RCM bandwidth-reducing ordering + elimination-tree Sparse $LDL^T$ with iterative refinement (`rel_res < 1e-10`), **Shift-and-Invert Lanczos Modal Solver**, **Cylindrical Bearing Support**, **Remote Force/Torque Load (RBE3)**, **Bolt Preload**, **Bonded Contact**, Tet4 **Scaled Jacobian** + **Zienkiewicz-Zhu** stress error estimation, and 1-click PDF/Markdown **Festigkeitsnachweis**.
+  - **Complete ISO 286-1 / ISO 286-2 Limits & Fits Engine** (`crates/hainbuch-core/src/iso286.rs`): IT5–IT16 tables, hole (`D..S`) & shaft (`d..s`) deviations, automatic Spiel-/Übergangs-/Presspassung classification, and automatic deviation expansion on 2D drawings (`Ø30 H7 (+0.021/+0.000)`).
+  - **Content-Addressable SHA-256 B-Rep & Mesh Cache** (`crates/hainbuch-core/src/cache.rs`): deduplicates identical parts/fasteners across assemblies (48× DIN 912 built & tessellated 1×).
+- **Phase 3 — Workshop-Ready Sheet Metal 2.0, Drawings 2.0 & CAM 2.0:**
+  - **Sheet Metal 2.0**: DIN 6935 alloy/V-die bend table (`S235JR`, `1.4301`, `AlMg3`, `CuZn37`), Hem & Jog flat-pattern formulas, and **`convert_solid_to_sheet_metal`** auto-detecting wall thickness & through-holes on imported STEP solids for instant Laser-DXF export.
+  - **Drawings 2.0**: ISO 128 material-specific section hatching styles, **ISO 6433 Assembly BOM Position Balloons** (SVG/PDF/DXF), TNP-anchored associative dimensions, and **STEP AP242 PMI** export (`export_step_ap242_with_pmi`).
+  - **CAM 2.0** (`crates/hainbuch-core/src/cam_advanced.rs`): constant-engagement **Adaptive / Trochoidal Clearing** with helical ramp entry, automatic **Corner Rest-Machining**, **Tri-Dexel (X/Y/Z)** volumetric removal & flute/shank/holder/rapid gouge verification, and **5-Axis Machine Kinematics** (`TableTableAC`, `TableTableBC`, `HeadTableBC`) with pole-singularity checks, RTCP (`G43.4`/`TRAORI`/`M128`), and NC syntax verification.
+- **Phase 4 — GPU Scaling, Architecture & 31 AI-Native MCP Tools:**
+  - **Screen-Space Cavity/SSAO Shading** in `MESH_SHADER`, plus `naga`-validated **GPU Instancing (`InstanceRaw`)** & **`R32Uint` Offscreen ID-Picking** shader (`INSTANCED_ID_PICK_SHADER`) in `crates/hainbuch-app/src/viewport/renderer.rs`.
+  - **Lightweight Assembly Mode** (`AssemblyDocument::build_lightweight`) producing SHA-256 deduplicated GPU-instancing manifests.
+  - Compile-time exhaustive **`FeatureMeta`** descriptor trait (`crates/hainbuch-core/src/feature_meta.rs`) and deterministic **3D CAD Revision Diff** (`crates/hainbuch-core/src/diff.rs`).
+  - Expanded `hainbuch-mcp` from 28 to **31 typed CAD tools** with **`cad_iso286_fit`**, **`cad_diff_models`**, and **`cad_convert_sheet_metal`**.
+
+---
+
 ## [v5.0.0] - 2026-12-18
 
 ### Added

@@ -1200,6 +1200,42 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "cad_iso286_fit",
+            "description": "ISO 286-1 / ISO 286-2 Limits & Fits calculator: evaluates upper/lower limit deviations in um/mm for any hole (H7, G6, JS7, P7...) or shaft (g6, h6, k6, p6...) zone, or classifies a mating hole/shaft fit pair (Spielpassung / Uebergangspassung / Presspassung).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["nominal_mm"],
+                "properties": {
+                    "nominal_mm": { "type": "number", "description": "Nominal diameter in mm (0 < d <= 500)" },
+                    "zone": { "type": "string", "description": "Single ISO 286 tolerance zone (e.g. 'H7', 'g6')" },
+                    "hole_zone": { "type": "string", "description": "Hole tolerance zone (e.g. 'H7')" },
+                    "shaft_zone": { "type": "string", "description": "Shaft tolerance zone (e.g. 'g6', 'k6', 'p6')" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_diff_models",
+            "description": "Deterministic 3D CAD Revision Diff: compares the current active PartDocument against another .hcad file or inline PartDocument JSON, reporting parametric feature/equation deltas plus exact rebuilt 3D B-Rep volume, mass, surface area, bounding-box, and topology diffs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "compare_path": { "type": "string", "description": "Path to a saved .hcad revision file to diff against" },
+                    "compare_doc": { "type": "object", "description": "Inline PartDocument JSON to diff against" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_convert_sheet_metal",
+            "description": "Converts the active 3D B-Rep solid (including imported STEP/IGES plates) into a parametric DIN 6935 SheetMetalPart by auto-detecting uniform wall thickness, base footprint, and through-holes, with optional 2D Laser-DXF export.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "dxf_out_path": { "type": "string", "description": "Optional path to write the unfolded 2D Laser-DXF flat pattern" }
+                }
+            }
+        }),
     ])
 }
 
@@ -1230,7 +1266,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 28);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 31);
 
         // 2. Create new empty part
         let r = srv
@@ -1464,10 +1500,10 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 31);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 28, "all 28 tool names must be unique");
+        assert_eq!(names.len(), 31, "all 31 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -2542,13 +2578,16 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 31);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
             "cad_modal_analysis",
             "cad_motion_study",
             "cad_direct_edit",
+            "cad_iso286_fit",
+            "cad_diff_models",
+            "cad_convert_sheet_metal",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == req_name),
@@ -2856,7 +2895,7 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 31);
         assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
 
         // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
@@ -3480,7 +3519,7 @@ DN140_Big,140,24,Aluminum6061
         std::fs::create_dir_all(&tmp_dir).unwrap();
         srv.session.set_workspace_root(Some(tmp_dir.clone()));
 
-        // 1. Verify exactly 28 unique MCP tools including cad_sheet_metal and cad_toolbox
+        // 1. Verify exactly 31 unique MCP tools including Phase 4 tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3490,12 +3529,15 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 31);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 31);
         assert!(names.contains("cad_sheet_metal"));
         assert!(names.contains("cad_toolbox"));
+        assert!(names.contains("cad_iso286_fit"));
+        assert!(names.contains("cad_diff_models"));
+        assert!(names.contains("cad_convert_sheet_metal"));
 
         // 2. cad_sheet_metal with 2 flanges, 2 holes, and Laser-DXF export inside workspace sandbox
         let dxf_path = tmp_dir.join("bracket_flat.dxf");

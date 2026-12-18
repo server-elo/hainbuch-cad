@@ -362,7 +362,10 @@ impl AgentSession {
                 | "cad_edit_feature"
                 | "cad_direct_edit"
                 | "cad_sheet_metal"
+                | "cad_convert_sheet_metal"
                 | "cad_toolbox"
+                | "cad_iso286_fit"
+                | "cad_diff_models"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
                 | "cad_measure"
@@ -530,7 +533,10 @@ impl AgentSession {
             "cad_edit_feature" => self.tool_edit_feature(args),
             "cad_direct_edit" => self.tool_direct_edit(args),
             "cad_sheet_metal" => self.tool_sheet_metal(args),
+            "cad_convert_sheet_metal" => self.tool_convert_sheet_metal(args),
             "cad_toolbox" => self.tool_toolbox(args),
+            "cad_iso286_fit" => self.tool_iso286_fit(args),
+            "cad_diff_models" => self.tool_diff_models(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -4512,6 +4518,7 @@ impl AgentSession {
                     text_y_mm: text_y,
                     value_text,
                     tolerance_fit,
+                    tnp_face_key: None,
                 });
                 added_dims += 1;
             }
@@ -5764,6 +5771,122 @@ impl AgentSession {
     }
 
     // -------------------------------------------------------------------------
+    // Tool 29: cad_iso286_fit
+    // -------------------------------------------------------------------------
+    fn tool_iso286_fit(&self, args: &Value) -> ToolResult {
+        let nominal = match args.get("nominal_mm").and_then(|v| v.as_f64()) {
+            Some(v) if v.is_finite() && v > 0.0 => v,
+            _ => {
+                return ToolResult::err(
+                    "cad_iso286_fit requires finite positive 'nominal_mm'",
+                    json!({}),
+                );
+            }
+        };
+        if let (Some(hole), Some(shaft)) = (
+            args.get("hole_zone").and_then(|v| v.as_str()),
+            args.get("shaft_zone").and_then(|v| v.as_str()),
+        ) {
+            match hainbuch_core::iso286::evaluate_fit_pair(nominal, hole, shaft) {
+                Ok(fit) => ToolResult::ok(serde_json::to_value(&fit).unwrap_or_default()),
+                Err(e) => ToolResult::err(e, json!({})),
+            }
+        } else if let Some(zone) = args
+            .get("zone")
+            .or_else(|| args.get("hole_zone"))
+            .or_else(|| args.get("shaft_zone"))
+            .and_then(|v| v.as_str())
+        {
+            match hainbuch_core::iso286::evaluate_iso286(nominal, zone) {
+                Ok(dev) => ToolResult::ok(serde_json::to_value(&dev).unwrap_or_default()),
+                Err(e) => ToolResult::err(e, json!({})),
+            }
+        } else {
+            ToolResult::err(
+                "cad_iso286_fit requires 'zone' (e.g. 'H7') or ('hole_zone' + 'shaft_zone')",
+                json!({}),
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 30: cad_diff_models
+    // -------------------------------------------------------------------------
+    fn tool_diff_models(&self, args: &Value) -> ToolResult {
+        let other_doc = if let Some(path_str) = args.get("compare_path").and_then(|v| v.as_str()) {
+            let p = match self.resolve_sandboxed_path(path_str) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            match PartDocument::load_from_file(&p) {
+                Ok(d) => d,
+                Err(e) => {
+                    return ToolResult::err(format!("Failed to load compare_path: {e}"), json!({}))
+                }
+            }
+        } else if let Some(doc_val) = args.get("compare_doc") {
+            match serde_json::from_value::<PartDocument>(doc_val.clone()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return ToolResult::err(format!("Invalid compare_doc JSON: {e}"), json!({}))
+                }
+            }
+        } else {
+            return ToolResult::err(
+                "cad_diff_models requires 'compare_path' (.hcad) or 'compare_doc' (PartDocument JSON)",
+                json!({}),
+            );
+        };
+        let report =
+            hainbuch_core::diff::diff_part_documents(&self.doc, &other_doc, self.deflection);
+        ToolResult::ok(serde_json::to_value(&report).unwrap_or_default())
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 31: cad_convert_sheet_metal
+    // -------------------------------------------------------------------------
+    fn tool_convert_sheet_metal(&mut self, args: &Value) -> ToolResult {
+        let Some(solid) = self.last_build.solid.as_ref() else {
+            return ToolResult::err("No active 3D solid to convert to sheet metal", json!({}));
+        };
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&self.doc.name);
+        let sm_part = match hainbuch_core::sheet_metal::convert_solid_to_sheet_metal(solid, name) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let fp = match hainbuch_core::sheet_metal::compute_flat_pattern(&sm_part) {
+            Ok(f) => f,
+            Err(e) => return ToolResult::err(e, json!({})),
+        };
+        let mut written_dxf: Option<String> = None;
+        if let Some(dxf_str) = args.get("dxf_out_path").and_then(|v| v.as_str()) {
+            let p = match self.resolve_sandboxed_path(dxf_str) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({})),
+            };
+            let dxf = hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp);
+            if let Err(e) = std::fs::write(&p, dxf) {
+                return ToolResult::err(format!("Failed writing Laser-DXF: {e}"), json!({}));
+            }
+            written_dxf = Some(p.display().to_string());
+        }
+        ToolResult::ok(json!({
+            "name": sm_part.name,
+            "thickness_mm": sm_part.params.thickness_mm,
+            "k_factor": sm_part.params.k_factor,
+            "base_width_mm": sm_part.base_width_mm,
+            "base_depth_mm": sm_part.base_depth_mm,
+            "holes_detected": sm_part.holes.len(),
+            "flat_width_mm": fp.flat_width_mm,
+            "flat_height_mm": fp.flat_height_mm,
+            "dxf_out_path": written_dxf,
+        }))
+    }
+
+    // -------------------------------------------------------------------------
     // Tool 28: cad_toolbox
     // -------------------------------------------------------------------------
     fn tool_toolbox(&mut self, args: &Value) -> ToolResult {
@@ -6315,6 +6438,7 @@ fn constraint_refs_any(c: &SketchConstraint, removed: &HashSet<EntityId>) -> boo
         SketchConstraint::Symmetric {
             a, b, axis_line, ..
         } => removed.contains(&a) || removed.contains(&b) || removed.contains(&axis_line),
+        SketchConstraint::EllipseRadii { ellipse, .. } => removed.contains(&ellipse),
     }
 }
 
@@ -6650,6 +6774,12 @@ fn add_sketch_constraint_from_json(sk: &mut Sketch2D, c: &Value) -> Result<(), S
             line_b: u32_req("line_b")?,
             angle_deg: f64_req("angle_deg")?,
         },
+        "ellipse_radii" => SketchConstraint::EllipseRadii {
+            id: 0,
+            ellipse: u32_req("ellipse")?,
+            rx: f64_req("rx")?,
+            ry: f64_req("ry")?,
+        },
         other => return Err(format!("unknown constraint type '{other}'")),
     };
     sk.add_constraint(constraint);
@@ -6799,7 +6929,13 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::CircularHolePattern { hole_dia_mm, .. }, "hole_dia_mm") => {
             *hole_dia_mm = as_f64()?;
         }
-        (FeatureKind::CircularHolePattern { count, .. }, "count") => *count = as_u32()?,
+        (FeatureKind::CircularHolePattern { count, .. }, "count") => {
+            let c = as_u32()?;
+            if c == 0 || c > 200 {
+                return Err("Field 'count' must be within 1..=200".into());
+            }
+            *count = c;
+        }
         (FeatureKind::Fillet { radius_mm, .. }, "radius_mm") => *radius_mm = as_f64()?,
         (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => *distance_mm = as_f64()?,
         (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm") => *dist1_mm = as_f64()?,
@@ -6848,15 +6984,33 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             *spine_points = pts;
         }
         (FeatureKind::Draft { angle_deg, .. }, "angle_deg") => *angle_deg = as_f64()?,
-        (FeatureKind::LinearPattern { count_x, .. }, "count_x") => *count_x = as_u32()?,
-        (FeatureKind::LinearPattern { count_z, .. }, "count_z") => *count_z = as_u32()?,
+        (FeatureKind::LinearPattern { count_x, .. }, "count_x") => {
+            let c = as_u32()?;
+            if c == 0 || c > 200 {
+                return Err("Field 'count_x' must be within 1..=200".into());
+            }
+            *count_x = c;
+        }
+        (FeatureKind::LinearPattern { count_z, .. }, "count_z") => {
+            let c = as_u32()?;
+            if c == 0 || c > 200 {
+                return Err("Field 'count_z' must be within 1..=200".into());
+            }
+            *count_z = c;
+        }
         (FeatureKind::LinearPattern { spacing_x_mm, .. }, "spacing_x_mm") => {
             *spacing_x_mm = as_f64()?
         }
         (FeatureKind::LinearPattern { spacing_z_mm, .. }, "spacing_z_mm") => {
             *spacing_z_mm = as_f64()?
         }
-        (FeatureKind::CircularBodyPattern { count, .. }, "count") => *count = as_u32()?,
+        (FeatureKind::CircularBodyPattern { count, .. }, "count") => {
+            let c = as_u32()?;
+            if c == 0 || c > 200 {
+                return Err("Field 'count' must be within 1..=200".into());
+            }
+            *count = c;
+        }
         (
             FeatureKind::CircularBodyPattern {
                 total_angle_deg, ..
@@ -6890,6 +7044,35 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::Rib { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
         (FeatureKind::Rib { height_mm, .. }, "height_mm") => *height_mm = as_f64()?,
         (FeatureKind::BooleanCombine { depth_mm, .. }, "depth_mm") => *depth_mm = as_f64()?,
+        (FeatureKind::SheetMetal { part }, "thickness_mm") => part.params.thickness_mm = as_f64()?,
+        (FeatureKind::SheetMetal { part }, "bend_radius_mm") => {
+            part.params.bend_radius_mm = as_f64()?
+        }
+        (FeatureKind::SheetMetal { part }, "k_factor") => part.params.k_factor = as_f64()?,
+        (FeatureKind::SheetMetal { part }, "relief_width_mm") => {
+            part.params.relief_width_mm = as_f64()?
+        }
+        (FeatureKind::SheetMetal { part }, "relief_depth_mm") => {
+            part.params.relief_depth_mm = as_f64()?
+        }
+        (FeatureKind::SheetMetal { part }, "base_width_mm") => part.base_width_mm = as_f64()?,
+        (FeatureKind::SheetMetal { part }, "base_depth_mm") => part.base_depth_mm = as_f64()?,
+        (FeatureKind::TextEngrave { text, .. }, "text") => {
+            let s = val.as_str().ok_or("Field 'text' expects a string")?;
+            if s.is_empty() || s.chars().count() > 256 {
+                return Err("Field 'text' must be 1..=256 characters".into());
+            }
+            *text = s.to_string();
+        }
+        (FeatureKind::TextEngrave { height_mm, .. }, "height_mm") => *height_mm = as_f64()?,
+        (FeatureKind::TextEngrave { depth_mm, .. }, "depth_mm") => *depth_mm = as_f64()?,
+        (FeatureKind::TextEngrave { spacing_mm, .. }, "spacing_mm") => *spacing_mm = as_f64()?,
+        (FeatureKind::TextEngrave { emboss, .. }, "emboss") => *emboss = as_bool()?,
+        (FeatureKind::ThickenSurface { thickness_mm, .. }, "thickness_mm") => {
+            *thickness_mm = as_f64()?
+        }
+        (FeatureKind::ThickenSurface { both_sides, .. }, "both_sides") => *both_sides = as_bool()?,
+        (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
         _ => {
             return Err(format!(
                 "Field '{field}' is not editable on this feature kind"

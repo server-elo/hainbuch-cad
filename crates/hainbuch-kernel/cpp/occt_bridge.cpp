@@ -44,6 +44,7 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_History.hxx>
 #include <BRepTools_ReShape.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -246,6 +247,9 @@ static std::unique_ptr<ShapeHandle> finalize_solid(const TopoDS_Shape& in, const
     }
 }
 
+static void attach_prism_history(ShapeHandle& out, BRepPrimAPI_MakePrism& prism, const TopoDS_Wire& wire);
+static void attach_revolve_history(ShapeHandle& out, BRepPrimAPI_MakeRevol& revol, const TopoDS_Wire& wire);
+
 std::unique_ptr<ShapeHandle> make_box(
     double dx, double dy, double dz,
     double ox, double oy, double oz) {
@@ -340,7 +344,9 @@ std::unique_ptr<ShapeHandle> extrude_polygon(
         if (!prism.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism failed");
         }
-        return finalize_solid(prism.Shape(), "ExtrudePolygon");
+        auto res = finalize_solid(prism.Shape(), "ExtrudePolygon");
+        attach_prism_history(*res, prism, poly.Wire());
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudePolygon error: ") + occt_err_msg(ex));
     }
@@ -686,7 +692,9 @@ std::unique_ptr<ShapeHandle> extrude_wire_segments(
         if (!prism.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT MakePrism (analytical wire) failed");
         }
-        return finalize_solid(prism.Shape(), "ExtrudeWire");
+        auto res = finalize_solid(prism.Shape(), "ExtrudeWire");
+        attach_prism_history(*res, prism, mk_wire.Wire());
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT ExtrudeWire error: ") + occt_err_msg(ex));
     }
@@ -739,15 +747,154 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
         if (!revol.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT MakeRevol failed");
         }
-        return finalize_solid(revol.Shape(), "RevolvePolygon");
+        auto res = finalize_solid(revol.Shape(), "RevolvePolygon");
+        attach_revolve_history(*res, revol, poly.Wire());
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT RevolvePolygon error: ") + occt_err_msg(ex));
     }
 }
 
+static void attach_prism_history(
+    ShapeHandle& out,
+    BRepPrimAPI_MakePrism& prism,
+    const TopoDS_Wire& wire) {
+    out.face_history.clear();
+    TopTools_IndexedMapOfShape out_faces;
+    TopExp::MapShapes(out.shape, TopAbs_FACE, out_faces);
+    if (out_faces.IsEmpty()) return;
+
+    auto find_face_id = [&](const TopoDS_Shape& s) -> uint32_t {
+        if (s.IsNull() || s.ShapeType() != TopAbs_FACE) return 0;
+        int idx = out_faces.FindIndex(s);
+        return idx >= 1 ? static_cast<uint32_t>(idx) : 0;
+    };
+
+    // Role codes: 1=CapBottom, 2=CapTop, 3=Side
+    for (TopExp_Explorer exp(prism.FirstShape(), TopAbs_FACE); exp.More(); exp.Next()) {
+        uint32_t fid = find_face_id(exp.Current());
+        if (fid > 0) out.face_history.push_back({fid, 1, 0, 0});
+    }
+    for (TopExp_Explorer exp(prism.LastShape(), TopAbs_FACE); exp.More(); exp.Next()) {
+        uint32_t fid = find_face_id(exp.Current());
+        if (fid > 0) out.face_history.push_back({fid, 2, 0, 0});
+    }
+    TopTools_IndexedMapOfShape wire_edges;
+    TopExp::MapShapes(wire, TopAbs_EDGE, wire_edges);
+    for (int ei = 1; ei <= wire_edges.Extent(); ++ei) {
+        const TopTools_ListOfShape& gen = prism.Generated(wire_edges(ei));
+        uint32_t split_idx = 0;
+        for (TopTools_ListOfShape::Iterator it(gen); it.More(); it.Next()) {
+            for (TopExp_Explorer fexp(it.Value(), TopAbs_FACE); fexp.More(); fexp.Next()) {
+                uint32_t fid = find_face_id(fexp.Current());
+                if (fid > 0) {
+                    out.face_history.push_back({fid, 3, static_cast<uint32_t>(ei - 1), split_idx++});
+                }
+            }
+        }
+    }
+}
+
+static void attach_revolve_history(
+    ShapeHandle& out,
+    BRepPrimAPI_MakeRevol& revol,
+    const TopoDS_Wire& wire) {
+    out.face_history.clear();
+    TopTools_IndexedMapOfShape out_faces;
+    TopExp::MapShapes(out.shape, TopAbs_FACE, out_faces);
+    if (out_faces.IsEmpty()) return;
+
+    auto find_face_id = [&](const TopoDS_Shape& s) -> uint32_t {
+        if (s.IsNull() || s.ShapeType() != TopAbs_FACE) return 0;
+        int idx = out_faces.FindIndex(s);
+        return idx >= 1 ? static_cast<uint32_t>(idx) : 0;
+    };
+
+    // Role codes: 9=RevolveStart, 10=RevolveEnd, 11=RevolveSide
+    for (TopExp_Explorer exp(revol.FirstShape(), TopAbs_FACE); exp.More(); exp.Next()) {
+        uint32_t fid = find_face_id(exp.Current());
+        if (fid > 0) out.face_history.push_back({fid, 9, 0, 0});
+    }
+    for (TopExp_Explorer exp(revol.LastShape(), TopAbs_FACE); exp.More(); exp.Next()) {
+        uint32_t fid = find_face_id(exp.Current());
+        if (fid > 0) out.face_history.push_back({fid, 10, 0, 0});
+    }
+    TopTools_IndexedMapOfShape wire_edges;
+    TopExp::MapShapes(wire, TopAbs_EDGE, wire_edges);
+    for (int ei = 1; ei <= wire_edges.Extent(); ++ei) {
+        const TopTools_ListOfShape& gen = revol.Generated(wire_edges(ei));
+        uint32_t split_idx = 0;
+        for (TopTools_ListOfShape::Iterator it(gen); it.More(); it.Next()) {
+            for (TopExp_Explorer fexp(it.Value(), TopAbs_FACE); fexp.More(); fexp.Next()) {
+                uint32_t fid = find_face_id(fexp.Current());
+                if (fid > 0) {
+                    out.face_history.push_back({fid, 11, static_cast<uint32_t>(ei - 1), split_idx++});
+                }
+            }
+        }
+    }
+}
+
+static void attach_brep_tools_history(
+    ShapeHandle& out,
+    const TopoDS_Shape& in_a,
+    const TopoDS_Shape& in_b,
+    const Handle(BRepTools_History)& hist) {
+    out.face_history.clear();
+    out.deleted_a_faces.clear();
+    out.deleted_b_faces.clear();
+    if (hist.IsNull() || out.shape.IsNull()) return;
+
+    TopTools_IndexedMapOfShape out_faces;
+    TopExp::MapShapes(out.shape, TopAbs_FACE, out_faces);
+    if (out_faces.IsEmpty()) return;
+
+    auto trace_input = [&](const TopoDS_Shape& src, uint8_t role_code, std::vector<uint32_t>& del_vec) {
+        if (src.IsNull()) return;
+        TopTools_IndexedMapOfShape src_faces;
+        TopExp::MapShapes(src, TopAbs_FACE, src_faces);
+        for (int i = 1; i <= src_faces.Extent(); ++i) {
+            const TopoDS_Shape& f = src_faces(i);
+            const uint32_t src_id = static_cast<uint32_t>(i);
+            if (hist->IsRemoved(f)) {
+                del_vec.push_back(src_id);
+                continue;
+            }
+            const TopTools_ListOfShape& mods = hist->Modified(f);
+            if (!mods.IsEmpty()) {
+                uint32_t split_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        out.face_history.push_back({static_cast<uint32_t>(oid), role_code, src_id, split_idx++});
+                    }
+                }
+            } else {
+                // Unmodified surviving face present verbatim in output
+                int oid = out_faces.FindIndex(f);
+                if (oid >= 1) {
+                    out.face_history.push_back({static_cast<uint32_t>(oid), role_code, src_id, 0});
+                } else {
+                    const TopTools_ListOfShape& gens = hist->Generated(f);
+                    uint32_t split_idx = 0;
+                    for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                        int gid = out_faces.FindIndex(it.Value());
+                        if (gid >= 1) {
+                            out.face_history.push_back({static_cast<uint32_t>(gid), role_code, src_id, split_idx++});
+                        }
+                    }
+                }
+            }
+        }
+    };
+    trace_input(in_a, 7, out.deleted_a_faces);
+    trace_input(in_b, 8, out.deleted_b_faces);
+}
+
 static TopoDS_Shape unify_same_domain_guarded(
     const TopoDS_Shape& shape,
-    double known_v_old = -1.0) {
+    double known_v_old = -1.0,
+    Handle(BRepTools_History)* out_unify_hist = nullptr) {
     if (shape.IsNull()) {
         return shape;
     }
@@ -789,6 +936,9 @@ static TopoDS_Shape unify_same_domain_guarded(
             return shape;
         }
         if (std::isfinite(v_new) && v_new > 1e-6 && std::abs(v_new - v_old) / v_old < 0.005) {
+            if (out_unify_hist != nullptr) {
+                *out_unify_hist = unify.History();
+            }
             return res;
         }
         return shape;
@@ -801,7 +951,10 @@ static TopoDS_Shape unify_same_domain_guarded(
 
 static std::unique_ptr<ShapeHandle> finalize_boolean_result(
     const TopoDS_Shape& raw_shape,
-    const char* op_name) {
+    const char* op_name,
+    const TopoDS_Shape* src_a = nullptr,
+    const TopoDS_Shape* src_b = nullptr,
+    const Handle(BRepTools_History)& op_hist = Handle(BRepTools_History)()) {
     std::unique_ptr<ShapeHandle> finalized = finalize_solid(raw_shape, op_name);
 
     // Validate every TopAbs_SOLID individually: reject negatively-oriented (sv < 0) or
@@ -825,7 +978,14 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
             std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
     }
 
-    TopoDS_Shape unified = unify_same_domain_guarded(finalized->shape, pre_total_vol);
+    Handle(BRepTools_History) combined_hist;
+    if (!op_hist.IsNull()) {
+        combined_hist = new BRepTools_History();
+        combined_hist->Merge(op_hist);
+    }
+
+    Handle(BRepTools_History) unify_hist;
+    TopoDS_Shape unified = unify_same_domain_guarded(finalized->shape, pre_total_vol, &unify_hist);
     if (!unified.IsNull() && !unified.IsSame(finalized->shape)) {
         double post_total_vol = 0.0;
         int post_solids = 0;
@@ -846,6 +1006,16 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
                 std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
         }
         finalized->shape = unified;
+        if (!combined_hist.IsNull() && !unify_hist.IsNull()) {
+            combined_hist->Merge(unify_hist);
+        }
+    }
+    if (!combined_hist.IsNull() && src_a != nullptr) {
+        attach_brep_tools_history(
+            *finalized,
+            *src_a,
+            src_b != nullptr ? *src_b : TopoDS_Shape(),
+            combined_hist);
     }
     return finalized;
 }
@@ -913,7 +1083,7 @@ static std::unique_ptr<ShapeHandle> run_boolean_with_healing(
             throw std::runtime_error(
                 std::string("E_BOOLEAN_FAILED|") + op_name + " failed (fuzzy=" + std::to_string(fuzzy) + ")");
         }
-        return finalize_boolean_result(op.Shape(), op_name);
+        return finalize_boolean_result(op.Shape(), op_name, &lhs, &rhs, op.History());
     };
 
     std::string last_error;
@@ -987,7 +1157,7 @@ static std::unique_ptr<ShapeHandle> run_batch_boolean_with_healing(
             throw std::runtime_error(
                 std::string("E_BOOLEAN_FAILED|") + op_name + " batch failed (fuzzy=" + std::to_string(fuzzy) + ")");
         }
-        return finalize_boolean_result(op.Shape(), op_name);
+        return finalize_boolean_result(op.Shape(), op_name, &lhs, nullptr, op.History());
     };
 
     std::string last_error;
@@ -1745,7 +1915,46 @@ std::unique_ptr<ShapeHandle> apply_fillet(
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Fillet could not be built (radius may be too large for selected edges)");
         }
-        return finalize_solid(mk.Shape(), "Fillet");
+        auto res = finalize_solid(mk.Shape(), "Fillet");
+        {
+            TopTools_IndexedMapOfShape in_faces;
+            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
+            TopTools_IndexedMapOfShape out_faces;
+            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
+                const TopoDS_Shape& f = in_faces(fi);
+                if (mk.IsDeleted(f)) {
+                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                    continue;
+                }
+                const TopTools_ListOfShape& mods = mk.Modified(f);
+                if (!mods.IsEmpty()) {
+                    uint32_t split_idx = 0;
+                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                        int oid = out_faces.FindIndex(it.Value());
+                        if (oid >= 1) {
+                            res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                        }
+                    }
+                } else {
+                    int oid = out_faces.FindIndex(f);
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), 0});
+                    }
+                }
+            }
+            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
+                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
+                uint32_t split_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 4, static_cast<uint32_t>(ei), split_idx++});
+                    }
+                }
+            }
+        }
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Fillet error: ") + occt_err_msg(ex));
     }
@@ -1801,7 +2010,46 @@ std::unique_ptr<ShapeHandle> apply_chamfer(
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Chamfer could not be built (distance may be too large)");
         }
-        return finalize_solid(mk.Shape(), "Chamfer");
+        auto res = finalize_solid(mk.Shape(), "Chamfer");
+        {
+            TopTools_IndexedMapOfShape in_faces;
+            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
+            TopTools_IndexedMapOfShape out_faces;
+            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
+                const TopoDS_Shape& f = in_faces(fi);
+                if (mk.IsDeleted(f)) {
+                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                    continue;
+                }
+                const TopTools_ListOfShape& mods = mk.Modified(f);
+                if (!mods.IsEmpty()) {
+                    uint32_t split_idx = 0;
+                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                        int oid = out_faces.FindIndex(it.Value());
+                        if (oid >= 1) {
+                            res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                        }
+                    }
+                } else {
+                    int oid = out_faces.FindIndex(f);
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), 0});
+                    }
+                }
+            }
+            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
+                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
+                uint32_t split_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 5, static_cast<uint32_t>(ei), split_idx++});
+                    }
+                }
+            }
+        }
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Chamfer error: ") + occt_err_msg(ex));
     }
@@ -1844,7 +2092,35 @@ std::unique_ptr<ShapeHandle> apply_shell(
         if (!mk.IsDone()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT Shell (MakeThickSolid) failed — try smaller wall thickness");
         }
-        return finalize_solid(mk.Shape(), "Shell");
+        auto res = finalize_solid(mk.Shape(), "Shell");
+        {
+            TopTools_IndexedMapOfShape out_faces;
+            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+            for (int fi = 1; fi <= face_map.Extent(); ++fi) {
+                const TopoDS_Shape& f = face_map(fi);
+                if (mk.IsDeleted(f)) {
+                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                    continue;
+                }
+                const TopTools_ListOfShape& mods = mk.Modified(f);
+                uint32_t split_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                    }
+                }
+                const TopTools_ListOfShape& gens = mk.Generated(f);
+                uint32_t g_split = 0;
+                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 6, static_cast<uint32_t>(fi), g_split++});
+                    }
+                }
+            }
+        }
+        return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Shell error: ") + occt_err_msg(ex));
     }
@@ -6037,6 +6313,68 @@ GeometryAuditFfiResult validate_geometry_report(const ShapeHandle& shape) {
         out.issues.push_back(rust::String("Unknown exception during geometry audit"));
         return out;
     }
+}
+
+ShapeHistoryFfi get_shape_history(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    ShapeHistoryFfi out;
+    for (const auto& rec : shape.face_history) {
+        FaceHistoryEntryFfi e{};
+        e.out_face_id = rec.out_face_id;
+        e.role = rec.role;
+        e.source_id = rec.source_id;
+        e.split_index = rec.split_index;
+        out.entries.push_back(e);
+    }
+    for (uint32_t d : shape.deleted_a_faces) {
+        out.deleted_a_faces.push_back(d);
+    }
+    for (uint32_t d : shape.deleted_b_faces) {
+        out.deleted_b_faces.push_back(d);
+    }
+    return out;
+}
+
+rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    rust::Vec<EdgeAdjacencyFfi> out;
+    if (shape.shape.IsNull()) {
+        return out;
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        TopTools_IndexedMapOfShape edge_map;
+        TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+        TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+        TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+
+        for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
+            const TopoDS_Shape& edge = edge_map(ei);
+            uint32_t fa = 0;
+            uint32_t fb = 0;
+            if (edge_faces.Contains(edge)) {
+                const TopTools_ListOfShape& fl = edge_faces.FindFromKey(edge);
+                for (TopTools_ListOfShape::Iterator it(fl); it.More(); it.Next()) {
+                    int fid = face_map.FindIndex(it.Value());
+                    if (fid >= 1) {
+                        if (fa == 0) {
+                            fa = static_cast<uint32_t>(fid);
+                        } else if (fb == 0 && static_cast<uint32_t>(fid) != fa) {
+                            fb = static_cast<uint32_t>(fid);
+                        }
+                    }
+                }
+            }
+            EdgeAdjacencyFfi adj{};
+            adj.edge_id = static_cast<uint32_t>(ei);
+            adj.face_a = fa;
+            adj.face_b = fb;
+            out.push_back(adj);
+        }
+    } catch (...) {
+    }
+    return out;
 }
 
 } // namespace hainbuch

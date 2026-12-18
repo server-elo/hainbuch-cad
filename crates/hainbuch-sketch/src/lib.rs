@@ -247,6 +247,13 @@ pub enum SketchConstraint {
         line_b: EntityId,
         angle_deg: f64,
     },
+    /// Fixes both semi-axes (`rx`, `ry`) of an `Ellipse` entity so it can reach `FullyDefined`.
+    EllipseRadii {
+        id: ConstraintId,
+        ellipse: EntityId,
+        rx: f64,
+        ry: f64,
+    },
 }
 
 impl SketchConstraint {
@@ -267,7 +274,8 @@ impl SketchConstraint {
             | SketchConstraint::Concentric { id, .. }
             | SketchConstraint::TangentLineCircle { id, .. }
             | SketchConstraint::Symmetric { id, .. }
-            | SketchConstraint::Angle { id, .. } => *id,
+            | SketchConstraint::Angle { id, .. }
+            | SketchConstraint::EllipseRadii { id, .. } => *id,
         }
     }
 }
@@ -565,10 +573,17 @@ impl Sketch2D {
         construction: bool,
     ) -> Result<EntityId, String> {
         let min_pts = if closed { 3 } else { 2 };
+        const MAX_SPLINE_CONTROL_POINTS: usize = 512;
         if pts.len() < min_pts {
             return Err(format!(
                 "{} spline requires at least {min_pts} control points (got {})",
                 if closed { "Closed" } else { "Open" },
+                pts.len()
+            ));
+        }
+        if pts.len() > MAX_SPLINE_CONTROL_POINTS {
+            return Err(format!(
+                "Spline control point count ({}) exceeds safety limit ({MAX_SPLINE_CONTROL_POINTS})",
                 pts.len()
             ));
         }
@@ -874,6 +889,23 @@ impl Sketch2D {
                         ));
                     }
                 }
+                SketchConstraint::EllipseRadii {
+                    id,
+                    ellipse,
+                    rx,
+                    ry,
+                } => {
+                    if !ellipses.contains(&ellipse) {
+                        errs.push(format!(
+                            "Bedingung #{id} (EllipseRadii): Ellipse #{ellipse} fehlt"
+                        ));
+                    }
+                    if !is_valid_ellipse_radius(rx) || !is_valid_ellipse_radius(ry) {
+                        errs.push(format!(
+                            "Bedingung #{id} (EllipseRadii): ungültige Halbachsen ({rx}, {ry})"
+                        ));
+                    }
+                }
             }
         }
         errs
@@ -946,7 +978,8 @@ impl Sketch2D {
             | SketchConstraint::Concentric { id: cid, .. }
             | SketchConstraint::TangentLineCircle { id: cid, .. }
             | SketchConstraint::Symmetric { id: cid, .. }
-            | SketchConstraint::Angle { id: cid, .. } => *cid = id,
+            | SketchConstraint::Angle { id: cid, .. }
+            | SketchConstraint::EllipseRadii { id: cid, .. } => *cid = id,
         }
         self.constraints.push(c);
         id
@@ -3337,7 +3370,12 @@ impl Sketch2D {
                 }
                 SketchConstraint::Radius { circle, value, .. } => var_map_rad
                     .get(&circle)
-                    .map(|&r| CC::Radius { rad: r, value }),
+                    .map(|&r| CC::Radius { rad: r, value })
+                    .or_else(|| {
+                        var_map_ellipse
+                            .get(&circle)
+                            .map(|&(rx_idx, _)| CC::Radius { rad: rx_idx, value })
+                    }),
                 SketchConstraint::Parallel { line_a, line_b, .. } => {
                     match (line_map.get(&line_a), line_map.get(&line_b)) {
                         (Some(&(a0, a1)), Some(&(b0, b1))) => match (
@@ -3465,6 +3503,28 @@ impl Sketch2D {
                     },
                     _ => None,
                 },
+                SketchConstraint::EllipseRadii {
+                    ellipse, rx, ry, ..
+                } => {
+                    if let Some(&(rx_idx, ry_idx)) = var_map_ellipse.get(&ellipse) {
+                        let k_rx = CC::Radius {
+                            rad: rx_idx,
+                            value: rx,
+                        };
+                        let l_rx = collect_cc_locals(&k_rx);
+                        compiled.push(Compiled {
+                            id: Some(cid),
+                            kind: k_rx,
+                            locals: l_rx,
+                        });
+                        Some(CC::Radius {
+                            rad: ry_idx,
+                            value: ry,
+                        })
+                    } else {
+                        None
+                    }
+                }
             };
 
             if let Some(kind) = kind_opt {
@@ -3635,6 +3695,10 @@ impl Sketch2D {
                 SketchConstraint::Angle { angle_deg, .. } => {
                     (!angle_deg.is_finite(), angle_deg.abs() > 360.0)
                 }
+                SketchConstraint::EllipseRadii { rx, ry, .. } => (
+                    !rx.is_finite() || !ry.is_finite(),
+                    !is_valid_ellipse_radius(rx) || !is_valid_ellipse_radius(ry),
+                ),
                 _ => (false, false),
             };
             if is_non_finite {
@@ -5669,6 +5733,7 @@ fn constraint_refs(c: &SketchConstraint, eid: EntityId) -> bool {
         SketchConstraint::Symmetric {
             a, b, axis_line, ..
         } => a == eid || b == eid || axis_line == eid,
+        SketchConstraint::EllipseRadii { ellipse, .. } => ellipse == eid,
     }
 }
 
@@ -5715,6 +5780,9 @@ fn collect_constraint_entities(c: &SketchConstraint, out: &mut HashSet<EntityId>
             out.insert(a);
             out.insert(b);
             out.insert(axis_line);
+        }
+        SketchConstraint::EllipseRadii { ellipse, .. } => {
+            out.insert(ellipse);
         }
     }
 }
@@ -5924,6 +5992,9 @@ fn constraint_label_de(c: &SketchConstraint) -> String {
         SketchConstraint::Symmetric { id, .. } => format!("Symmetrisch #{id}"),
         SketchConstraint::Angle { id, angle_deg, .. } => {
             format!("Winkel #{id} ({angle_deg:.1}°)")
+        }
+        SketchConstraint::EllipseRadii { id, rx, ry, .. } => {
+            format!("Ellipse #{id} ({rx:.1}x{ry:.1} mm)")
         }
     }
 }
@@ -9356,5 +9427,39 @@ mod tests {
         let restored: Sketch3D = serde_json::from_str(&json).expect("deserialize Sketch3D");
         assert_eq!(restored.entities.len(), 3);
         assert!((restored.total_length_mm() - combined.total_length_mm()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn phase1_ellipse_reaches_fully_defined_with_ellipse_radii_constraint() {
+        let mut sk = Sketch2D::new();
+        let e_id = sk.add_ellipse(0.0, 0.0, 30.0, 15.0, 0.0, false).unwrap();
+        let center_id = match sk.entities.iter().find(|e| e.id() == e_id) {
+            Some(SketchEntity::Ellipse { center, .. }) => *center,
+            other => panic!("expected Ellipse, got {other:?}"),
+        };
+        sk.add_constraint(SketchConstraint::Fixed {
+            id: 0,
+            point: center_id,
+            x: 10.0,
+            y: 20.0,
+        });
+        sk.add_constraint(SketchConstraint::EllipseRadii {
+            id: 0,
+            ellipse: e_id,
+            rx: 42.0,
+            ry: 18.0,
+        });
+        let rep = sk.solve();
+        assert_eq!(rep.status, SolveStatus::FullyDefined);
+        assert_eq!(rep.degrees_of_freedom, 0);
+        let (rx, ry) = match sk.entities.iter().find(|e| e.id() == e_id) {
+            Some(SketchEntity::Ellipse { rx, ry, .. }) => (*rx, *ry),
+            other => panic!("expected Ellipse, got {other:?}"),
+        };
+        assert!((rx - 42.0).abs() < 1e-4 && (ry - 18.0).abs() < 1e-4);
+
+        // DoS cap on spline control points
+        let too_many = vec![[0.0, 0.0]; 600];
+        assert!(sk.add_spline(&too_many, false, false).is_err());
     }
 }

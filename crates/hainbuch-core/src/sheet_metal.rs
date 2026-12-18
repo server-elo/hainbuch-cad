@@ -13,8 +13,10 @@ pub const MIN_K_FACTOR: f64 = 0.05;
 pub const MAX_K_FACTOR: f64 = 0.95;
 /// Minimum permitted flange bend angle in degrees.
 pub const MIN_BEND_ANGLE_DEG: f64 = 10.0;
-/// Maximum permitted flange bend angle in degrees.
+/// Maximum permitted bend angle in degrees.
 pub const MAX_BEND_ANGLE_DEG: f64 = 170.0;
+/// Safety upper bound on laser-cut holes per sheet-metal part (DoS protection).
+pub const MAX_SHEET_HOLES: usize = 512;
 
 fn default_thickness_mm() -> f64 {
     2.0
@@ -176,6 +178,184 @@ pub struct SheetHoleSpec {
     pub z_mm: f64,
     /// Hole diameter in mm.
     pub diameter_mm: f64,
+}
+
+/// Standard sheet-metal alloys for DIN 6935 shop-floor air-bending tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SheetMetalMaterial {
+    SteelS235,
+    Stainless14301,
+    AluminumAlMg3,
+    BrassCuZn37,
+}
+
+/// DIN 6935 press-brake tooling & neutral-axis bend table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Din6935BendEntry {
+    pub material: SheetMetalMaterial,
+    pub thickness_mm: f64,
+    /// Recommended V-die opening `V` in mm (`6t..10t`).
+    pub v_die_mm: f64,
+    /// Natural air-bend inner radius `Ri ≈ 0.16 * V` in mm.
+    pub inner_radius_mm: f64,
+    /// Neutral-axis K-factor calibrated for this alloy & `Ri / t` ratio.
+    pub k_factor: f64,
+}
+
+/// Looks up recommended DIN 6935 press-brake V-die, natural inner bend radius, and K-factor
+/// for a given alloy and sheet thickness `t`.
+pub fn lookup_din6935_bend_table(
+    material: SheetMetalMaterial,
+    thickness_mm: f64,
+) -> Din6935BendEntry {
+    let t = thickness_mm.clamp(0.5, 20.0);
+    let (v_mult, k_base) = match material {
+        SheetMetalMaterial::SteelS235 => (8.0, 0.44),
+        SheetMetalMaterial::Stainless14301 => (10.0, 0.46),
+        SheetMetalMaterial::AluminumAlMg3 => (8.0, 0.41),
+        SheetMetalMaterial::BrassCuZn37 => (8.0, 0.43),
+    };
+    let v_die = (v_mult * t).max(6.0);
+    let ri = (0.16 * v_die).max(t);
+    let ratio = ri / t;
+    // DIN 6935 neutral-axis shift: k increases smoothly with R/t
+    let k_factor =
+        (k_base + 0.04 * (ratio - 1.0).clamp(0.0, 3.0)).clamp(MIN_K_FACTOR, MAX_K_FACTOR);
+    Din6935BendEntry {
+        material,
+        thickness_mm: t,
+        v_die_mm: v_die,
+        inner_radius_mm: ri,
+        k_factor,
+    }
+}
+
+/// Computes exact DIN 6935 flat-pattern length addition for a 180-degree closed Hem (Umschlag).
+pub fn hem_flat_addition_mm(thickness_mm: f64, hem_leg_mm: f64, k_factor: f64) -> f64 {
+    let r_min = 0.5 * thickness_mm;
+    let ba_180 = PI * (r_min + k_factor * thickness_mm);
+    hem_leg_mm.max(thickness_mm) + ba_180 - thickness_mm
+}
+
+/// Computes exact DIN 6935 flat-pattern length addition for a Z-step Jog (Abkröpfung) of height `offset_mm`.
+pub fn jog_flat_addition_mm(
+    thickness_mm: f64,
+    offset_mm: f64,
+    angle_deg: f64,
+    inner_radius_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    let th = angle_deg.clamp(15.0, 89.0).to_radians();
+    let ba = bend_allowance_mm(angle_deg, inner_radius_mm, thickness_mm, k_factor);
+    let ossb = outside_setback_mm(angle_deg, inner_radius_mm, thickness_mm);
+    let slant = offset_mm.abs() / th.sin();
+    let horiz = offset_mm.abs() / th.tan();
+    (slant + 2.0 * (ba - ossb) - horiz).max(0.0)
+}
+
+/// Converts an imported or native 3D B-Rep solid (e.g. from STEP/IGES) into a parametric
+/// [`SheetMetalPart`] by auto-detecting uniform sheet thickness from opposing parallel planar faces,
+/// base plate footprint, and through-holes (enabling immediate 2D Laser-DXF unfolding!).
+pub fn convert_solid_to_sheet_metal(
+    solid: &BrepSolid,
+    name: &str,
+) -> Result<SheetMetalPart, String> {
+    let mesh = solid.tessellate(0.25, 0.2);
+    let mp = solid.mass_properties();
+    if mesh.faces.is_empty() || !mp.volume_mm3.is_finite() || mp.volume_mm3 <= 0.0 {
+        return Err("Solid enthält keine gültigen Flächen für Blech-Konvertierung".into());
+    }
+
+    // 1. Find the largest pair of parallel opposing planar faces -> defines sheet normal & thickness `t`
+    let mut best_pair: Option<(f64, f64, [f64; 3])> = None; // (combined_area, thickness, normal)
+    for (i, fa) in mesh.faces.iter().enumerate() {
+        if !fa.is_planar {
+            continue;
+        }
+        for fb in mesh.faces.iter().skip(i + 1) {
+            if !fb.is_planar {
+                continue;
+            }
+            let dot = fa.normal[0] * fb.normal[0]
+                + fa.normal[1] * fb.normal[1]
+                + fa.normal[2] * fb.normal[2];
+            if dot < -0.995 {
+                let dv = [
+                    (fb.centroid[0] - fa.centroid[0]) as f64,
+                    (fb.centroid[1] - fa.centroid[1]) as f64,
+                    (fb.centroid[2] - fa.centroid[2]) as f64,
+                ];
+                let dist = (dv[0] * fa.normal[0] as f64
+                    + dv[1] * fa.normal[1] as f64
+                    + dv[2] * fa.normal[2] as f64)
+                    .abs();
+                if (0.3..=25.0).contains(&dist) {
+                    let area_score = fa.area_mm2.min(fb.area_mm2);
+                    if best_pair.is_none_or(|(best_a, _, _)| area_score > best_a) {
+                        best_pair = Some((
+                            area_score,
+                            dist,
+                            [
+                                fa.normal[0] as f64,
+                                fa.normal[1] as f64,
+                                fa.normal[2] as f64,
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let (_, thickness_mm, _sheet_normal) = best_pair.ok_or_else(|| {
+        "Konnte keine gleichmäßige Blech-Wandstärke (0,3..25 mm) zwischen parallelen Planflächen erkennen"
+            .to_string()
+    })?;
+
+    let base_width_mm = (mp.bbox_max[0] - mp.bbox_min[0]).max(1.0);
+    let base_depth_mm = (mp.bbox_max[2] - mp.bbox_min[2]).max(1.0);
+    let cx = 0.5 * (mp.bbox_min[0] + mp.bbox_max[0]);
+    let cz = 0.5 * (mp.bbox_min[2] + mp.bbox_max[2]);
+
+    // 2. Detect cylindrical through-holes oriented along Y whose height matches `thickness_mm`
+    let mut holes = Vec::new();
+    for f in &mesh.faces {
+        if f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder
+            && f.radius_mm > 0.2
+            && f.radius_mm < 0.45 * base_width_mm.min(base_depth_mm)
+        {
+            let expected_area = 2.0 * PI * f.radius_mm * thickness_mm;
+            if (f.area_mm2 - expected_area).abs() / expected_area.max(1e-6) < 0.35 {
+                let hx = f.centroid[0] as f64 - cx;
+                let hz = f.centroid[2] as f64 - cz;
+                let duplicate = holes
+                    .iter()
+                    .any(|h: &SheetHoleSpec| (h.x_mm - hx).hypot(h.z_mm - hz) < 0.5);
+                if !duplicate && holes.len() < MAX_SHEET_HOLES {
+                    holes.push(SheetHoleSpec {
+                        x_mm: hx,
+                        z_mm: hz,
+                        diameter_mm: 2.0 * f.radius_mm,
+                    });
+                }
+            }
+        }
+    }
+
+    let bend_entry = lookup_din6935_bend_table(SheetMetalMaterial::SteelS235, thickness_mm);
+    Ok(SheetMetalPart {
+        name: name.to_string(),
+        params: SheetMetalParams {
+            thickness_mm,
+            bend_radius_mm: bend_entry.inner_radius_mm,
+            k_factor: bend_entry.k_factor,
+            relief_width_mm: thickness_mm,
+            relief_depth_mm: thickness_mm,
+        },
+        base_width_mm,
+        base_depth_mm,
+        flanges: Vec::new(),
+        holes,
+    })
 }
 
 /// Complete parametric sheet-metal part definition (Blechbauteil).
@@ -448,6 +628,13 @@ pub fn validate_sheet_metal_part(part: &SheetMetalPart) -> Result<(), String> {
     let min_z = -0.5 * part.base_depth_mm + ossb_nz;
     let max_z = 0.5 * part.base_depth_mm - ossb_pz;
 
+    if part.holes.len() > MAX_SHEET_HOLES {
+        return Err(format!(
+            "Zu viele Bohrungen ({}) im Blechteil (Maximum: {MAX_SHEET_HOLES})",
+            part.holes.len()
+        ));
+    }
+
     for (idx, hole) in part.holes.iter().enumerate() {
         if !hole.x_mm.is_finite() || !hole.z_mm.is_finite() || !is_pos_finite(hole.diameter_mm) {
             return Err(format!(
@@ -476,9 +663,95 @@ pub fn validate_sheet_metal_part(part: &SheetMetalPart) -> Result<(), String> {
                 max_z
             ));
         }
+        for (j, other) in part.holes.iter().enumerate().take(idx) {
+            let dist = (hole.x_mm - other.x_mm).hypot(hole.z_mm - other.z_mm);
+            let min_dist = r + 0.5 * other.diameter_mm + 0.1;
+            if dist < min_dist {
+                return Err(format!(
+                    "Bohrung #{} und Bohrung #{} überlappen oder haben zu geringen Steg ({dist:.2} mm < {min_dist:.2} mm)",
+                    j + 1,
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    let collisions = detect_flange_collisions(part);
+    if !collisions.is_empty() {
+        return Err(collisions.join("; "));
     }
 
     Ok(())
+}
+
+/// Checks for geometric collisions between adjacent or opposite sheet-metal flanges
+/// (e.g. inward-leaning acute bends `angle_deg > 90°` colliding with each other or with the base plate).
+pub fn detect_flange_collisions(part: &SheetMetalPart) -> Vec<String> {
+    let mut issues = Vec::new();
+    let t = part.params.thickness_mm;
+    let map = EdgeFlangeMap::from_part(part);
+
+    // Opposite flanges bending > 90° inward can meet above/below the base plate
+    let check_opposite = |a: Option<ResolvedFlange>,
+                          b: Option<ResolvedFlange>,
+                          span: f64,
+                          axis_lbl: &str,
+                          issues: &mut Vec<String>| {
+        if let (Some(fa), Some(fb)) = (a, b) {
+            if fa.direction == fb.direction && (fa.angle_deg > 90.0 || fb.angle_deg > 90.0) {
+                let inward = |f: ResolvedFlange| -> f64 {
+                    let th = f.angle_deg.to_radians();
+                    let straight = (f.length_mm - f.ossb_mm).max(0.0);
+                    if f.angle_deg > 90.0 {
+                        f.ossb_mm + straight * (-th.cos()).max(0.0) + t
+                    } else {
+                        f.ossb_mm
+                    }
+                };
+                if inward(fa) + inward(fb) >= span - 0.1 {
+                    issues.push(format!(
+                        "Flanschkollision entlang {axis_lbl}: {} ({:.1}°) und {} ({:.1}°) überschneiden sich",
+                        fa.edge.label_de(),
+                        fa.angle_deg,
+                        fb.edge.label_de(),
+                        fb.angle_deg
+                    ));
+                }
+            }
+        }
+    };
+    check_opposite(map.pos_x, map.neg_x, part.base_width_mm, "X", &mut issues);
+    check_opposite(map.pos_z, map.neg_z, part.base_depth_mm, "Z", &mut issues);
+
+    // Adjacent orthogonal flanges bending in the same direction with angle > 95° can collide at corners
+    let adj_pairs = [
+        (map.pos_x, map.pos_z),
+        (map.pos_x, map.neg_z),
+        (map.neg_x, map.pos_z),
+        (map.neg_x, map.neg_z),
+    ];
+    for (fa_opt, fb_opt) in adj_pairs {
+        if let (Some(fa), Some(fb)) = (fa_opt, fb_opt) {
+            if fa.direction == fb.direction && fa.angle_deg > 95.0 && fb.angle_deg > 95.0 {
+                let tip_a =
+                    (fa.length_mm - fa.ossb_mm).max(0.0) * (-fa.angle_deg.to_radians().cos());
+                let tip_b =
+                    (fb.length_mm - fb.ossb_mm).max(0.0) * (-fb.angle_deg.to_radians().cos());
+                let corner_clear = fa.relief_width_mm.max(fb.relief_width_mm);
+                if tip_a > corner_clear + 0.2 && tip_b > corner_clear + 0.2 {
+                    issues.push(format!(
+                        "Eck-Kollision zwischen {} ({:.1}°) und {} ({:.1}°): Einwärtsbiegung überschreitet Eckfreischnitt ({:.2} mm)",
+                        fa.edge.label_de(),
+                        fa.angle_deg,
+                        fb.edge.label_de(),
+                        fb.angle_deg,
+                        corner_clear
+                    ));
+                }
+            }
+        }
+    }
+    issues
 }
 
 /// Resolved flange dimensions shared between 3D B-Rep construction and 2D flat-pattern unfolding.
@@ -737,6 +1010,27 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
     let mut solid = BrepSolid::make_box([base_dx, t, base_dz], [x_min_base, 0.0, z_min_base])
         .map_err(|e| format!("Grundplatte konnte nicht erzeugt werden: {e}"))?;
 
+    // Cut all base-plate laser holes BEFORE fusing flanges so folded/acute downward flanges
+    // can never be accidentally drilled by base-plate hole cylinders!
+    if !part.holes.is_empty() {
+        let mut hole_solids = Vec::with_capacity(part.holes.len());
+        let cut_height = t + 1.0;
+        for (idx, hole) in part.holes.iter().enumerate() {
+            let cyl = BrepSolid::make_cylinder(
+                0.5 * hole.diameter_mm,
+                cut_height,
+                [hole.x_mm, -0.5, hole.z_mm],
+                [0.0, 1.0, 0.0],
+            )
+            .map_err(|e| format!("Bohrungszylinder #{} fehlgeschlagen: {e}", idx + 1))?;
+            hole_solids.push(cyl);
+        }
+        let hole_refs: Vec<&BrepSolid> = hole_solids.iter().collect();
+        solid = solid
+            .cut_many(&hole_refs)
+            .map_err(|e| format!("Boolean-Ausschnitt der Bohrungen fehlgeschlagen: {e}"))?;
+    }
+
     // Build and fuse each edge flange non-destructively.
     for rf in [map.pos_x, map.neg_x, map.pos_z, map.neg_z]
         .into_iter()
@@ -756,26 +1050,6 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
                 rf.edge.label_de()
             )
         })?;
-    }
-
-    // Cut all laser holes cleanly through the base plate in a single batch pass.
-    if !part.holes.is_empty() {
-        let mut hole_solids = Vec::with_capacity(part.holes.len());
-        let cut_height = t + 4.0;
-        for (idx, hole) in part.holes.iter().enumerate() {
-            let cyl = BrepSolid::make_cylinder(
-                0.5 * hole.diameter_mm,
-                cut_height,
-                [hole.x_mm, -2.0, hole.z_mm],
-                [0.0, 1.0, 0.0],
-            )
-            .map_err(|e| format!("Bohrungszylinder #{} fehlgeschlagen: {e}", idx + 1))?;
-            hole_solids.push(cyl);
-        }
-        let hole_refs: Vec<&BrepSolid> = hole_solids.iter().collect();
-        solid = solid
-            .cut_many(&hole_refs)
-            .map_err(|e| format!("Boolean-Ausschnitt der Bohrungen fehlgeschlagen: {e}"))?;
     }
 
     // Merge coplanar faces cleanly where possible while keeping solid integrity.
@@ -1994,5 +2268,69 @@ mod tests {
         assert!(solid.validate_geometry_report().is_valid);
         assert!((mass.bbox_max[1] - 2.0).abs() < 0.05);
         assert!((mass.bbox_min[1] - (2.0 - 24.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn phase1_flange_collision_and_overlapping_holes_rejected() {
+        // Two opposite 135-degree inward flanges colliding across a narrow 40 mm base
+        let mut colliding = SheetMetalPart::sample_bracket();
+        colliding.base_width_mm = 40.0;
+        colliding.holes.clear();
+        colliding.flanges[0].angle_deg = 135.0;
+        colliding.flanges[0].length_mm = 30.0;
+        colliding.flanges[1].angle_deg = 135.0;
+        colliding.flanges[1].length_mm = 30.0;
+        assert!(
+            !detect_flange_collisions(&colliding).is_empty(),
+            "colliding inward flanges must be detected"
+        );
+        assert!(validate_sheet_metal_part(&colliding).is_err());
+
+        // Overlapping holes must be rejected
+        let mut overlap = SheetMetalPart::sample_bracket();
+        overlap.holes = vec![
+            SheetHoleSpec {
+                x_mm: 0.0,
+                z_mm: 0.0,
+                diameter_mm: 10.0,
+            },
+            SheetHoleSpec {
+                x_mm: 4.0,
+                z_mm: 0.0,
+                diameter_mm: 10.0,
+            },
+        ];
+        assert!(validate_sheet_metal_part(&overlap).is_err());
+    }
+
+    #[test]
+    fn phase3_din6935_bend_table_hem_jog_and_solid_to_sheet_metal_conversion() {
+        let entry = lookup_din6935_bend_table(SheetMetalMaterial::SteelS235, 2.0);
+        assert!((entry.v_die_mm - 16.0).abs() < 1e-6);
+        assert!(entry.k_factor > 0.35 && entry.k_factor < 0.50);
+
+        let hem_add = hem_flat_addition_mm(2.0, 12.0, 0.44);
+        assert!(hem_add > 12.0 && hem_add < 16.0);
+        let jog_add = jog_flat_addition_mm(2.0, 10.0, 45.0, 2.0, 0.44);
+        assert!(jog_add > 0.0);
+
+        // Build a real 3D plate with 2 through-holes in OCCT and auto-convert it back to SheetMetalPart!
+        let base = BrepSolid::make_box([120.0, 2.0, 80.0], [-60.0, 0.0, -40.0]).unwrap();
+        let h1 = BrepSolid::make_cylinder(4.0, 6.0, [-30.0, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let h2 = BrepSolid::make_cylinder(4.0, 6.0, [30.0, -2.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let plate = base.cut_many(&[&h1, &h2]).unwrap();
+
+        let converted = convert_solid_to_sheet_metal(&plate, "STEP_Blech").expect("convert solid");
+        assert!(
+            (converted.params.thickness_mm - 2.0).abs() < 0.05,
+            "detected t={}",
+            converted.params.thickness_mm
+        );
+        assert!((converted.base_width_mm - 120.0).abs() < 0.2);
+        assert!((converted.base_depth_mm - 80.0).abs() < 0.2);
+        assert_eq!(converted.holes.len(), 2);
+        let fp = compute_flat_pattern(&converted).expect("unfold converted solid");
+        let dxf = export_flat_pattern_dxf(&fp);
+        assert!(dxf.contains("CUT_HOLES"));
     }
 }

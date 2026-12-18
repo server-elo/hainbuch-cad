@@ -659,6 +659,7 @@ pub fn ui_drawing(
                                     text_y_mm: 0.5 * (p1[1] + m[1]) - 3.5,
                                     value_text: format!("{model_mm:.1}"),
                                     tolerance_fit: state.dim_fit.clone(),
+                                    tnp_face_key: None,
                                 });
                                 sheet_changed = true;
                                 *status_toast = format!(

@@ -1,18 +1,25 @@
 //! Parametric feature tree, rollback bar, material library, undo/redo, and .hcad persistence.
 
 pub mod assembly;
+pub mod cache;
 pub mod cam;
+pub mod cam_advanced;
 pub mod dag;
 pub mod design_table;
+pub mod diff;
 pub mod drawing;
+pub mod feature_meta;
 pub mod featureworks;
 pub mod fem;
+pub mod fem_direct;
+pub mod iso286;
 pub mod library;
 pub mod live_sync;
 pub mod params;
 pub mod project;
 pub mod sheet_metal;
 pub mod threads;
+pub mod tnp;
 pub mod toolbox;
 
 pub use dag::DependencyGraph;
@@ -2598,6 +2605,8 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::SheetMetal { part }, "thickness_mm") => part.params.thickness_mm = val,
         (FeatureKind::SheetMetal { part }, "bend_radius_mm") => part.params.bend_radius_mm = val,
         (FeatureKind::SheetMetal { part }, "k_factor") => part.params.k_factor = val,
+        (FeatureKind::SheetMetal { part }, "relief_width_mm") => part.params.relief_width_mm = val,
+        (FeatureKind::SheetMetal { part }, "relief_depth_mm") => part.params.relief_depth_mm = val,
         (
             FeatureKind::CircularHolePattern {
                 bolt_circle_dia_mm, ..

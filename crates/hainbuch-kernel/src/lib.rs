@@ -184,6 +184,28 @@ mod ffi {
         error: String,
     }
 
+    #[derive(Debug, Clone)]
+    struct FaceHistoryEntryFfi {
+        out_face_id: u32,
+        role: u8,
+        source_id: u32,
+        split_index: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ShapeHistoryFfi {
+        entries: Vec<FaceHistoryEntryFfi>,
+        deleted_a_faces: Vec<u32>,
+        deleted_b_faces: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct EdgeAdjacencyFfi {
+        edge_id: u32,
+        face_a: u32,
+        face_b: u32,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -675,6 +697,8 @@ mod ffi {
         ) -> Vec<ProjectedCurveFfi>;
 
         fn validate_geometry_report(shape: &ShapeHandle) -> GeometryAuditFfiResult;
+        fn get_shape_history(shape: &ShapeHandle) -> ShapeHistoryFfi;
+        fn get_edge_face_adjacency(shape: &ShapeHandle) -> Vec<EdgeAdjacencyFfi>;
 
         type AssemblyStepBuilder;
 
@@ -704,6 +728,64 @@ mod ffi {
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_ascii(shape: &ShapeHandle) -> Result<String>;
     }
+}
+
+/// Topological provenance role captured from OCCT `BRepTools_History` (`Modified`/`Generated`/`IsRemoved`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FaceHistoryRole {
+    Unknown,
+    CapBottom,
+    CapTop,
+    Side,
+    FilletBlend,
+    ChamferBevel,
+    ShellOffset,
+    FromInputA,
+    FromInputB,
+    RevolveStart,
+    RevolveEnd,
+    RevolveSide,
+}
+
+impl FaceHistoryRole {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => FaceHistoryRole::CapBottom,
+            2 => FaceHistoryRole::CapTop,
+            3 => FaceHistoryRole::Side,
+            4 => FaceHistoryRole::FilletBlend,
+            5 => FaceHistoryRole::ChamferBevel,
+            6 => FaceHistoryRole::ShellOffset,
+            7 => FaceHistoryRole::FromInputA,
+            8 => FaceHistoryRole::FromInputB,
+            9 => FaceHistoryRole::RevolveStart,
+            10 => FaceHistoryRole::RevolveEnd,
+            11 => FaceHistoryRole::RevolveSide,
+            _ => FaceHistoryRole::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaceHistoryEntry {
+    pub out_face_id: u32,
+    pub role: FaceHistoryRole,
+    pub source_id: u32,
+    pub split_index: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapeHistory {
+    pub entries: Vec<FaceHistoryEntry>,
+    pub deleted_a_faces: Vec<u32>,
+    pub deleted_b_faces: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeFaceAdjacency {
+    pub edge_id: u32,
+    pub face_a: u32,
+    pub face_b: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1709,6 +1791,35 @@ impl BrepSolid {
 
     /// Sweeps a circular solid or hollow tube along a smooth C2-continuous 3D OCCT B-Spline spine
     /// via `BRepOffsetAPI_MakePipeShell` (with automatic fallback for 2-point straight segments).
+    pub fn operation_history(&self) -> ShapeHistory {
+        let raw = ffi::get_shape_history(&self.inner);
+        ShapeHistory {
+            entries: raw
+                .entries
+                .into_iter()
+                .map(|e| FaceHistoryEntry {
+                    out_face_id: e.out_face_id,
+                    role: FaceHistoryRole::from_u8(e.role),
+                    source_id: e.source_id,
+                    split_index: e.split_index,
+                })
+                .collect(),
+            deleted_a_faces: raw.deleted_a_faces,
+            deleted_b_faces: raw.deleted_b_faces,
+        }
+    }
+
+    /// Returns `(edge_id, face_a, face_b)` for every topological edge in this B-Rep solid.
+    pub fn edge_face_adjacency(&self) -> Vec<EdgeFaceAdjacency> {
+        ffi::get_edge_face_adjacency(&self.inner)
+            .into_iter()
+            .map(|a| EdgeFaceAdjacency {
+                edge_id: a.edge_id,
+                face_a: a.face_a,
+                face_b: a.face_b,
+            })
+            .collect()
+    }
     pub fn sweep_pipe_bspline(
         spine: &[[f64; 3]],
         outer_r: f64,
