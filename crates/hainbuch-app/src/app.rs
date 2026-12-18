@@ -237,7 +237,7 @@ impl HainbuchCadApp {
 
         let sync_path = hainbuch_core::live_sync::live_sync_path();
         let default_toast = format!(
-            "Hainbuch CAD {} bereit - Waehle eine Ebene (Vorne / Oben / Rechts) oder starte eine Skizze",
+            "Hainbuch CAD {} bereit - Bitte zuerst eine Ebene im 3D-Fenster waehlen (Vorne / Oben / Rechts)",
             env!("CARGO_PKG_VERSION")
         );
         let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
@@ -289,9 +289,13 @@ impl HainbuchCadApp {
         Self::frame_camera_for_doc(&mut camera, &ctrl);
         let last_published_mesh_rev = ctrl.mesh_revision;
         let mut workspaces = EngineeringWorkspaces::default();
+        let start_plane_pick =
+            initial_assembly.is_none() && initial_file.is_none() && ctrl.doc.features.is_empty();
         let (initial_ribbon_tab, initial_center_mode) = if let Some(asm) = initial_assembly {
             workspaces.assembly.load_assembly(asm);
             (RibbonTab::Assembly, CenterMode::Assembly)
+        } else if start_plane_pick {
+            (RibbonTab::Sketch, CenterMode::Viewport3D)
         } else {
             (RibbonTab::Features, CenterMode::Viewport3D)
         };
@@ -315,7 +319,7 @@ impl HainbuchCadApp {
             appearance_override_rgb: None,
             hover_plane: None,
             selected_plane: None,
-            awaiting_sketch_plane: false,
+            awaiting_sketch_plane: start_plane_pick,
             editing_sketch_plane_for: None,
             pending_sketch_tool: None,
             banner_hover_plane: None,
@@ -377,6 +381,7 @@ impl HainbuchCadApp {
         let last_published_mesh_rev = ctrl.mesh_revision;
         let workspaces = EngineeringWorkspaces::default();
         let last_published_asm_rev = workspaces.assembly.revision;
+        let start_plane_pick = ctrl.doc.features.is_empty();
         Self {
             ctrl,
             camera,
@@ -391,13 +396,17 @@ impl HainbuchCadApp {
             appearance_override_rgb: None,
             hover_plane: None,
             selected_plane: None,
-            awaiting_sketch_plane: false,
+            awaiting_sketch_plane: start_plane_pick,
             editing_sketch_plane_for: None,
             pending_sketch_tool: None,
             banner_hover_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
-            ribbon_tab: RibbonTab::Features,
+            ribbon_tab: if start_plane_pick {
+                RibbonTab::Sketch
+            } else {
+                RibbonTab::Features
+            },
             center_mode: CenterMode::Viewport3D,
             panels: PanelVisibility::default(),
             cursor_world_pos: None,
@@ -605,7 +614,6 @@ impl HainbuchCadApp {
         );
         self.camera.align_normal_to_frame(&plane.frame());
         self.tree_state.selected_feature = Some(id);
-        self.tree_state.selected_std_plane = None;
         self.selected_plane = None;
         self.pending_cmd = None;
         self.active_sketch_id = Some(id);
@@ -656,7 +664,6 @@ impl HainbuchCadApp {
             },
         );
         self.tree_state.selected_feature = Some(id);
-        self.tree_state.selected_std_plane = None;
         self.selected_plane = None;
         self.pending_cmd = None;
         self.active_sketch_id = Some(id);
@@ -952,7 +959,6 @@ impl HainbuchCadApp {
             },
         );
         self.tree_state.selected_feature = Some(id);
-        self.tree_state.selected_std_plane = None;
         self.selected_plane = None;
         self.pending_cmd = None;
         self.active_sketch_id = Some(id);
@@ -1364,6 +1370,8 @@ impl HainbuchCadApp {
             sel_face,
         ) {
             Ok(fids) => {
+                self.awaiting_sketch_plane = false;
+                self.pending_sketch_tool = None;
                 self.ctrl
                     .push_undo_snapshot_labeled(pre_snap, format!("Norm-Baustein: {item_id}"));
                 if let Some(&last_id) = fids.last() {
@@ -1509,6 +1517,8 @@ impl HainbuchCadApp {
     }
 
     fn import_step_path(&mut self, p: std::path::PathBuf) {
+        self.awaiting_sketch_plane = false;
+        self.pending_sketch_tool = None;
         self.ctrl.push_undo_atomic();
         let fname = p
             .file_name()
@@ -1519,6 +1529,7 @@ impl HainbuchCadApp {
             .doc
             .push_feature(fname.clone(), FeatureKind::ImportedStep { path: p });
         self.tree_state.selected_feature = Some(id);
+        self.ribbon_tab = RibbonTab::Features;
         self.center_mode = CenterMode::Viewport3D;
         self.ctrl.rebuild();
         self.camera
@@ -1531,11 +1542,7 @@ impl HainbuchCadApp {
     fn handle_tree_action(&mut self, tree_act: FeatureTreeAction) {
         match tree_act {
             FeatureTreeAction::None => {}
-            FeatureTreeAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
             FeatureTreeAction::NewSketchOnRefPlane(pid) => self.create_new_sketch_on_ref_plane(pid),
-            FeatureTreeAction::NewOffsetPlaneFromBase(bp) => {
-                self.start_offset_plane_from_target(PlaneTarget::Standard(bp));
-            }
             FeatureTreeAction::NewOffsetPlaneFromFeature(pid) => {
                 self.start_offset_plane_from_target(PlaneTarget::Feature(pid));
             }
@@ -1574,7 +1581,6 @@ impl HainbuchCadApp {
                 self.center_mode = CenterMode::Viewport3D;
                 self.selection.clear();
                 self.selected_plane = None;
-                self.tree_state.selected_std_plane = None;
                 self.selection.selected_faces.push(fid);
                 self.status_toast = format!("Flaeche #{fid} im 3D-Viewport markiert");
             }
@@ -1815,6 +1821,7 @@ impl HainbuchCadApp {
                 self.appearance_override_rgb = None;
                 self.show_planes = true;
                 self.show_plane_labels = true;
+                self.awaiting_sketch_plane = true;
                 self.ribbon_tab = RibbonTab::Sketch;
                 self.center_mode = CenterMode::Viewport3D;
                 self.ctrl
@@ -1822,7 +1829,7 @@ impl HainbuchCadApp {
                 self.cleanup_project_temp_dir();
                 Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                 self.status_toast =
-                    "Neues Bauteil bereit - Waehle eine Ebene (Vorne / Oben / Rechts) oder starte eine Skizze"
+                    "Start: Bitte zuerst eine Ebene im 3D-Fenster waehlen (Vorne / Oben / Rechts)"
                         .into();
             }
             RibbonAction::LoadSampleFlange => {
@@ -2072,7 +2079,6 @@ impl HainbuchCadApp {
             RibbonAction::ClearSelection => {
                 self.selection.clear();
                 self.selected_plane = None;
-                self.tree_state.selected_std_plane = None;
                 self.status_toast = "Auswahl aufgehoben".into();
             }
             RibbonAction::SetStandardView(v) => {
@@ -2599,7 +2605,6 @@ impl HainbuchCadApp {
                                     };
                                     match ph.target {
                                         PlaneTarget::Standard(bp) => {
-                                            self.tree_state.selected_std_plane = Some(bp);
                                             self.tree_state.selected_feature = None;
                                             self.status_toast = format!(
                                                 "{} ausgewaehlt{stack_hint} (Mini-Leiste oder Rechtsklick fuer Skizze/Versatz)",
@@ -2607,7 +2612,6 @@ impl HainbuchCadApp {
                                             );
                                         }
                                         PlaneTarget::Feature(fid) => {
-                                            self.tree_state.selected_std_plane = None;
                                             self.tree_state.selected_feature = Some(fid);
                                             if let Some(f) = self.ctrl.doc.feature(fid) {
                                                 self.status_toast = format!(
@@ -2626,7 +2630,6 @@ impl HainbuchCadApp {
 
                                 if response.clicked_by(egui::PointerButton::Primary) {
                                     self.selected_plane = None;
-                                    self.tree_state.selected_std_plane = None;
                                     self.selection.apply_click(
                                         hit.face_id,
                                         hit.edge_id,
@@ -2649,7 +2652,6 @@ impl HainbuchCadApp {
                                 self.selection.hover_edge = 0;
                                 if response.clicked_by(egui::PointerButton::Primary) {
                                     self.selected_plane = None;
-                                    self.tree_state.selected_std_plane = None;
                                     self.selection.apply_click(None, None, ctrl_mod, shift, false);
                                 }
                             }
@@ -3827,7 +3829,6 @@ impl HainbuchCadApp {
                         self.selection.clear();
                         self.selected_plane = None;
                         self.tree_state.selected_feature = None;
-                        self.tree_state.selected_std_plane = None;
                         self.status_toast = format!("Bauteil '{}' ausgewaehlt", self.ctrl.doc.name);
                     }
                     BreadcrumbAction::SelectBody => {
@@ -3838,7 +3839,6 @@ impl HainbuchCadApp {
                     }
                     BreadcrumbAction::SelectFeature(fid) => {
                         self.tree_state.selected_feature = Some(fid);
-                        self.tree_state.selected_std_plane = None;
                         if self.panels.unified_left_tabs {
                             self.panels.select_left_tab(LeftManagerTab::PropertyManager);
                         }
@@ -3847,12 +3847,10 @@ impl HainbuchCadApp {
                         self.selection.clear();
                         self.selected_plane = Some(pt);
                         match pt {
-                            PlaneTarget::Standard(bp) => {
-                                self.tree_state.selected_std_plane = Some(bp);
+                            PlaneTarget::Standard(_) => {
                                 self.tree_state.selected_feature = None;
                             }
                             PlaneTarget::Feature(fid) => {
-                                self.tree_state.selected_std_plane = None;
                                 self.tree_state.selected_feature = Some(fid);
                             }
                         }
@@ -3888,6 +3886,9 @@ impl HainbuchCadApp {
                             "Ebene oder Planflaeche fuer Skizze mit '{}' anklicken (Vorne / Oben / Rechts oder 3D-Flaeche) - [Esc] Abbrechen",
                             pending_tool.label_de()
                         )
+                    } else if self.ctrl.doc.features.is_empty() {
+                        "Start: Bitte zuerst eine Ebene waehlen (direkt im 3D-Fenster oder hier klicken)"
+                            .to_string()
                     } else {
                         "Ebene oder Planflaeche fuer neue Skizze anklicken (Vorne / Oben / Rechts oder 3D-Flaeche) - [Esc] Abbrechen"
                             .to_string()
@@ -3949,7 +3950,14 @@ impl HainbuchCadApp {
                                                     .small()
                                                     .color(CAD_MUTED),
                                             );
-                                            for bp in BasePlane::ALL_SIX {
+                                            for bp in [
+                                                BasePlane::Front,
+                                                BasePlane::Top,
+                                                BasePlane::Right,
+                                                BasePlane::Back,
+                                                BasePlane::Bottom,
+                                                BasePlane::Left,
+                                            ] {
                                                 let col = bp.color();
                                                 let btn_col = Color32::from_rgb(
                                                     (col[0] * 185.0) as u8,
@@ -4447,7 +4455,6 @@ impl HainbuchCadApp {
                 self.show_view_popup = false;
                 self.selection.clear();
                 self.selected_plane = None;
-                self.tree_state.selected_std_plane = None;
             }
         }
         if do_undo && self.ctrl.undo_step() {
@@ -4732,7 +4739,6 @@ impl eframe::App for HainbuchCadApp {
                     self.center_mode = CenterMode::Viewport3D;
                     self.selection.clear();
                     self.selected_plane = None;
-                    self.tree_state.selected_std_plane = None;
                     self.selection.selected_faces.push(fid);
                     self.status_toast =
                         format!("Toleranz-Manager: Flaeche #{fid} im 3D-Viewport markiert");
@@ -5562,10 +5568,15 @@ mod tests {
             "Vorne, Oben, Rechts must be visible by default"
         );
 
-        let app = HainbuchCadApp::new_headless_for_test(doc);
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
         assert!(app.ctrl.solid.is_none());
         assert!(app.show_planes);
         assert!(app.show_plane_labels);
+        assert!(
+            app.awaiting_sketch_plane,
+            "empty startup must immediately prompt the user to pick a 3D plane"
+        );
+        assert_eq!(app.ribbon_tab, RibbonTab::Sketch);
         assert_eq!(app.center_mode, CenterMode::Viewport3D);
         assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
         assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
@@ -5576,6 +5587,20 @@ mod tests {
         // Camera must be framed cleanly on the empty 3-plane triad around origin
         assert!(app.camera.target.length() < 1e-3);
         assert!(app.camera.distance > 100.0 && app.camera.distance < 1000.0);
+
+        // Picking a plane immediately creates Skizze 1 and exits plane-selection mode
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        assert!(!app.awaiting_sketch_plane);
+        assert!(app.active_sketch_id.is_some());
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+
+        // Creating a fresh empty part re-enters startup plane selection mode
+        let ctx = egui::Context::default();
+        app.handle_ribbon_action(&ctx, RibbonAction::NewEmptyPart);
+        assert!(app.awaiting_sketch_plane);
+        assert_eq!(app.ribbon_tab, RibbonTab::Sketch);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert!(app.ctrl.doc.features.is_empty());
     }
 
     #[test]

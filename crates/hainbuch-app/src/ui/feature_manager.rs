@@ -1,7 +1,8 @@
 //! Hierarchical Hainbuch CAD FeatureManager (Left Panel):
 //! - Collapsible & resizable panel with `<<` / `>>` toggle buttons
-//! - Bauteil root (inline rename), Volumenkoerper (N), Bezugselemente (6 standard planes + RefPlane/RefAxis/RefPoint),
+//! - Bauteil root (inline rename), Volumenkoerper (N), user-created Bezugselemente (RefPlane/RefAxis/RefPoint),
 //!   Ursprung (X/Y/Z axes), and Parametric Feature History
+//! - Standard reference planes are selected directly in the 3D viewport / top plane-picker bar
 //! - Interactive Drag-and-Drop feature reordering with visual drop-line & DAG check
 //! - Draggable & clickable blue/gold Rollback Bar + step controls
 //! - Amber/Red error badges + tooltip diagnostics, context menus, and 3D highlight sync
@@ -21,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Default)]
 pub struct FeatureManagerState {
     pub selected_feature: Option<FeatureId>,
-    pub selected_std_plane: Option<BasePlane>,
     pub hovered_plane: Option<PlaneTarget>,
     pub multi_selected: Vec<FeatureId>,
     pub renaming_part: bool,
@@ -36,9 +36,7 @@ pub struct FeatureManagerState {
 
 pub enum FeatureTreeAction {
     None,
-    NewSketchOnPlane(BasePlane),
     NewSketchOnRefPlane(FeatureId),
-    NewOffsetPlaneFromBase(BasePlane),
     NewOffsetPlaneFromFeature(FeatureId),
     AlignCameraNormalToPlane(PlaneTarget),
     SelectPlane(PlaneTarget),
@@ -589,118 +587,18 @@ pub fn draw_feature_manager_contents(
                     );
 
                     // -----------------------------------------------------------------
-                    // 2. Bezugselemente (6 Standardebenen + RefPlanes + RefAxis + RefPoint)
+                    // 2. Benutzer-Bezugselemente (only shown when custom RefPlane/RefAxis/RefPoint exist;
+                    //    standard planes are chosen directly in the 3D viewport / top plane-picker bar)
                     // -----------------------------------------------------------------
-                    let ref_total = 6 + user_ref_items.len();
-                    draw_icon_collapsing(
-                        ui,
-                        "fm_sec_refs",
-                        CadIcon::RefPlane,
-                        &format!("Bezugselemente ({ref_total})"),
-                        true,
-                        |ui| {
-                            for plane in BasePlane::ALL_SIX {
-                                let row = ui.horizontal(|ui| {
-                                    let mut vis = ctrl.doc.is_standard_plane_visible(plane);
-                                    let chk_resp = ui
-                                        .checkbox(&mut vis, "")
-                                        .on_hover_text("Ebene im 3D-Viewport ein-/ausblenden");
-                                    if chk_resp.changed() {
-                                        ctrl.push_undo_atomic();
-                                        ctrl.doc.set_standard_plane_visible(plane, vis);
-                                        if let Some(rp) = ctrl
-                                            .resolved_planes
-                                            .iter_mut()
-                                            .find(|p| p.base_plane == Some(plane))
-                                        {
-                                            rp.visible = vis;
-                                        }
-                                        ctrl.dirty = true;
-                                    }
-                                    let is_sel = state.selected_std_plane == Some(plane);
-                                    let col = plane.color();
-                                    let plane_col = if vis {
-                                        Color32::from_rgb(
-                                            (col[0] * 185.0) as u8,
-                                            (col[1] * 185.0) as u8,
-                                            (col[2] * 185.0) as u8,
-                                        )
-                                    } else {
-                                        CAD_MUTED
-                                    };
-                                    draw_inline_icon(
-                                        ui,
-                                        CadIcon::RefPlane,
-                                        14.0,
-                                        Some(plane_col),
-                                    );
-                                    let lbl = RichText::new(plane.label()).color(plane_col);
-                                    let resp = ui.selectable_label(is_sel, lbl);
-                                    if resp.clicked() {
-                                        state.selected_std_plane = Some(plane);
-                                        state.selected_feature = None;
-                                        action = FeatureTreeAction::SelectPlane(
-                                            PlaneTarget::Standard(plane),
-                                        );
-                                    }
-                                    resp.context_menu(|ui| {
-                                        ui.label(RichText::new(plane.label()).strong());
-                                        ui.separator();
-                                        if ui.button("Neue Skizze auf dieser Ebene").clicked() {
-                                            action = FeatureTreeAction::NewSketchOnPlane(plane);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Versatz-Ebene erstellen...").clicked() {
-                                            action =
-                                                FeatureTreeAction::NewOffsetPlaneFromBase(plane);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Ansicht normal zur Ebene").clicked() {
-                                            action = FeatureTreeAction::AlignCameraNormalToPlane(
-                                                PlaneTarget::Standard(plane),
-                                            );
-                                            ui.close_menu();
-                                        }
-                                        let toggle_lbl =
-                                            if vis { "Ausblenden" } else { "Einblenden" };
-                                        if ui.button(toggle_lbl).clicked() {
-                                            ctrl.push_undo_atomic();
-                                            ctrl.doc.set_standard_plane_visible(plane, !vis);
-                                            if let Some(rp) = ctrl
-                                                .resolved_planes
-                                                .iter_mut()
-                                                .find(|p| p.base_plane == Some(plane))
-                                            {
-                                                rp.visible = !vis;
-                                            }
-                                            ctrl.dirty = true;
-                                            ui.close_menu();
-                                        }
-                                    });
-                                    let sk_resp = draw_icon_chip(
-                                        ui,
-                                        CadIcon::NewSketch,
-                                        18.0,
-                                        false,
-                                        false,
-                                        true,
-                                        &format!("Neue Skizze auf {}", plane.label()),
-                                    );
-                                    if sk_resp.clicked() {
-                                        action = FeatureTreeAction::NewSketchOnPlane(plane);
-                                    }
-                                    if chk_resp.hovered() || resp.hovered() || sk_resp.hovered() {
-                                        state.hovered_plane = Some(PlaneTarget::Standard(plane));
-                                    }
-                                });
-                                if row.response.hovered() {
-                                    state.hovered_plane = Some(PlaneTarget::Standard(plane));
-                                }
-                            }
-
-                            // User RefPlanes, RefAxes, RefPoints under Bezugselemente
-                            if !user_ref_items.is_empty() {
-                                ui.separator();
+                    if !user_ref_items.is_empty() {
+                        let ref_total = user_ref_items.len();
+                        draw_icon_collapsing(
+                            ui,
+                            "fm_sec_refs",
+                            CadIcon::RefPlane,
+                            &format!("Bezugselemente ({ref_total})"),
+                            true,
+                            |ui| {
                                 for (fid, rname, kind_tag, active, tip) in &user_ref_items {
                                     let is_sel = state.selected_feature == Some(*fid);
                                     let ref_icon = match kind_tag {
@@ -729,7 +627,6 @@ pub fn draw_feature_manager_contents(
                                             state.hovered_plane = Some(PlaneTarget::Feature(*fid));
                                         }
                                         if resp.clicked() {
-                                            state.selected_std_plane = None;
                                             state.selected_feature = Some(*fid);
                                             state.multi_selected = vec![*fid];
                                             if *kind_tag == 0 && *active {
@@ -740,9 +637,9 @@ pub fn draw_feature_manager_contents(
                                         }
                                     });
                                 }
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
 
                     // -----------------------------------------------------------------
                     // 3. Ursprung (expandable with X-Achse, Y-Achse, Z-Achse)
@@ -1400,7 +1297,6 @@ fn draw_feature_row(
                     state.rename_buffer = name.clone();
                 }
             } else if resp.clicked() {
-                state.selected_std_plane = None;
                 let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                 if ctrl_down {
                     if let Some(pos) = state.multi_selected.iter().position(|&x| x == feat_id) {
