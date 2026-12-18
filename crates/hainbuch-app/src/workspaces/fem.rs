@@ -68,6 +68,18 @@ impl FemWorkspaceState {
         self.modal_out = Some(res);
     }
 
+    pub fn clear_results(&mut self) {
+        self.fem_out = None;
+        self.fem_conv = None;
+        self.modal_out = None;
+        self.selected_modal_mode = 0;
+        self.show_modal_in_3d = false;
+        self.show_3d_heatmap = false;
+        self.cached_vertex_stress = None;
+        self.cached_overlay_max = 1.0;
+        self.overlay_revision = self.overlay_revision.wrapping_add(1);
+    }
+
     pub fn select_modal_mode_overlay(&mut self, idx: usize) {
         if let Some(ref mres) = self.modal_out {
             if let Some(m) = mres.modes.get(idx) {

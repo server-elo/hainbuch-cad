@@ -180,6 +180,88 @@ impl DocumentController {
         self.push_undo_labeled("Modell-Aenderung");
     }
 
+    /// Deletes a feature with DAG validation, pushing an Undo snapshot ONLY when deletion succeeds.
+    pub fn delete_feature_checked_with_undo(&mut self, feat_id: FeatureId) -> Result<(), String> {
+        let pre_snapshot = self.doc.clone();
+        match self.doc.delete_feature_checked(feat_id) {
+            Ok(()) => {
+                self.push_undo_snapshot_labeled(
+                    pre_snapshot,
+                    format!("Feature #{feat_id} loeschen"),
+                );
+                Ok(())
+            }
+            Err(msg) => Err(msg),
+        }
+    }
+
+    /// Toggles feature suppression with DAG validation, pushing an Undo snapshot ONLY when it succeeds
+    /// and actually modifies at least one feature's suppression state.
+    pub fn set_feature_suppressed_checked_with_undo(
+        &mut self,
+        feat_id: FeatureId,
+        suppressed: bool,
+    ) -> Result<Vec<FeatureId>, String> {
+        let pre_snapshot = self.doc.clone();
+        match self.doc.set_feature_suppressed_checked(feat_id, suppressed) {
+            Ok(cascaded) => {
+                let changed = pre_snapshot
+                    .features
+                    .iter()
+                    .zip(self.doc.features.iter())
+                    .any(|(a, b)| a.suppressed != b.suppressed);
+                if changed {
+                    let lbl = if suppressed {
+                        format!("Feature #{feat_id} unterdruecken")
+                    } else {
+                        format!("Feature #{feat_id} aktivieren")
+                    };
+                    self.push_undo_snapshot_labeled(pre_snapshot, lbl);
+                }
+                Ok(cascaded)
+            }
+            Err(msg) => Err(msg),
+        }
+    }
+
+    /// Activates a named configuration, pushing an Undo snapshot ONLY when activation succeeds
+    /// AND actually changes document state (never on failed or no-op switches).
+    pub fn activate_configuration_with_undo(&mut self, cname: &str) -> bool {
+        let pre_snapshot = self.doc.clone();
+        if !self.doc.activate_configuration(cname) {
+            return false;
+        }
+        let changed = pre_snapshot.active_configuration != self.doc.active_configuration
+            || pre_snapshot.material != self.doc.material
+            || pre_snapshot.features.len() != self.doc.features.len()
+            || pre_snapshot
+                .features
+                .iter()
+                .zip(self.doc.features.iter())
+                .any(|(a, b)| a.id != b.id || a.suppressed != b.suppressed)
+            || pre_snapshot.parameters.len() != self.doc.parameters.len()
+            || pre_snapshot
+                .parameters
+                .iter()
+                .zip(self.doc.parameters.iter())
+                .any(|(a, b)| a.name != b.name || a.expr != b.expr);
+        if !changed {
+            return false;
+        }
+        self.push_undo_snapshot_labeled(pre_snapshot, format!("Konfiguration: {cname}"));
+        true
+    }
+
+    /// Deletes a named configuration, pushing an Undo snapshot ONLY when a configuration was removed.
+    pub fn delete_configuration_with_undo(&mut self, cname: &str) -> bool {
+        let pre_snapshot = self.doc.clone();
+        if !self.doc.delete_configuration(cname) {
+            return false;
+        }
+        self.push_undo_snapshot_labeled(pre_snapshot, format!("Konfiguration loeschen: {cname}"));
+        true
+    }
+
     pub fn undo_step(&mut self) -> bool {
         if self.active_tx.is_some() {
             self.rollback_transaction();
@@ -503,5 +585,82 @@ mod tests {
         assert!(ctrl.redo_step());
         assert_eq!(ctrl.undo_labels.len(), 2);
         assert!(ctrl.doc.parameters.iter().any(|p| p.name == "B"));
+    }
+
+    #[test]
+    fn no_phantom_undo_on_blocked_delete_or_failed_and_noop_config_switch() {
+        let mut base_doc = PartDocument::sample_hainbuch_flange();
+        base_doc.set_parameter("Test_Cfg_D", "100", "mm", "Config A");
+        base_doc.save_configuration("Config_A");
+        base_doc.set_parameter("Test_Cfg_D", "125", "mm", "Config B");
+        base_doc.save_configuration("Config_B");
+        assert!(base_doc.activate_configuration("Config_A"));
+
+        let mut ctrl = DocumentController::new(base_doc);
+        assert!(!ctrl.undo.can_undo());
+        assert!(!ctrl.dirty);
+
+        // 1. Blocked DAG delete (sketch referenced by ExtrudeBoss) must NOT push an undo snapshot
+        let sketch_id = ctrl
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
+            .expect("flange has sketch")
+            .id;
+        assert!(ctrl.delete_feature_checked_with_undo(sketch_id).is_err());
+        assert!(
+            !ctrl.undo.can_undo(),
+            "blocked feature delete must not push phantom undo snapshot"
+        );
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+
+        // 2. Deleting a non-existent feature must NOT push an undo snapshot
+        assert!(ctrl.delete_feature_checked_with_undo(999_999).is_err());
+        assert!(!ctrl.undo.can_undo());
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+
+        // 3. Activating a non-existent configuration must NOT push an undo snapshot
+        assert!(!ctrl.activate_configuration_with_undo("DoesNotExist"));
+        assert!(
+            !ctrl.undo.can_undo(),
+            "failed config switch must not push phantom undo snapshot"
+        );
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+
+        // 4. Re-activating the already-active unchanged configuration is a no-op -> 0 undo snapshots
+        assert!(!ctrl.activate_configuration_with_undo("Config_A"));
+        assert!(
+            !ctrl.undo.can_undo(),
+            "no-op config switch must not push phantom undo snapshot"
+        );
+        assert!(ctrl.undo_labels.is_empty());
+        assert!(!ctrl.dirty);
+
+        // 5. Real configuration switch pushes exactly 1 undo snapshot
+        assert!(ctrl.activate_configuration_with_undo("Config_B"));
+        assert!(ctrl.undo.can_undo());
+        assert_eq!(ctrl.undo_labels.len(), 1);
+        assert!(ctrl.dirty);
+
+        // 6. Re-activating Config_B immediately is a no-op -> still exactly 1 undo snapshot
+        assert!(!ctrl.activate_configuration_with_undo("Config_B"));
+        assert_eq!(ctrl.undo_labels.len(), 1);
+
+        // 7. Deleting a non-existent configuration pushes no phantom undo
+        assert!(!ctrl.delete_configuration_with_undo("NoSuchConfig"));
+        assert_eq!(ctrl.undo_labels.len(), 1);
+
+        // 8. Valid leaf feature deletion pushes 1 undo snapshot and undo restores it
+        let leaf_id = ctrl.doc.features.last().expect("leaf feature").id;
+        let orig_len = ctrl.doc.features.len();
+        assert!(ctrl.delete_feature_checked_with_undo(leaf_id).is_ok());
+        assert_eq!(ctrl.doc.features.len(), orig_len - 1);
+        assert_eq!(ctrl.undo_labels.len(), 2);
+        assert!(ctrl.undo_step());
+        assert_eq!(ctrl.doc.features.len(), orig_len);
     }
 }

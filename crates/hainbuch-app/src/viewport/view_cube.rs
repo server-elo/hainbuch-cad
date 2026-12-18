@@ -1,5 +1,5 @@
 //! Interactive 26-Hotzone 3D Projected View Cube & Coordinate Axis Triad (top-right corner
-//! of the 3D viewport, SOLIDWORKS / Fusion 360 style):
+//! of the 3D viewport, Hainbuch CAD style):
 //! - 6 clickable faces (Vorne, Hinten, Rechts, Links, Oben, Unten)
 //! - 12 clickable edges (45-deg dimetric views)
 //! - 8 clickable corners (all 8 true isometric octants)

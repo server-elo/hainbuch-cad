@@ -1,7 +1,7 @@
-//! Authentic SOLIDWORKS-Style Top Menu Bar & CommandManager Ribbon:
+//! Authentic Hainbuch CAD Top Menu Bar & CommandManager Ribbon:
 //! - Menu bar: Datei | Bearbeiten | Ansicht | Einfuegen | Extras | Fenster | Hilfe
 //! - CommandManager tabs: Features | Skizze | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
-//! - Neutral-gray/white SOLIDWORKS desktop aesthetic with HAINBUCH-Red accents and 1px borders.
+//! - Neutral-gray/white Hainbuch CAD desktop aesthetic with HAINBUCH-Red accents and 1px borders.
 
 use crate::commands::PendingFeatureType;
 use crate::document::DocumentController;
@@ -18,7 +18,7 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::{BasePlane, FeatureId, FeatureKind, MaterialKind};
 
 /// Context snapshot computed from the active document, workspace mode, and 3D selection
-/// to drive SOLIDWORKS-style context-sensitive CommandManager enabling, highlights, and hints.
+/// to drive Hainbuch CAD context-sensitive CommandManager enabling, highlights, and hints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RibbonContext {
     pub in_sketch: bool,
@@ -243,7 +243,7 @@ pub fn draw_command_ribbon(
     );
 
     // -------------------------------------------------------------------------
-    // ZONE 1A: Sleek Top SOLIDWORKS Menu Bar
+    // ZONE 1A: Sleek Top Hainbuch CAD Menu Bar
     // Datei | Bearbeiten | Ansicht | Einfuegen | Extras | Fenster | Hilfe
     // -------------------------------------------------------------------------
     let menubar_frame = Frame::NONE
@@ -736,7 +736,7 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // Right-aligned Quick Access Toolbar (SOLIDWORKS standard: Rebuild / Redo / Undo + Part Title)
+                // Right-aligned Quick Access Toolbar (Hainbuch CAD standard: Rebuild / Redo / Undo + Part Title)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("Rebuild")
@@ -797,7 +797,7 @@ pub fn draw_command_ribbon(
         });
 
     // -------------------------------------------------------------------------
-    // ZONE 1B: SOLIDWORKS CommandManager Tabs & Grouped Toolbar
+    // ZONE 1B: Hainbuch CAD CommandManager Tabs & Grouped Toolbar
     // Tabs: Features | Skizze | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
     // -------------------------------------------------------------------------
     let ribbon_frame = Frame::NONE
@@ -841,7 +841,7 @@ pub fn draw_command_ribbon(
                         .corner_radius(CornerRadius::same(3));
                     let resp = ui.add(btn);
                     if is_active {
-                        // Crisp SOLIDWORKS / HAINBUCH-Red active tab bottom accent line
+                        // Crisp Hainbuch CAD Red active tab bottom accent line
                         let r = resp.rect;
                         ui.painter().line_segment(
                             [
@@ -878,7 +878,7 @@ pub fn draw_command_ribbon(
                     }
                 }
 
-                // Right-aligned compact SOLIDWORKS context hint pill
+                // Right-aligned compact Hainbuch CAD context hint pill
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let summary = ctx_info.context_summary();
                     let is_actionable = ctx_info.highlight_fillet_chamfer()

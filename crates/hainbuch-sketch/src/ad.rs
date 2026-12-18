@@ -170,7 +170,7 @@ impl Real for Dual {
         let v = self.v.atan2(other.v);
         let r2 = other.v * other.v + self.v * self.v;
         let mut d = [0.0; NV];
-        if r2 >= 1e-30 {
+        if r2.is_finite() && r2 >= 1e-30 {
             let inv = 1.0 / r2;
             for i in 0..NV {
                 d[i] = (other.v * self.d[i] - self.v * other.d[i]) * inv;

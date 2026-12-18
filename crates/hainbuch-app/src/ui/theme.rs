@@ -1,4 +1,4 @@
-//! Unified SOLIDWORKS Neutral-Gray/White & HAINBUCH-Red CAD UI Theme.
+//! Unified Hainbuch CAD Neutral-Gray/White & HAINBUCH-Red CAD UI Theme.
 
 use egui::{Color32, CornerRadius, Margin, Stroke, Vec2};
 
@@ -10,7 +10,7 @@ pub const CAD_AMBER: Color32 = Color32::from_rgb(186, 114, 12);
 pub const CAD_GOLD: Color32 = Color32::from_rgb(214, 158, 18);
 pub const CAD_MUTED: Color32 = Color32::from_gray(102);
 
-// Authentic SOLIDWORKS neutral-gray/white desktop surface palette
+// Authentic Hainbuch CAD neutral-gray/white desktop surface palette
 pub const SW_MENUBAR_BG: Color32 = Color32::from_rgb(240, 242, 245);
 pub const SW_RIBBON_BG: Color32 = Color32::from_rgb(248, 249, 251);
 pub const SW_PANEL_BG: Color32 = Color32::from_rgb(246, 247, 249);

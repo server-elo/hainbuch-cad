@@ -1,4 +1,4 @@
-//! SOLIDWORKS-Style Selection Breadcrumbs:
+//! Hainbuch CAD Selection Breadcrumbs:
 //! Floating crisp pill hierarchy anchored top-left in the 3D viewport showing
 //! the active selection chain (Part > Solid > Feature / Plane > Face > Edge).
 
@@ -55,7 +55,7 @@ pub fn action_for_breadcrumb(kind: &BreadcrumbKind) -> BreadcrumbAction {
     }
 }
 
-/// Builds the ordered SOLIDWORKS selection breadcrumb hierarchy for the current viewport state.
+/// Builds the ordered Hainbuch CAD selection breadcrumb hierarchy for the current viewport state.
 ///
 /// When nothing is selected, returns only the root `Part` entry (`len == 1`) so
 /// `draw_selection_breadcrumbs` keeps the empty viewport uncluttered.
@@ -163,7 +163,7 @@ fn kind_badge(kind: &BreadcrumbKind) -> (&'static str, Color32) {
     }
 }
 
-/// Renders the floating SOLIDWORKS Selection Breadcrumbs bar at top-left of `viewport_rect`.
+/// Renders the floating Hainbuch CAD Selection Breadcrumbs bar at top-left of `viewport_rect`.
 /// Does nothing and returns `BreadcrumbAction::None` when `items.len() <= 1`.
 pub fn draw_selection_breadcrumbs(
     ctx: &egui::Context,

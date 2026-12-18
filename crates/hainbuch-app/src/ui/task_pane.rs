@@ -1,4 +1,4 @@
-//! SOLIDWORKS-Style Collapsible Right-Edge Task Pane:
+//! Hainbuch CAD Collapsible Right-Edge Task Pane:
 //! - Permanent 28px right-edge vertical icon/label rail (`Lib`, `Dat`, `Opt`)
 //! - Collapsible docked 265px drawer with 3 tabs:
 //!   1. Design Library (DIN/ISO standard features from `hainbuch_core::library::builtin_library`)
@@ -17,7 +17,7 @@ use hainbuch_core::library::{builtin_library, DesignLibraryItem};
 use hainbuch_core::MaterialKind;
 use std::path::PathBuf;
 
-/// Industrial PBR surface appearance preset for the SOLIDWORKS Appearances tab.
+/// Industrial PBR surface appearance preset for the Hainbuch CAD Appearances tab.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppearancePreset {
     pub name: &'static str,
@@ -27,7 +27,7 @@ pub struct AppearancePreset {
     pub material_hint: Option<MaterialKind>,
 }
 
-/// Built-in 8 industrial appearance presets (HAINBUCH & SOLIDWORKS workshop palette).
+/// Built-in 8 industrial appearance presets (Hainbuch CAD workshop palette).
 pub const APPEARANCE_PRESETS: [AppearancePreset; 8] = [
     AppearancePreset {
         name: "Stahl blank",
@@ -237,7 +237,7 @@ pub fn task_tab_title_de(tab: TaskPaneTab) -> &'static str {
     }
 }
 
-/// Renders the permanent 28px right-edge SOLIDWORKS Task Pane icon rail and, when expanded,
+/// Renders the permanent 28px right-edge Hainbuch CAD Task Pane icon rail and, when expanded,
 /// the docked 265px Task Pane drawer.
 pub fn draw_task_pane(
     ctx: &egui::Context,

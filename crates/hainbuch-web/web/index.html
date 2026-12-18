@@ -1509,6 +1509,45 @@ function sanitizeSvgPreview(rawSvg) {
   return document.importNode(svgEl, true);
 }
 
+function parseMultiDim(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return [];
+  // 1. Explicit non-comma separators (x, X, ×, *, ;, whitespace) — commas inside tokens are German decimal commas
+  if (/[xX×*;\s]/.test(trimmed)) {
+    const parts = trimmed
+      .split(/[xX×*;\s]+/)
+      .map(tok => tok.replace(/^,+|,+$/g, ''))
+      .filter(Boolean);
+    const nums = parts
+      .map(tok => {
+        const normalized = tok.replace(',', '.');
+        return /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized) ? Number(normalized) : NaN;
+      })
+      .filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length >= 2) return nums;
+  }
+  // 2. Unambiguous two-value comma-separated fallback (e.g. "80,50" or "80.5,50.2")
+  const commaParts = trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  if (commaParts.length === 2 && commaParts.every(p => /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(p))) {
+    const nums = commaParts.map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length === 2) return nums;
+  }
+  // 3. Single number with optional German decimal comma
+  const singleNorm = trimmed.replace(',', '.');
+  if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(singleNorm)) {
+    const n = Number(singleNorm);
+    return Number.isFinite(n) && n > 0 ? [n] : [];
+  }
+  return [];
+}
+
+function clampRollbackCount(doc) {
+  if (!doc || doc.rollback_count == null) return;
+  const len = Array.isArray(doc.features) ? doc.features.length : 0;
+  if (doc.rollback_count > len) doc.rollback_count = len;
+  else if (doc.rollback_count < 0) doc.rollback_count = 0;
+}
+
 const vp = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -1715,6 +1754,10 @@ let camToolMesh = null;
 let camPlaying = false;
 let camPlaySeg = 0;
 let camPlayT = 0;
+let camReqSeq = 0;
+let presetReqSeq = 0;
+let sectionReqSeq = 0;
+let docReqSeq = 0;
 
 let currentFem = null;
 let basePositionsBackup = null;
@@ -2260,7 +2303,7 @@ skCanvas.addEventListener('pointerdown', async e => {
       });
     } else if (ent.Rectangle) {
       openInlineInput('Rechteck B × H (mm):', `${ent.Rectangle.width}x${ent.Rectangle.height}`, async raw => {
-        const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
+        const m = parseMultiDim(raw);
         if (m.length >= 2) { ent.Rectangle.width = m[0]; ent.Rectangle.height = m[1]; await solveSketchLive(); }
       });
     } else if (ent.Slot) {
@@ -2736,8 +2779,13 @@ async function fetchState(fit = false) { updateScene(await (await fetch('/api/st
 function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(pushDocNow, 110); }
 async function pushDocNow() {
   if (!currentState) return;
+  clampRollbackCount(currentState.doc);
+  const reqSeq = ++docReqSeq;
   const r = await fetch('/api/doc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentState.doc) });
-  if (r.ok) updateScene(await r.json(), false);
+  if (!r.ok || reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
+  const data = await r.json();
+  if (reqSeq !== docReqSeq) return;
+  updateScene(data, false);
 }
 
 function featureIconSvg(kind) {
@@ -2774,7 +2822,8 @@ function activeFeatureNode() { return currentState?.doc?.features?.find(x => x.i
 
 function renderUI() {
   const doc = currentState.doc;
-  const total = doc.features.length, limit = doc.rollback_count ?? total;
+  clampRollbackCount(doc);
+  const total = doc.features.length, limit = Math.min(doc.rollback_count ?? total, total);
   document.getElementById('rb-label').textContent = `${limit}/${total}`;
 
   // Sync selected feature sets with current document
@@ -2884,6 +2933,7 @@ function renderUI() {
       e.stopPropagation();
       pushUndoSnapshot();
       doc.features = doc.features.filter(x => x.id !== f.id);
+      clampRollbackCount(doc);
       selectedFeatureIds.delete(f.id);
       if (selectedFeatureId === f.id) selectedFeatureId = null;
       pushDocNow();
@@ -3087,12 +3137,19 @@ function renderProps() {
       const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
       k.edge_ids.forEach((eid, idx) => {
         const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Kante #${eid} ×`;
-        sp.onclick = () => { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); pushDocNow(); };
+        sp.onclick = () => {
+          pushUndoSnapshot();
+          const synced = k.edge_signatures.length === k.edge_ids.length;
+          k.edge_ids.splice(idx, 1);
+          if (synced) k.edge_signatures.splice(idx, 1);
+          else syncFeatureEdgeSignatures(k);
+          pushDocNow();
+        };
         chips.appendChild(sp);
       });
       box.appendChild(chips);
       const clr = document.createElement('button'); clr.className = 'mini-btn'; clr.textContent = 'Alle Kanten';
-      clr.onclick = () => { k.edge_ids = []; k.edge_signatures = []; pushDocNow(); };
+      clr.onclick = () => { pushUndoSnapshot(); k.edge_ids = []; k.edge_signatures = []; pushDocNow(); };
       box.appendChild(clr);
     }
   } else if (kindKey === 'Shell') {
@@ -3106,7 +3163,14 @@ function renderProps() {
       const chips = document.createElement('div'); chips.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px';
       k.remove_face_ids.forEach((fid, idx) => {
         const sp = document.createElement('span'); sp.className = 'chip'; sp.textContent = `Fläche #${fid} ×`;
-        sp.onclick = () => { pushUndoSnapshot(); k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); pushDocNow(); };
+        sp.onclick = () => {
+          pushUndoSnapshot();
+          const synced = k.face_signatures.length === k.remove_face_ids.length;
+          k.remove_face_ids.splice(idx, 1);
+          if (synced) k.face_signatures.splice(idx, 1);
+          else syncFeatureFaceSignatures(k);
+          pushDocNow();
+        };
         chips.appendChild(sp);
       });
       box.appendChild(chips);
@@ -3233,6 +3297,28 @@ function faceSig(fm) {
   };
 }
 
+function syncFeatureEdgeSignatures(k) {
+  const ids = Array.isArray(k.edge_ids) ? k.edge_ids : [];
+  if (!ids.length) {
+    k.edge_signatures = [];
+    return;
+  }
+  const edges = currentState?.mesh?.edges || [];
+  const rebuilt = ids.map(eid => edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
+  k.edge_signatures = rebuilt.length === ids.length ? rebuilt : [];
+}
+
+function syncFeatureFaceSignatures(k) {
+  const ids = Array.isArray(k.remove_face_ids) ? k.remove_face_ids : [];
+  if (!ids.length) {
+    k.face_signatures = [];
+    return;
+  }
+  const faces = currentState?.mesh?.faces || [];
+  const rebuilt = ids.map(fid => faces.find(f => f.id === fid)).filter(Boolean).map(faceSig);
+  k.face_signatures = rebuilt.length === ids.length ? rebuilt : [];
+}
+
 // Context Menu Controller
 const ctxMenu = document.getElementById('ctx-menu');
 function hideContextMenu() { ctxMenu.style.display = 'none'; ctxMenu.innerHTML = ''; }
@@ -3326,6 +3412,7 @@ function openFeatureContextMenu(x, y, f, idx) {
       pushUndoSnapshot();
       const delSet = new Set(targets.map(n => n.id));
       doc.features = doc.features.filter(n => !delSet.has(n.id));
+      clampRollbackCount(doc);
       for (const did of delSet) selectedFeatureIds.delete(did);
       if (delSet.has(selectedFeatureId)) selectedFeatureId = null;
       pushDocNow();
@@ -3417,11 +3504,24 @@ renderer.domElement.addEventListener('pointerup', e => {
     const em = currentState.mesh.edges.find(ed => ed.id === pickedEdge);
     if (activeKey === 'Fillet' || activeKey === 'Chamfer') {
       pushUndoSnapshot();
-      const k = activeFeat.kind[activeKey]; k.edge_signatures = k.edge_signatures || [];
+      const k = activeFeat.kind[activeKey];
+      k.edge_ids = Array.isArray(k.edge_ids) ? k.edge_ids : [];
+      k.edge_signatures = Array.isArray(k.edge_signatures) ? k.edge_signatures : [];
+      const hadSyncedSigs = k.edge_signatures.length === k.edge_ids.length;
       const idx = k.edge_ids.indexOf(pickedEdge);
-      if (idx >= 0) { k.edge_ids.splice(idx, 1); k.edge_signatures.splice(idx, 1); }
-      else { k.edge_ids.push(pickedEdge); if (em) k.edge_signatures.push(edgeSig(em)); }
-      hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
+      if (idx >= 0) {
+        k.edge_ids.splice(idx, 1);
+        if (hadSyncedSigs) k.edge_signatures.splice(idx, 1);
+        else syncFeatureEdgeSignatures(k);
+        selectedEdgeIds.delete(pickedEdge);
+        updateHighlightedEdgeMesh([...selectedEdgeIds]);
+        hud.textContent = `Kante #${pickedEdge} abgewählt (${k.edge_ids.length} aktiv)`;
+      } else {
+        k.edge_ids.push(pickedEdge);
+        if (hadSyncedSigs && em) k.edge_signatures.push(edgeSig(em));
+        else syncFeatureEdgeSignatures(k);
+        hud.textContent = `Kante #${pickedEdge} ausgewählt (${k.edge_ids.length} aktiv)`;
+      }
       pushDocNow();
       return;
     } else if (selectedEdgeIds.size > 1) {
@@ -3464,10 +3564,24 @@ renderer.domElement.addEventListener('pointerup', e => {
 
       if (activeKey === 'Shell' && fmeta) {
         pushUndoSnapshot();
-        const k = activeFeat.kind.Shell; k.face_signatures = k.face_signatures || [];
+        const k = activeFeat.kind.Shell;
+        k.remove_face_ids = Array.isArray(k.remove_face_ids) ? k.remove_face_ids : [];
+        k.face_signatures = Array.isArray(k.face_signatures) ? k.face_signatures : [];
+        const hadSyncedSigs = k.face_signatures.length === k.remove_face_ids.length;
         const idx = k.remove_face_ids.indexOf(fid);
-        if (idx >= 0) { k.remove_face_ids.splice(idx, 1); k.face_signatures.splice(idx, 1); }
-        else { k.remove_face_ids.push(fid); k.face_signatures.push(faceSig(fmeta)); }
+        if (idx >= 0) {
+          k.remove_face_ids.splice(idx, 1);
+          if (hadSyncedSigs) k.face_signatures.splice(idx, 1);
+          else syncFeatureFaceSignatures(k);
+          selectedFaceIds.delete(fid);
+          updateHighlightedFaceMesh([...selectedFaceIds]);
+          hud.textContent = `Fläche #${fid} abgewählt (${k.remove_face_ids.length} aktiv)`;
+        } else {
+          k.remove_face_ids.push(fid);
+          if (hadSyncedSigs) k.face_signatures.push(faceSig(fmeta));
+          else syncFeatureFaceSignatures(k);
+          hud.textContent = `Fläche #${fid} ausgewählt (${k.remove_face_ids.length} aktiv)`;
+        }
         pushDocNow();
         return;
       }
@@ -3630,12 +3744,12 @@ document.getElementById('sk-op-auto').onclick = async () => {
 document.getElementById('sk-quick-add').onclick = () => {
   if (sketchTool === 'rect') {
     openInlineInput('Rechteck B × H (mm):', '80x50', async raw => {
-      const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
+      const m = parseMultiDim(raw);
       if (m.length >= 2) { sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: 0, cy: 0, width: m[0], height: m[1], construction: false } }); await solveSketchLive(); }
     });
   } else if (sketchTool === 'slot') {
     openInlineInput('Langloch L × B (mm):', '40x14', async raw => {
-      const m = raw.replace(',', '.').split(/[x×*,;\s]+/).map(Number).filter(n => n > 0);
+      const m = parseMultiDim(raw);
       if (m.length >= 2) { sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: -m[0]*0.5, y1: 0, x2: m[0]*0.5, y2: 0, width: m[1], construction: false } }); await solveSketchLive(); }
     });
   } else {
@@ -3765,7 +3879,8 @@ document.getElementById('btn-add-circpat').onclick = () => addFeature('Kreismust
 document.getElementById('btn-add-loft').onclick = () => addFeature('Ausformung (Loft)', { LoftConic: { plane: curPlaneRef(), bottom_dia_mm: 80, mid_dia_mm: 64, top_dia_mm: 48, height_mm: 50, ruled: false } });
 document.getElementById('btn-add-shell').onclick = () => {
   const fids = [...selectedFaceIds];
-  const sigs = fids.map(fid => currentState.mesh.faces.find(f => f.id === fid)).filter(Boolean).map(faceSig);
+  const matched = fids.map(fid => currentState.mesh.faces.find(f => f.id === fid)).filter(Boolean).map(faceSig);
+  const sigs = matched.length === fids.length ? matched : [];
   addFeature('Wandung (3,0 mm)', { Shell: { remove_face_ids: fids, face_signatures: sigs, thickness_mm: 3.0 } });
 };
 document.getElementById('btn-add-mirror').onclick = () => addFeature('Spiegeln', { MirrorBody: { plane: curPlaneRef(), fuse: true } });
@@ -3776,24 +3891,36 @@ document.getElementById('btn-add-refaxis').onclick = () => addFeature('Bezugsach
 document.getElementById('btn-add-refpoint').onclick = () => addFeature('Bezugspunkt', { RefPoint: { position: [0, 0, 0] } });
 document.getElementById('btn-add-fillet').onclick = () => {
   const eids = [...selectedEdgeIds];
-  const sigs = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
+  const matched = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
+  const sigs = matched.length === eids.length ? matched : [];
   addFeature('Verrundung (R1,0)', { Fillet: { edge_ids: eids, edge_signatures: sigs, radius_mm: 1.0 } });
 };
 document.getElementById('btn-add-chamfer').onclick = () => {
   const eids = [...selectedEdgeIds];
-  const sigs = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
+  const matched = eids.map(eid => currentState.mesh.edges.find(ed => ed.id === eid)).filter(Boolean).map(edgeSig);
+  const sigs = matched.length === eids.length ? matched : [];
   addFeature('Fase (1,0 mm)', { Chamfer: { edge_ids: eids, edge_signatures: sigs, distance_mm: 1.0 } });
 };
 
 async function loadPreset(ep) {
+  const reqSeq = ++presetReqSeq;
+  const myDocSeq = ++docReqSeq;
+  sectionReqSeq++;
+  clearCamOverlay();
+  currentCam = null;
   exitSketchMode(); hideContextMenu();
   selectedFeatureId = null; selectedFeatureIds.clear();
   clearGeometrySelection();
   docUndoStack.length = 0; docRedoStack.length = 0; updateUndoButtons();
-  updateScene(await (await fetch(ep, { method: 'POST' })).json(), true);
+  const r = await fetch(ep, { method: 'POST' });
+  if (!r.ok || reqSeq !== presetReqSeq || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return false;
+  const data = await r.json();
+  if (reqSeq !== presetReqSeq || myDocSeq !== docReqSeq) return false;
+  updateScene(data, true);
   setActiveRibbonTab('features');
+  return true;
 }
-document.getElementById('btn-preset-empty').onclick = async () => { await loadPreset('/api/preset/empty'); selectWorkPlane('Top', 0); };
+document.getElementById('btn-preset-empty').onclick = async () => { if (await loadPreset('/api/preset/empty')) selectWorkPlane('Top', 0); };
 document.getElementById('btn-preset-flange').onclick = () => loadPreset('/api/preset/flange');
 document.getElementById('btn-preset-collet').onclick = () => loadPreset('/api/preset/collet');
 document.getElementById('btn-preset-manifold').onclick = () => loadPreset('/api/preset/manifold');
@@ -3816,8 +3943,12 @@ document.getElementById('v-planes').onclick = (e) => { showPlanes = !showPlanes;
 document.getElementById('v-wire').onclick = (e) => { wireframeOnly = !wireframeOnly; e.currentTarget.classList.toggle('active', wireframeOnly); if (solidMesh) solidMesh.visible = !wireframeOnly; if (edgeLines) edgeLines.visible = showEdges || wireframeOnly; };
 
 async function pushSectionNow() {
+  const reqSeq = ++sectionReqSeq;
   const r = await fetch('/api/section', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sectionConfig) });
-  if (r.ok) updateScene(await r.json(), false);
+  if (!r.ok || reqSeq !== sectionReqSeq) return;
+  const data = await r.json();
+  if (reqSeq !== sectionReqSeq) return;
+  updateScene(data, false);
 }
 function schedulePushSection() { clearTimeout(sectionTimer); sectionTimer = setTimeout(pushSectionNow, 90); }
 function toggleSection() {
@@ -3880,6 +4011,7 @@ window.addEventListener('keydown', e => {
     pushUndoSnapshot();
     const delSet = new Set(delIds);
     currentState.doc.features = currentState.doc.features.filter(x => !delSet.has(x.id));
+    clampRollbackCount(currentState.doc);
     selectedFeatureIds.clear();
     selectedFeatureId = null;
     pushDocNow();
@@ -4169,6 +4301,7 @@ document.getElementById('fem-scale').oninput = applyFemOverlay;
 
 // ===== Phase 5c: CAM Toolpaths, Simulation & ISO G-Code =====
 function clearCamOverlay() {
+  camReqSeq++;
   camPlaying = false;
   document.getElementById('cam-play-label').textContent = 'Simulieren';
   disposeObject3D(camGroup);
@@ -4227,6 +4360,7 @@ function stepCamAnimation() {
 }
 
 document.getElementById('btn-cam-gen').onclick = async () => {
+  const reqSeq = ++camReqSeq;
   const cfg = {
     stock_allowance_mm: parseFloat(document.getElementById('cam-allow').value) || 2.0,
     stepdown_mm: 6.0,
@@ -4239,8 +4373,10 @@ document.getElementById('btn-cam-gen').onclick = async () => {
     enable_5axis_indexed: document.getElementById('cam-op-5ax').checked,
   };
   const r = await fetch('/api/cam/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
-  if (!r.ok) return;
-  currentCam = await r.json();
+  if (!r.ok || reqSeq !== camReqSeq) return;
+  const camData = await r.json();
+  if (reqSeq !== camReqSeq) return;
+  currentCam = camData;
   camPlaySeg = 0; camPlayT = 0;
   renderCam3D(currentCam);
   document.getElementById('cam-summary').innerHTML =
@@ -4268,6 +4404,11 @@ if (btnCadImport && inputCadImport) {
     const file = inputCadImport.files && inputCadImport.files[0];
     inputCadImport.value = '';
     if (!file) return;
+    const myDocSeq = ++docReqSeq;
+    presetReqSeq++;
+    sectionReqSeq++;
+    clearCamOverlay();
+    currentCam = null;
     const buf = await file.arrayBuffer();
     const r = await fetch('/api/import', {
       method: 'POST',
@@ -4277,9 +4418,10 @@ if (btnCadImport && inputCadImport) {
       },
       body: buf,
     });
-    if (r.ok) {
-      updateScene(await r.json(), true);
-    }
+    if (!r.ok || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
+    const data = await r.json();
+    if (myDocSeq !== docReqSeq) return;
+    updateScene(data, true);
   };
 }
 

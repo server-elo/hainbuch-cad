@@ -3,7 +3,9 @@
 //! Provides ready-to-insert parametric standard features (keyways, O-ring grooves,
 //! DIN 76 thread undercuts, ISO 4762 counterbores, bolt circles, and DIN 82 knurls).
 
-use crate::{FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument, PlaneRef};
+use crate::{
+    BasePlane, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument, PlaneRef,
+};
 use hainbuch_sketch::Sketch2D;
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +41,7 @@ pub fn builtin_library() -> Vec<DesignLibraryItem> {
             name_de: "DIN 76 Gewindefreistich".to_string(),
             category: "Freistiche".to_string(),
             standard: "DIN 76-1 Form A".to_string(),
-            description_de: "Gewindefreistich für metrisches ISO-Gewinde (Breite g1=4,5 mm, radiale Tiefe 1,25 mm)".to_string(),
+            description_de: "Gewindefreistich für metrisches ISO-Gewinde P=1,5 mm (Breite g1=4,5 mm, radiale Tiefe 1,05 mm)".to_string(),
         },
         DesignLibraryItem {
             id: "iso4762_m8_cbore".to_string(),
@@ -70,6 +72,91 @@ pub fn builtin_library() -> Vec<DesignLibraryItem> {
             description_de: "Kreuzrändel RGE (±30°) mit Teilung t=0,8 mm, Rändeltiefe 0,35 mm auf zylindrischer Grifffläche".to_string(),
         },
     ]
+}
+
+/// Aligns a library plane so its normal points INTO a selected planar face (opposite the
+/// face's outward material normal), preventing counterbores/holes from extruding into air.
+fn align_plane_into_face(plane: PlaneRef, selected_face: Option<&FaceSignature>) -> PlaneRef {
+    let Some(sig) = selected_face else {
+        return plane;
+    };
+    if !sig.is_planar {
+        return plane;
+    }
+    let fnrm = [
+        sig.normal[0] as f64,
+        sig.normal[1] as f64,
+        sig.normal[2] as f64,
+    ];
+    let flen = (fnrm[0] * fnrm[0] + fnrm[1] * fnrm[1] + fnrm[2] * fnrm[2]).sqrt();
+    if flen < 1e-6 || !flen.is_finite() {
+        return plane;
+    }
+    let out_n = [fnrm[0] / flen, fnrm[1] / flen, fnrm[2] / flen];
+    let in_n = [-out_n[0], -out_n[1], -out_n[2]];
+    let pf = plane.to_frame();
+    let dot_in = pf.normal[0] * in_n[0] + pf.normal[1] * in_n[1] + pf.normal[2] * in_n[2];
+    if dot_in > 0.95 {
+        return plane;
+    }
+    // Select the standard BasePlane whose normal best aligns with the inward direction `in_n`
+    let mut best_base = plane.base;
+    let mut best_dot = -2.0_f64;
+    for bp in BasePlane::ALL_SIX {
+        let bn = bp.frame().normal;
+        let d = bn[0] * in_n[0] + bn[1] * in_n[1] + bn[2] * in_n[2];
+        if d > best_dot {
+            best_dot = d;
+            best_base = bp;
+        }
+    }
+    let bn = best_base.frame().normal;
+    let c = [
+        sig.centroid[0] as f64,
+        sig.centroid[1] as f64,
+        sig.centroid[2] as f64,
+    ];
+    let offset_mm = c[0] * bn[0] + c[1] * bn[1] + c[2] * bn[2];
+    PlaneRef::new(best_base, offset_mm)
+}
+
+/// Aligns a fallback plane's normal to the selected cylindrical face's axis if misaligned.
+fn align_plane_to_cylinder_axis(
+    plane: PlaneRef,
+    selected_face: Option<&FaceSignature>,
+) -> PlaneRef {
+    let Some(sig) = selected_face else {
+        return plane;
+    };
+    if !sig.is_cylindrical {
+        return plane;
+    }
+    let ax = [
+        sig.normal[0] as f64,
+        sig.normal[1] as f64,
+        sig.normal[2] as f64,
+    ];
+    let alen = (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt();
+    if alen < 1e-6 || !alen.is_finite() {
+        return plane;
+    }
+    let u = [ax[0] / alen, ax[1] / alen, ax[2] / alen];
+    let pf = plane.to_frame();
+    let align = (pf.normal[0] * u[0] + pf.normal[1] * u[1] + pf.normal[2] * u[2]).abs();
+    if align > 0.95 {
+        return plane;
+    }
+    let mut best_base = plane.base;
+    let mut best_dot = -2.0_f64;
+    for bp in BasePlane::ALL_SIX {
+        let bn = bp.frame().normal;
+        let d = bn[0] * u[0] + bn[1] * u[1] + bn[2] * u[2];
+        if d > best_dot {
+            best_dot = d;
+            best_base = bp;
+        }
+    }
+    PlaneRef::new(best_base, plane.offset_mm)
 }
 
 /// Inserts a standard DIN/ISO library feature (or feature pair) into `doc` on `plane`
@@ -128,6 +215,8 @@ pub fn insert_library_item(
             Ok(vec![sk_id, cut_id])
         }
         "din3771_oring_groove" => {
+            let aligned_plane =
+                align_plane_to_cylinder_axis(plane, selected_face.as_ref().map(|(_, s)| s));
             let (face_id, face_signature, is_internal) = match selected_face {
                 Some((fid, sig)) if fid > 0 && sig.is_cylindrical => {
                     let internal = sig.is_internal.unwrap_or(false);
@@ -140,7 +229,7 @@ pub fn insert_library_item(
                 FeatureKind::Groove {
                     face_id,
                     face_signature,
-                    plane,
+                    plane: aligned_plane,
                     offset_mm: 0.0,
                     width_mm: 3.4,
                     depth_mm: 2.0,
@@ -150,6 +239,8 @@ pub fn insert_library_item(
             Ok(vec![id])
         }
         "din76_thread_undercut" => {
+            let aligned_plane =
+                align_plane_to_cylinder_axis(plane, selected_face.as_ref().map(|(_, s)| s));
             let (face_id, face_signature, is_internal) = match selected_face {
                 Some((fid, sig)) if fid > 0 && sig.is_cylindrical => {
                     let internal = sig.is_internal.unwrap_or(false);
@@ -162,20 +253,22 @@ pub fn insert_library_item(
                 FeatureKind::Groove {
                     face_id,
                     face_signature,
-                    plane,
+                    plane: aligned_plane,
                     offset_mm: 0.0,
                     width_mm: 4.5,
-                    depth_mm: 1.25,
+                    depth_mm: 1.05,
                     is_internal,
                 },
             );
             Ok(vec![id])
         }
         "iso4762_m8_cbore" => {
+            let aligned_plane =
+                align_plane_into_face(plane, selected_face.as_ref().map(|(_, s)| s));
             let id = doc.push_feature(
                 "ISO 4762 M8 Senkbohrung",
                 FeatureKind::HoleWizard {
-                    plane,
+                    plane: aligned_plane,
                     x_mm: 0.0,
                     y_mm: 0.0,
                     diameter_mm: 9.0,
@@ -192,10 +285,12 @@ pub fn insert_library_item(
             Ok(vec![id])
         }
         "iso4762_m10_cbore" => {
+            let aligned_plane =
+                align_plane_into_face(plane, selected_face.as_ref().map(|(_, s)| s));
             let id = doc.push_feature(
                 "ISO 4762 M10 Senkbohrung",
                 FeatureKind::HoleWizard {
-                    plane,
+                    plane: aligned_plane,
                     x_mm: 0.0,
                     y_mm: 0.0,
                     diameter_mm: 11.0,
@@ -212,10 +307,12 @@ pub fn insert_library_item(
             Ok(vec![id])
         }
         "bolt_circle_6x_m8" => {
+            let aligned_plane =
+                align_plane_into_face(plane, selected_face.as_ref().map(|(_, s)| s));
             let id = doc.push_feature(
                 "6x M8 Lochkreis TK Ø60",
                 FeatureKind::CircularHolePattern {
-                    plane,
+                    plane: aligned_plane,
                     bolt_circle_dia_mm: 60.0,
                     hole_dia_mm: 9.0,
                     count: 6,
@@ -227,6 +324,8 @@ pub fn insert_library_item(
             Ok(vec![id])
         }
         "din82_knurl_rge08" => {
+            let aligned_plane =
+                align_plane_to_cylinder_axis(plane, selected_face.as_ref().map(|(_, s)| s));
             let (face_id, face_signature) = match selected_face {
                 Some((fid, sig)) if fid > 0 && sig.is_cylindrical => (fid, Some(sig)),
                 _ => (0, None),
@@ -236,7 +335,7 @@ pub fn insert_library_item(
                 FeatureKind::Knurl {
                     face_id,
                     face_signature,
-                    plane,
+                    plane: aligned_plane,
                     pattern: KnurlPattern::DiamondRGE,
                     pitch_mm: 0.8,
                     length_mm: 0.0,
@@ -414,5 +513,41 @@ mod tests {
             None,
         )
         .is_err());
+
+        // Wave 4: DIN 76 undercut description matches exact DIN 76-1 Form A (P=1.5 -> g1=4.5, depth=1.05)
+        // AND inserting ISO 4762 counterbore on the TOP face (outward normal +Y) aligns axis inward (-Y)
+        let din76_item = items
+            .iter()
+            .find(|it| it.id == "din76_thread_undercut")
+            .unwrap();
+        assert!(din76_item.description_de.contains("1,05 mm"));
+
+        let mut top_cb_doc = make_base_cylinder_doc(35.0, 24.0);
+        let top_cb_base = top_cb_doc.rebuild(0.3);
+        let top_f = top_cb_base
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99 && f.centroid[1] > 23.0)
+            .expect("top face at Y=24");
+        insert_library_item(
+            &mut top_cb_doc,
+            "iso4762_m10_cbore",
+            PlaneRef::new(BasePlane::Top, 24.0),
+            Some((top_f.id, FaceSignature::from(top_f))),
+        )
+        .expect("insert M10 cbore on top face");
+        let out_top_cb = top_cb_doc.rebuild(0.3);
+        assert!(
+            !out_top_cb.has_errors(),
+            "top-face M10 cbore errors: {:?}",
+            out_top_cb.diagnostics
+        );
+        // Through-hole Ø11 (24 mm) + counterbore Ø18 (10.6 mm) removes ~3970 mm^3 (vs ~2280 without cbore)
+        let removed_vol = top_cb_base.mass_props.volume_mm3 - out_top_cb.mass_props.volume_mm3;
+        assert!(
+            removed_vol > 3_500.0,
+            "counterbore on top face must cut INTO solid, removed_vol={removed_vol:.1}"
+        );
     }
 }

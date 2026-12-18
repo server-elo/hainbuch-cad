@@ -4,7 +4,7 @@ use hainbuch_kernel::{
     RenderMesh,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
@@ -773,14 +773,147 @@ impl AssemblyDocument {
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
         let mut out = self.clone();
         out.schema_version = ASSEMBLY_SCHEMA_VERSION;
+        out.validate()?;
         let json = serde_json::to_string_pretty(&out)?;
-        std::fs::write(path, json)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("assembly");
+        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, json)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
         let json = std::fs::read_to_string(path)?;
         Self::from_json_str(&json)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !self.exploded_factor.is_finite() {
+            return Err(CoreError::InvalidDocument(
+                "Baugruppe enthält nicht-finiten Explosionsfaktor.".into(),
+            ));
+        }
+        let mut comp_ids: HashSet<ComponentId> = HashSet::with_capacity(self.components.len());
+        for c in &self.components {
+            if c.id == 0 {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Komponente '{}' besitzt ungültige ID 0.",
+                    c.name
+                )));
+            }
+            if !comp_ids.insert(c.id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte Komponenten-ID {} in Baugruppe '{}'.",
+                    c.id, self.name
+                )));
+            }
+            if !c.translation_mm.iter().all(|v| v.is_finite()) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Komponente '{}' (ID {}) besitzt nicht-finite Translation.",
+                    c.name, c.id
+                )));
+            }
+            if !c.rotation_deg.iter().all(|v| v.is_finite()) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Komponente '{}' (ID {}) besitzt nicht-finite Rotation.",
+                    c.name, c.id
+                )));
+            }
+            let q = Quat::from_euler_xyz_deg(c.rotation_deg);
+            let q_norm2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+            if !q.w.is_finite()
+                || !q.x.is_finite()
+                || !q.y.is_finite()
+                || !q.z.is_finite()
+                || !q_norm2.is_finite()
+                || q_norm2 <= 1e-12
+            {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Komponente '{}' (ID {}) besitzt ungültiges Pose-Quaternion.",
+                    c.name, c.id
+                )));
+            }
+            if !c.color.iter().all(|v| v.is_finite()) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Komponente '{}' (ID {}) besitzt nicht-finite Farbwerte.",
+                    c.name, c.id
+                )));
+            }
+            if let ComponentSource::SubAssembly(sub) = &c.source {
+                sub.validate()?;
+            }
+        }
+
+        let mut mate_ids: HashSet<MateId> = HashSet::with_capacity(self.mates.len());
+        for m in &self.mates {
+            if !mate_ids.insert(m.id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte Verknüpfungs-ID {} in Baugruppe '{}'.",
+                    m.id, self.name
+                )));
+            }
+            if !comp_ids.contains(&m.comp_a) || !comp_ids.contains(&m.comp_b) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Verknüpfung '{}' (ID {}) referenziert unbekannte Komponenten-ID ({}, {}).",
+                    m.name, m.id, m.comp_a, m.comp_b
+                )));
+            }
+            if m.comp_a == m.comp_b {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Verknüpfung '{}' (ID {}) verweist auf dieselbe Komponente {}.",
+                    m.name, m.id, m.comp_a
+                )));
+            }
+            for anc in [m.anchor_a, m.anchor_b].into_iter().flatten() {
+                if !anc.origin_mm.iter().all(|v| v.is_finite())
+                    || !anc.axis.iter().all(|v| v.is_finite())
+                    || v3_dot(anc.axis, anc.axis) <= 1e-12
+                {
+                    return Err(CoreError::InvalidDocument(format!(
+                        "Verknüpfung '{}' (ID {}) besitzt ungültigen Ankerpunkt oder Null-Achse.",
+                        m.name, m.id
+                    )));
+                }
+            }
+            let params_ok = match &m.kind {
+                MateKind::Rigid { offset_mm } => offset_mm.iter().all(|v| v.is_finite()),
+                MateKind::Coincident { offset_mm, .. } => offset_mm.is_finite(),
+                MateKind::Concentric { .. }
+                | MateKind::Parallel { .. }
+                | MateKind::Perpendicular { .. } => true,
+                MateKind::Distance { distance_mm, .. } => distance_mm.is_finite(),
+                MateKind::Revolute {
+                    axial_offset_mm, ..
+                } => axial_offset_mm.is_finite(),
+                MateKind::Slider { angle_deg, .. } | MateKind::Angle { angle_deg, .. } => {
+                    angle_deg.is_finite()
+                }
+                MateKind::LimitDistance { min_mm, max_mm, .. } => {
+                    min_mm.is_finite() && max_mm.is_finite()
+                }
+                MateKind::GearRatio { ratio, .. } => ratio.is_finite() && ratio.abs() > 1e-9,
+            };
+            if !params_ok {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Verknüpfung '{}' (ID {}) besitzt ungültige Parameter.",
+                    m.name, m.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, CoreError> {
@@ -791,6 +924,7 @@ impl AssemblyDocument {
                 supported: ASSEMBLY_SCHEMA_VERSION,
             });
         }
+        doc.validate()?;
         let max_cid = doc.components.iter().map(|c| c.id).max().unwrap_or(0);
         if doc.next_comp_id <= max_cid {
             doc.next_comp_id = max_cid + 1;
@@ -1207,10 +1341,9 @@ impl AssemblyDocument {
                                 buf.lin(0.0);
                             }
                         }
-                        MateKind::GearRatio { axis, ratio } => {
-                            let ax = axis.unit_vec();
-                            let ta = twist_between_frames(Quat::IDENTITY, ax, pa_pose.q, ax);
-                            let tb = twist_between_frames(Quat::IDENTITY, ax, pb_pose.q, ax);
+                        MateKind::GearRatio { ratio, .. } => {
+                            let ta = shaft_spin_angle(pa_pose.q, anc_a.axis);
+                            let tb = shaft_spin_angle(pb_pose.q, anc_b.axis);
                             buf.ang(wrap_rad(tb + ta * (*ratio)));
                         }
                     }
@@ -2268,6 +2401,106 @@ pub fn run_motion_study(
     let target_comp_id = base_out.components[target_idx].id;
     let dir = v3_norm(axis_dir);
 
+    // Discover GearRatio-coupled follower gears when sweeping a rotation
+    struct CoupledGearFollower {
+        comp_idx: usize,
+        comp_id: ComponentId,
+        world_origin: [f64; 3],
+        world_axis: [f64; 3],
+        driver_local_axis: [f64; 3],
+        total_ratio: f64,
+    }
+    let comp_id_to_idx: HashMap<ComponentId, usize> = base_out
+        .components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id, i))
+        .collect();
+    let comp_fixed_map: HashMap<ComponentId, bool> = base_doc
+        .components
+        .iter()
+        .map(|c| (c.id, c.fixed))
+        .collect();
+    let mut coupled_gears: Vec<CoupledGearFollower> = Vec::new();
+    if kind == MotionKind::RotateDeg {
+        let mut visited_ids: HashSet<ComponentId> = HashSet::new();
+        visited_ids.insert(target_comp_id);
+        let mut q_bfs: VecDeque<(ComponentId, [f64; 3], f64)> = VecDeque::new();
+        q_bfs.push_back((target_comp_id, [0.0; 3], 1.0));
+        while let Some((cur_id, root_local_ax, cur_ratio)) = q_bfs.pop_front() {
+            for mate in &base_doc.mates {
+                if mate.suppressed {
+                    continue;
+                }
+                let MateKind::GearRatio { axis, ratio } = &mate.kind else {
+                    continue;
+                };
+                if !ratio.is_finite() || ratio.abs() <= 1e-12 {
+                    continue;
+                }
+                let (nbr_id, cur_local_ax, nbr_anchor, edge_ratio) = if mate.comp_a == cur_id {
+                    let ax_a = mate
+                        .anchor_a
+                        .map(|a| v3_norm(a.axis))
+                        .unwrap_or_else(|| axis.unit_vec());
+                    let anc_b = mate
+                        .anchor_b
+                        .unwrap_or_else(|| MateAnchor::new([0.0; 3], axis.unit_vec()));
+                    (mate.comp_b, ax_a, anc_b, -(*ratio))
+                } else if mate.comp_b == cur_id {
+                    let ax_b = mate
+                        .anchor_b
+                        .map(|a| v3_norm(a.axis))
+                        .unwrap_or_else(|| axis.unit_vec());
+                    let anc_a = mate
+                        .anchor_a
+                        .unwrap_or_else(|| MateAnchor::new([0.0; 3], axis.unit_vec()));
+                    (mate.comp_a, ax_b, anc_a, -1.0 / (*ratio))
+                } else {
+                    continue;
+                };
+                if visited_ids.contains(&nbr_id) || *comp_fixed_map.get(&nbr_id).unwrap_or(&false) {
+                    continue;
+                }
+                let Some(&nbr_idx) = comp_id_to_idx.get(&nbr_id) else {
+                    continue;
+                };
+                if nbr_idx >= base_out.component_parts.len() {
+                    continue;
+                }
+                visited_ids.insert(nbr_id);
+                let driver_ax = if cur_id == target_comp_id {
+                    cur_local_ax
+                } else {
+                    root_local_ax
+                };
+                let nbr_comp = &base_out.components[nbr_idx];
+                let q_nbr0 = Quat::from_euler_xyz_deg(nbr_comp.rotation_deg);
+                let world_origin = v3_add(
+                    nbr_comp.translation_mm,
+                    q_nbr0.rot_vec(nbr_anchor.origin_mm),
+                );
+                let world_axis = v3_norm(q_nbr0.rot_vec(nbr_anchor.axis));
+                let next_ratio = cur_ratio * edge_ratio;
+                coupled_gears.push(CoupledGearFollower {
+                    comp_idx: nbr_idx,
+                    comp_id: nbr_id,
+                    world_origin,
+                    world_axis,
+                    driver_local_axis: driver_ax,
+                    total_ratio: next_ratio,
+                });
+                q_bfs.push_back((nbr_id, driver_ax, next_ratio));
+            }
+        }
+    }
+
+    let mut moving_comp_ids: HashSet<ComponentId> = HashSet::new();
+    moving_comp_ids.insert(target_comp_id);
+    for g in &coupled_gears {
+        moving_comp_ids.insert(g.comp_id);
+    }
+
     // Precompute static component bounding boxes & baseline static-vs-static interference/clearance
     let static_bboxes: Vec<([f64; 3], [f64; 3])> = base_out
         .component_parts
@@ -2281,7 +2514,7 @@ pub fn run_motion_study(
     let mut static_collisions: Vec<(String, String, f64)> = Vec::new();
     let mut static_min_clearance: Option<f64> = None;
     for col in &base_out.collisions {
-        if col.comp_a_id == target_comp_id || col.comp_b_id == target_comp_id {
+        if moving_comp_ids.contains(&col.comp_a_id) || moving_comp_ids.contains(&col.comp_b_id) {
             continue;
         }
         if col.report.interferes {
@@ -2299,6 +2532,7 @@ pub fn run_motion_study(
     }
 
     let base_solid = &base_out.component_parts[target_idx].solid;
+    let q_driver0 = Quat::from_euler_xyz_deg(base_out.components[target_idx].rotation_deg);
     let mut frames = Vec::with_capacity(n_steps);
     let mut any_collision = false;
     let mut first_collision_value: Option<f64> = None;
@@ -2345,6 +2579,70 @@ pub fn run_motion_study(
         };
         let swept_mp = swept_solid.mass_properties();
 
+        // Transform GearRatio-coupled follower solids using exact Swing-Twist shaft spin measurement
+        type MovingSolidEntry = (BrepSolid, ([f64; 3], [f64; 3]), String);
+        let mut moving_map: HashMap<usize, MovingSolidEntry> =
+            HashMap::with_capacity(1 + coupled_gears.len());
+        moving_map.insert(
+            target_idx,
+            (
+                swept_solid,
+                (swept_mp.bbox_min, swept_mp.bbox_max),
+                comp_name.clone(),
+            ),
+        );
+        if kind == MotionKind::RotateDeg && !coupled_gears.is_empty() {
+            let rad_total = value.to_radians();
+            let n_sub = ((rad_total.abs() / std::f64::consts::FRAC_PI_4).ceil() as usize).max(1);
+            for g in &coupled_gears {
+                // Measure exact unwrapped shaft spin around the driver's true 3D shaft axis via Swing-Twist
+                let mut accum_spin = 0.0_f64;
+                let mut prev_spin = shaft_spin_angle(q_driver0, g.driver_local_axis);
+                for s in 1..=n_sub {
+                    let r_sub = rad_total * (s as f64 / n_sub as f64);
+                    let q_sub = Quat::from_rotvec([dir[0] * r_sub, dir[1] * r_sub, dir[2] * r_sub])
+                        .mul(q_driver0)
+                        .normalized();
+                    let cur_spin = shaft_spin_angle(q_sub, g.driver_local_axis);
+                    accum_spin += wrap_rad(cur_spin - prev_spin);
+                    prev_spin = cur_spin;
+                }
+                let theta_g = accum_spin * g.total_ratio;
+                let g_base = &base_out.component_parts[g.comp_idx].solid;
+                let g_res = if theta_g.abs() < 1e-9 {
+                    g_base.deep_copy()
+                } else {
+                    let q_g = Quat::from_rotvec([
+                        g.world_axis[0] * theta_g,
+                        g.world_axis[1] * theta_g,
+                        g.world_axis[2] * theta_g,
+                    ]);
+                    let euler_g = q_g.to_euler_xyz_deg();
+                    let t_g = v3_sub(g.world_origin, q_g.rot_vec(g.world_origin));
+                    g_base.transformed(t_g, euler_g)
+                };
+                match g_res {
+                    Ok(g_solid) => {
+                        let g_mp = g_solid.mass_properties();
+                        moving_map.insert(
+                            g.comp_idx,
+                            (
+                                g_solid,
+                                (g_mp.bbox_min, g_mp.bbox_max),
+                                base_out.component_parts[g.comp_idx].name.clone(),
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Schritt {step_index}: Gekoppeltes Zahnrad '{}' Transformation fehlgeschlagen ({e})",
+                            base_out.component_parts[g.comp_idx].name
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut frame_collisions: Vec<(String, String)> = static_collisions
             .iter()
             .map(|(a, b, _)| (a.clone(), b.clone()))
@@ -2355,40 +2653,64 @@ pub fn run_motion_study(
             .fold(0.0_f64, f64::max);
         let mut frame_min_clearance = static_min_clearance;
 
-        for (other_idx, other_part) in base_out.component_parts.iter().enumerate() {
-            if other_idx == target_idx {
-                continue;
-            }
-            let (ob_min, ob_max) = static_bboxes[other_idx];
-            let (aabb_dist, _, _) =
-                aabb_closest_points(swept_mp.bbox_min, swept_mp.bbox_max, ob_min, ob_max);
-
-            let rep = if aabb_dist <= INTERFERENCE_AABB_EPS_MM {
-                swept_solid.check_collision(&other_part.solid)
-            } else if should_prune_exact_distance(aabb_dist, frame_min_clearance) {
-                CollisionReport {
-                    min_distance_mm: aabb_dist,
-                    interferes: false,
-                    interference_volume_mm3: 0.0,
-                    point_a: [0.0; 3],
-                    point_b: [0.0; 3],
+        let n_parts = base_out.component_parts.len();
+        for i in 0..n_parts {
+            for j in (i + 1)..n_parts {
+                let i_mov = moving_map.contains_key(&i);
+                let j_mov = moving_map.contains_key(&j);
+                if !i_mov && !j_mov {
+                    continue;
                 }
-            } else {
-                let mut exact = swept_solid.check_collision(&other_part.solid);
-                exact.interferes = false;
-                exact.interference_volume_mm3 = 0.0;
-                exact.min_distance_mm = exact.min_distance_mm.max(aabb_dist);
-                exact
-            };
+                let (solid_i, (bi_min, bi_max), name_i) =
+                    if let Some((s, bb, nm)) = moving_map.get(&i) {
+                        (s, *bb, nm.as_str())
+                    } else {
+                        (
+                            &base_out.component_parts[i].solid,
+                            static_bboxes[i],
+                            base_out.component_parts[i].name.as_str(),
+                        )
+                    };
+                let (solid_j, (bj_min, bj_max), name_j) =
+                    if let Some((s, bb, nm)) = moving_map.get(&j) {
+                        (s, *bb, nm.as_str())
+                    } else {
+                        (
+                            &base_out.component_parts[j].solid,
+                            static_bboxes[j],
+                            base_out.component_parts[j].name.as_str(),
+                        )
+                    };
 
-            if rep.interferes {
-                frame_collisions.push((comp_name.clone(), other_part.name.clone()));
-                max_vol = max_vol.max(rep.interference_volume_mm3);
-            } else {
-                frame_min_clearance = Some(match frame_min_clearance {
-                    Some(prev) => prev.min(rep.min_distance_mm),
-                    None => rep.min_distance_mm,
-                });
+                let (aabb_dist, _, _) = aabb_closest_points(bi_min, bi_max, bj_min, bj_max);
+
+                let rep = if aabb_dist <= INTERFERENCE_AABB_EPS_MM {
+                    solid_i.check_collision(solid_j)
+                } else if should_prune_exact_distance(aabb_dist, frame_min_clearance) {
+                    CollisionReport {
+                        min_distance_mm: aabb_dist,
+                        interferes: false,
+                        interference_volume_mm3: 0.0,
+                        point_a: [0.0; 3],
+                        point_b: [0.0; 3],
+                    }
+                } else {
+                    let mut exact = solid_i.check_collision(solid_j);
+                    exact.interferes = false;
+                    exact.interference_volume_mm3 = 0.0;
+                    exact.min_distance_mm = exact.min_distance_mm.max(aabb_dist);
+                    exact
+                };
+
+                if rep.interferes {
+                    frame_collisions.push((name_i.to_string(), name_j.to_string()));
+                    max_vol = max_vol.max(rep.interference_volume_mm3);
+                } else {
+                    frame_min_clearance = Some(match frame_min_clearance {
+                        Some(prev) => prev.min(rep.min_distance_mm),
+                        None => rep.min_distance_mm,
+                    });
+                }
             }
         }
 
@@ -2693,6 +3015,22 @@ fn twist_between_frames(qa: Quat, local_ax_a: [f64; 3], qb: Quat, local_ax_b: [f
     let sin_a = v3_dot(wa_n, v3_cross(ta, tb));
     let cos_a = v3_dot(ta, tb);
     sin_a.atan2(cos_a)
+}
+
+/// Exact Swing-Twist decomposition returning the signed spin angle (radians in `[-pi, pi]`)
+/// around the shaft's true local axis `local_axis` regardless of 3D orientation/tilt.
+fn shaft_spin_angle(q: Quat, local_axis: [f64; 3]) -> f64 {
+    let qn = q.normalized();
+    let ax = v3_norm(local_axis);
+    let v = [qn.x, qn.y, qn.z];
+    let proj = v3_dot(v, ax);
+    if qn.w * qn.w + proj * proj > 1e-18 {
+        wrap_rad(2.0 * proj.atan2(qn.w))
+    } else {
+        // Exact 180-degree shaft inversion (w_swing == 0): extract spin in the plane perpendicular to `ax`
+        let (u_ref, v_ref) = ortho_basis(ax);
+        wrap_rad(2.0 * (-v3_dot(v, v_ref)).atan2(v3_dot(v, u_ref)))
+    }
 }
 
 fn solve_dense_linear(a: &mut [f64], b: &mut [f64], n: usize) -> Option<Vec<f64>> {
@@ -4330,5 +4668,244 @@ mod tests {
             "pure Y spin 10 mm above base must stay collision-free"
         );
         assert!((rot_rep.overall_min_clearance_mm.unwrap() - 10.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn wave4_tilted_axis_gear_ratio_swing_twist_and_atomic_validation() {
+        // 1a. Pure 3D swing (axis in XZ plane, perpendicular to Y) has zero Y-twist:
+        // shaft_spin_angle(q_pure_swing * q_spin(deg, Y), Y) == deg to machine precision!
+        let q_pure_swing = Quat::from_rotvec([0.8, 0.0, 0.5]);
+        for deg in [-135.0_f64, -40.0, 0.0, 27.5, 95.0, 170.0] {
+            let rad = deg.to_radians();
+            let q_spin = Quat::from_rotvec([0.0, rad, 0.0]);
+            let q_total = q_pure_swing.mul(q_spin).normalized();
+            let measured = shaft_spin_angle(q_total, [0.0, 1.0, 0.0]).to_degrees();
+            let diff = wrap_rad((measured - deg).to_radians()).to_degrees().abs();
+            assert!(
+                diff < 1e-6,
+                "Pure-swing Swing-Twist failed at spin={deg}: measured={measured}, diff={diff}"
+            );
+        }
+        // 1b. Arbitrary Euler tilt (R_z(35)*R_x(60)) has intrinsic baseline twist theta_0;
+        // right-multiplying q_spin(deg, Y) shifts shaft_spin_angle by exact `deg`!
+        let q_euler_tilt = Quat::from_euler_xyz_deg([60.0, 0.0, 35.0]);
+        let base_spin = shaft_spin_angle(q_euler_tilt, [0.0, 1.0, 0.0]);
+        for deg in [-135.0_f64, -40.0, 0.0, 27.5, 95.0, 170.0] {
+            let rad = deg.to_radians();
+            let q_total = q_euler_tilt
+                .mul(Quat::from_rotvec([0.0, rad, 0.0]))
+                .normalized();
+            let delta =
+                wrap_rad(shaft_spin_angle(q_total, [0.0, 1.0, 0.0]) - base_spin).to_degrees();
+            let diff = wrap_rad((delta - deg).to_radians()).to_degrees().abs();
+            assert!(
+                diff < 1e-6,
+                "Euler-tilt Swing-Twist delta failed at spin={deg}: delta={delta}, diff={diff}"
+            );
+        }
+
+        // 2. Tilted-axis GearRatio in solve_and_build: GearA tilted 55 deg about X and spun +25 deg
+        // around its tilted Y shaft; GearB (ratio 2.0) must solve to exact -50 deg shaft spin!
+        let mut gear_part = PartDocument::empty("GearBar");
+        let mut sk_arm = hainbuch_sketch::Sketch2D::new();
+        sk_arm.add_rectangle(15.0, 0.0, 30.0, 10.0, false);
+        let sk_arm_id = gear_part.push_feature(
+            "SkArm",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, -5.0),
+                plane_feature_id: None,
+                sketch: sk_arm,
+            },
+        );
+        gear_part.push_feature(
+            "Arm",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_arm_id,
+                depth_mm: 10.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let q_tilt_a = Quat::from_euler_xyz_deg([55.0, 0.0, 0.0]);
+        let q_a = q_tilt_a
+            .mul(Quat::from_rotvec([0.0, 25.0_f64.to_radians(), 0.0]))
+            .normalized();
+        let euler_a = q_a.to_euler_xyz_deg();
+        let euler_b_init = q_tilt_a.to_euler_xyz_deg();
+
+        let mut asm = AssemblyDocument::empty("TiltedGearTrain");
+        let ga = asm.add_part_component(
+            "GearA",
+            "G-A",
+            gear_part.clone(),
+            [0.0, 0.0, 0.0],
+            euler_a,
+            true,
+            [0.7, 0.7, 0.8],
+        );
+        let gb = asm.add_part_component(
+            "GearB",
+            "G-B",
+            gear_part.clone(),
+            [60.0, 0.0, 0.0],
+            euler_b_init,
+            false,
+            [0.8, 0.4, 0.2],
+        );
+        // Pin GearB onto parallel tilted shaft at X=60 via Revolute + GearRatio(2.0)
+        asm.add_geometric_mate(
+            "RevB",
+            ga,
+            gb,
+            MateKind::Revolute {
+                axis: MateAxis::Y,
+                axial_offset_mm: 0.0,
+            },
+            Some(MateAnchor::new([60.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+            Some(MateAnchor::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+        );
+        asm.add_mate(
+            "GearAB",
+            ga,
+            gb,
+            MateKind::GearRatio {
+                axis: MateAxis::Y,
+                ratio: 2.0,
+            },
+        );
+        let out = asm.solve_and_build(0.5);
+        assert!(
+            out.mate_residual_mm < 1e-3,
+            "tilted GearRatio must converge, residual={}",
+            out.mate_residual_mm
+        );
+        let q_a_sol = Quat::from_euler_xyz_deg(out.components[0].rotation_deg);
+        let q_b_sol = Quat::from_euler_xyz_deg(out.components[1].rotation_deg);
+        let spin_a = shaft_spin_angle(q_a_sol, [0.0, 1.0, 0.0]).to_degrees();
+        let spin_b = shaft_spin_angle(q_b_sol, [0.0, 1.0, 0.0]).to_degrees();
+        assert!(
+            (spin_a - 25.0).abs() < 1e-2,
+            "GearA shaft spin expected 25 deg, got {spin_a}"
+        );
+        assert!(
+            (spin_b - (-50.0)).abs() < 0.1,
+            "GearB coupled shaft spin expected -50 deg under 55-deg tilt, got {spin_b}"
+        );
+
+        // 3. Coupled tilted GearRatio in run_motion_study: rotating GearA by +45 deg around its
+        // tilted world shaft axis drives GearB by -90 deg, sweeping GearB's arm into a stationary pin!
+        let mut pin = PartDocument::empty("ObstaclePin");
+        let mut sk_pin = hainbuch_sketch::Sketch2D::new();
+        sk_pin.add_rectangle(0.0, 0.0, 12.0, 12.0, false);
+        let sk_pin_id = pin.push_feature(
+            "SkPin",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, -6.0),
+                plane_feature_id: None,
+                sketch: sk_pin,
+            },
+        );
+        pin.push_feature(
+            "Pin",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_pin_id,
+                depth_mm: 12.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let world_shaft = q_tilt_a.rot_vec([0.0, 1.0, 0.0]);
+        // At baseline GearB has spin -50 deg; after GearA rotates +45 deg, GearB rotates -90 deg
+        // to total spin -140 deg. Place obstacle along GearB's arm at spin -140 deg!
+        let q_b_target = q_tilt_a
+            .mul(Quat::from_rotvec([0.0, (-140.0_f64).to_radians(), 0.0]))
+            .normalized();
+        let arm_tip_at_target = v3_add(
+            out.components[1].translation_mm,
+            q_b_target.rot_vec([20.0, 0.0, 0.0]),
+        );
+        asm.add_part_component(
+            "Obstacle",
+            "OBS-1",
+            pin,
+            arm_tip_at_target,
+            [0.0; 3],
+            true,
+            [0.9, 0.1, 0.1],
+        );
+        let mot = run_motion_study(
+            &asm,
+            "GearA",
+            [0.0, 0.0, 0.0],
+            world_shaft,
+            MotionKind::RotateDeg,
+            0.0,
+            45.0,
+            5,
+        );
+        assert!(
+            !mot.frames[0].has_collision,
+            "baseline frame must be collision-free"
+        );
+        assert!(
+            mot.any_collision,
+            "coupled GearB must rotate into Obstacle during tilted GearA motion study"
+        );
+        assert!(
+            mot.frames
+                .last()
+                .unwrap()
+                .colliding_pairs
+                .iter()
+                .any(
+                    |(a, b)| (a == "GearB" && b == "Obstacle") || (a == "Obstacle" && b == "GearB")
+                ),
+            "expected GearB <-> Obstacle collision, got {:?}",
+            mot.frames.last().unwrap().colliding_pairs
+        );
+
+        // 4. Atomic save_to_file & strict load validation
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hainbuch_asm_atomic_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let save_path = tmp_dir.join("tilted_gear.hcasm");
+        asm.save_to_file(&save_path).expect("atomic save assembly");
+        let reloaded = AssemblyDocument::load_from_file(&save_path).expect("reload assembly");
+        assert_eq!(reloaded.components.len(), asm.components.len());
+        // No stale temp files left behind
+        let stale_tmps = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(stale_tmps, 0, "atomic save must not leave .tmp files");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Duplicate component ID rejected on load
+        let mut bad_dup = asm.clone();
+        bad_dup.components[1].id = bad_dup.components[0].id;
+        let bad_dup_json = serde_json::to_string(&bad_dup).unwrap();
+        assert!(
+            AssemblyDocument::from_json_str(&bad_dup_json).is_err(),
+            "duplicate component ID must be rejected on load"
+        );
+
+        // Dangling mate reference rejected on load
+        let mut bad_mate = asm.clone();
+        bad_mate.mates[0].comp_b = 9999;
+        let bad_mate_json = serde_json::to_string(&bad_mate).unwrap();
+        assert!(
+            AssemblyDocument::from_json_str(&bad_mate_json).is_err(),
+            "mate referencing missing component ID must be rejected on load"
+        );
+
+        // Non-finite translation rejected on validate
+        let mut bad_nan = asm.clone();
+        bad_nan.components[0].translation_mm[0] = f64::NAN;
+        assert!(
+            bad_nan.validate().is_err(),
+            "non-finite translation must be rejected"
+        );
     }
 }

@@ -81,18 +81,35 @@ impl McpServer {
     ///   the preloaded MCP document is pushed immediately to `path` so the GUI reflects it.
     pub fn with_live_sync(mut self, path: PathBuf, pull_initial: bool) -> Self {
         if pull_initial {
-            if let Some(env) = live_sync::read_from(&path) {
-                self.session.doc = env.doc;
-                if let Some(asm) = env.assembly {
-                    self.session.last_assembly = Some(asm);
+            if let Some(mut env) = live_sync::read_from(&path) {
+                let doc_ok = self
+                    .session
+                    .canonicalize_part_paths_in_place(&mut env.doc, None);
+                let asm_ok = match env.assembly.as_mut() {
+                    Some(asm) => self.session.canonicalize_assembly_paths_in_place(asm, None),
+                    None => Ok(()),
+                };
+                match (doc_ok, asm_ok) {
+                    (Ok(()), Ok(())) => {
+                        self.session.doc = env.doc;
+                        self.session.clear_auxiliary_session_caches();
+                        if let Some(asm) = env.assembly {
+                            self.session.last_assembly = Some(asm);
+                        }
+                        self.session.cache = RebuildCache::default();
+                        self.session.rebuild();
+                        self.last_live_seq = env.seq;
+                        eprintln!(
+                            "[hainbuch-mcp] Synced initial part '{}' from live GUI bridge (seq={})",
+                            self.session.doc.name, env.seq
+                        );
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        eprintln!(
+                            "[hainbuch-mcp] Ignored initial live GUI sync due to workspace sandbox violation: {e}"
+                        );
+                    }
                 }
-                self.session.cache = RebuildCache::default();
-                self.session.rebuild();
-                self.last_live_seq = env.seq;
-                eprintln!(
-                    "[hainbuch-mcp] Synced initial part '{}' from live GUI bridge (seq={})",
-                    self.session.doc.name, env.seq
-                );
             }
         } else if let Ok(seq) = live_sync::publish_to(
             &path,
@@ -112,16 +129,38 @@ impl McpServer {
         let Some(ref path) = self.live_sync_path else {
             return;
         };
-        let Some(env) = live_sync::read_from(path) else {
+        let Some(mut env) = live_sync::read_from(path) else {
             return;
         };
         // Only pull edits originating from the desktop GUI so concurrent MCP processes do not fight each other
         let from_gui = env.source == LiveSyncSource::Gui;
         if from_gui && env.seq > self.last_live_seq {
-            if let Some(asm) = env.assembly {
+            if let Some(mut asm) = env.assembly {
+                if let Err(e) = self
+                    .session
+                    .canonicalize_assembly_paths_in_place(&mut asm, None)
+                {
+                    eprintln!(
+                        "[hainbuch-mcp] Ignored live GUI assembly sync due to workspace sandbox violation: {e}"
+                    );
+                    self.last_live_seq = env.seq;
+                    return;
+                }
                 self.session.last_assembly = Some(asm);
+                self.session.clear_assembly_build_cache();
             } else {
+                if let Err(e) = self
+                    .session
+                    .canonicalize_part_paths_in_place(&mut env.doc, None)
+                {
+                    eprintln!(
+                        "[hainbuch-mcp] Ignored live GUI part sync due to workspace sandbox violation: {e}"
+                    );
+                    self.last_live_seq = env.seq;
+                    return;
+                }
                 self.session.doc = env.doc;
+                self.session.clear_auxiliary_session_caches();
                 self.session.cache = RebuildCache::default();
                 self.session.rebuild();
             }

@@ -2,7 +2,7 @@ use crate::assembly::{AssemblyBuildOutput, BomItem};
 use crate::threads::{
     lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread,
 };
-use crate::{CoreError, FeatureKind, PartDocument};
+use crate::{collect_resolved_explicit_threads_and_knurls, CoreError, PartDocument};
 use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -841,7 +841,23 @@ impl DrawingDocument {
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), CoreError> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("drawing");
+        let tmp_path = path.with_file_name(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, json)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -1118,7 +1134,8 @@ pub fn generate_drawing(
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
     }
 
-    let (explicit_threads, detected_knurls) = collect_explicit_threads_and_knurls(part_doc, mesh);
+    let (explicit_threads, detected_knurls) =
+        collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
 
     let model_fingerprint = compute_part_model_fingerprint(part_doc, Some(solid), mass_props, mesh);
@@ -1286,156 +1303,6 @@ fn map_view_pt(v: &DrawingViewSheet, x: f32, y: f32) -> (f64, f64) {
     let sx = v.center_mm[0] + (x as f64 - cx) * v.scale;
     let sy = v.center_mm[1] - (y as f64 - cy) * v.scale;
     (sx, sy)
-}
-
-fn collect_explicit_threads_and_knurls(
-    part_doc: &PartDocument,
-    mesh: &RenderMesh,
-) -> (Vec<DetectedThread>, Vec<DetectedKnurl>) {
-    let mut threads = Vec::new();
-    let mut knurls = Vec::new();
-    let limit = part_doc
-        .rollback_count
-        .unwrap_or(part_doc.features.len())
-        .min(part_doc.features.len());
-
-    for feat in &part_doc.features[..limit] {
-        if feat.suppressed {
-            continue;
-        }
-        match &feat.kind {
-            FeatureKind::Thread {
-                face_id,
-                plane,
-                x_mm,
-                y_mm,
-                designation,
-                nominal_dia_mm,
-                pitch_mm,
-                length_mm,
-                is_internal,
-                left_hand,
-                modeled_3d,
-                ..
-            } => {
-                let face = if *face_id > 0 {
-                    mesh.faces
-                        .iter()
-                        .find(|f| f.id == *face_id && f.is_cylindrical)
-                } else {
-                    None
-                };
-                let (origin, dir, resolved_internal) = if let Some(f) = face {
-                    (
-                        [
-                            f.axis_origin[0] as f64,
-                            f.axis_origin[1] as f64,
-                            f.axis_origin[2] as f64,
-                        ],
-                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
-                        f.is_internal,
-                    )
-                } else {
-                    let pf = plane.to_frame();
-                    (
-                        pf.to_world(*x_mm, *y_mm).to_array(),
-                        pf.normal,
-                        *is_internal,
-                    )
-                };
-                let core_dia = lookup_thread_spec(designation)
-                    .map(|s| s.core_drill_mm)
-                    .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
-                threads.push(DetectedThread::explicit(
-                    *face_id,
-                    designation,
-                    *nominal_dia_mm,
-                    *pitch_mm,
-                    core_dia,
-                    *length_mm,
-                    origin,
-                    dir,
-                    resolved_internal,
-                    *left_hand,
-                    *modeled_3d,
-                ));
-            }
-            FeatureKind::HoleWizard {
-                plane,
-                x_mm,
-                y_mm,
-                diameter_mm,
-                depth_mm,
-                thread_designation: Some(desig),
-                modeled_thread_3d,
-                ..
-            } if !desig.trim().is_empty() => {
-                let spec = lookup_thread_spec(desig);
-                let nom = spec
-                    .map(|s| s.nominal_dia_mm)
-                    .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
-                let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
-                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
-                let pf = plane.to_frame();
-                let origin = pf.to_world(*x_mm, *y_mm).to_array();
-                let left_hand = desig.to_ascii_uppercase().contains("LH");
-                threads.push(DetectedThread::explicit(
-                    0,
-                    desig,
-                    nom,
-                    pitch,
-                    core,
-                    *depth_mm,
-                    origin,
-                    pf.normal,
-                    true,
-                    left_hand,
-                    *modeled_thread_3d,
-                ));
-            }
-            FeatureKind::Knurl {
-                face_id,
-                plane,
-                pattern,
-                pitch_mm,
-                length_mm,
-                offset_mm,
-                ..
-            } => {
-                let face = if *face_id > 0 {
-                    mesh.faces
-                        .iter()
-                        .find(|f| f.id == *face_id && f.is_cylindrical)
-                } else {
-                    None
-                };
-                let (origin, dir, diameter) = if let Some(f) = face {
-                    (
-                        [
-                            f.axis_origin[0] as f64,
-                            f.axis_origin[1] as f64,
-                            f.axis_origin[2] as f64,
-                        ],
-                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
-                        (f.radius_mm * 2.0).max(3.0),
-                    )
-                } else {
-                    let pf = plane.to_frame();
-                    let orig = [
-                        pf.origin[0] + pf.normal[0] * offset_mm,
-                        pf.origin[1] + pf.normal[1] * offset_mm,
-                        pf.origin[2] + pf.normal[2] * offset_mm,
-                    ];
-                    (orig, pf.normal, 20.0)
-                };
-                knurls.push(DetectedKnurl::new(
-                    *face_id, *pattern, *pitch_mm, diameter, *length_mm, origin, dir,
-                ));
-            }
-            _ => {}
-        }
-    }
-    (threads, knurls)
 }
 
 #[derive(Debug, Clone)]
@@ -3341,6 +3208,7 @@ fn format_title_block_extras(extras: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FeatureKind;
 
     #[test]
     fn hlr_drawing_exports_valid_svg_pdf_and_dxf() {
@@ -4088,5 +3956,98 @@ mod tests {
             fp_a, fp_b,
             "SHA-256 model fingerprint must be deterministic regardless of HashMap override order"
         );
+    }
+
+    #[test]
+    fn wave4_drawing_atomic_save_and_mirrored_thread_callouts() {
+        let mut doc = PartDocument::empty("MirroredDrawingPart");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_circle(25.0, 0.0, 12.0, false);
+        let sk_id = doc.push_feature(
+            "SkBoss",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 25.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "M8Gewinde",
+            FeatureKind::HoleWizard {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                x_mm: 25.0,
+                y_mm: 0.0,
+                diameter_mm: 6.8,
+                depth_mm: 18.0,
+                through_all: false,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: Some("M8".into()),
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        doc.push_feature(
+            "Spiegeln",
+            FeatureKind::MirrorBody {
+                plane: crate::PlaneRef::new(crate::BasePlane::Right, 0.0),
+                fuse: true,
+            },
+        );
+
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("mirrored solid");
+        let drw_cfg = DrawingDocument::for_part(&doc);
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &drw_cfg,
+        );
+        assert!(
+            drw.detected_threads
+                .iter()
+                .any(|t| !t.left_hand && t.designation == "M8"),
+            "drawing must include original RH M8 thread: {:?}",
+            drw.detected_threads
+        );
+        assert!(
+            drw.detected_threads
+                .iter()
+                .any(|t| t.left_hand && t.designation == "M8 LH"),
+            "drawing must include mirrored LH M8 thread: {:?}",
+            drw.detected_threads
+        );
+
+        // Atomic DrawingDocument::save_to_file leaves no .tmp artifacts and round-trips cleanly
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hainbuch_drw_atomic_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let drw_path = tmp_dir.join("sheet.hcdrw");
+        drw_cfg
+            .save_to_file(&drw_path)
+            .expect("atomic save drawing");
+        let raw = std::fs::read_to_string(&drw_path).expect("read drawing json");
+        let loaded = DrawingDocument::from_json_str(&raw).expect("parse drawing json");
+        assert_eq!(loaded.title, drw_cfg.title);
+        let stale_tmps = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(stale_tmps, 0, "atomic save must not leave .tmp files");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -45,7 +45,7 @@ pub enum LeftManagerTab {
     DimXpertManager,
 }
 
-/// Tabs in the collapsible SOLIDWORKS-style right-edge Task Pane.
+/// Tabs in the collapsible Hainbuch CAD right-edge Task Pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskPaneTab {
     DesignLibrary,
@@ -53,7 +53,7 @@ pub enum TaskPaneTab {
     Appearances,
 }
 
-/// Visibility state for collapsible SOLIDWORKS left/right side panels,
+/// Visibility state for collapsible Hainbuch CAD left/right side panels,
 /// unified 4-tab Manager, Task Pane, and radial Mouse Gestures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelVisibility {
@@ -110,7 +110,7 @@ impl PanelVisibility {
         }
     }
 
-    /// Switches between unified SOLIDWORKS 4-tab left Manager and classic split left/right panels.
+    /// Switches between unified Hainbuch CAD 4-tab left Manager and classic split left/right panels.
     pub fn toggle_unified_left_tabs(&mut self) {
         self.unified_left_tabs = !self.unified_left_tabs;
     }

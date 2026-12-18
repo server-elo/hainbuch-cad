@@ -18,6 +18,18 @@ pub struct LiveSyncBridge {
 }
 
 impl LiveSyncBridge {
+    #[cfg(test)]
+    pub fn noop_for_test() -> Self {
+        let (_tx, rx) = mpsc::channel();
+        Self {
+            path: std::env::temp_dir().join("hainbuch_noop_live_sync.json"),
+            rx,
+            last_seq: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(true)),
+            sync_count: 0,
+        }
+    }
+
     /// Starts the live-sync bridge and spawns a low-overhead watcher thread that wakes
     /// `egui_ctx` immediately whenever `hainbuch-mcp` commits an update.
     pub fn start(path: PathBuf, egui_ctx: egui::Context, initial_seq: u64) -> Self {

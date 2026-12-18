@@ -1,6 +1,14 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+fn has_occt_headers(inc_dir: &Path) -> bool {
+    inc_dir.join("TopoDS_Shape.hxx").exists()
+}
+
+fn has_occt_libs(lib_dir: &Path) -> bool {
+    lib_dir.exists() && lib_exists(lib_dir, "TKernel")
+}
+
 fn find_occt() -> (PathBuf, PathBuf) {
     // 1. Explicit environment override (works on all platforms including Windows vcpkg/conda)
     if let Ok(root) = env::var("OCCT_ROOT").or_else(|_| env::var("CASROOT")) {
@@ -12,7 +20,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
             root_path.join("include"),
         ]
         .into_iter()
-        .find(|p| p.join("TopoDS_Shape.hxx").exists());
+        .find(|p| has_occt_headers(p));
         let lib = [
             root_path.join("lib"),
             root_path.join("Library/lib"),
@@ -20,7 +28,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
             root_path.join("lib64"),
         ]
         .into_iter()
-        .find(|p| p.exists());
+        .find(|p| has_occt_libs(p));
         if let (Some(i), Some(l)) = (inc, lib) {
             return (i, l);
         }
@@ -34,7 +42,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
         let p = Path::new(prefix);
         let inc = p.join("include/opencascade");
         let lib = p.join("lib");
-        if inc.join("TopoDS_Shape.hxx").exists() && lib.exists() {
+        if has_occt_headers(&inc) && has_occt_libs(&lib) {
             return (inc, lib);
         }
     }
@@ -49,19 +57,42 @@ fn find_occt() -> (PathBuf, PathBuf) {
     ] {
         let inc = PathBuf::from(inc_s);
         let lib = PathBuf::from(lib_s);
-        if inc.join("TopoDS_Shape.hxx").exists() && lib.exists() {
+        if has_occt_headers(&inc) && has_occt_libs(&lib) {
             return (inc, lib);
         }
     }
 
-    // 4. Windows vcpkg default location
+    // 4. vcpkg installed triplets (Windows, Linux, macOS)
     if let Ok(vcpkg) = env::var("VCPKG_ROOT") {
-        for triplet in ["x64-windows", "arm64-windows"] {
-            let base = PathBuf::from(&vcpkg).join("installed").join(triplet);
-            let inc = base.join("include/opencascade");
+        let mut triplets: Vec<String> = Vec::new();
+        if let Ok(default_triplet) = env::var("VCPKG_DEFAULT_TRIPLET") {
+            if !default_triplet.trim().is_empty() {
+                triplets.push(default_triplet);
+            }
+        }
+        for t in [
+            "x64-windows",
+            "arm64-windows",
+            "x64-windows-release",
+            "x64-linux",
+            "arm64-linux",
+            "arm64-osx",
+            "x64-osx",
+        ] {
+            if !triplets.iter().any(|existing| existing == t) {
+                triplets.push(t.to_string());
+            }
+        }
+        for triplet in triplets {
+            let base = PathBuf::from(&vcpkg).join("installed").join(&triplet);
+            let inc = [base.join("include/opencascade"), base.join("include")]
+                .into_iter()
+                .find(|p| has_occt_headers(p));
             let lib = base.join("lib");
-            if inc.join("TopoDS_Shape.hxx").exists() && lib.exists() {
-                return (inc, lib);
+            if let Some(i) = inc {
+                if has_occt_libs(&lib) {
+                    return (i, lib);
+                }
             }
         }
     }
@@ -91,6 +122,8 @@ fn lib_exists(lib_dir: &Path, name: &str) -> bool {
 fn main() {
     println!("cargo:rerun-if-env-changed=OCCT_ROOT");
     println!("cargo:rerun-if-env-changed=CASROOT");
+    println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
+    println!("cargo:rerun-if-env-changed=VCPKG_DEFAULT_TRIPLET");
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cpp/occt_bridge.h");
     println!("cargo:rerun-if-changed=cpp/occt_bridge.cpp");

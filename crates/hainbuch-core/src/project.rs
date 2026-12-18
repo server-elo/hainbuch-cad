@@ -227,6 +227,16 @@ impl ProjectPackage {
                 )));
             }
         }
+        if files.contains_key("history/revisions.json")
+            && !manifest
+                .sha256_inventory
+                .contains_key("history/revisions.json")
+        {
+            return Err(CoreError::InvalidDocument(
+                "Unverifizierter Revisionsverlauf 'history/revisions.json' fehlt im SHA-256-Inventar"
+                    .into(),
+            ));
+        }
 
         // Verify SHA-256 integrity of every archived asset
         for (entry_name, expected_sha) in &manifest.sha256_inventory {
@@ -301,10 +311,15 @@ impl ProjectPackage {
             None
         };
 
-        let revisions = files
-            .get("history/revisions.json")
-            .and_then(|b| serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).ok())
-            .unwrap_or_default();
+        let revisions = if let Some(b) = files.get("history/revisions.json") {
+            serde_json::from_slice::<Vec<DrawingRevisionEntry>>(b).map_err(|e| {
+                CoreError::InvalidDocument(format!(
+                    "Ungueltiger Revisionsverlauf 'history/revisions.json': {e}"
+                ))
+            })?
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             project_name: manifest.project_name,
@@ -1144,5 +1159,79 @@ mod tests {
             err_total.contains("ZIP-Bomb-Schutz"),
             "expected zip-bomb total error, got: {err_total}"
         );
+    }
+
+    #[test]
+    fn wave4_hcproj_verifies_history_revisions_integrity() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "hainbuch_hcproj_rev_integrity_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let part = PartDocument::empty("RevCheckPart");
+        let part_entry = "parts/RevCheckPart.hcad".to_string();
+        let part_bytes = serde_json::to_vec_pretty(&part).unwrap();
+
+        // Case 1: history/revisions.json present in ZIP but omitted from sha256_inventory -> rejected!
+        let mut inv1 = BTreeMap::new();
+        inv1.insert(part_entry.clone(), sha256_hex(&part_bytes));
+        let m1 = ProjectManifest {
+            schema_version: PROJECT_PACKAGE_VERSION,
+            project_name: "RevCheck".into(),
+            created_utc_epoch_s: 0,
+            active_part_entry: part_entry.clone(),
+            drawing_entry: None,
+            assembly_entry: None,
+            sha256_inventory: inv1,
+        };
+        let z1 = write_zip_store(&[
+            (
+                "manifest.json".to_string(),
+                serde_json::to_vec_pretty(&m1).unwrap(),
+            ),
+            (part_entry.clone(), part_bytes.clone()),
+            ("history/revisions.json".to_string(), b"[]".to_vec()),
+        ])
+        .unwrap();
+        let p1 = tmp_root.join("unverified_rev.hcproj");
+        std::fs::write(&p1, z1).unwrap();
+        assert!(
+            ProjectPackage::open_hcproj(&p1, &tmp_root.join("out1")).is_err(),
+            "must reject history/revisions.json absent from sha256_inventory"
+        );
+
+        // Case 2: history/revisions.json in sha256_inventory but malformed JSON -> rejected!
+        let bad_rev = b"{not valid json".to_vec();
+        let mut inv2 = BTreeMap::new();
+        inv2.insert(part_entry.clone(), sha256_hex(&part_bytes));
+        inv2.insert("history/revisions.json".to_string(), sha256_hex(&bad_rev));
+        let m2 = ProjectManifest {
+            schema_version: PROJECT_PACKAGE_VERSION,
+            project_name: "RevCheckBadJson".into(),
+            created_utc_epoch_s: 0,
+            active_part_entry: part_entry.clone(),
+            drawing_entry: None,
+            assembly_entry: None,
+            sha256_inventory: inv2,
+        };
+        let z2 = write_zip_store(&[
+            (
+                "manifest.json".to_string(),
+                serde_json::to_vec_pretty(&m2).unwrap(),
+            ),
+            (part_entry, part_bytes),
+            ("history/revisions.json".to_string(), bad_rev),
+        ])
+        .unwrap();
+        let p2 = tmp_root.join("corrupt_rev.hcproj");
+        std::fs::write(&p2, z2).unwrap();
+        assert!(
+            ProjectPackage::open_hcproj(&p2, &tmp_root.join("out2")).is_err(),
+            "must reject malformed history/revisions.json instead of silently defaulting"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

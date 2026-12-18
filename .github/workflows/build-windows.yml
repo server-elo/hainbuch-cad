@@ -151,7 +151,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "4.6.0"
+              $ver = "4.7.0"
             }
           }
           Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
@@ -195,7 +195,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.6.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "4.7.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -392,6 +392,29 @@ jobs:
 
           print(f"Bundled and relocated {len(bundled)} Homebrew/OCCT/Gmsh dylibs into Contents/Frameworks/")
 
+          # Strict relocation verification BEFORE codesign:
+          # Guarantee ZERO unrelocated /opt/homebrew/ or /usr/local/ paths remain in any binary or dylib.
+          leaks = []
+          verify_targets = [
+              os.path.join(macos_dir, name)
+              for name in sorted(os.listdir(macos_dir))
+              if os.path.isfile(os.path.join(macos_dir, name))
+          ]
+          verify_targets.extend(sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))))
+          for target in verify_targets:
+              for dep in list_deps(target):
+                  if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
+                      leaks.append((os.path.relpath(target, app_dir), dep))
+          if leaks:
+              print("ERROR: Unrelocated Homebrew or /usr/local dylib references found before codesign:")
+              for rel_target, dep in leaks:
+                  print(f"  {rel_target} -> {dep}")
+              raise SystemExit(1)
+          print(
+              f"Verified {len(verify_targets)} macOS binaries/dylibs via otool -L: "
+              "0 unrelocated /opt/homebrew or /usr/local paths"
+          )
+
           for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
               subprocess.check_call(["codesign", "--force", "--sign", "-", dylib])
           for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli", "hainbuch-web", "gmsh"]:
@@ -423,7 +446,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenCASCADE, GTK3 & Gmsh
+      - name: Install OpenCASCADE, GTK3, Gmsh & patchelf
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -431,7 +454,8 @@ jobs:
             libocct-modeling-algorithms-dev \
             libocct-modeling-data-dev \
             libgtk-3-dev \
-            gmsh
+            gmsh \
+            patchelf
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -468,16 +492,18 @@ jobs:
             echo "::warning::gmsh not found in PATH"
           fi
 
-          # Recursively collect OCCT, TBB, and Gmsh shared libraries into lib/
+          # Recursively collect all non-system shared libraries (OCCT, Gmsh, TBB, FreeImage, codecs, etc.)
+          # using an explicit base-system allowlist, patch DT_RUNPATH via patchelf, and verify with ldd
+          # strictly WITHOUT LD_LIBRARY_PATH.
           python3 - <<'PY'
           import os, re, shutil, subprocess
 
           stage = os.path.abspath("dist/hainbuch-cad-linux-x86_64")
           bin_dir = os.path.join(stage, "bin")
           lib_dir = os.path.join(stage, "lib")
+          real_lib_dir = os.path.realpath(lib_dir)
 
-          # Never bundle core system glibc, display, graphics, or GTK/GLib libraries
-          skip_prefixes = (
+          SYSTEM_LIB_PREFIXES = (
               "linux-vdso",
               "ld-linux",
               "libc.so",
@@ -486,115 +512,159 @@ jobs:
               "librt.so",
               "libpthread.so",
               "libresolv.so",
-              "libutil.so",
-              "libnsl.so",
-              "libstdc++.so",
               "libgcc_s.so",
+              "libstdc++.so",
               "libGL",
               "libEGL",
-              "libGLES",
+              "libGLX",
               "libOpenGL",
               "libvulkan",
-              "libdrm",
-              "libgbm",
-              "libX",
+              "libX11",
+              "libXext",
+              "libXcursor",
+              "libXi",
+              "libXrandr",
+              "libXfixes",
+              "libXrender",
               "libxcb",
               "libwayland",
-              "libxkb",
-              "libgtk",
-              "libgdk",
-              "libglib",
-              "libgio",
-              "libgobject",
-              "libgmodule",
-              "libgthread",
-              "libpango",
-              "libcairo",
+              "libxkbcommon",
+              "libgtk-3",
+              "libgdk-3",
+              "libgio-2.0",
+              "libgobject-2.0",
+              "libglib-2.0",
               "libatk",
-              "libharfbuzz",
+              "libcairo",
+              "libpango",
+              "libgdk_pixbuf",
               "libfontconfig",
               "libfreetype",
-              "libpixman",
-              "libdbus",
-              "libsystemd",
-              "libudev",
-              "libmount",
-              "libblkid",
-              "libselinux",
-              "libpcre",
-              "libffi",
-              "libexpat",
-              "libz.so",
-              "libuuid",
+              "libdbus-1",
               "libasound",
               "libpulse",
+              "libdrm",
+              "libgbm",
+              "libexpat",
+              "libz.so",
           )
 
-          def should_skip(soname: str) -> bool:
-              return any(soname.startswith(p) for p in skip_prefixes)
+          def is_system_lib(soname: str) -> bool:
+              return any(soname.startswith(p) for p in SYSTEM_LIB_PREFIXES)
 
-          def ldd_deps(path: str) -> list[tuple[str, str]]:
-              out = subprocess.check_output(["ldd", path], text=True, stderr=subprocess.DEVNULL)
-              deps = []
+          def direct_needed(path: str) -> list[str]:
+              out = subprocess.check_output(["patchelf", "--print-needed", path], text=True)
+              return [line.strip() for line in out.splitlines() if line.strip()]
+
+          def ldd_resolve(
+              path: str, env: dict[str, str] | None = None
+          ) -> tuple[dict[str, str], list[str]]:
+              out = subprocess.check_output(
+                  ["ldd", path], text=True, stderr=subprocess.STDOUT, env=env
+              )
+              resolved: dict[str, str] = {}
+              missing: list[str] = []
               for line in out.splitlines():
+                  if "=> not found" in line:
+                      missing.append(line.strip())
+                      continue
                   m = re.match(r"^\s*(\S+)\s+=>\s+(\S+)\s+\(0x", line)
                   if m:
-                      soname, target = m.group(1), m.group(2)
-                      if os.path.isfile(target):
-                          deps.append((soname, target))
-              return deps
+                      resolved[m.group(1)] = m.group(2)
+              return resolved, missing
 
-          queue = [
+          bins = [
               os.path.join(bin_dir, f)
               for f in sorted(os.listdir(bin_dir))
               if os.path.isfile(os.path.join(bin_dir, f))
           ]
-          processed = set()
-          copied = set()
+
+          # Queue holds (staged_path, host_source_path) so host RPATHs resolve cleanly during collection.
+          queue: list[tuple[str, str]] = [(b, b) for b in bins]
+          processed: set[str] = set()
+          copied: set[str] = set()
 
           while queue:
-              cur = queue.pop(0)
-              if cur in processed:
+              cur_staged, cur_src = queue.pop(0)
+              if cur_staged in processed:
                   continue
-              processed.add(cur)
-              for soname, target in ldd_deps(cur):
-                  if should_skip(soname) or soname in copied:
+              processed.add(cur_staged)
+              resolved_map, _ = ldd_resolve(cur_src)
+              for soname in direct_needed(cur_src):
+                  if is_system_lib(soname) or soname in copied:
                       continue
+                  target = resolved_map.get(soname)
+                  if not target or not os.path.isfile(target):
+                      raise SystemExit(
+                          f"ERROR: Could not resolve non-system dependency {soname} for {cur_src}"
+                      )
                   real_src = os.path.realpath(target)
                   dst = os.path.join(lib_dir, soname)
                   shutil.copy2(real_src, dst)
-                  os.chmod(dst, 0o644)
+                  os.chmod(dst, 0o755)
                   copied.add(soname)
-                  queue.append(dst)
+                  queue.append((dst, real_src))
 
-          print(f"Bundled {len(copied)} OCCT/TBB/Gmsh shared libraries into lib/")
+          # Patch DT_RUNPATH into every ELF binary & bundled .so using patchelf --set-rpath
+          for b in bins:
+              subprocess.check_call(["patchelf", "--set-rpath", "$ORIGIN/../lib", b])
+
+          bundled_libs = [os.path.join(lib_dir, name) for name in sorted(copied)]
+          for so in bundled_libs:
+              subprocess.check_call(["patchelf", "--set-rpath", "$ORIGIN", so])
+              os.chmod(so, 0o644)
+
+          print(
+              f"Bundled and patched DT_RUNPATH on {len(bins)} binaries and "
+              f"{len(bundled_libs)} non-system shared libraries in lib/"
+          )
+
+          # Verify with ldd strictly WITHOUT LD_LIBRARY_PATH
+          clean_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+          errors: list[str] = []
+          for elf in bins + bundled_libs:
+              rel = os.path.relpath(elf, stage)
+              resolved_map, missing = ldd_resolve(elf, env=clean_env)
+              for m in missing:
+                  errors.append(f"{rel}: {m}")
+              for soname in direct_needed(elf):
+                  if is_system_lib(soname):
+                      continue
+                  target = resolved_map.get(soname)
+                  if not target:
+                      errors.append(f"{rel}: non-system dep {soname} missing from ldd output")
+                      continue
+                  if not os.path.realpath(target).startswith(real_lib_dir + os.sep):
+                      errors.append(
+                          f"{rel}: non-system dep {soname} leaked from host -> {target}"
+                      )
+
+          if errors:
+              print("ERROR: Portable Linux DT_RUNPATH / ldd verification failed:")
+              for err in errors:
+                  print(" ", err)
+              raise SystemExit(1)
+
+          print(
+              f"Verified {len(bins)} binaries + {len(bundled_libs)} libs via ldd (no LD_LIBRARY_PATH): "
+              "0 not found, 0 host-leaked non-system libraries"
+          )
           PY
 
-          # Create clean launcher wrappers setting LD_LIBRARY_PATH and PATH
+          # Create clean launcher wrappers exposing bundled bin/ (for gmsh) without relying on LD_LIBRARY_PATH
           for tool in hainbuch-cad hainbuch-mcp hainbuch-cli hainbuch-web; do
             cat > "$STAGE/$tool" <<EOF
           #!/usr/bin/env bash
           set -euo pipefail
           DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-          export LD_LIBRARY_PATH="\$DIR/lib:\${LD_LIBRARY_PATH:-}"
           export PATH="\$DIR/bin:\${PATH:-}"
           exec "\$DIR/bin/${tool}" "\$@"
           EOF
             chmod +x "$STAGE/$tool"
           done
 
-          # Generate PNG icon from assets/HainbuchCAD.ico (Pillow or ImageMagick, fallback safe)
-          ICON_NAME="HainbuchCAD.ico"
-          if [[ -f assets/HainbuchCAD.png ]]; then
-            cp assets/HainbuchCAD.png "$STAGE/HainbuchCAD.png"
-            ICON_NAME="HainbuchCAD.png"
-          elif python3 -c 'from PIL import Image; img = Image.open("assets/HainbuchCAD.ico"); img.save("dist/hainbuch-cad-linux-x86_64/HainbuchCAD.png")' 2>/dev/null; then
-            ICON_NAME="HainbuchCAD.png"
-          elif command -v convert >/dev/null 2>&1 && convert "assets/HainbuchCAD.ico[0]" "$STAGE/HainbuchCAD.png" 2>/dev/null; then
-            ICON_NAME="HainbuchCAD.png"
-          else
-            cp assets/HainbuchCAD.ico "$STAGE/HainbuchCAD.ico"
-          fi
+          # Bundle native 512x512 PNG icon directly
+          cp assets/HainbuchCAD.png "$STAGE/HainbuchCAD.png"
 
           cp LICENSE-MIT "$STAGE/LICENSE-MIT"
           cp LICENSE-APACHE "$STAGE/LICENSE-APACHE"
@@ -602,17 +672,55 @@ jobs:
           cp LICENSE-GPL-2.0 "$STAGE/LICENSE-GPL-2.0"
           cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
 
-          cat > "$STAGE/hainbuch-cad.desktop" <<EOF
+          cat > "$STAGE/hainbuch-cad.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Hainbuch CAD
           Comment=Cross-Platform Parametric 3D Mechanical CAD
           Exec=hainbuch-cad %f
-          Icon=${ICON_NAME}
+          Icon=HainbuchCAD.png
           Terminal=false
           Categories=Graphics;Engineering;3DGraphics;
           MimeType=application/x-hainbuch-cad;
           EOF
+
+          cat > "$STAGE/install-desktop.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+          APPS_DIR="$XDG_DATA_DIR/applications"
+          ICON_DIR="$XDG_DATA_DIR/icons/hicolor/512x512/apps"
+
+          mkdir -p "$APPS_DIR" "$ICON_DIR"
+          cp -f "$INSTALL_DIR/HainbuchCAD.png" "$ICON_DIR/hainbuch-cad.png"
+
+          cat > "$APPS_DIR/hainbuch-cad.desktop" <<DESKTOP
+          [Desktop Entry]
+          Type=Application
+          Name=Hainbuch CAD
+          Comment=Cross-Platform Parametric 3D Mechanical CAD
+          Exec="$INSTALL_DIR/hainbuch-cad" %f
+          Icon=$ICON_DIR/hainbuch-cad.png
+          Path=$INSTALL_DIR
+          Terminal=false
+          Categories=Graphics;Engineering;3DGraphics;
+          MimeType=application/x-hainbuch-cad;
+          DESKTOP
+
+          chmod +x "$APPS_DIR/hainbuch-cad.desktop"
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" >/dev/null 2>&1 || true
+          fi
+
+          echo "Installed desktop entry: $APPS_DIR/hainbuch-cad.desktop"
+          echo "Installed 512x512 icon:  $ICON_DIR/hainbuch-cad.png"
+          EOF
+          chmod +x "$STAGE/install-desktop.sh"
 
           cat > "$STAGE/README-INSTALL.txt" <<'EOF'
           Hainbuch CAD - Portable Linux x86_64 Distribution
@@ -620,16 +728,18 @@ jobs:
 
           Quick Start:
             1. Extract this archive to any directory (e.g. ~/Apps/hainbuch-cad).
-            2. Run the desktop application via the launcher wrapper:
+            2. Run the desktop application directly (DT_RUNPATH $ORIGIN/../lib is embedded):
                  ./hainbuch-cad [optional-file.hcad|.hcproj|.hcasm|.step|.iges|.brep|.stl]
-            3. Optional tools included (all use bundled OCCT/TBB/Gmsh libs in ./lib/):
+            3. Optional tools included (all self-contained with bundled libs in ./lib/):
                  ./hainbuch-web   (local offline Web CAD server)
                  ./hainbuch-mcp   (AI-Agent MCP JSON-RPC 2.0 server)
                  ./hainbuch-cli   (headless CAD automation CLI)
 
           Desktop Integration (optional):
-            Copy hainbuch-cad.desktop to ~/.local/share/applications/ and update
-            the Exec= and Icon= lines with the full path to your install folder.
+            Run ./install-desktop.sh from the extracted folder to install the
+            hainbuch-cad.desktop launcher into ~/.local/share/applications and the
+            512x512 PNG icon into ~/.local/share/icons/hicolor/512x512/apps with
+            absolute paths.
 
           Licensing:
             Hainbuch CAD is dual-licensed under MIT (LICENSE-MIT) or Apache-2.0

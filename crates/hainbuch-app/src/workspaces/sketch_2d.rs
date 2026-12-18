@@ -3,7 +3,7 @@
 //! - Intelligent Snap Engine (Origin, Endpoint/Center, Midpoint, H/V Inference, Grid)
 //! - Direct mouse dragging of points/entities with real-time constraint solving
 //! - Power Trim, Extend, Split, Fillet, Chamfer, Offset, Mirror, Smart Dimension & Click Constraints
-//! - SOLIDWORKS Color Coding: Black=Fully Defined, Blue=Under-Defined, Red=Over/Conflict, Dashed=Construction
+//! - Hainbuch CAD Color Coding: Black=Fully Defined, Blue=Under-Defined, Red=Over/Conflict, Dashed=Construction
 
 use crate::commands::{SketchEditorState, SketchTool, SnapKind};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
@@ -15,7 +15,7 @@ use hainbuch_sketch::{
 };
 
 /// Projects 3D B-Rep face boundary or selected edges onto `frame` and imports them into `sk`
-/// via `Sketch2D::add_projected_entities` (SOLIDWORKS "Elemente uebernehmen" / Convert Entities).
+/// via `Sketch2D::add_projected_entities` (Hainbuch CAD "Elemente uebernehmen" / Convert Entities).
 pub fn convert_entities_into_sketch(
     sk: &mut Sketch2D,
     solid: &BrepSolid,
@@ -681,10 +681,10 @@ pub fn ui_sketch_canvas(
         Stroke::new(1.3_f32, HAINBUCH_RED),
     );
 
-    // Recompute solver status after any interactive drag/click for accurate SolidWorks coloring
+    // Recompute solver status after any interactive drag/click for accurate Hainbuch CAD coloring
     let live_rep = sk.solve();
 
-    // Draw all Sketch Entities with SOLIDWORKS Status Color Coding
+    // Draw all Sketch Entities with Hainbuch CAD Status Color Coding
     for ent in &sk.entities {
         let eid = ent.id();
         let is_sel = state.selected_entities.contains(&eid);

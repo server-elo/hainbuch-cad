@@ -307,9 +307,78 @@ impl HainbuchCadApp {
             gpu_backend_name,
         };
         if let Some(path) = initial_file {
-            app.open_startup_file(path);
+            app.open_part_or_project_path(&path);
         }
         app
+    }
+
+    #[cfg(test)]
+    fn new_headless_for_test(doc: PartDocument) -> Self {
+        let ctrl = DocumentController::new(doc);
+        let bvh = MeshBvh::build(&ctrl.mesh, ctrl.mesh_revision);
+        let mut camera = OrbitCamera::default();
+        camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+        let last_published_mesh_rev = ctrl.mesh_revision;
+        let workspaces = EngineeringWorkspaces::default();
+        let last_published_asm_rev = workspaces.assembly.revision;
+        Self {
+            ctrl,
+            camera,
+            bvh,
+            selection: SelectionEngine::default(),
+            section: SectionViewManager::default(),
+            display_mode: DisplayMode::ShadedWithEdges,
+            show_grid: true,
+            show_planes: true,
+            show_plane_labels: true,
+            show_cosmetic_threads: true,
+            appearance_override_rgb: None,
+            hover_plane: None,
+            selected_plane: None,
+            awaiting_sketch_plane: false,
+            banner_hover_plane: None,
+            plane_cycle_idx: 0,
+            new_view_name: String::new(),
+            ribbon_tab: RibbonTab::Features,
+            center_mode: CenterMode::Viewport3D,
+            panels: PanelVisibility::default(),
+            cursor_world_pos: None,
+            active_sketch_id: None,
+            active_sketch_is_new: false,
+            tool: ViewportTool::Select,
+            tree_state: FeatureManagerState::default(),
+            config_state: ConfigManagerState::default(),
+            dimxpert: DimXpertState::default(),
+            task_pane: TaskPaneState::default(),
+            mouse_gesture: MouseGestureState::default(),
+            pending_cmd: None,
+            last_pending_active: false,
+            workspaces,
+            marquee_mode_active: false,
+            marquee_start: None,
+            marquee_current: None,
+            right_drag_accum: 0.0,
+            measure_picks: Vec::new(),
+            worker: BackgroundWorker::default(),
+            live_sync: LiveSyncBridge::noop_for_test(),
+            last_published_mesh_rev,
+            last_published_asm_rev,
+            last_asm_publish_at: None,
+            show_mass_modal: false,
+            show_profiler_modal: false,
+            show_featureworks_modal: false,
+            featureworks_report: None,
+            show_library_modal: false,
+            show_view_popup: false,
+            show_shortcuts_modal: false,
+            show_about_modal: false,
+            show_recovery_prompt: false,
+            show_unsaved_close_confirm: false,
+            allow_close_without_save: false,
+            active_project_temp_dir: None,
+            status_toast: String::new(),
+            gpu_backend_name: "headless-test".to_string(),
+        }
     }
 
     fn cleanup_project_temp_dir(&mut self) {
@@ -323,78 +392,23 @@ impl HainbuchCadApp {
         self.active_project_temp_dir = Some(dir);
     }
 
-    fn open_assembly_path(&mut self, p: std::path::PathBuf) {
-        match hainbuch_core::assembly::AssemblyDocument::load_from_file(&p) {
-            Ok(asm) => {
-                self.cleanup_project_temp_dir();
-                self.awaiting_sketch_plane = false;
-                self.banner_hover_plane = None;
-                self.pending_cmd = None;
-                self.active_sketch_id = None;
-                self.active_sketch_is_new = false;
-                self.selection.clear();
-                let name = asm.name.clone();
-                let n_comp = asm.components.len();
-                self.workspaces.assembly.load_assembly(asm);
-                self.last_published_asm_rev = self.workspaces.assembly.revision;
-                self.ribbon_tab = RibbonTab::Assembly;
-                self.center_mode = CenterMode::Assembly;
-                self.status_toast = format!(
-                    "Baugruppe '{}' ({n_comp} Komp.) geoeffnet: {}",
-                    name,
-                    p.display()
-                );
-            }
-            Err(e) => {
-                self.status_toast = format!("Baugruppe oeffnen fehlgeschlagen: {e}");
-            }
-        }
-    }
-
-    fn open_startup_file(&mut self, p: std::path::PathBuf) {
-        match StartupFileKind::from_path(&p) {
-            StartupFileKind::Part | StartupFileKind::Project => {
-                self.open_part_or_project_path(p);
-            }
-            StartupFileKind::Assembly => {
-                self.open_assembly_path(p);
-            }
-            StartupFileKind::ExternalCad => {
-                self.cleanup_project_temp_dir();
-                let stem = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Import")
-                    .to_string();
-                let fname = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Import.step".into());
-                let mut doc = PartDocument::empty(&stem);
-                let id = doc.push_feature(fname.clone(), FeatureKind::ImportedStep { path: p });
-                self.awaiting_sketch_plane = false;
-                self.banner_hover_plane = None;
-                self.pending_cmd = None;
-                self.active_sketch_id = None;
-                self.active_sketch_is_new = false;
-                self.center_mode = CenterMode::Viewport3D;
-                self.ribbon_tab = RibbonTab::Features;
-                self.tree_state.selected_feature = Some(id);
-                self.selection.clear();
-                self.appearance_override_rgb = None;
-                self.ctrl.replace_document(doc, None, None, true);
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                self.status_toast = format!(
-                    "CAD-Modell '{fname}' beim Start importiert (Tipp: als .hcproj speichern)"
-                );
-            }
-            StartupFileKind::Unsupported => {
-                self.status_toast =
-                    format!("Nicht unterstuetztes Start-Dateiformat: {}", p.display());
-            }
-        }
+    /// Clears all document-scoped analysis overlays, active modal reports, section cuts,
+    /// pending commands, interactive sketch states, and any extracted `.hcproj` temp directory.
+    /// Must be called on every document switch so stale overlays never leak across parts.
+    fn clear_analysis_overlays(&mut self) {
+        self.workspaces.fem.clear_results();
+        self.workspaces.cam.clear_results();
+        self.workspaces.drawing.drawing_out = None;
+        self.featureworks_report = None;
+        self.show_featureworks_modal = false;
+        self.section.clear();
+        self.pending_cmd = None;
+        self.measure_picks.clear();
+        self.awaiting_sketch_plane = false;
+        self.banner_hover_plane = None;
+        self.active_sketch_id = None;
+        self.active_sketch_is_new = false;
+        self.cleanup_project_temp_dir();
     }
 
     fn next_sketch_index(&self) -> usize {
@@ -1098,66 +1112,125 @@ impl HainbuchCadApp {
         }
     }
 
-    fn open_part_or_project_path(&mut self, p: std::path::PathBuf) {
-        let is_proj = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("hcproj"))
-            .unwrap_or(false);
-        if is_proj {
-            let extract_dir = create_unique_project_extract_dir();
-            match ProjectPackage::open_hcproj(&p, &extract_dir) {
-                Ok(pkg) => {
-                    self.set_project_temp_dir(extract_dir);
-                    self.awaiting_sketch_plane = false;
-                    self.banner_hover_plane = None;
-                    self.pending_cmd = None;
-                    self.active_sketch_id = None;
-                    self.active_sketch_is_new = false;
-                    self.center_mode = CenterMode::Viewport3D;
-                    self.tree_state.selected_feature = None;
-                    self.selection.clear();
-                    self.appearance_override_rgb = None;
-                    if let Some(drw) = pkg.drawing {
-                        self.workspaces.drawing.drawing_cfg = drw;
-                        self.workspaces.drawing.drawing_out = None;
+    /// Unified document loader used by File -> Open, File -> Open Project Package,
+    /// Task Pane File Explorer, and CLI startup file opening.
+    /// Handles `.hcad`/`.hcpart`, `.hcproj`, `.hcasm`, `.step`/`.stp`, `.iges`/`.igs`,
+    /// `.brep`/`.brp`, and `.stl` uniformly with full overlay cleanup.
+    fn open_part_or_project_path(&mut self, path: &std::path::Path) {
+        match StartupFileKind::from_path(path) {
+            StartupFileKind::Project => {
+                let extract_dir = create_unique_project_extract_dir();
+                match ProjectPackage::open_hcproj(path, &extract_dir) {
+                    Ok(pkg) => {
+                        self.clear_analysis_overlays();
+                        self.set_project_temp_dir(extract_dir);
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                        self.tree_state.selected_feature = None;
+                        self.selection.clear();
+                        self.selected_plane = None;
+                        self.appearance_override_rgb = None;
+                        if let Some(drw) = pkg.drawing {
+                            self.workspaces.drawing.drawing_cfg = drw;
+                            self.workspaces.drawing.drawing_out = None;
+                        }
+                        if let Some(asm) = pkg.assembly {
+                            self.workspaces.assembly.load_assembly(asm);
+                            self.last_published_asm_rev = self.workspaces.assembly.revision;
+                        }
+                        self.ctrl
+                            .replace_document(pkg.part, None, Some(path.to_path_buf()), true);
+                        self.camera
+                            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                        self.status_toast = format!(
+                            "Projektpaket '{}' (SHA-256 geprueft) geladen",
+                            path.display()
+                        );
                     }
-                    if let Some(asm) = pkg.assembly {
-                        self.workspaces.assembly.load_assembly(asm);
-                        self.last_published_asm_rev = self.workspaces.assembly.revision;
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&extract_dir);
+                        self.status_toast = format!("Projektpaket-Fehler: {e}");
                     }
-                    self.ctrl
-                        .replace_document(pkg.part, None, Some(p.clone()), true);
-                    self.camera
-                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast =
-                        format!("Projektpaket '{}' (SHA-256 geprueft) geladen", p.display());
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&extract_dir);
-                    self.status_toast = format!("Projektpaket-Fehler: {e}");
                 }
             }
-        } else {
-            match PartDocument::load_from_file(&p) {
+            StartupFileKind::Part => match PartDocument::load_from_file(path) {
                 Ok(loaded) => {
-                    self.cleanup_project_temp_dir();
-                    self.awaiting_sketch_plane = false;
-                    self.banner_hover_plane = None;
-                    self.pending_cmd = None;
-                    self.active_sketch_id = None;
-                    self.active_sketch_is_new = false;
+                    self.clear_analysis_overlays();
                     self.center_mode = CenterMode::Viewport3D;
+                    self.ribbon_tab = RibbonTab::Features;
                     self.tree_state.selected_feature = None;
                     self.selection.clear();
+                    self.selected_plane = None;
                     self.appearance_override_rgb = None;
                     self.ctrl
-                        .replace_document(loaded, Some(p.clone()), None, true);
+                        .replace_document(loaded, Some(path.to_path_buf()), None, true);
                     self.camera
                         .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
-                    self.status_toast = format!("Geoeffnet: {}", p.display());
+                    self.status_toast = format!("Geoeffnet: {}", path.display());
                 }
                 Err(e) => self.status_toast = format!("Oeffnen fehlgeschlagen: {e}"),
+            },
+            StartupFileKind::Assembly => {
+                match hainbuch_core::assembly::AssemblyDocument::load_from_file(path) {
+                    Ok(asm) => {
+                        self.clear_analysis_overlays();
+                        self.tree_state.selected_feature = None;
+                        self.selection.clear();
+                        self.selected_plane = None;
+                        let name = asm.name.clone();
+                        let n_comp = asm.components.len();
+                        self.workspaces.assembly.load_assembly(asm);
+                        self.last_published_asm_rev = self.workspaces.assembly.revision;
+                        self.ribbon_tab = RibbonTab::Assembly;
+                        self.center_mode = CenterMode::Assembly;
+                        self.status_toast = format!(
+                            "Baugruppe '{}' ({n_comp} Komp.) geoeffnet: {}",
+                            name,
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Baugruppe oeffnen fehlgeschlagen: {e}");
+                    }
+                }
+            }
+            StartupFileKind::ExternalCad => {
+                if !path.is_file() {
+                    self.status_toast = format!("CAD-Datei nicht gefunden: {}", path.display());
+                    return;
+                }
+                self.clear_analysis_overlays();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Import")
+                    .to_string();
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Import.step".into());
+                let mut doc = PartDocument::empty(&stem);
+                let id = doc.push_feature(
+                    fname.clone(),
+                    FeatureKind::ImportedStep {
+                        path: path.to_path_buf(),
+                    },
+                );
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+                self.tree_state.selected_feature = Some(id);
+                self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
+                self.ctrl.replace_document(doc, None, None, true);
+                self.camera
+                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                self.status_toast =
+                    format!("CAD-Modell '{fname}' importiert (Tipp: als .hcproj speichern)");
+            }
+            StartupFileKind::Unsupported => {
+                self.status_toast = format!("Nicht unterstuetztes Dateiformat: {}", path.display());
             }
         }
     }
@@ -1305,14 +1378,11 @@ impl HainbuchCadApp {
             }
             RibbonAction::NewSketchOnFace => self.create_sketch_on_selected_face(),
             RibbonAction::NewEmptyPart => {
-                self.cleanup_project_temp_dir();
-                self.awaiting_sketch_plane = false;
-                self.banner_hover_plane = None;
-                self.pending_cmd = None;
-                self.active_sketch_id = None;
-                self.active_sketch_is_new = false;
+                self.clear_analysis_overlays();
                 self.tree_state.selected_feature = None;
                 self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
                 self.show_planes = true;
                 self.ribbon_tab = RibbonTab::Sketch;
                 self.center_mode = CenterMode::Viewport3D;
@@ -1322,15 +1392,13 @@ impl HainbuchCadApp {
                     "Neues Teil bereit - Ebene anklicken und '+ Neue Skizze' starten".into();
             }
             RibbonAction::LoadSampleFlange => {
-                self.cleanup_project_temp_dir();
-                self.awaiting_sketch_plane = false;
-                self.banner_hover_plane = None;
-                self.pending_cmd = None;
-                self.active_sketch_id = None;
-                self.active_sketch_is_new = false;
+                self.clear_analysis_overlays();
                 self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
                 self.tree_state.selected_feature = None;
                 self.selection.clear();
+                self.selected_plane = None;
+                self.appearance_override_rgb = None;
                 self.ctrl.replace_document(
                     PartDocument::sample_hainbuch_flange(),
                     None,
@@ -1343,10 +1411,19 @@ impl HainbuchCadApp {
             }
             RibbonAction::OpenHcad => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Hainbuch CAD", &["hcad", "hcpart", "json"])
+                    .add_filter(
+                        "Hainbuch CAD (Teil / Projekt / Baugruppe / CAD)",
+                        &[
+                            "hcad", "hcpart", "hcproj", "hcasm", "step", "stp", "iges", "igs",
+                            "brep", "brp", "stl", "json",
+                        ],
+                    )
+                    .add_filter("Hainbuch Teil", &["hcad", "hcpart", "json"])
+                    .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                    .add_filter("Hainbuch Baugruppe", &["hcasm"])
                     .pick_file()
                 {
-                    self.open_part_or_project_path(p);
+                    self.open_part_or_project_path(&p);
                 }
             }
             RibbonAction::SaveHcad => {
@@ -1390,9 +1467,16 @@ impl HainbuchCadApp {
             RibbonAction::OpenProjectPackage => {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("Hainbuch Projektpaket", &["hcproj"])
+                    .add_filter(
+                        "Hainbuch CAD (Alle Formate)",
+                        &[
+                            "hcproj", "hcad", "hcpart", "hcasm", "step", "stp", "iges", "igs",
+                            "brep", "brp", "stl", "json",
+                        ],
+                    )
                     .pick_file()
                 {
-                    self.open_part_or_project_path(p);
+                    self.open_part_or_project_path(&p);
                 }
             }
             RibbonAction::SaveProjectPackage => {
@@ -1525,15 +1609,16 @@ impl HainbuchCadApp {
             }
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
-                    self.cleanup_project_temp_dir();
-                    self.awaiting_sketch_plane = false;
-                    self.banner_hover_plane = None;
-                    self.pending_cmd = None;
-                    self.active_sketch_id = None;
-                    self.active_sketch_is_new = false;
+                    self.clear_analysis_overlays();
                     self.center_mode = CenterMode::Viewport3D;
+                    self.ribbon_tab = RibbonTab::Features;
                     self.tree_state.selected_feature = None;
+                    self.selection.clear();
+                    self.selected_plane = None;
+                    self.appearance_override_rgb = None;
                     self.ctrl.replace_document(rec, None, None, true);
+                    self.camera
+                        .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
                     self.status_toast = "Autosave wiederhergestellt".into();
                 } else {
                     self.status_toast = "Keine Autosave-Datei vorhanden".into();
@@ -1602,9 +1687,7 @@ impl HainbuchCadApp {
                 self.status_toast = format!("Konfiguration '{cname}' gespeichert");
             }
             RibbonAction::ActivateConfiguration(cname) => {
-                self.ctrl
-                    .push_undo_labeled(format!("Konfiguration: {cname}"));
-                if self.ctrl.doc.activate_configuration(&cname) {
+                if self.ctrl.activate_configuration_with_undo(&cname) {
                     self.ctrl.rebuild();
                     self.featureworks_report = None;
                     self.status_toast = format!("Konfiguration '{cname}' aktiviert");
@@ -1744,7 +1827,7 @@ impl HainbuchCadApp {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
 
-                // Bright clean SOLIDWORKS light-gray-to-white studio vertical gradient backdrop
+                // Bright clean Hainbuch CAD light-gray-to-white studio vertical gradient backdrop
                 let mut bg = egui::Mesh::default();
                 let top_col = Color32::from_rgb(
                     STUDIO_BG_TOP[0],
@@ -1766,7 +1849,7 @@ impl HainbuchCadApp {
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
-                // Full SOLIDWORKS mouse bindings alongside Mac Trackpad support:
+                // Full Hainbuch CAD mouse bindings alongside Mac Trackpad support:
                 // - Middle Mouse Button drag = Orbit (Drehen)
                 // - Left-Drag (non-marquee) = Orbit (Drehen)
                 // - Shift + Middle Mouse Button drag = Pan (Verschieben)
@@ -2138,7 +2221,7 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Dynamic SOLIDWORKS 3D Viewport Right-Click Context Menu:
+                // Dynamic Hainbuch CAD 3D Viewport Right-Click Context Menu:
                 // adapts to hovered/selected Planar Face, Cylindrical Face, 3D Edge, or Reference Plane!
                 let ctx_plane_target = self.hover_plane.or(self.selected_plane);
                 let ctx_face_id = if self.selection.hover_face != 0 {
@@ -2310,7 +2393,7 @@ impl HainbuchCadApp {
                             }
                         }
 
-                        // 3. Reference Plane context menu (preserved SOLIDWORKS plane actions)
+                        // 3. Reference Plane context menu (preserved Hainbuch CAD plane actions)
                         if let Some(pt) = ctx_plane_target {
                             let pname = self.plane_display_name(pt);
                             ui.label(egui::RichText::new(pname).strong());
@@ -2792,7 +2875,7 @@ impl HainbuchCadApp {
                         }
                     }
                 } else if !self.awaiting_sketch_plane && self.tool == ViewportTool::Select {
-                    // Instant3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
+                    // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
                     let triad_target: Option<(u8, Option<FeatureId>, TriadGizmoSpec)> =
                         if let Some(ref cmd) = self.pending_cmd {
                             if let FeatureKind::RefPoint { position } = cmd.kind {
@@ -3069,7 +3152,7 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Crisp near-cursor hover badge during SOLIDWORKS awaiting_sketch_plane mode
+                // Crisp near-cursor hover badge during Hainbuch CAD awaiting_sketch_plane mode
                 if self.awaiting_sketch_plane {
                     if let Some((cursor_pos, hover_item)) = sketch_cursor_hover {
                         let (badge_text, border_col, fill_col, text_col) = match hover_item {
@@ -3138,7 +3221,7 @@ impl HainbuchCadApp {
                 // Interactive 3D View Cube + XYZ Triad (top-right corner, safely below Heads-Up toolbar)
                 draw_view_cube(ui, rect, &mut self.camera);
 
-                // SOLIDWORKS-Style Heads-Up View Toolbar (top-center inside 3D viewport)
+                // Hainbuch CAD Heads-Up View Toolbar (top-center inside 3D viewport)
                 let has_normal_target = self.selected_plane.is_some()
                     || {
                         let pf = self.selection.primary_face();
@@ -3214,7 +3297,7 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // SOLIDWORKS-Style Selection Breadcrumbs (top-left inside 3D viewport)
+                // Hainbuch CAD Selection Breadcrumbs (top-left inside 3D viewport)
                 let sel_feat_pair = self.tree_state.selected_feature.and_then(|fid| {
                     self.ctrl
                         .doc
@@ -3283,10 +3366,10 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // SOLIDWORKS-Style Radial Mouse Gesture Wheel overlay (foreground when active)
+                // Hainbuch CAD Radial Mouse Gesture Wheel overlay (foreground when active)
                 draw_mouse_gesture_wheel(ui, &self.mouse_gesture);
 
-                // Floating top-center HUD Banner during SOLIDWORKS awaiting_sketch_plane mode
+                // Floating top-center HUD Banner during Hainbuch CAD awaiting_sketch_plane mode
                 let mut banner_cancel = false;
                 let mut new_banner_hover: Option<PlaneTarget> = None;
                 if self.awaiting_sketch_plane {
@@ -3363,7 +3446,7 @@ impl HainbuchCadApp {
                     ctx.request_repaint();
                 }
 
-                // Compact SOLIDWORKS-style floating mini action bar when any plane is selected
+                // Compact Hainbuch CAD floating mini action bar when any plane is selected
                 let mut mini_sketch: Option<PlaneTarget> = None;
                 let mut mini_normal: Option<PlaneTarget> = None;
                 let mut mini_offset: Option<PlaneTarget> = None;
@@ -3798,8 +3881,7 @@ impl HainbuchCadApp {
         }
         if do_delete {
             if let Some(did) = self.tree_state.selected_feature {
-                self.ctrl.push_undo_atomic();
-                match self.ctrl.doc.delete_feature_checked(did) {
+                match self.ctrl.delete_feature_checked_with_undo(did) {
                     Ok(()) => {
                         self.tree_state.selected_feature = None;
                         self.ctrl.rebuild();
@@ -3826,12 +3908,9 @@ impl eframe::App for HainbuchCadApp {
 
         // Poll live MCP-to-GUI synchronization bridge
         if let Some(env) = self.live_sync.poll_latest() {
-            self.awaiting_sketch_plane = false;
-            self.banner_hover_plane = None;
-            self.pending_cmd = None;
-            self.active_sketch_id = None;
-            self.active_sketch_is_new = false;
+            self.clear_analysis_overlays();
             self.selection.clear();
+            self.selected_plane = None;
             self.tree_state.selected_feature = None;
 
             if let Some(asm_doc) = env.assembly {
@@ -3963,7 +4042,7 @@ impl eframe::App for HainbuchCadApp {
 
         self.handle_shortcuts(ctx);
 
-        // 1. Top SOLIDWORKS Menu Bar + CommandManager Ribbon
+        // 1. Top Hainbuch CAD Menu Bar + CommandManager Ribbon
         let rib_act = draw_command_ribbon(
             ctx,
             &mut self.ctrl,
@@ -3989,7 +4068,7 @@ impl eframe::App for HainbuchCadApp {
             self.cursor_world_pos = None;
         }
 
-        // 2. Bottom SOLIDWORKS Status Bar
+        // 2. Bottom Hainbuch CAD Status Bar
         let selected_plane_label = self.selected_plane.map(|pt| self.plane_display_name(pt));
         draw_status_bar(
             ctx,
@@ -4019,7 +4098,7 @@ impl eframe::App for HainbuchCadApp {
         }
         self.last_pending_active = pending_now;
 
-        // 3 & 4. Left Manager & Right Panels (Unified SOLIDWORKS 4-Tab Mode vs Classic Split Mode)
+        // 3 & 4. Left Manager & Right Panels (Unified Hainbuch CAD 4-Tab Mode vs Classic Split Mode)
         if self.panels.unified_left_tabs {
             let mgr_out = draw_left_manager_panel(
                 ctx,
@@ -4096,14 +4175,14 @@ impl eframe::App for HainbuchCadApp {
             }
         }
 
-        // Right-Edge SOLIDWORKS Collapsible Task Pane (permanent 28px rail + docked drawer)
+        // Right-Edge Hainbuch CAD Collapsible Task Pane (permanent 28px rail + docked drawer)
         match draw_task_pane(ctx, &mut self.panels, &mut self.task_pane) {
             TaskPaneAction::None => {}
             TaskPaneAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);
             }
             TaskPaneAction::OpenPartFile(path) => {
-                self.open_part_or_project_path(path);
+                self.open_part_or_project_path(&path);
             }
             TaskPaneAction::ImportStepFile(path) => {
                 self.import_step_path(path);
@@ -4681,5 +4760,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d2);
         assert!(!d1.exists());
         assert!(!d2.exists());
+    }
+
+    #[test]
+    fn clear_analysis_overlays_resets_all_overlays_and_removes_temp_dir() {
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::sample_hainbuch_flange());
+        let n_verts = app.ctrl.mesh.positions.len();
+
+        // Populate FEM heatmap, modal overlay, CAM toolpath, feature-recognition report,
+        // section view, pending command, and extracted .hcproj temp dir.
+        let modal_res = hainbuch_core::fem::ModalAnalysisResult {
+            status: hainbuch_core::fem::FemStatus::Valid,
+            mesher_used: "Test".into(),
+            num_elements: 10,
+            num_nodes: 20,
+            modes: vec![hainbuch_core::fem::ModalMode {
+                mode_index: 1,
+                frequency_hz: 210.0,
+                omega_rad_s: 210.0 * std::f64::consts::TAU,
+                vertex_amplitudes: vec![0.5; n_verts],
+            }],
+            elapsed_ms: 5.0,
+            warnings: Vec::new(),
+        };
+        app.workspaces.fem.apply_modal_result(modal_res);
+        assert!(app.workspaces.fem.show_3d_heatmap);
+        assert!(app.workspaces.fem.show_modal_in_3d);
+        assert!(app.workspaces.fem.cached_vertex_stress.is_some());
+
+        app.workspaces.cam.show_3d_toolpath = true;
+        app.workspaces.cam.cam_draft_ack = true;
+        app.featureworks_report = app.ctrl.solid.as_ref().map(|s| {
+            hainbuch_core::featureworks::recognize_brep_features(
+                s,
+                &app.ctrl.mesh,
+                &app.ctrl.detected_threads,
+            )
+        });
+        app.show_featureworks_modal = true;
+        app.section.enabled = true;
+        let _ = app.section.resolve_display_mesh(
+            app.ctrl.solid.as_ref(),
+            &app.ctrl.mesh,
+            app.ctrl.mesh_revision,
+        );
+        assert!(app.section.sectioned_mesh.is_some());
+        app.pending_cmd = Some(PendingFeatureCmd::start(
+            PendingFeatureType::Fillet,
+            None,
+            &[],
+            &[],
+        ));
+        let temp_dir = create_unique_project_extract_dir();
+        assert!(temp_dir.is_dir());
+        app.set_project_temp_dir(temp_dir.clone());
+
+        app.clear_analysis_overlays();
+
+        assert!(app.workspaces.fem.fem_out.is_none());
+        assert!(app.workspaces.fem.fem_conv.is_none());
+        assert!(app.workspaces.fem.modal_out.is_none());
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+        assert!(!app.workspaces.fem.show_modal_in_3d);
+        assert!(app.workspaces.fem.cached_vertex_stress.is_none());
+        assert!(app.workspaces.cam.cam_out.is_none());
+        assert!(!app.workspaces.cam.show_3d_toolpath);
+        assert!(!app.workspaces.cam.cam_draft_ack);
+        assert!(app.featureworks_report.is_none());
+        assert!(!app.show_featureworks_modal);
+        assert!(!app.section.enabled);
+        assert!(app.section.sectioned_mesh.is_none());
+        assert!(app.section.cap_face_ids.is_empty());
+        assert!(app.pending_cmd.is_none());
+        assert!(app.active_project_temp_dir.is_none());
+        assert!(
+            !temp_dir.exists(),
+            "clear_analysis_overlays must remove extracted .hcproj temp dir"
+        );
+    }
+
+    #[test]
+    fn open_part_or_project_path_routes_all_formats_and_clears_overlays() {
+        let tmp =
+            std::env::temp_dir().join(format!("hainbuch_app_open_unify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create test dir");
+
+        let flange = PartDocument::sample_hainbuch_flange();
+        let hcad_path = tmp.join("flansch.hcad");
+        flange.save_to_file(&hcad_path).expect("save hcad");
+
+        let hcproj_path = tmp.join("flansch.hcproj");
+        ProjectPackage::from_part(flange.clone(), None, None)
+            .save_hcproj(&hcproj_path)
+            .expect("save hcproj");
+
+        let hcasm_path = tmp.join("baugruppe.hcasm");
+        let asm_doc = hainbuch_core::assembly::AssemblyDocument::empty("TestBaugruppe");
+        asm_doc.save_to_file(&hcasm_path).expect("save hcasm");
+
+        let brep_path = tmp.join("kegel.brep");
+        let rebuilt = flange.rebuild(0.2);
+        rebuilt
+            .solid
+            .as_ref()
+            .expect("flange solid")
+            .export_brep(&brep_path)
+            .expect("export brep");
+
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("Start"));
+
+        // 1. Open .hcad clears active overlays
+        app.section.enabled = true;
+        app.workspaces.cam.show_3d_toolpath = true;
+        app.pending_cmd = Some(PendingFeatureCmd::start(
+            PendingFeatureType::Chamfer,
+            None,
+            &[],
+            &[],
+        ));
+        app.open_part_or_project_path(&hcad_path);
+        assert_eq!(app.ctrl.current_file.as_deref(), Some(hcad_path.as_path()));
+        assert!(!app.section.enabled);
+        assert!(!app.workspaces.cam.show_3d_toolpath);
+        assert!(app.pending_cmd.is_none());
+
+        // 2. Open .hcproj sets temp dir and clears overlays
+        app.workspaces.fem.show_3d_heatmap = true;
+        app.open_part_or_project_path(&hcproj_path);
+        assert_eq!(
+            app.ctrl.current_project_file.as_deref(),
+            Some(hcproj_path.as_path())
+        );
+        let proj_tmp = app
+            .active_project_temp_dir
+            .clone()
+            .expect("hcproj temp dir tracked");
+        assert!(proj_tmp.is_dir());
+        assert!(!app.workspaces.fem.show_3d_heatmap);
+
+        // 3. Open .hcasm switches to Assembly mode and cleans previous .hcproj temp dir
+        app.open_part_or_project_path(&hcasm_path);
+        assert_eq!(app.center_mode, CenterMode::Assembly);
+        assert_eq!(app.ribbon_tab, RibbonTab::Assembly);
+        assert!(!proj_tmp.exists());
+
+        // 4. Open .brep imports external CAD into a fresh PartDocument
+        app.open_part_or_project_path(&brep_path);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert_eq!(app.ctrl.doc.name, "kegel");
+        assert!(app.ctrl.solid.is_some());
+
+        // 5. Unsupported extension leaves current doc intact
+        let txt_path = tmp.join("readme.txt");
+        std::fs::write(&txt_path, "hello").expect("write txt");
+        app.open_part_or_project_path(&txt_path);
+        assert_eq!(app.ctrl.doc.name, "kegel");
+        assert!(app
+            .status_toast
+            .contains("Nicht unterstuetztes Dateiformat"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,4 +1,4 @@
-//! Authentic SOLIDWORKS Bottom Status Bar displaying:
+//! Authentic Hainbuch CAD Bottom Status Bar displaying:
 //! - Units (`MMGS (mm)`)
 //! - Live 3D cursor world coordinates (`X: ... Y: ... Z: ... mm`)
 //! - Selection summary (`Flaeche #4`, `Kante #2`, `Ebene: Vorne`)
@@ -15,7 +15,7 @@ use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
 use egui::{Frame, Margin, RichText, Stroke};
 use hainbuch_core::threads::{DetectedThread, ThreadDetectionSource};
 
-/// Formats the concise SOLIDWORKS-style selection summary string (strictly ASCII/Latin-1).
+/// Formats the concise Hainbuch CAD selection summary string (strictly ASCII/Latin-1).
 pub fn format_selection_summary(
     selection: &SelectionEngine,
     selected_plane: Option<PlaneTarget>,
@@ -174,10 +174,10 @@ pub fn draw_status_bar(
                 // 3. Status message / toast
                 ui.label(RichText::new(status_toast).small().color(CAD_NAVY));
 
-                // Right-aligned SOLIDWORKS telemetry strip:
+                // Right-aligned Hainbuch CAD telemetry strip:
                 // Units (MMGS (mm)) | Live 3D Cursor XYZ | Mass/Vol | BVH | GPU | MCP
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Always-visible Units readout at far right (classic SOLIDWORKS position!)
+                    // Always-visible Units readout at far right (classic Hainbuch CAD position!)
                     ui.label(RichText::new("MMGS (mm)").strong().small().color(CAD_NAVY));
                     ui.separator();
 

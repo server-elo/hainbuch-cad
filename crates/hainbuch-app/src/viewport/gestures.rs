@@ -1,4 +1,4 @@
-//! SOLIDWORKS-Style Mouse Gestures (4-Way / 8-Way Radial Wheel):
+//! Hainbuch CAD Mouse Gestures (4-Way / 8-Way Radial Wheel):
 //! Right-click-and-drag radial quick-command wheel for instant view orientation,
 //! Zoom-to-Fit, Section View, and Smart Sketch triggers.
 
@@ -29,7 +29,7 @@ impl GestureWheelMode {
     }
 }
 
-/// Commands triggerable via the SOLIDWORKS Mouse Gesture Wheel.
+/// Commands triggerable via the Hainbuch CAD Mouse Gesture Wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureCommand {
     ViewTop,
@@ -192,7 +192,7 @@ impl MouseGestureState {
     }
 }
 
-/// Paints the sleek translucent SOLIDWORKS radial Mouse Gesture Wheel centered at `state.origin`.
+/// Paints the sleek translucent Hainbuch CAD radial Mouse Gesture Wheel centered at `state.origin`.
 pub fn draw_mouse_gesture_wheel(ui: &egui::Ui, state: &MouseGestureState) {
     if !state.should_draw() {
         return;

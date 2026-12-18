@@ -520,15 +520,20 @@ std::unique_ptr<ShapeHandle> revolve_polygon(
     }
 }
 
-static TopoDS_Shape unify_same_domain_guarded(const TopoDS_Shape& shape) {
+static TopoDS_Shape unify_same_domain_guarded(
+    const TopoDS_Shape& shape,
+    double known_v_old = -1.0) {
     if (shape.IsNull()) {
         return shape;
     }
     try {
-        GProp_GProps props_old;
-        BRepGProp::VolumeProperties(shape, props_old);
-        double v_old = std::isfinite(props_old.Mass()) ? props_old.Mass() : 0.0;
-        if (v_old <= 1e-6) {
+        double v_old = known_v_old;
+        if (!std::isfinite(v_old) || v_old <= 0.0) {
+            GProp_GProps props_old;
+            BRepGProp::VolumeProperties(shape, props_old);
+            v_old = std::isfinite(props_old.Mass()) ? props_old.Mass() : 0.0;
+        }
+        if (!std::isfinite(v_old) || v_old <= 1e-6) {
             return shape;
         }
 
@@ -543,14 +548,22 @@ static TopoDS_Shape unify_same_domain_guarded(const TopoDS_Shape& shape) {
         if (!analyzer.IsValid()) {
             return shape;
         }
-        TopExp_Explorer solid_exp(res, TopAbs_SOLID);
-        if (!solid_exp.More()) {
+        int res_solids = 0;
+        double v_new = 0.0;
+        for (TopExp_Explorer solid_exp(res, TopAbs_SOLID); solid_exp.More(); solid_exp.Next()) {
+            GProp_GProps sp;
+            BRepGProp::VolumeProperties(solid_exp.Current(), sp);
+            const double sv = sp.Mass();
+            if (!std::isfinite(sv) || sv <= 1e-6) {
+                return shape;
+            }
+            v_new += sv;
+            res_solids++;
+        }
+        if (res_solids == 0) {
             return shape;
         }
-        GProp_GProps props_new;
-        BRepGProp::VolumeProperties(res, props_new);
-        double v_new = std::isfinite(props_new.Mass()) ? props_new.Mass() : 0.0;
-        if (v_new > 1e-6 && std::abs(v_new - v_old) / v_old < 0.005) {
+        if (std::isfinite(v_new) && v_new > 1e-6 && std::abs(v_new - v_old) / v_old < 0.005) {
             return res;
         }
         return shape;
@@ -565,23 +578,49 @@ static std::unique_ptr<ShapeHandle> finalize_boolean_result(
     const TopoDS_Shape& raw_shape,
     const char* op_name) {
     std::unique_ptr<ShapeHandle> finalized = finalize_solid(raw_shape, op_name);
-    TopoDS_Shape unified = unify_same_domain_guarded(finalized->shape);
-    if (!unified.IsNull()) {
-        finalized->shape = unified;
-    }
-    GProp_GProps total_props;
-    BRepGProp::VolumeProperties(finalized->shape, total_props);
-    if (!std::isfinite(total_props.Mass()) || total_props.Mass() < 1e-5) {
-        throw std::runtime_error(
-            std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
-    }
+
+    // Validate every TopAbs_SOLID individually: reject negatively-oriented (sv < 0) or
+    // degenerate sliver solids (< 1e-5 mm^3) and compute exact pre-unify total volume.
+    double pre_total_vol = 0.0;
+    int pre_solids = 0;
     for (TopExp_Explorer exp(finalized->shape, TopAbs_SOLID); exp.More(); exp.Next()) {
         GProp_GProps sprops;
         BRepGProp::VolumeProperties(exp.Current(), sprops);
-        if (!std::isfinite(sprops.Mass()) || std::abs(sprops.Mass()) < 1e-5) {
+        const double sv = sprops.Mass();
+        if (!std::isfinite(sv) || sv < 1e-5) {
             throw std::runtime_error(
-                std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis enthaelt einen degenerierten Sliver (< 1e-5 mm^3)");
+                std::string("E_ZERO_VOLUME|") + op_name +
+                ": Ergebnis enthaelt einen negativ orientierten oder degenerierten Sliver (< 1e-5 mm^3)");
         }
+        pre_total_vol += sv;
+        pre_solids++;
+    }
+    if (pre_solids == 0 || !std::isfinite(pre_total_vol) || pre_total_vol < 1e-5) {
+        throw std::runtime_error(
+            std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
+    }
+
+    TopoDS_Shape unified = unify_same_domain_guarded(finalized->shape, pre_total_vol);
+    if (!unified.IsNull() && !unified.IsSame(finalized->shape)) {
+        double post_total_vol = 0.0;
+        int post_solids = 0;
+        for (TopExp_Explorer exp(unified, TopAbs_SOLID); exp.More(); exp.Next()) {
+            GProp_GProps sprops;
+            BRepGProp::VolumeProperties(exp.Current(), sprops);
+            const double sv = sprops.Mass();
+            if (!std::isfinite(sv) || sv < 1e-5) {
+                throw std::runtime_error(
+                    std::string("E_ZERO_VOLUME|") + op_name +
+                    ": Ergebnis enthaelt einen negativ orientierten oder degenerierten Sliver (< 1e-5 mm^3)");
+            }
+            post_total_vol += sv;
+            post_solids++;
+        }
+        if (post_solids == 0 || !std::isfinite(post_total_vol) || post_total_vol < 1e-5) {
+            throw std::runtime_error(
+                std::string("E_ZERO_VOLUME|") + op_name + ": Ergebnis ist ein degenerierter Sliver (< 1e-5 mm^3)");
+        }
+        finalized->shape = unified;
     }
     return finalized;
 }
@@ -907,7 +946,7 @@ std::unique_ptr<ShapeHandle> deep_heal_shape(
         }
 
         // 5. Guarded UnifySameDomain
-        work = unify_same_domain_guarded(work);
+        work = unify_same_domain_guarded(work, v_ref > 1e-6 ? v_ref : -1.0);
 
         // 6. Validate final solid and populate report
         std::unique_ptr<ShapeHandle> finalized = finalize_solid(work, "DeepHeal");
@@ -1931,6 +1970,9 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
     double dx, double dy, double dz,
     double angle_deg) {
     std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Draft: Quellgeometrie ist leer");
+    }
     if (!std::isfinite(angle_deg) || std::abs(angle_deg) >= 85.0 ||
         !is_valid_coord(ox) || !is_valid_coord(oy) || !is_valid_coord(oz) ||
         !is_valid_dir(dx, dy, dz)) {
@@ -1951,6 +1993,9 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
         int added = 0;
         for (int i = 1; i <= face_map.Extent(); ++i) {
             const TopoDS_Face& f = TopoDS::Face(face_map(i));
+            if (f.IsNull() || BRep_Tool::Surface(f).IsNull()) {
+                continue;
+            }
             BRepAdaptor_Surface surf(f, true);
             if (surf.GetType() == GeomAbs_Plane) {
                 gp_Dir fn = surf.Plane().Axis().Direction();
@@ -1970,7 +2015,7 @@ std::unique_ptr<ShapeHandle> apply_draft_angle(
             return finalize_solid(shape.shape, "Draft");
         }
         draft.Build();
-        if (!draft.IsDone()) {
+        if (!draft.IsDone() || draft.Shape().IsNull()) {
             throw std::runtime_error("E_OPERATION_FAILED|OCCT DraftAngle failed — try smaller draft angle");
         }
         return finalize_solid(draft.Shape(), "Draft");
@@ -4700,7 +4745,7 @@ static rust::Vec<ProjectedCurveFfi> project_edge_list_to_plane(
             double radius = circ.Radius();
             gp_Dir cnorm = circ.Axis().Direction();
             if (std::isfinite(radius) && radius >= kMinLen &&
-                std::abs(cnorm.Dot(n_dir)) > 0.99) {
+                std::abs(cnorm.Dot(n_dir)) > 0.999999) {
                 if (std::abs(u1 - u0) > 2.0 * M_PI - 1e-3) {
                     auto [cx, cy] = proj2d(circ.Location());
                     if (std::isfinite(cx) && std::isfinite(cy)) {

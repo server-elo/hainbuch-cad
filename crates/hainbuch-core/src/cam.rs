@@ -1,5 +1,5 @@
-use crate::threads::{lookup_thread_spec, recognize_threads_from_mesh, DetectedThread};
-use crate::{FeatureKind, MaterialKind, PartDocument};
+use crate::threads::{recognize_threads_from_mesh, DetectedThread};
+use crate::{collect_resolved_explicit_threads_and_knurls, MaterialKind, PartDocument};
 use hainbuch_kernel::{MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -559,6 +559,16 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             }) {
                 warnings.push("Siemens 840D: Unkonvertiertes ISO G83/G84/G74 gefunden (erwartet CYCLE83/CYCLE84)".into());
             }
+            if gcode.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with(';')
+                    && (t.starts_with("G53.1") || t.split_whitespace().any(|tok| tok == "G53.1"))
+            }) {
+                warnings.push(
+                    "Siemens 840D: Unkonvertiertes ISO/Fanuc G53.1 gefunden (erwartet CYCLE800)"
+                        .into(),
+                );
+            }
         }
         PostProcessor::HeidenhainTnc => {
             if !gcode.contains("BEGIN PGM ")
@@ -567,8 +577,19 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             {
                 warnings.push("Heidenhain TNC: BEGIN PGM, BLK FORM oder END PGM fehlt".into());
             }
+            fn strip_hh_lineno(l: &str) -> &str {
+                let trimmed = l.trim();
+                match trimmed.split_once(' ') {
+                    Some((num, r))
+                        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) =>
+                    {
+                        r.trim()
+                    }
+                    _ => trimmed,
+                }
+            }
             if gcode.lines().any(|l| {
-                let rest = l.split_once(' ').map(|(_, r)| r.trim()).unwrap_or(l.trim());
+                let rest = strip_hh_lineno(l);
                 !rest.starts_with(';')
                     && (rest.starts_with("G00 ")
                         || rest.starts_with("G01 ")
@@ -579,6 +600,17 @@ pub fn validate_postprocessor_output(gcode: &str, post: PostProcessor) -> Vec<St
             }) {
                 warnings
                     .push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden".into());
+            }
+            if gcode.lines().any(|l| {
+                let rest = strip_hh_lineno(l);
+                !rest.starts_with(';')
+                    && (rest.starts_with("G53.1")
+                        || rest.split_whitespace().any(|tok| tok == "G53.1"))
+            }) {
+                warnings.push(
+                    "Heidenhain TNC: ISO/Fanuc G53.1 im Klartext-Programm gefunden (erwartet PLANE SPATIAL)"
+                        .into(),
+                );
             }
         }
     }
@@ -1116,115 +1148,6 @@ struct TapOp {
     feed_mm_min: f64,
 }
 
-fn collect_explicit_threads_for_cam(
-    part_doc: &PartDocument,
-    mesh: &RenderMesh,
-) -> Vec<DetectedThread> {
-    let mut threads = Vec::new();
-    let limit = part_doc
-        .rollback_count
-        .unwrap_or(part_doc.features.len())
-        .min(part_doc.features.len());
-    for feat in &part_doc.features[..limit] {
-        if feat.suppressed {
-            continue;
-        }
-        match &feat.kind {
-            FeatureKind::Thread {
-                face_id,
-                plane,
-                x_mm,
-                y_mm,
-                designation,
-                nominal_dia_mm,
-                pitch_mm,
-                length_mm,
-                is_internal,
-                left_hand,
-                modeled_3d,
-                ..
-            } => {
-                let face = if *face_id > 0 {
-                    mesh.faces
-                        .iter()
-                        .find(|f| f.id == *face_id && f.is_cylindrical)
-                } else {
-                    None
-                };
-                let (origin, dir, resolved_internal) = if let Some(f) = face {
-                    (
-                        [
-                            f.axis_origin[0] as f64,
-                            f.axis_origin[1] as f64,
-                            f.axis_origin[2] as f64,
-                        ],
-                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
-                        f.is_internal,
-                    )
-                } else {
-                    let pf = plane.to_frame();
-                    (
-                        pf.to_world(*x_mm, *y_mm).to_array(),
-                        pf.normal,
-                        *is_internal,
-                    )
-                };
-                let core_dia = lookup_thread_spec(designation)
-                    .map(|s| s.core_drill_mm)
-                    .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
-                threads.push(DetectedThread::explicit(
-                    *face_id,
-                    designation,
-                    *nominal_dia_mm,
-                    *pitch_mm,
-                    core_dia,
-                    *length_mm,
-                    origin,
-                    dir,
-                    resolved_internal,
-                    *left_hand,
-                    *modeled_3d,
-                ));
-            }
-            FeatureKind::HoleWizard {
-                plane,
-                x_mm,
-                y_mm,
-                diameter_mm,
-                depth_mm,
-                thread_designation: Some(desig),
-                modeled_thread_3d,
-                ..
-            } if !desig.trim().is_empty() => {
-                let spec = lookup_thread_spec(desig);
-                let nom = spec
-                    .map(|s| s.nominal_dia_mm)
-                    .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
-                let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
-                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
-                let pf = plane.to_frame();
-                let origin = pf.to_world(*x_mm, *y_mm).to_array();
-                let left_hand = desig.to_ascii_uppercase().contains("LH");
-                threads.push(DetectedThread::explicit(
-                    0,
-                    desig,
-                    nom,
-                    pitch,
-                    core,
-                    *depth_mm,
-                    origin,
-                    pf.normal,
-                    true,
-                    left_hand,
-                    *modeled_thread_3d,
-                ));
-            }
-            _ => {}
-        }
-    }
-    threads
-}
-
 fn tapping_vc_for_material(mat: MaterialKind) -> f64 {
     match mat {
         MaterialKind::Aluminum6061 => 18.0,
@@ -1249,7 +1172,7 @@ pub fn generate_cam_program(
 ) -> CamResult {
     let mut tools = default_tool_library(part_doc.material);
     let detected_holes = detect_vertical_holes(mesh, mp);
-    let explicit_threads = collect_explicit_threads_for_cam(part_doc, mesh);
+    let (explicit_threads, _) = collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
     const MAX_STANDARD_DRILL_DIA: f64 = 16.0;
     let drill_holes: Vec<DetectedHole> = detected_holes
@@ -1742,7 +1665,7 @@ pub fn generate_cam_program(
                         tap.designation,
                         tap_idx_global
                     );
-                    let _ = writeln!(em.gcode, "G00 A{:.2} B{:.2}", tap.a_deg, tap.b_deg);
+                    let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
                     let _ = writeln!(em.gcode, "M29 S{}", tap.rpm);
                     let _ = writeln!(
                         em.gcode,
@@ -1755,7 +1678,7 @@ pub fn generate_cam_program(
                     );
                     let _ = writeln!(em.gcode, "G80");
                     let _ = writeln!(em.gcode, "G69 (ENDE GEWINDE-ANSTELLUNG {})", tap_idx_global);
-                    let _ = writeln!(em.gcode, "G00 A0.0 B0.0");
+                    let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
 
                     let p_entry = [
                         (tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
@@ -1958,7 +1881,7 @@ pub fn generate_cam_program(
                 "G68.2 X{:.3} Y{:.3} Z{:.3} I{:.2} J{:.2} K0.0 (FLAECHE #{})",
                 op_meta.mc_x, op_meta.mc_y, op_meta.mc_z, a_deg, b_deg, f.id
             );
-            let _ = writeln!(em.gcode, "G00 A{:.2} B{:.2}", a_deg, b_deg);
+            let _ = writeln!(em.gcode, "G53.1 (WERKZEUGACHSE AUSRICHTEN)");
 
             let span = (f.area_mm2.sqrt() * 0.35).clamp(4.0, 25.0);
             let half_u = 0.5 * span;
@@ -1992,11 +1915,11 @@ pub fn generate_cam_program(
             em.move_tilted(p3, [half_u, step_v, 0.0], false, t5.feed_mm_min * 0.75, 5);
             em.move_tilted(p4, [-half_u, step_v, 0.0], false, t5.feed_mm_min * 0.75, 5);
             em.move_tilted(depart, [-half_u, step_v, 8.0], true, t5.feed_mm_min, 5);
-            // Cancel tilted plane FIRST, then retract to global safe_y!
+            // Cancel tilted plane FIRST, then retract to global safe_y and reset rotary axes!
             let _ = writeln!(em.gcode, "G69 (ENDE ANSTELLUNG {})", idx + 1);
             em.retract(safe_y, t5.feed_mm_min, 5);
+            let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
         }
-        let _ = writeln!(em.gcode, "G00 A0.0 B0.0");
     }
 
     let _ = writeln!(em.gcode, "\nM09");
@@ -2081,6 +2004,10 @@ fn postprocess_gcode(
             );
             let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
             let _ = writeln!(out, "G54 G90 G17 G71");
+            let siemens_drill_feed = tools
+                .get(3)
+                .map(|t| (t.feed_mm_min * 0.7).round())
+                .unwrap_or(200.0);
             let mut hole_idx = 0usize;
             let mut tap_idx = 0usize;
             let mut tilt_idx = 0usize;
@@ -2097,7 +2024,13 @@ fn postprocess_gcode(
                         let rfp = h.top_y;
                         let dp = h.top_y - h.depth_mm;
                         let dpr = (h.depth_mm / 3.0).clamp(2.0, 6.0);
+                        let feed_word = t
+                            .split_whitespace()
+                            .find(|tok| tok.starts_with('F') && tok.len() > 1)
+                            .map(|tok| tok.to_string())
+                            .unwrap_or_else(|| format!("F{:.0}", siemens_drill_feed));
                         let _ = writeln!(out, "G00 X{:.3} Y{:.3}", h.cx, -h.cz);
+                        let _ = writeln!(out, "{feed_word}");
                         let _ = writeln!(
                             out,
                             "CYCLE83({rtp:.2},{rfp:.2},2.00,{dp:.2},,{dpr:.2},,0.20,1,0,1,0) ; BOHRUNG {} D{:.1} TIEFE {:.1}",
@@ -2150,7 +2083,7 @@ fn postprocess_gcode(
                         );
                     }
                     tilt_idx += 1;
-                } else if t.starts_with("G00 A") {
+                } else if t.starts_with("G53.1") || t.starts_with("G00 A") {
                     // Rotary swivel positioning is handled natively by CYCLE800
                     continue;
                 } else if t.starts_with("G69") {
@@ -2255,7 +2188,7 @@ fn postprocess_gcode(
                     tilt_idx += 1;
                 } else if t.starts_with("G69") {
                     emit("PLANE RESET TURN FMAX");
-                } else if t.starts_with("G00 A") {
+                } else if t.starts_with("G53.1") || t.starts_with("G00 A") {
                     // Handled natively by PLANE SPATIAL / PLANE RESET
                     continue;
                 } else if t.starts_with("G00 ") {
@@ -2336,6 +2269,7 @@ fn postprocess_gcode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FeatureKind;
 
     #[test]
     fn cam_generates_25d_drilling_and_3axis_gcode_for_flange() {
@@ -3079,6 +3013,166 @@ mod tests {
         assert!(
             !rep.envelope_checks_passed,
             "detected gouge violations must fail safety check"
+        );
+    }
+
+    #[test]
+    fn wave4_fanuc_g53_1_siemens_cycle83_feed_and_validator_blocks_g53_1() {
+        // Build a block with a 45-deg chamfer (for 3+2 tilted plane) and a standard vertical hole (for CYCLE83)
+        let mut doc = crate::PartDocument::empty("Wave4CamBlock");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 80.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "SkBase",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Base",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 40.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "ChamferTop",
+            FeatureKind::Chamfer {
+                edge_ids: Vec::new(),
+                edge_signatures: Vec::new(),
+                distance_mm: 8.0,
+            },
+        );
+        doc.push_feature(
+            "DrillHole",
+            FeatureKind::HoleWizard {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                diameter_mm: 8.0,
+                depth_mm: 20.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        let out = doc.rebuild(0.35);
+        assert!(
+            !out.has_errors(),
+            "cam test part errors: {:?}",
+            out.diagnostics
+        );
+        let mesh = &out.mesh;
+        let mp = &out.mass_props;
+
+        // 1. Fanuc 3+2: G53.1 immediately follows G68.2, and G00 A0.0 B0.0 C0.0 follows G69
+        let cfg_fanuc = CamConfig {
+            post_processor: PostProcessor::IsoFanuc,
+            enable_5axis_indexed: true,
+            ..Default::default()
+        };
+        let cam_fanuc = generate_cam_program(&doc, mesh, mp, &cfg_fanuc);
+        let lines: Vec<&str> = cam_fanuc.gcode.lines().map(|l| l.trim()).collect();
+        let g68_positions: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("G68.2 "))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !g68_positions.is_empty(),
+            "Fanuc 3+2 must emit G68.2 tilted plane"
+        );
+        for pos in g68_positions {
+            let next_line = lines.get(pos + 1).copied().unwrap_or("");
+            assert!(
+                next_line.starts_with("G53.1"),
+                "G53.1 must immediately follow G68.2, got: {next_line}"
+            );
+        }
+        let g69_positions: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("G69"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!g69_positions.is_empty(), "Fanuc 3+2 must emit G69 cancel");
+        for pos in g69_positions {
+            let window = &lines[pos + 1..(pos + 4).min(lines.len())];
+            assert!(
+                window.iter().any(|l| l.contains("G00 A0.0 B0.0 C0.0")),
+                "rotary axis reset G00 A0.0 B0.0 C0.0 must follow G69, window={window:?}"
+            );
+        }
+
+        // 2. Siemens 840D: modal F... must precede CYCLE83, and zero G53.1 leakage
+        let cfg_siemens = CamConfig {
+            post_processor: PostProcessor::Siemens840D,
+            enable_5axis_indexed: true,
+            ..Default::default()
+        };
+        let cam_siemens = generate_cam_program(&doc, mesh, mp, &cfg_siemens);
+        let s_lines: Vec<&str> = cam_siemens.gcode.lines().map(|l| l.trim()).collect();
+        let cyc83_pos = s_lines
+            .iter()
+            .position(|l| l.starts_with("CYCLE83("))
+            .expect("Siemens 840D must emit CYCLE83");
+        let prev_line = s_lines
+            .get(cyc83_pos.saturating_sub(1))
+            .copied()
+            .unwrap_or("");
+        assert!(
+            prev_line.starts_with('F') && prev_line.len() > 1,
+            "Siemens CYCLE83 must be preceded by modal feed F..., got: {prev_line}"
+        );
+        assert!(
+            !cam_siemens.gcode.contains("G53.1"),
+            "Siemens 840D must never leak Fanuc G53.1"
+        );
+        assert!(
+            cam_siemens.safety.postprocessor_warnings.is_empty(),
+            "clean Siemens 840D output must have zero warnings: {:?}",
+            cam_siemens.safety.postprocessor_warnings
+        );
+
+        // 3. Heidenhain TNC: zero G53.1 leakage
+        let cfg_hh = CamConfig {
+            post_processor: PostProcessor::HeidenhainTnc,
+            enable_5axis_indexed: true,
+            ..Default::default()
+        };
+        let cam_hh = generate_cam_program(&doc, mesh, mp, &cfg_hh);
+        assert!(
+            !cam_hh.gcode.contains("G53.1"),
+            "Heidenhain TNC must never leak Fanuc G53.1"
+        );
+        assert!(
+            cam_hh.safety.postprocessor_warnings.is_empty(),
+            "clean Heidenhain output must have zero warnings: {:?}",
+            cam_hh.safety.postprocessor_warnings
+        );
+
+        // 4. Validator rejects leaked G53.1 in Siemens 840D and Heidenhain TNC
+        let leaked_siemens = "; NICHT MASCHINENGEPRUEFT\nG54 G90\nG53.1\nM30\n";
+        let w_s = validate_postprocessor_output(leaked_siemens, PostProcessor::Siemens840D);
+        assert!(
+            w_s.iter().any(|w| w.contains("G53.1")),
+            "validator must reject G53.1 in Siemens 840D, got: {w_s:?}"
+        );
+        let leaked_hh =
+            "0 BEGIN PGM TEST MM\n1 ; NICHT MASCHINENGEPRUEFT\n2 BLK FORM 0.1 Z X0 Y0 Z0\n3 G53.1\n4 END PGM TEST MM\n";
+        let w_hh = validate_postprocessor_output(leaked_hh, PostProcessor::HeidenhainTnc);
+        assert!(
+            w_hh.iter().any(|w| w.contains("G53.1")),
+            "validator must reject G53.1 in Heidenhain TNC, got: {w_hh:?}"
         );
     }
 }

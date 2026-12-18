@@ -122,6 +122,14 @@ impl Default for SectionViewManager {
 }
 
 impl SectionViewManager {
+    pub fn clear(&mut self) {
+        self.enabled = false;
+        self.cached_base_rev = 0;
+        self.sectioned_mesh = None;
+        self.cap_face_ids.clear();
+        self.last_error = None;
+    }
+
     fn param_key(&self) -> (bool, i32, u8, bool, bool, i32, u8, bool) {
         (
             self.plane1.enabled,

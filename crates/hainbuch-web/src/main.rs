@@ -572,18 +572,25 @@ fn reserve_build_slot(
     (guard.request_seq, guard.section, cache)
 }
 
+fn clamp_rollback_count(doc: &mut PartDocument) {
+    if let Some(rc) = doc.rollback_count {
+        doc.rollback_count = Some(rc.min(doc.features.len()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_build(
     stream: &mut TcpStream,
     cors_origin: &str,
     state: &Mutex<ServerState>,
     seq: u64,
-    doc: PartDocument,
+    mut doc: PartDocument,
     rebuilt: RebuildOutput,
     cache: RebuildCache,
     sec_mesh: Option<RenderMesh>,
     reset_section: Option<SectionConfig>,
 ) {
+    clamp_rollback_count(&mut doc);
     let (json, stale) = {
         let mut guard = lock_state(state);
         let stale = seq <= guard.doc_revision;
@@ -1550,7 +1557,8 @@ fn handle_client_with_timeout(
             }
         },
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
-            Ok(new_doc) => {
+            Ok(mut new_doc) => {
+                clamp_rollback_count(&mut new_doc);
                 let (seq, sec, mut cache) = reserve_build_slot(&state, true);
                 let rebuilt = new_doc.rebuild_incremental(&mut cache, 0.18);
                 let sec_mesh = compute_section_mesh(rebuilt.solid.as_ref(), sec);
@@ -2872,8 +2880,66 @@ mod tests {
     fn index_html_includes_xss_escaping_and_svg_sanitization() {
         assert!(INDEX_HTML.contains("function escapeHtmlGlobal("));
         assert!(INDEX_HTML.contains("function sanitizeSvgPreview("));
+        assert!(INDEX_HTML.contains("function parseMultiDim("));
+        assert!(INDEX_HTML.contains("function clampRollbackCount("));
+        assert!(INDEX_HTML.contains("camReqSeq"));
+        assert!(INDEX_HTML.contains("presetReqSeq"));
+        assert!(INDEX_HTML.contains("sectionReqSeq"));
         assert!(INDEX_HTML.contains("/api/export/obj"));
         assert!(INDEX_HTML.contains("/api/export/gltf"));
         assert!(INDEX_HTML.contains("/api/import"));
+    }
+
+    #[test]
+    fn rollback_count_clamping_unit_and_http_post_doc() {
+        // 1. Direct helper checks
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        let total = doc.features.len();
+        assert!(total >= 2);
+
+        doc.rollback_count = Some(total + 50);
+        clamp_rollback_count(&mut doc);
+        assert_eq!(doc.rollback_count, Some(total));
+
+        doc.rollback_count = Some(1);
+        clamp_rollback_count(&mut doc);
+        assert_eq!(doc.rollback_count, Some(1));
+
+        doc.rollback_count = None;
+        clamp_rollback_count(&mut doc);
+        assert_eq!(doc.rollback_count, None);
+
+        let mut empty_doc = PartDocument::empty("EmptyClamped");
+        empty_doc.rollback_count = Some(5);
+        clamp_rollback_count(&mut empty_doc);
+        assert_eq!(empty_doc.rollback_count, Some(0));
+
+        // 2. HTTP POST /api/doc clamps out-of-bounds rollback_count (e.g. after deleting features while rolled back)
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+        let mut truncated = PartDocument::sample_hainbuch_flange();
+        truncated.features.truncate(2);
+        truncated.rollback_count = Some(99);
+        let payload = serde_json::to_vec(&truncated).expect("serialize doc");
+
+        let resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &payload,
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        let st: serde_json::Value = serde_json::from_slice(&resp.body).expect("valid state json");
+        assert_eq!(st["doc"]["features"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            st["doc"]["rollback_count"], 2,
+            "POST /api/doc must clamp rollback_count to <= features.len()"
+        );
+
+        let stored_rc = {
+            let guard = lock_state(&isolated);
+            guard.doc.rollback_count
+        };
+        assert_eq!(stored_rc, Some(2));
     }
 }

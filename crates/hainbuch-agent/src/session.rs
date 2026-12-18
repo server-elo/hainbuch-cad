@@ -103,6 +103,136 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+fn resolve_within_single_root(
+    raw: &str,
+    root: &Path,
+    allow_relative: bool,
+    allow_ancestor_canon: bool,
+) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(root).map_err(|e| {
+        format!(
+            "Workspace root '{}' cannot be resolved: {e}",
+            root.display()
+        )
+    })?;
+    let norm_root = normalize_lexical(root).unwrap_or_else(|| root.to_path_buf());
+    let raw_path = Path::new(raw);
+
+    let rel_inside_root: PathBuf = if raw_path.is_relative() {
+        if !allow_relative {
+            return Err(format!(
+                "Path '{raw}' is outside workspace root '{}'",
+                canon_root.display()
+            ));
+        }
+        let joined = canon_root.join(raw_path);
+        let Some(norm) = normalize_lexical(&joined) else {
+            return Err(format!("Path '{raw}' escapes workspace root"));
+        };
+        let Ok(rel) = norm.strip_prefix(&canon_root) else {
+            return Err(format!(
+                "Path '{raw}' escapes workspace root '{}'",
+                canon_root.display()
+            ));
+        };
+        rel.to_path_buf()
+    } else {
+        let Some(norm) = normalize_lexical(raw_path) else {
+            return Err(format!("Path '{raw}' escapes workspace root"));
+        };
+        if let Ok(rel) = norm.strip_prefix(&canon_root) {
+            rel.to_path_buf()
+        } else if let Ok(rel) = norm.strip_prefix(&norm_root) {
+            rel.to_path_buf()
+        } else if allow_ancestor_canon {
+            // Handle platform symlinked parent roots (e.g. /var -> /private/var on macOS)
+            let mut ancestor = norm.as_path();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut resolved_rel: Option<PathBuf> = None;
+            loop {
+                if let Ok(canon_anc) = std::fs::canonicalize(ancestor) {
+                    if let Ok(base_rel) = canon_anc.strip_prefix(&canon_root) {
+                        let mut combined = base_rel.to_path_buf();
+                        for seg in tail.iter().rev() {
+                            combined.push(seg);
+                        }
+                        resolved_rel = Some(combined);
+                    }
+                    break;
+                }
+                let Some(name) = ancestor.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                ancestor = parent;
+            }
+            match resolved_rel {
+                Some(rel) => rel,
+                None => {
+                    return Err(format!(
+                        "Path '{raw}' is outside workspace root '{}'",
+                        canon_root.display()
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "Path '{raw}' is outside workspace root '{}'",
+                canon_root.display()
+            ));
+        }
+    };
+
+    // Walk each path component from canonical root, rejecting symlinks escaping root or dangling symlinks
+    let mut cur = canon_root.clone();
+    for comp in rel_inside_root.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::canonicalize(&cur).map_err(|_| {
+                            format!(
+                                "Symlink '{}' is dangling or unreadable inside workspace root",
+                                cur.display()
+                            )
+                        })?;
+                        if !target.starts_with(&canon_root) {
+                            return Err(format!(
+                                "Symlink '{raw}' escapes workspace root '{}'",
+                                canon_root.display()
+                            ));
+                        }
+                        cur = target;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("Failed to validate path '{}': {e}", cur.display()));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "Path '{raw}' contains disallowed traversal component"
+                ));
+            }
+        }
+    }
+
+    if !cur.starts_with(&canon_root) {
+        return Err(format!(
+            "Path '{raw}' escapes workspace root '{}'",
+            canon_root.display()
+        ));
+    }
+    Ok(cur)
+}
+
 /// Structured outcome of a single agent tool call.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
@@ -243,9 +373,21 @@ impl AgentSession {
         )
     }
 
-    /// Validates and resolves a filesystem path against `self.workspace_root` when set.
+    /// Validates and resolves a filesystem path against `self.workspace_root` when set,
+    /// while also permitting absolute paths inside the session's active `.hcproj` extraction temp dir.
     /// Rejects NUL bytes, `..` traversal escaping the root, and symlinks escaping the canonical root.
     pub fn resolve_sandboxed_path(&self, raw: &str) -> Result<PathBuf, String> {
+        self.resolve_sandboxed_path_with_extra_root(
+            raw,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        )
+    }
+
+    fn resolve_sandboxed_path_with_extra_root(
+        &self,
+        raw: &str,
+        extra_root: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         if raw.contains('\0') {
             return Err("Invalid path: contains NUL byte".into());
         }
@@ -256,120 +398,107 @@ impl AgentSession {
             return Ok(PathBuf::from(raw));
         };
 
-        let canon_root = std::fs::canonicalize(root).map_err(|e| {
-            format!(
-                "Workspace root '{}' cannot be resolved: {e}",
-                root.display()
-            )
-        })?;
-        let norm_root = normalize_lexical(root).unwrap_or_else(|| root.clone());
-        let raw_path = Path::new(raw);
-
-        let rel_inside_root: PathBuf = if raw_path.is_relative() {
-            let joined = canon_root.join(raw_path);
-            let Some(norm) = normalize_lexical(&joined) else {
-                return Err(format!("Path '{raw}' escapes workspace root"));
-            };
-            let Ok(rel) = norm.strip_prefix(&canon_root) else {
-                return Err(format!(
-                    "Path '{raw}' escapes workspace root '{}'",
-                    canon_root.display()
-                ));
-            };
-            rel.to_path_buf()
-        } else {
-            let Some(norm) = normalize_lexical(raw_path) else {
-                return Err(format!("Path '{raw}' escapes workspace root"));
-            };
-            if let Ok(rel) = norm.strip_prefix(&canon_root) {
-                rel.to_path_buf()
-            } else if let Ok(rel) = norm.strip_prefix(&norm_root) {
-                rel.to_path_buf()
-            } else {
-                // Handle platform symlinked parent roots (e.g. /var -> /private/var on macOS)
-                let mut ancestor = norm.as_path();
-                let mut tail: Vec<std::ffi::OsString> = Vec::new();
-                let mut resolved_rel: Option<PathBuf> = None;
-                loop {
-                    if let Ok(canon_anc) = std::fs::canonicalize(ancestor) {
-                        if let Ok(base_rel) = canon_anc.strip_prefix(&canon_root) {
-                            let mut combined = base_rel.to_path_buf();
-                            for seg in tail.iter().rev() {
-                                combined.push(seg);
-                            }
-                            resolved_rel = Some(combined);
+        match resolve_within_single_root(raw, root, true, true) {
+            Ok(resolved) => Ok(resolved),
+            Err(ws_err) => {
+                if let Some(extra) = extra_root {
+                    if Path::new(raw).is_absolute() {
+                        if let Ok(resolved) = resolve_within_single_root(raw, extra, false, false) {
+                            return Ok(resolved);
                         }
-                        break;
-                    }
-                    let Some(name) = ancestor.file_name() else {
-                        break;
-                    };
-                    tail.push(name.to_os_string());
-                    let Some(parent) = ancestor.parent() else {
-                        break;
-                    };
-                    ancestor = parent;
-                }
-                match resolved_rel {
-                    Some(rel) => rel,
-                    None => {
-                        return Err(format!(
-                            "Path '{raw}' is outside workspace root '{}'",
-                            canon_root.display()
-                        ));
                     }
                 }
+                Err(ws_err)
             }
-        };
+        }
+    }
 
-        // Walk each path component from canonical root, rejecting symlinks escaping root or dangling symlinks
-        let mut cur = canon_root.clone();
-        for comp in rel_inside_root.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    cur.push(seg);
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            let target = std::fs::canonicalize(&cur).map_err(|_| {
-                                format!(
-                                    "Symlink '{}' is dangling or unreadable inside workspace root",
-                                    cur.display()
-                                )
-                            })?;
-                            if !target.starts_with(&canon_root) {
-                                return Err(format!(
-                                    "Symlink '{raw}' escapes workspace root '{}'",
-                                    canon_root.display()
-                                ));
-                            }
-                            cur = target;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(format!(
-                                "Failed to validate path '{}': {e}",
-                                cur.display()
-                            ));
-                        }
-                    }
+    /// Validates and canonicalizes all embedded `ImportedStep` paths in `doc` in-place
+    /// when `self.workspace_root` is enabled.
+    pub fn canonicalize_part_paths_in_place(
+        &self,
+        doc: &mut PartDocument,
+        extra_root: Option<&Path>,
+    ) -> Result<(), String> {
+        if self.workspace_root.is_none() {
+            return Ok(());
+        }
+        for feat in &mut doc.features {
+            if let FeatureKind::ImportedStep { path } = &mut feat.kind {
+                let raw = path.to_str().ok_or_else(|| {
+                    format!(
+                        "Feature #{} ('{}') has non-UTF-8 ImportedStep path",
+                        feat.id, feat.name
+                    )
+                })?;
+                let resolved = self
+                    .resolve_sandboxed_path_with_extra_root(raw, extra_root)
+                    .map_err(|e| {
+                        format!(
+                            "Feature #{} ('{}') embedded STEP path rejected: {e}",
+                            feat.id, feat.name
+                        )
+                    })?;
+                *path = resolved;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively validates and canonicalizes all embedded `StepFile` and `ImportedStep`
+    /// paths in `asm` in-place when `self.workspace_root` is enabled.
+    pub fn canonicalize_assembly_paths_in_place(
+        &self,
+        asm: &mut AssemblyDocument,
+        extra_root: Option<&Path>,
+    ) -> Result<(), String> {
+        if self.workspace_root.is_none() {
+            return Ok(());
+        }
+        for comp in &mut asm.components {
+            match &mut comp.source {
+                hainbuch_core::assembly::ComponentSource::StepFile { path } => {
+                    let raw = path.to_str().ok_or_else(|| {
+                        format!(
+                            "Assembly component #{} ('{}') has non-UTF-8 StepFile path",
+                            comp.id, comp.name
+                        )
+                    })?;
+                    let resolved = self
+                        .resolve_sandboxed_path_with_extra_root(raw, extra_root)
+                        .map_err(|e| {
+                            format!(
+                                "Assembly component #{} ('{}') embedded STEP path rejected: {e}",
+                                comp.id, comp.name
+                            )
+                        })?;
+                    *path = resolved;
                 }
-                Component::CurDir => {}
-                _ => {
-                    return Err(format!(
-                        "Path '{raw}' contains disallowed traversal component"
-                    ));
+                hainbuch_core::assembly::ComponentSource::EmbeddedPart(part) => {
+                    self.canonicalize_part_paths_in_place(part, extra_root)
+                        .map_err(|e| {
+                            format!("Assembly component #{} ('{}'): {e}", comp.id, comp.name)
+                        })?;
+                }
+                hainbuch_core::assembly::ComponentSource::SubAssembly(sub) => {
+                    self.canonicalize_assembly_paths_in_place(sub, extra_root)?;
                 }
             }
         }
+        Ok(())
+    }
 
-        if !cur.starts_with(&canon_root) {
-            return Err(format!(
-                "Path '{raw}' escapes workspace root '{}'",
-                canon_root.display()
-            ));
-        }
-        Ok(cur)
+    /// Clears stale cached assembly build output (e.g. after external assembly updates).
+    pub fn clear_assembly_build_cache(&mut self) {
+        self.last_assembly_build = None;
+    }
+
+    /// Clears all assembly/project state tied to a previous document.
+    pub fn clear_auxiliary_session_caches(&mut self) {
+        self.last_assembly = None;
+        self.last_assembly_build = None;
+        self.last_drawing = None;
+        self.hcproj_temp_dir = None;
     }
 
     pub fn rebuild(&mut self) {
@@ -605,6 +734,12 @@ impl AgentSession {
                 return Err(ToolResult::err(msg, json!({ "rolled_back": true })));
             }
         };
+        if let Err(msg) = self.canonicalize_part_paths_in_place(
+            &mut working,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        ) {
+            return Err(ToolResult::err(msg, json!({ "rolled_back": true })));
+        }
 
         let test_out = if dry_run {
             let mut dry_cache = RebuildCache::default();
@@ -707,8 +842,20 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .unwrap_or("AgentPart");
 
-        self.history.push(self.doc.clone());
-        self.doc = match template.to_ascii_lowercase().as_str() {
+        let parsed_material = if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
+            if let Some(m) = parse_material(mat_str) {
+                Some(m)
+            } else {
+                return ToolResult::err(
+                    format!("Unknown material '{mat_str}'"),
+                    json!({ "valid": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM"] }),
+                );
+            }
+        } else {
+            None
+        };
+
+        let mut next_doc = match template.to_ascii_lowercase().as_str() {
             "sample_flange" | "flange" | "hainbuch_flange" => {
                 let mut d = PartDocument::sample_hainbuch_flange();
                 if args.get("name").is_some() {
@@ -718,19 +865,14 @@ impl AgentSession {
             }
             _ => PartDocument::empty(name),
         };
-        if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
-            if let Some(m) = parse_material(mat_str) {
-                self.doc.material = m;
-            } else {
-                return ToolResult::err(
-                    format!("Unknown material '{mat_str}'"),
-                    json!({ "valid": ["42CrMo4", "6061", "304", "Ti6Al4V", "Brass", "POM"] }),
-                );
-            }
+        if let Some(m) = parsed_material {
+            next_doc.material = m;
         }
+
+        self.history.push(self.doc.clone());
+        self.doc = next_doc;
         self.cache = RebuildCache::default();
-        self.last_assembly_build = None;
-        self.hcproj_temp_dir = None;
+        self.clear_auxiliary_session_caches();
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
     }
@@ -796,12 +938,11 @@ impl AgentSession {
                 );
             }
             self.history.push(prev_doc);
-            self.last_assembly_build = None;
-            self.hcproj_temp_dir = None;
+            self.clear_auxiliary_session_caches();
             return ToolResult::ok(self.state_summary_json());
         }
 
-        let (loaded, next_hcproj_dir) = if ext == "hcproj" {
+        let (loaded, loaded_drawing, loaded_assembly, next_hcproj_dir) = if ext == "hcproj" {
             let extract_dir = match PrivateTempDir::new("hcproj") {
                 Ok(d) => d,
                 Err(e) => {
@@ -812,10 +953,20 @@ impl AgentSession {
                 }
             };
             match ProjectPackage::open_hcproj(&path, extract_dir.path()) {
-                Ok(pkg) => {
-                    self.last_drawing = pkg.drawing;
-                    self.last_assembly = pkg.assembly;
-                    (pkg.part, Some(extract_dir))
+                Ok(mut pkg) => {
+                    if let Err(e) = self
+                        .canonicalize_part_paths_in_place(&mut pkg.part, Some(extract_dir.path()))
+                    {
+                        return ToolResult::err(e, json!({ "path": path_str }));
+                    }
+                    if let Some(ref mut asm) = pkg.assembly {
+                        if let Err(e) =
+                            self.canonicalize_assembly_paths_in_place(asm, Some(extract_dir.path()))
+                        {
+                            return ToolResult::err(e, json!({ "path": path_str }));
+                        }
+                    }
+                    (pkg.part, pkg.drawing, pkg.assembly, Some(extract_dir))
                 }
                 Err(e) => {
                     return ToolResult::err(format!("Failed to open .hcproj: {e}"), json!({}))
@@ -823,7 +974,12 @@ impl AgentSession {
             }
         } else {
             match PartDocument::load_from_file(&path) {
-                Ok(doc) => (doc, None),
+                Ok(mut doc) => {
+                    if let Err(e) = self.canonicalize_part_paths_in_place(&mut doc, None) {
+                        return ToolResult::err(e, json!({ "path": path_str }));
+                    }
+                    (doc, None, None, None)
+                }
                 Err(e) => return ToolResult::err(format!("Failed to open .hcad: {e}"), json!({})),
             }
         };
@@ -831,6 +987,8 @@ impl AgentSession {
         self.history.push(self.doc.clone());
         self.doc = loaded;
         self.cache = RebuildCache::default();
+        self.last_drawing = loaded_drawing;
+        self.last_assembly = loaded_assembly;
         self.last_assembly_build = None;
         self.hcproj_temp_dir = next_hcproj_dir;
         self.rebuild();
@@ -840,7 +998,7 @@ impl AgentSession {
     // -------------------------------------------------------------------------
     // Tool 3: cad_save
     // -------------------------------------------------------------------------
-    fn tool_save(&self, args: &Value) -> ToolResult {
+    fn tool_save(&mut self, args: &Value) -> ToolResult {
         let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
             return ToolResult::err("Missing required 'path' string", json!({}));
         };
@@ -848,6 +1006,19 @@ impl AgentSession {
             Ok(p) => p,
             Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
         };
+        let mut doc_to_save = self.doc.clone();
+        let extra_root = self.hcproj_temp_dir.as_ref().map(|d| d.path());
+        if let Err(e) = self.canonicalize_part_paths_in_place(&mut doc_to_save, extra_root) {
+            return ToolResult::err(e, json!({ "path": path_str }));
+        }
+        let mut asm_to_save = self.last_assembly.clone();
+        if let Some(ref mut asm) = asm_to_save {
+            if let Err(e) = self.canonicalize_assembly_paths_in_place(asm, extra_root) {
+                return ToolResult::err(e, json!({ "path": path_str }));
+            }
+        }
+        self.doc = doc_to_save.clone();
+        self.last_assembly = asm_to_save.clone();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -860,11 +1031,8 @@ impl AgentSession {
             .to_ascii_lowercase();
 
         if ext == "hcproj" {
-            let pkg = ProjectPackage::from_part(
-                self.doc.clone(),
-                self.last_drawing.clone(),
-                self.last_assembly.clone(),
-            );
+            let pkg =
+                ProjectPackage::from_part(doc_to_save, self.last_drawing.clone(), asm_to_save);
             match pkg.save_hcproj(&path) {
                 Ok(manifest) => ToolResult::ok(json!({
                     "ok": true,
@@ -876,7 +1044,7 @@ impl AgentSession {
                 Err(e) => ToolResult::err(format!("Failed to save .hcproj: {e}"), json!({})),
             }
         } else {
-            match self.doc.save_to_file(&path) {
+            match doc_to_save.save_to_file(&path) {
                 Ok(()) => ToolResult::ok(json!({
                     "ok": true,
                     "format": "hcad",
@@ -1449,55 +1617,52 @@ impl AgentSession {
             };
 
             let mut removed_ids: Vec<EntityId> = Vec::new();
-            if let Some(rem_arr) = args_cloned
-                .get("remove_entity_ids")
-                .and_then(|v| v.as_array())
-            {
-                let mut to_remove: HashSet<EntityId> = rem_arr
-                    .iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as EntityId))
-                    .collect();
-                // Cascade removal for entities referencing removed points
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for ent in &sketch.entities {
-                        if to_remove.contains(&ent.id()) {
-                            continue;
-                        }
-                        let refs_removed = match *ent {
-                            SketchEntity::Line { start, end, .. } => {
-                                to_remove.contains(&start) || to_remove.contains(&end)
+            if let Some(rem_val) = args_cloned.get("remove_entity_ids") {
+                if !rem_val.is_null() {
+                    let parsed_ids = parse_strict_u32_array(rem_val, "remove_entity_ids")?;
+                    let mut to_remove: HashSet<EntityId> = parsed_ids.into_iter().collect();
+                    // Cascade removal for entities referencing removed points
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for ent in &sketch.entities {
+                            if to_remove.contains(&ent.id()) {
+                                continue;
                             }
-                            SketchEntity::Circle { center, .. } => to_remove.contains(&center),
-                            SketchEntity::Arc {
-                                center, start, end, ..
-                            } => {
-                                to_remove.contains(&center)
-                                    || to_remove.contains(&start)
-                                    || to_remove.contains(&end)
+                            let refs_removed = match *ent {
+                                SketchEntity::Line { start, end, .. } => {
+                                    to_remove.contains(&start) || to_remove.contains(&end)
+                                }
+                                SketchEntity::Circle { center, .. } => to_remove.contains(&center),
+                                SketchEntity::Arc {
+                                    center, start, end, ..
+                                } => {
+                                    to_remove.contains(&center)
+                                        || to_remove.contains(&start)
+                                        || to_remove.contains(&end)
+                                }
+                                _ => false,
+                            };
+                            if refs_removed {
+                                to_remove.insert(ent.id());
+                                changed = true;
                             }
-                            _ => false,
-                        };
-                        if refs_removed {
-                            to_remove.insert(ent.id());
-                            changed = true;
                         }
                     }
+                    let before_len = sketch.entities.len();
+                    sketch.entities.retain(|e| {
+                        if to_remove.contains(&e.id()) {
+                            removed_ids.push(e.id());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let _ = before_len;
+                    sketch
+                        .constraints
+                        .retain(|c| !constraint_refs_any(c, &to_remove));
                 }
-                let before_len = sketch.entities.len();
-                sketch.entities.retain(|e| {
-                    if to_remove.contains(&e.id()) {
-                        removed_ids.push(e.id());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let _ = before_len;
-                sketch
-                    .constraints
-                    .retain(|c| !constraint_refs_any(c, &to_remove));
             }
 
             let mut added_entities = Vec::new();
@@ -2555,7 +2720,7 @@ impl AgentSession {
                 );
             }
         };
-        let Some(new_doc) = switched else {
+        let Some(mut new_doc) = switched else {
             return ToolResult::err(
                 format!("Nothing to {action}"),
                 json!({
@@ -2564,6 +2729,22 @@ impl AgentSession {
                 }),
             );
         };
+        if let Err(e) = self.canonicalize_part_paths_in_place(
+            &mut new_doc,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        ) {
+            // Put document back in history stack cleanly
+            match action {
+                "undo" => {
+                    let _ = self.history.redo(new_doc);
+                }
+                "redo" => {
+                    let _ = self.history.undo(new_doc);
+                }
+                _ => {}
+            }
+            return ToolResult::err(e, json!({ "action": action }));
+        }
         self.doc = new_doc;
         self.rebuild();
         ToolResult::ok(self.state_summary_json())
@@ -3549,7 +3730,15 @@ impl AgentSession {
                 AssemblyDocument::sample_hainbuch_chuck_assembly()
             }
             "inspect" => match self.last_assembly.clone() {
-                Some(a) => a,
+                Some(mut a) => {
+                    if let Err(e) = self.canonicalize_assembly_paths_in_place(
+                        &mut a,
+                        self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+                    ) {
+                        return ToolResult::err(e, json!({ "mode": "inspect" }));
+                    }
+                    a
+                }
                 None => {
                     return ToolResult::err(
                         "No active assembly in session; run mode='sample_chuck', 'custom', or 'open' first",
@@ -3565,15 +3754,27 @@ impl AgentSession {
                     Ok(p) => p,
                     Err(e) => return ToolResult::err(e, json!({ "path": path_str })),
                 };
-                match AssemblyDocument::load_from_file(&resolved) {
+                let mut loaded_asm = match AssemblyDocument::load_from_file(&resolved) {
                     Ok(a) => a,
                     Err(e) => {
                         return ToolResult::err(format!("Failed to load assembly: {e}"), json!({}));
                     }
+                };
+                if let Err(e) = self.canonicalize_assembly_paths_in_place(&mut loaded_asm, None) {
+                    return ToolResult::err(e, json!({ "path": path_str }));
                 }
+                loaded_asm
             }
             "custom" => match self.build_custom_assembly(args) {
-                Ok(doc) => doc,
+                Ok(mut doc) => {
+                    if let Err(e) = self.canonicalize_assembly_paths_in_place(
+                        &mut doc,
+                        self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+                    ) {
+                        return ToolResult::err(e, json!({ "mode": "custom" }));
+                    }
+                    doc
+                }
                 Err(err_res) => return err_res,
             },
             other => {
@@ -4327,7 +4528,7 @@ impl AgentSession {
                             ));
                         }
                     };
-                    let part = match PartDocument::load_from_file(&resolved) {
+                    let mut part = match PartDocument::load_from_file(&resolved) {
                         Ok(d) => d,
                         Err(e) => {
                             return Err(ToolResult::err(
@@ -4336,6 +4537,12 @@ impl AgentSession {
                             ));
                         }
                     };
+                    if let Err(e) = self.canonicalize_part_paths_in_place(&mut part, None) {
+                        return Err(ToolResult::err(
+                            format!("Component #{idx}: {e}"),
+                            json!({ "path": p }),
+                        ));
+                    }
                     doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "step_path" => {
@@ -4638,12 +4845,22 @@ impl AgentSession {
                 }
             });
 
-        let asm = match mode.to_ascii_lowercase().as_str() {
+        let mode_lower = mode.to_ascii_lowercase();
+        let switched_assembly = !matches!(mode_lower.as_str(), "active" | "inspect");
+        let asm = match mode_lower.as_str() {
             "sample_chuck" | "sample" | "chuck" => {
                 AssemblyDocument::sample_hainbuch_chuck_assembly()
             }
             "active" | "inspect" => match self.last_assembly.clone() {
-                Some(a) => a,
+                Some(mut a) => {
+                    if let Err(e) = self.canonicalize_assembly_paths_in_place(
+                        &mut a,
+                        self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+                    ) {
+                        return ToolResult::err(e, json!({ "mode": mode }));
+                    }
+                    a
+                }
                 None => {
                     return ToolResult::err(
                         "No active assembly in session; pass mode='sample_chuck' or mode='custom'",
@@ -4652,7 +4869,15 @@ impl AgentSession {
                 }
             },
             "custom" => match self.build_custom_assembly(args) {
-                Ok(doc) => doc,
+                Ok(mut doc) => {
+                    if let Err(e) = self.canonicalize_assembly_paths_in_place(
+                        &mut doc,
+                        self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+                    ) {
+                        return ToolResult::err(e, json!({ "mode": "custom" }));
+                    }
+                    doc
+                }
                 Err(err_res) => return err_res,
             },
             other => {
@@ -4724,6 +4949,9 @@ impl AgentSession {
         );
         let asm_name = asm.name.clone();
         self.last_assembly = Some(asm);
+        if switched_assembly {
+            self.last_assembly_build = None;
+        }
 
         ToolResult::ok(json!({
             "ok": !report.frames.is_empty(),
@@ -4775,18 +5003,30 @@ impl AgentSession {
 
         let (default_name, kind) = match action {
             "delete_face" => {
-                let mut ids: Vec<u32> = args
-                    .get("face_ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_u64().map(|u| u as u32))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut ids: Vec<u32> = if let Some(fids_val) = args.get("face_ids") {
+                    if fids_val.is_null() {
+                        Vec::new()
+                    } else {
+                        match parse_strict_u32_array(fids_val, "face_ids") {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                return ToolResult::err(msg, json!({ "action": action }));
+                            }
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 if ids.is_empty() {
-                    if let Some(fid) = args.get("face_id").and_then(|v| v.as_u64()) {
-                        ids.push(fid as u32);
+                    if let Some(fid_val) = args.get("face_id") {
+                        if !fid_val.is_null() {
+                            match parse_strict_u32(fid_val, "face_id") {
+                                Ok(fid) => ids.push(fid),
+                                Err(msg) => {
+                                    return ToolResult::err(msg, json!({ "action": action }));
+                                }
+                            }
+                        }
                     }
                 }
                 if ids.is_empty() {
@@ -4817,15 +5057,17 @@ impl AgentSession {
                 )
             }
             "move_face" => {
-                let Some(face_id) = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|u| u as u32)
-                else {
+                let Some(fid_val) = args.get("face_id") else {
                     return ToolResult::err(
                         "move_face requires 'face_id'",
                         json!({ "action": action }),
                     );
+                };
+                let face_id = match parse_strict_u32(fid_val, "face_id") {
+                    Ok(fid) => fid,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "action": action }));
+                    }
                 };
                 let Some(offset_mm) = args.get("offset_mm").and_then(|v| v.as_f64()) else {
                     return ToolResult::err(
@@ -4852,15 +5094,17 @@ impl AgentSession {
                 )
             }
             "split_face" => {
-                let Some(face_id) = args
-                    .get("face_id")
-                    .and_then(|v| v.as_u64())
-                    .map(|u| u as u32)
-                else {
+                let Some(fid_val) = args.get("face_id") else {
                     return ToolResult::err(
                         "split_face requires 'face_id'",
                         json!({ "action": action }),
                     );
+                };
+                let face_id = match parse_strict_u32(fid_val, "face_id") {
+                    Ok(fid) => fid,
+                    Err(msg) => {
+                        return ToolResult::err(msg, json!({ "action": action }));
+                    }
                 };
                 let Some(fi) = mesh.faces.iter().find(|f| f.id == face_id) else {
                     return ToolResult::err(
@@ -5014,11 +5258,39 @@ fn parse_vec3_opt(v: Option<&Value>) -> Option<[f64; 3]> {
     }
 }
 
+fn parse_strict_u32(val: &Value, field: &str) -> Result<u32, String> {
+    let Some(n) = val.as_u64() else {
+        return Err(format!(
+            "Invalid '{field}': expected non-negative integer in 0..={}, got {val}",
+            u32::MAX
+        ));
+    };
+    u32::try_from(n).map_err(|_| {
+        format!(
+            "Invalid '{field}': value {n} exceeds maximum u32 ID ({})",
+            u32::MAX
+        )
+    })
+}
+
+fn parse_strict_u32_array(val: &Value, field: &str) -> Result<Vec<u32>, String> {
+    let Some(arr) = val.as_array() else {
+        return Err(format!(
+            "Invalid '{field}': expected an array of non-negative u32 integers, got {val}"
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        out.push(parse_strict_u32(item, &format!("{field}[{idx}]"))?);
+    }
+    Ok(out)
+}
+
 fn parse_u32_vec(v: Option<&Value>) -> Vec<u32> {
     v.and_then(|x| x.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|e| e.as_u64().map(|n| n as u32))
+                .filter_map(|e| e.as_u64().and_then(|n| u32::try_from(n).ok()))
                 .collect()
         })
         .unwrap_or_default()
@@ -5842,5 +6114,417 @@ mod tests {
         assert_eq!(parse_vec3_opt(Some(&json!([1.0, 2.0]))), None);
         assert_eq!(parse_vec3_opt(Some(&json!([1.0, "x", 3.0]))), None);
         assert_eq!(parse_vec3_opt(None), None);
+    }
+
+    #[test]
+    fn hcproj_open_and_resave_under_workspace_root_preserves_bundled_step_and_assembly() {
+        let base = PrivateTempDir::new("hcproj_ws_rt").expect("create test root");
+        let ws = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(ws.join("parts")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.step"), "not allowed").unwrap();
+
+        // 1. Export a valid STEP file inside workspace
+        let mut exporter = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+        let exp_res = exporter.call_tool(
+            "cad_export",
+            &json!({ "format": "step", "output_path": "parts/flange.step" }),
+        );
+        assert!(
+            !exp_res.is_error,
+            "STEP export inside workspace failed: {}",
+            exp_res.payload
+        );
+        let step_file = ws.join("parts/flange.step");
+        assert!(step_file.is_file());
+
+        // 2. Build a session with an ImportedStep part + an assembly referencing a StepFile
+        let mut sess1 =
+            AgentSession::new_empty("ImportedPart").with_workspace_root(Some(ws.clone()));
+        let imp_res = sess1.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "import_step", "path": "parts/flange.step" }),
+        );
+        assert!(
+            !imp_res.is_error,
+            "import_step inside workspace failed: {}",
+            imp_res.payload
+        );
+        let asm_res = sess1.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "custom",
+                "name": "BundledStepAsm",
+                "components": [
+                    { "name": "ImportedFlange", "source": "step_path", "path": "parts/flange.step", "fixed": true },
+                    { "name": "Spacer", "source": "box", "size_mm": [20.0, 10.0, 20.0], "translation_mm": [0.0, 40.0, 0.0], "fixed": false }
+                ]
+            }),
+        );
+        assert!(
+            !asm_res.is_error,
+            "custom assembly with step_path failed: {}",
+            asm_res.payload
+        );
+
+        let save1 = sess1.call_tool("cad_save", &json!({ "path": "bundle_v1.hcproj" }));
+        assert!(
+            !save1.is_error,
+            "initial .hcproj save failed: {}",
+            save1.payload
+        );
+
+        // 3. Remove original STEP file so reopen+resave MUST use the .hcproj extraction temp dir
+        std::fs::remove_file(&step_file).unwrap();
+        assert!(!step_file.exists());
+
+        // 4. Open .hcproj in a fresh sandboxed session
+        let mut sess2 = AgentSession::default().with_workspace_root(Some(ws.clone()));
+        let open_res = sess2.call_tool("cad_open", &json!({ "path": "bundle_v1.hcproj" }));
+        assert!(
+            !open_res.is_error,
+            "cad_open(.hcproj) under workspace_root failed: {}",
+            open_res.payload
+        );
+        assert!(
+            open_res.payload["mass_properties"]["volume_mm3"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 1000.0
+        );
+        assert!(sess2.last_assembly.is_some());
+
+        // Verify resolve_sandboxed_path permits active hcproj_temp_dir but still blocks escapes
+        let extracted_dir = sess2
+            .hcproj_temp_dir
+            .as_ref()
+            .expect("active hcproj temp dir")
+            .path()
+            .to_path_buf();
+        let extracted_probe = extracted_dir.join("imports/probe.step");
+        assert!(
+            sess2
+                .resolve_sandboxed_path(&extracted_probe.to_string_lossy())
+                .is_ok(),
+            "active hcproj_temp_dir must be permitted in sandbox"
+        );
+        let escape_from_tmp = extracted_dir.join("../escaped.step");
+        assert!(
+            sess2
+                .resolve_sandboxed_path(&escape_from_tmp.to_string_lossy())
+                .is_err(),
+            "traversal escaping hcproj_temp_dir must be rejected"
+        );
+        assert!(
+            sess2
+                .resolve_sandboxed_path(&outside.join("secret.step").to_string_lossy())
+                .is_err(),
+            "outside path must remain rejected while hcproj is open"
+        );
+
+        // 5. Inspect assembly and re-save .hcproj under workspace_root
+        let insp_res = sess2.call_tool("cad_assembly_run", &json!({ "mode": "inspect" }));
+        assert!(
+            !insp_res.is_error,
+            "assembly inspect after .hcproj open failed: {}",
+            insp_res.payload
+        );
+        assert_eq!(insp_res.payload["component_count"], 2);
+
+        let save2 = sess2.call_tool("cad_save", &json!({ "path": "bundle_v2.hcproj" }));
+        assert!(
+            !save2.is_error,
+            "re-saving .hcproj under workspace_root failed: {}",
+            save2.payload
+        );
+
+        // 6. Open re-saved .hcproj in a third sandboxed session
+        let mut sess3 = AgentSession::default().with_workspace_root(Some(ws.clone()));
+        let reopen_res = sess3.call_tool("cad_open", &json!({ "path": "bundle_v2.hcproj" }));
+        assert!(
+            !reopen_res.is_error,
+            "reopening re-saved .hcproj failed: {}",
+            reopen_res.payload
+        );
+        assert!(
+            reopen_res.payload["mass_properties"]["volume_mm3"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 1000.0
+        );
+        assert_eq!(
+            sess3
+                .last_assembly
+                .as_ref()
+                .expect("restored assembly")
+                .components
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn embedded_step_paths_are_canonicalized_in_place_and_escapes_rejected() {
+        let base = PrivateTempDir::new("canon_step_ws").expect("create test root");
+        let ws = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut exporter = AgentSession::new_sample_flange();
+        let ws_step = ws.join("sub/flange.step");
+        let out_step = outside.join("outside.step");
+        assert!(
+            !exporter
+                .call_tool(
+                    "cad_export",
+                    &json!({ "format": "step", "output_path": ws_step.to_string_lossy() }),
+                )
+                .is_error
+        );
+        std::fs::copy(&ws_step, &out_step).unwrap();
+
+        let canon_ws_step = std::fs::canonicalize(&ws_step).unwrap();
+
+        // 1. Valid uncanonicalized relative ImportedStep path in .hcad -> canonicalized in-place
+        let mut rel_doc = PartDocument::empty("RelPart");
+        rel_doc.push_feature(
+            "RelStep",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from("./sub/../sub/flange.step"),
+            },
+        );
+        rel_doc.save_to_file(&ws.join("rel_part.hcad")).unwrap();
+
+        let mut sess = AgentSession::default().with_workspace_root(Some(ws.clone()));
+        let ok_open = sess.call_tool("cad_open", &json!({ "path": "rel_part.hcad" }));
+        assert!(
+            !ok_open.is_error,
+            "opening .hcad with relative in-workspace STEP failed: {}",
+            ok_open.payload
+        );
+        match &sess.doc.features[0].kind {
+            FeatureKind::ImportedStep { path } => assert_eq!(
+                path, &canon_ws_step,
+                "ImportedStep path must be canonicalized in-place"
+            ),
+            other => panic!("expected ImportedStep, got {other:?}"),
+        }
+
+        // 2. Escaping ImportedStep path in .hcad -> rejected
+        let mut bad_doc = PartDocument::empty("BadPart");
+        bad_doc.push_feature(
+            "BadStep",
+            FeatureKind::ImportedStep {
+                path: PathBuf::from("../outside/outside.step"),
+            },
+        );
+        bad_doc.save_to_file(&ws.join("bad_part.hcad")).unwrap();
+
+        let bad_open = sess.call_tool("cad_open", &json!({ "path": "bad_part.hcad" }));
+        assert!(
+            bad_open.is_error,
+            "escaping embedded ImportedStep in .hcad must be rejected"
+        );
+
+        // 3. Valid uncanonicalized relative StepFile in .hcasm -> canonicalized in-place
+        let mut rel_asm = AssemblyDocument::empty("RelAsm");
+        rel_asm.add_step_component(
+            "Flange",
+            "P-001",
+            PathBuf::from("./sub/../sub/flange.step"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        rel_asm.save_to_file(&ws.join("rel_asm.hcasm")).unwrap();
+
+        let ok_asm = sess.call_tool(
+            "cad_assembly_run",
+            &json!({ "mode": "open", "path": "rel_asm.hcasm" }),
+        );
+        assert!(
+            !ok_asm.is_error,
+            "opening .hcasm with relative in-workspace StepFile failed: {}",
+            ok_asm.payload
+        );
+        let stored_asm = sess.last_assembly.as_ref().expect("stored assembly");
+        match &stored_asm.components[0].source {
+            hainbuch_core::assembly::ComponentSource::StepFile { path } => assert_eq!(
+                path, &canon_ws_step,
+                "Assembly StepFile path must be canonicalized in-place"
+            ),
+            other => panic!("expected StepFile, got {other:?}"),
+        }
+
+        // 4. Escaping StepFile path in .hcasm -> rejected
+        let mut bad_asm = AssemblyDocument::empty("BadAsm");
+        bad_asm.add_step_component(
+            "Escaped",
+            "P-BAD",
+            PathBuf::from("../outside/outside.step"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.7, 0.7],
+        );
+        bad_asm.save_to_file(&ws.join("bad_asm.hcasm")).unwrap();
+
+        let bad_asm_res = sess.call_tool(
+            "cad_assembly_run",
+            &json!({ "mode": "open", "path": "bad_asm.hcasm" }),
+        );
+        assert!(
+            bad_asm_res.is_error,
+            "escaping embedded StepFile in .hcasm must be rejected"
+        );
+    }
+
+    #[test]
+    fn cad_new_part_and_motion_study_clear_stale_assembly_caches() {
+        let mut sess = AgentSession::new_sample_flange();
+
+        // Populate last_assembly + last_assembly_build
+        let run_res = sess.call_tool("cad_assembly_run", &json!({ "mode": "sample_chuck" }));
+        assert!(!run_res.is_error);
+        assert!(sess.last_assembly.is_some());
+        assert!(sess.last_assembly_build.is_some());
+
+        // Switching assembly in cad_motion_study must clear stale last_assembly_build
+        let motion_res = sess.call_tool(
+            "cad_motion_study",
+            &json!({
+                "mode": "custom",
+                "name": "FreshMotionAsm",
+                "components": [
+                    { "name": "Base", "source": "box", "size_mm": [20.0, 20.0, 20.0], "fixed": true },
+                    { "name": "Slide", "source": "box", "size_mm": [10.0, 10.0, 10.0], "translation_mm": [25.0, 0.0, 0.0], "fixed": false }
+                ],
+                "component_id": "Slide",
+                "steps": 2
+            }),
+        );
+        assert!(
+            !motion_res.is_error,
+            "cad_motion_study failed: {}",
+            motion_res.payload
+        );
+        assert_eq!(
+            sess.last_assembly.as_ref().map(|a| a.name.as_str()),
+            Some("FreshMotionAsm")
+        );
+        assert!(
+            sess.last_assembly_build.is_none(),
+            "cad_motion_study switching assembly must clear stale last_assembly_build"
+        );
+
+        // Re-populate assembly cache, then switch part via cad_new_part -> clears all assembly caches
+        let _ = sess.call_tool("cad_assembly_run", &json!({ "mode": "sample_chuck" }));
+        assert!(sess.last_assembly.is_some());
+        assert!(sess.last_assembly_build.is_some());
+
+        let new_res = sess.call_tool(
+            "cad_new_part",
+            &json!({ "template": "empty", "name": "CleanPart" }),
+        );
+        assert!(!new_res.is_error);
+        assert!(
+            sess.last_assembly.is_none(),
+            "cad_new_part must clear stale last_assembly"
+        );
+        assert!(
+            sess.last_assembly_build.is_none(),
+            "cad_new_part must clear stale last_assembly_build"
+        );
+    }
+
+    #[test]
+    fn strict_u32_id_validation_rejects_invalid_ids_in_direct_edit_and_edit_sketch() {
+        let mut sess = AgentSession::new_empty("StrictIdTest");
+        let sk_res = sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "plane": "top",
+                "entities": [
+                    { "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 40.0, "height": 40.0 },
+                    { "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 5.0 }
+                ]
+            }),
+        );
+        assert!(!sk_res.is_error);
+        let sk_id = sk_res.payload["feature_id"].as_u64().unwrap();
+
+        let ext_res = sess.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 20.0 }),
+        );
+        assert!(!ext_res.is_error);
+
+        let ent_count_before = match &sess.doc.feature(sk_id as FeatureId).unwrap().kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.entities.len(),
+            _ => unreachable!(),
+        };
+
+        let invalid_arrays = [
+            json!([-1]),
+            json!([1, -2]),
+            json!([1.5]),
+            json!(["1"]),
+            json!([4294967296_u64]),
+            json!([4294967297_u64]),
+            json!("not_an_array"),
+        ];
+
+        for bad in &invalid_arrays {
+            let sk_err = sess.call_tool(
+                "cad_edit_sketch",
+                &json!({
+                    "feature_id": sk_id,
+                    "remove_entity_ids": bad
+                }),
+            );
+            assert!(
+                sk_err.is_error,
+                "cad_edit_sketch must reject invalid remove_entity_ids={bad}, got {}",
+                sk_err.payload
+            );
+
+            let de_err = sess.call_tool(
+                "cad_direct_edit",
+                &json!({
+                    "action": "delete_face",
+                    "face_ids": bad
+                }),
+            );
+            assert!(
+                de_err.is_error,
+                "cad_direct_edit delete_face must reject invalid face_ids={bad}, got {}",
+                de_err.payload
+            );
+        }
+
+        // Also test single face_id overflow & negative on delete_face
+        for bad_single in [json!(-1), json!(1.5), json!("1"), json!(4294967297_u64)] {
+            let de_err = sess.call_tool(
+                "cad_direct_edit",
+                &json!({
+                    "action": "delete_face",
+                    "face_id": bad_single
+                }),
+            );
+            assert!(
+                de_err.is_error,
+                "cad_direct_edit delete_face must reject invalid face_id={bad_single}"
+            );
+        }
+
+        // Verify no sketch entities were silently removed by truncated overflow IDs
+        let ent_count_after = match &sess.doc.feature(sk_id as FeatureId).unwrap().kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.entities.len(),
+            _ => unreachable!(),
+        };
+        assert_eq!(ent_count_before, ent_count_after);
     }
 }

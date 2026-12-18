@@ -3072,6 +3072,66 @@ pub fn run_fem_analysis(
         );
     }
 
+    // Filter out any disconnected Hex8 components not anchored to actual fixed nodes (lockstep pruning
+    // of elems, elem_nodes, visited and node_map to prevent mismatched indices or rigid-body modes).
+    let mut node_adj: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for en in &elem_nodes {
+        let n0 = en[0];
+        for &na in &en[1..] {
+            node_adj[n0].push(na);
+            node_adj[na].push(n0);
+        }
+    }
+    let mut anchored_node = vec![false; num_nodes];
+    let mut bfs_q = VecDeque::new();
+    for nid in 0..num_nodes {
+        if fixed_dof[3 * nid] {
+            anchored_node[nid] = true;
+            bfs_q.push_back(nid);
+        }
+    }
+    while let Some(cur) = bfs_q.pop_front() {
+        for &nb in &node_adj[cur] {
+            if !anchored_node[nb] {
+                anchored_node[nb] = true;
+                bfs_q.push_back(nb);
+            }
+        }
+    }
+    let orig_elem_count = elems.len();
+    let mut kept_elems = Vec::with_capacity(elems.len());
+    let mut kept_elem_nodes = Vec::with_capacity(elem_nodes.len());
+    visited.fill(false);
+    for (cell, en) in elems.into_iter().zip(elem_nodes) {
+        if en.iter().all(|&nid| anchored_node[nid]) {
+            visited[elem_grid_idx(cell[0], cell[1], cell[2])] = true;
+            kept_elems.push(cell);
+            kept_elem_nodes.push(en);
+        }
+    }
+    let elems = kept_elems;
+    let elem_nodes = kept_elem_nodes;
+    node_map.retain(|_, nid| anchored_node[*nid]);
+    if elems.len() < orig_elem_count {
+        warnings.push(format!(
+            "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt (Starrkörpermodus verhindert).",
+            orig_elem_count - elems.len()
+        ));
+    }
+    if elems.is_empty() {
+        return fail_fem(
+            FemStatus::InvalidNoFixedNodes,
+            "Voxel Hex8",
+            e_mpa,
+            nu,
+            sy_mpa,
+            mesh.positions.len(),
+            t0,
+            "Abbruch: Kein zusammenhängendes Voxel-Netz mit Lagerkontakt.",
+            warnings,
+        );
+    }
+
     // Consistent physical area-weighted nodal load distribution over ONLY exterior active voxel faces
     let load_mask = if !config.load_face_ids.is_empty() {
         select_nodes_on_brep_faces(&node_coords, mesh, &config.load_face_ids, face_tol)
@@ -3108,7 +3168,10 @@ pub fn run_fem_analysis(
                 continue;
             }
             let f_nids = [en[verts[0]], en[verts[1]], en[verts[2]], en[verts[3]]];
-            if f_nids.iter().all(|&nid| load_mask[nid]) {
+            if f_nids
+                .iter()
+                .all(|&nid| anchored_node[nid] && load_mask[nid])
+            {
                 let w = face_areas[fi] * 0.25;
                 for nid in f_nids {
                     if !fixed_dof[3 * nid] {
@@ -3120,9 +3183,9 @@ pub fn run_fem_analysis(
         }
     }
     if total_weight <= 1e-9 {
-        // Fallback: load all non-fixed nodes strictly on the load boundary layer (never interior layers)
+        // Fallback: load all non-fixed anchored nodes strictly on the load boundary layer (never interior layers)
         for (nid, &ok) in load_mask.iter().enumerate() {
-            if !fixed_dof[3 * nid] && ok {
+            if anchored_node[nid] && !fixed_dof[3 * nid] && ok {
                 node_load_weight[nid] += 1.0;
                 total_weight += 1.0;
             }
@@ -3193,16 +3256,22 @@ pub fn run_fem_analysis(
     let mut csr_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(ndof);
     let mut inv_diag = vec![1.0_f64; ndof];
     for i in 0..ndof {
-        if fixed_dof[i] {
+        if fixed_dof[i] || rows[i].is_empty() {
             csr_cols.push(vec![(i, 1.0)]);
             rhs[i] = 0.0;
             inv_diag[i] = 1.0;
         } else {
-            let diag = rows[i].get(&i).copied().unwrap_or(1.0).max(1e-9);
-            inv_diag[i] = 1.0 / diag;
-            let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
-            entries.sort_unstable_by_key(|&(c, _)| c);
-            csr_cols.push(entries);
+            let diag = rows[i].get(&i).copied().unwrap_or(0.0);
+            if !diag.is_finite() || diag <= 1e-12 {
+                csr_cols.push(vec![(i, 1.0)]);
+                rhs[i] = 0.0;
+                inv_diag[i] = 1.0;
+            } else {
+                inv_diag[i] = 1.0 / diag;
+                let mut entries: Vec<(usize, f64)> = rows[i].drain().collect();
+                entries.sort_unstable_by_key(|&(c, _)| c);
+                csr_cols.push(entries);
+            }
         }
     }
 
@@ -3402,6 +3471,9 @@ pub fn run_fem_analysis(
                 let mut best = 0usize;
                 let mut best_d2 = f64::INFINITY;
                 for (nid, &nc) in node_coords.iter().enumerate() {
+                    if !anchored_node[nid] {
+                        continue;
+                    }
                     let d2 = (nc[0] - vx as f64).powi(2)
                         + (nc[1] - vy as f64).powi(2)
                         + (nc[2] - vz as f64).powi(2);
@@ -4626,6 +4698,61 @@ fn assemble_modal_hex8(
         ));
     }
 
+    // Lockstep pruning of elems, elem_nodes, visited, and node_map to anchored components
+    let mut node_adj: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for en in &elem_nodes {
+        let n0 = en[0];
+        for &na in &en[1..] {
+            node_adj[n0].push(na);
+            node_adj[na].push(n0);
+        }
+    }
+    let mut anchored_node = vec![false; num_nodes];
+    let mut bfs_q = VecDeque::new();
+    for nid in 0..num_nodes {
+        if fixed_dof[3 * nid] {
+            anchored_node[nid] = true;
+            bfs_q.push_back(nid);
+        }
+    }
+    while let Some(cur) = bfs_q.pop_front() {
+        for &nb in &node_adj[cur] {
+            if !anchored_node[nb] {
+                anchored_node[nb] = true;
+                bfs_q.push_back(nb);
+            }
+        }
+    }
+    let orig_elem_count = elems.len();
+    let mut kept_elems = Vec::with_capacity(elems.len());
+    let mut kept_elem_nodes = Vec::with_capacity(elem_nodes.len());
+    visited.fill(false);
+    for (cell, en) in elems.into_iter().zip(elem_nodes) {
+        if en.iter().all(|&nid| anchored_node[nid]) {
+            visited[elem_grid_idx(cell[0], cell[1], cell[2])] = true;
+            kept_elems.push(cell);
+            kept_elem_nodes.push(en);
+        }
+    }
+    let elems = kept_elems;
+    let elem_nodes = kept_elem_nodes;
+    node_map.retain(|_, nid| anchored_node[*nid]);
+    let _ = (&visited, &node_map);
+    if elems.len() < orig_elem_count {
+        warnings.push(format!(
+            "{} unverbundene Voxel-Elemente ohne Lagerkontakt entfernt.",
+            orig_elem_count - elems.len()
+        ));
+    }
+    if elems.is_empty() {
+        return Err((
+            FemStatus::InvalidNoFixedNodes,
+            "Abbruch: Kein zusammenhaengendes Voxel-Netz mit Lagerkontakt fuer die Modalanalyse."
+                .into(),
+            warnings,
+        ));
+    }
+
     let dmat = elasticity_matrix(e_mpa, nu);
     let ke = hex8_stiffness(hx, hy, hz, &dmat);
     let m_node = (rho_tonne_per_mm3 * hx * hy * hz) * 0.125;
@@ -4727,12 +4854,13 @@ pub fn run_modal_analysis(
             if let Some(bin) = find_gmsh_binary() {
                 match assemble_modal_tet4(&bin, solid, mesh, mass_props, cfg, rho_tonne_per_mm3) {
                     Ok(a) => Ok(a),
-                    Err((_, e, mut w)) => {
+                    Err((FemStatus::MeshingFailed, e, mut w)) => {
                         w.push(format!(
                             "Gmsh Tet4 fehlgeschlagen ({e}) — Fallback auf Voxel-Hex8."
                         ));
                         assemble_modal_hex8(solid, mesh, mass_props, cfg, rho_tonne_per_mm3, w)
                     }
+                    Err((status, msg, w)) => Err((status, msg, w)),
                 }
             } else {
                 warnings.push(
@@ -6197,5 +6325,56 @@ mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn modal_auto_conformal_does_not_swallow_bc_error() {
+        let mut doc = crate::PartDocument::empty("ModalBcGuard");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(40.0, 0.0, 80.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "SkBeam",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Beam",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("modal beam solid");
+        let cfg = FemConfig {
+            material: MaterialKind::AlloySteel42CrMo4,
+            mesher: FemMesherKind::AutoConformalTet4,
+            grid_resolution: 8,
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::RightX,
+            fixed_face_ids: vec![999_999],
+            load_face_ids: Vec::new(),
+            force_n: [0.0, -500.0, 0.0],
+        };
+        let res = run_modal_analysis(solid, &out.mesh, &out.mass_props, &cfg, 3);
+        assert_eq!(
+            res.status,
+            FemStatus::InvalidNoFixedNodes,
+            "invalid boundary condition must return InvalidNoFixedNodes, got {:?}: warnings={:?}",
+            res.status,
+            res.warnings
+        );
+        assert!(
+            !res.warnings
+                .iter()
+                .any(|w| w.contains("Fallback auf Voxel-Hex8")),
+            "AutoConformalTet4 must NOT fall back to Voxel-Hex8 on BC errors, warnings={:?}",
+            res.warnings
+        );
     }
 }

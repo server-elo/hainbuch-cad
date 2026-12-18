@@ -129,6 +129,74 @@ fn bbox_span_along(f: &FaceInfo, dir: [f64; 3]) -> f64 {
     (hi - lo).max(0.0)
 }
 
+/// Projects actual mesh vertices of `f` onto `(origin, dir)`, falling back to AABB corners
+/// only when vertex triangulation is absent. Eliminates AABB corner inflation on inclined faces.
+fn face_projection_range(
+    mesh: &RenderMesh,
+    f: &FaceInfo,
+    origin: [f64; 3],
+    dir: [f64; 3],
+) -> (f64, f64) {
+    if !mesh.positions.is_empty() && mesh.positions.len() == mesh.vert_face_ids.len() {
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        let mut count = 0usize;
+        for (pos, &fid) in mesh.positions.iter().zip(mesh.vert_face_ids.iter()) {
+            if fid == f.id {
+                let t = dot3(sub3(f32_to_f64_3(*pos), origin), dir);
+                if t < t_min {
+                    t_min = t;
+                }
+                if t > t_max {
+                    t_max = t;
+                }
+                count += 1;
+            }
+        }
+        if count >= 2 && t_min.is_finite() && t_max.is_finite() {
+            return (t_min, t_max);
+        }
+    }
+    bbox_projection_range(f, origin, dir)
+}
+
+fn face_span_along(mesh: &RenderMesh, f: &FaceInfo, dir: [f64; 3]) -> f64 {
+    let (lo, hi) = face_projection_range(mesh, f, [0.0, 0.0, 0.0], dir);
+    (hi - lo).max(0.0)
+}
+
+/// Computes `(min_radial, max_radial)` of a face's mesh vertices from axis `(axis_ref, axis_dir)`.
+fn face_radial_range_from_axis(
+    mesh: &RenderMesh,
+    f: &FaceInfo,
+    axis_ref: [f64; 3],
+    axis_dir: [f64; 3],
+) -> Option<(f64, f64)> {
+    if mesh.positions.is_empty() || mesh.positions.len() != mesh.vert_face_ids.len() {
+        return None;
+    }
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for (pos, &fid) in mesh.positions.iter().zip(mesh.vert_face_ids.iter()) {
+        if fid == f.id {
+            let r = point_to_line_dist(f32_to_f64_3(*pos), axis_ref, axis_dir);
+            if r < r_min {
+                r_min = r;
+            }
+            if r > r_max {
+                r_max = r;
+            }
+            count += 1;
+        }
+    }
+    if count >= 2 && r_min.is_finite() && r_max.is_finite() {
+        Some((r_min, r_max))
+    } else {
+        None
+    }
+}
+
 fn point_to_line_dist(p: [f64; 3], line_origin: [f64; 3], line_dir: [f64; 3]) -> f64 {
     let rel = sub3(p, line_origin);
     let proj = dot3(rel, line_dir);
@@ -251,7 +319,7 @@ pub fn recognize_brep_features(
                 if (0.05..=25.0).contains(&face.radius_mm) && neighbors.len() >= 2 =>
             {
                 let axis = normalize3(f32_to_f64_3(face.normal));
-                let height = bbox_span_along(face, axis);
+                let height = face_span_along(mesh, face, axis);
                 if height > 0.05 {
                     // A fillet blend is a partial cylindrical strip (typically ~90 deg = PI/2),
                     // NOT a full 360-degree bore or shaft.
@@ -300,7 +368,7 @@ pub fn recognize_brep_features(
         }
         let axis_dir = canonicalize_dir(f32_to_f64_3(face.normal));
         let axis_ref = f32_to_f64_3(face.axis_origin);
-        let (t_lo, t_hi) = bbox_projection_range(face, axis_ref, axis_dir);
+        let (t_lo, t_hi) = face_projection_range(mesh, face, axis_ref, axis_dir);
         let span = (t_hi - t_lo).max(0.0);
         if span < 0.1 {
             continue;
@@ -313,7 +381,7 @@ pub fn recognize_brep_features(
             let same_rad = (grp.radius_mm - face.radius_mm).abs() < 0.08;
             let same_axis = point_to_line_dist(axis_ref, grp.axis_ref, grp.axis_dir) < 0.15;
             if parallel && same_rad && same_axis {
-                let (gt_lo, gt_hi) = bbox_projection_range(face, grp.axis_ref, grp.axis_dir);
+                let (gt_lo, gt_hi) = face_projection_range(mesh, face, grp.axis_ref, grp.axis_dir);
                 let contiguous = gt_lo <= grp.t_max + 2.0 && gt_hi >= grp.t_min - 2.0;
                 if contiguous {
                     grp.face_ids.push(face.id);
@@ -351,7 +419,16 @@ pub fn recognize_brep_features(
         }
 
         // Determine through vs blind: check if any adjacent planar or conical bottom cap
-        // closes one end of the cylindrical bore.
+        // closes one end of the cylindrical bore. Distinguish true blind-hole bottoms cleanly
+        // from thin-walled sleeve annular end faces via:
+        // 1) radial extent staying strictly inside the bore radius (not extending out to R_outer),
+        // 2) outward normal pointing INTO the bore toward its midpoint (not outward into air).
+        let t_mid = 0.5 * (grp.t_min + grp.t_max);
+        let bore_mid = [
+            grp.axis_ref[0] + grp.axis_dir[0] * t_mid,
+            grp.axis_ref[1] + grp.axis_dir[1] * t_mid,
+            grp.axis_ref[2] + grp.axis_dir[2] * t_mid,
+        ];
         let mut has_bottom_cap = false;
         let cap_area_limit = std::f64::consts::PI * grp.radius_mm * grp.radius_mm * 1.35 + 1.0;
         let mut checked_neighbors: HashSet<u32> = HashSet::new();
@@ -366,10 +443,32 @@ pub fn recognize_brep_features(
                     };
                     let nb_c = f32_to_f64_3(nb.centroid);
                     let radial = point_to_line_dist(nb_c, grp.axis_ref, grp.axis_dir);
+                    let fits_inside_bore = if let Some((_r_min, r_max)) =
+                        face_radial_range_from_axis(mesh, nb, grp.axis_ref, grp.axis_dir)
+                    {
+                        r_max <= grp.radius_mm + 0.35
+                    } else {
+                        // Metadata-only fallback: reject if any circular edge has radius > bore radius
+                        let max_edge_r = face_edges
+                            .get(&nb_id)
+                            .map(|es| {
+                                es.iter()
+                                    .filter(|e| e.is_circular && e.radius_mm.is_finite())
+                                    .map(|e| e.radius_mm)
+                                    .fold(0.0_f64, f64::max)
+                            })
+                            .unwrap_or(0.0);
+                        max_edge_r <= grp.radius_mm + 0.25
+                    };
+                    if !fits_inside_bore {
+                        continue;
+                    }
                     if nb.is_planar {
                         let nb_n = normalize3(f32_to_f64_3(nb.normal));
                         let perp_to_axis = dot3(nb_n, grp.axis_dir).abs() > 0.95;
+                        let faces_into_bore = dot3(nb_n, sub3(bore_mid, nb_c)) > 0.0;
                         if perp_to_axis
+                            && faces_into_bore
                             && radial <= grp.radius_mm * 0.5 + 0.5
                             && nb.area_mm2 <= cap_area_limit
                         {
@@ -389,12 +488,7 @@ pub fn recognize_brep_features(
         }
 
         let is_through = !has_bottom_cap;
-        let t_mid = 0.5 * (grp.t_min + grp.t_max);
-        let axis_origin = [
-            grp.axis_ref[0] + grp.axis_dir[0] * t_mid,
-            grp.axis_ref[1] + grp.axis_dir[1] * t_mid,
-            grp.axis_ref[2] + grp.axis_dir[2] * t_mid,
-        ];
+        let axis_origin = bore_mid;
         let diameter_mm = 2.0 * grp.radius_mm;
         let label_de = if is_through {
             format!("Durchgangsbohrung Ø{diameter_mm:.1} × {depth_mm:.1} mm")
@@ -432,7 +526,7 @@ pub fn recognize_brep_features(
 
         if face.is_planar {
             let n = normalize3(f32_to_f64_3(face.normal));
-            let mut bevel_angles: Vec<f64> = Vec::new();
+            let mut bevel_neighbors: Vec<(f64, f64)> = Vec::new();
             for &nb_id in neighbors {
                 let Some(nb) = face_by_id.get(&nb_id) else {
                     continue;
@@ -440,12 +534,12 @@ pub fn recognize_brep_features(
                 if nb.is_planar {
                     let nn = normalize3(f32_to_f64_3(nb.normal));
                     let ang = dot3(n, nn).abs().clamp(0.0, 1.0).acos().to_degrees();
-                    if (25.0..=65.0).contains(&ang) {
-                        bevel_angles.push(ang);
+                    if (15.0..=75.0).contains(&ang) {
+                        bevel_neighbors.push((nb.area_mm2, ang));
                     }
                 }
             }
-            if bevel_angles.len() >= 2 {
+            if bevel_neighbors.len() >= 2 {
                 let max_edge = face_edges
                     .get(&face.id)
                     .and_then(|es| {
@@ -463,12 +557,18 @@ pub fn recognize_brep_features(
                     face.area_mm2.sqrt()
                 };
                 if (0.05..=20.0).contains(&width_mm) {
-                    let avg_angle = bevel_angles.iter().sum::<f64>() / (bevel_angles.len() as f64);
+                    // Use the real bevel angle measured against the primary (largest-area) neighbor
+                    // face rather than averaging complementary angles (which always collapses to 45 deg!).
+                    let real_angle = bevel_neighbors
+                        .iter()
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, ang)| *ang)
+                        .unwrap_or(45.0);
                     chamfer_face_ids.insert(face.id);
                     chamfers.push(RecognizedChamfer {
                         face_id: face.id,
                         width_mm,
-                        angle_deg: avg_angle,
+                        angle_deg: real_angle,
                         centroid: face.centroid,
                         area_mm2: face.area_mm2,
                     });
@@ -477,24 +577,73 @@ pub fn recognize_brep_features(
         } else if face.surface_type == SurfaceKind::Cone && neighbors.len() >= 2 {
             // Circular-edge chamfer produces a narrow conical frustum between a cylinder and plane.
             let axis = normalize3(f32_to_f64_3(face.normal));
-            let axial_span = bbox_span_along(face, axis);
-            let has_plane_nb = neighbors
+            let axial_span = face_span_along(mesh, face, axis);
+            let plane_nb = neighbors
                 .iter()
                 .filter_map(|id| face_by_id.get(id))
-                .any(|nb| nb.is_planar);
+                .find(|nb| nb.is_planar)
+                .copied();
             let has_cyl_nb = neighbors
                 .iter()
                 .filter_map(|id| face_by_id.get(id))
                 .any(|nb| nb.is_cylindrical);
-            if has_plane_nb && has_cyl_nb && (0.05..=15.0).contains(&axial_span) {
-                chamfer_face_ids.insert(face.id);
-                chamfers.push(RecognizedChamfer {
-                    face_id: face.id,
-                    width_mm: axial_span,
-                    angle_deg: 45.0,
-                    centroid: face.centroid,
-                    area_mm2: face.area_mm2,
-                });
+            if let (Some(p_nb), true) = (plane_nb, has_cyl_nb) {
+                if (0.05..=15.0).contains(&axial_span) {
+                    // Compute true conical bevel angle via face-normal projection against plane normal
+                    let plane_n = normalize3(f32_to_f64_3(p_nb.normal));
+                    let mut ang_sum = 0.0_f64;
+                    let mut ang_cnt = 0usize;
+                    if !mesh.normals.is_empty() && mesh.normals.len() == mesh.vert_face_ids.len() {
+                        for (vn, &fid) in mesh.normals.iter().zip(mesh.vert_face_ids.iter()) {
+                            if fid == face.id {
+                                let sn = normalize3(f32_to_f64_3(*vn));
+                                let a = dot3(sn, plane_n).abs().clamp(0.0, 1.0).acos().to_degrees();
+                                if a.is_finite() && (5.0..=85.0).contains(&a) {
+                                    ang_sum += a;
+                                    ang_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    let real_angle = if ang_cnt > 0 {
+                        ang_sum / (ang_cnt as f64)
+                    } else {
+                        // Fallback from circular boundary edge radii vs axial span
+                        let circ_r: Vec<f64> = face_edges
+                            .get(&face.id)
+                            .map(|es| {
+                                es.iter()
+                                    .filter(|e| {
+                                        e.is_circular
+                                            && e.radius_mm.is_finite()
+                                            && e.radius_mm > 0.0
+                                    })
+                                    .map(|e| e.radius_mm)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if circ_r.len() >= 2 {
+                            let r_min = circ_r.iter().copied().fold(f64::INFINITY, f64::min);
+                            let r_max = circ_r.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let dr = (r_max - r_min).abs();
+                            if dr > 1e-4 {
+                                (axial_span / dr).atan().to_degrees()
+                            } else {
+                                45.0
+                            }
+                        } else {
+                            45.0
+                        }
+                    };
+                    chamfer_face_ids.insert(face.id);
+                    chamfers.push(RecognizedChamfer {
+                        face_id: face.id,
+                        width_mm: axial_span,
+                        angle_deg: real_angle,
+                        centroid: face.centroid,
+                        area_mm2: face.area_mm2,
+                    });
+                }
             }
         }
     }
@@ -564,7 +713,9 @@ pub fn recognize_brep_features(
             let wall_c = f32_to_f64_3(w.centroid);
             let centroid_rise = dot3(sub3(wall_c, floor_c), n_floor);
             if centroid_rise > 0.25 {
-                let (_w_lo, w_hi) = bbox_projection_range(w, floor_c, n_floor);
+                // Project actual wall face vertices onto the floor normal so inclined pockets
+                // measure exact perpendicular depth without world-AABB inflation.
+                let (_w_lo, w_hi) = face_projection_range(mesh, w, floor_c, n_floor);
                 if w_hi > 0.5 {
                     rising_wall_ids.push(wid);
                     if w.is_planar {
@@ -838,6 +989,101 @@ mod tests {
                 .any(|p| (p.depth_mm - 8.0).abs() < 0.5 && p.wall_face_ids.len() >= 4),
             "expected 4-walled 8mm pocket, got: {:?}",
             rep.pockets
+        );
+    }
+
+    #[test]
+    fn wave4_thin_walled_sleeve_through_bore_and_real_asymmetric_chamfer_angle() {
+        // 1. Thin-walled sleeve (R_outer = 12 mm, R_inner = 10 mm, H = 30 mm):
+        // Annular end faces have centroid on the bore axis and area pi*(12^2-10^2) < pi*10^2,
+        // yet the bore is a THROUGH-bore, NOT a blind hole!
+        let mut sleeve = PartDocument::empty("ThinSleeve");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 12.0, false);
+        sk.add_circle(0.0, 0.0, 10.0, false);
+        let sk_id = sleeve.push_feature(
+            "SkSleeve",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        sleeve.push_feature(
+            "SleeveBody",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let out_s = sleeve.rebuild(0.25);
+        assert!(
+            !out_s.has_errors(),
+            "sleeve errors: {:?}",
+            out_s.diagnostics
+        );
+        let rep_s = recognize_brep_features(
+            out_s.solid.as_ref().unwrap(),
+            &out_s.mesh,
+            &out_s.detected_threads,
+        );
+        assert!(
+            rep_s
+                .holes
+                .iter()
+                .any(|h| (h.diameter_mm - 20.0).abs() < 0.3 && h.is_through),
+            "thin-walled sleeve inner bore must be classified as THROUGH-bore, got: {:?}",
+            rep_s.holes
+        );
+
+        // 2. Asymmetric chamfer (d1=2 mm, d2=4 mm -> ~26.57 deg / 63.43 deg, NOT fake 45 deg!)
+        let mut blk = PartDocument::empty("AsymChamferAngle");
+        let mut sk_b = Sketch2D::new();
+        sk_b.add_rectangle(0.0, 0.0, 60.0, 40.0, false);
+        let sk_b_id = blk.push_feature(
+            "SkBlk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_b,
+            },
+        );
+        blk.push_feature(
+            "Blk",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_b_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let pre = blk.rebuild(0.3).mesh;
+        let top_edge = pre
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] - 20.0).abs() < 0.1 && e.length_mm > 50.0)
+            .expect("top long edge");
+        blk.push_feature(
+            "AsymChamfer",
+            FeatureKind::AsymmetricChamfer {
+                edge_ids: vec![top_edge.id],
+                edge_signatures: Vec::new(),
+                dist1_mm: 2.0,
+                dist2_mm: 4.0,
+            },
+        );
+        let out_c = blk.rebuild(0.25);
+        let rep_c = recognize_brep_features(
+            out_c.solid.as_ref().unwrap(),
+            &out_c.mesh,
+            &out_c.detected_threads,
+        );
+        assert!(
+            rep_c.chamfers.iter().any(|c| (c.angle_deg - 45.0).abs() > 10.0),
+            "asymmetric chamfer must report real angle (~26.6 or ~63.4 deg), not averaged 45 deg: {:?}",
+            rep_c.chamfers
         );
     }
 }

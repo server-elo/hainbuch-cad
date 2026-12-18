@@ -265,25 +265,55 @@ impl DependencyGraph {
                 ..
             } => true,
             FeatureKind::Fillet {
-                edge_signatures, ..
+                edge_ids,
+                edge_signatures,
+                ..
             }
             | FeatureKind::Chamfer {
-                edge_signatures, ..
+                edge_ids,
+                edge_signatures,
+                ..
             }
             | FeatureKind::AsymmetricChamfer {
-                edge_signatures, ..
-            } => !edge_signatures.is_empty(),
+                edge_ids,
+                edge_signatures,
+                ..
+            } => !edge_ids.is_empty() || !edge_signatures.is_empty(),
             FeatureKind::Shell {
-                face_signatures, ..
+                remove_face_ids,
+                face_signatures,
+                ..
+            } => !remove_face_ids.is_empty() || !face_signatures.is_empty(),
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+                ..
+            } => !face_ids.is_empty() || !face_signatures.is_empty(),
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                ..
             }
-            | FeatureKind::DeleteFace {
-                face_signatures, ..
-            } => !face_signatures.is_empty(),
-            FeatureKind::Thread { face_signature, .. }
-            | FeatureKind::Knurl { face_signature, .. }
-            | FeatureKind::Groove { face_signature, .. }
-            | FeatureKind::MoveFace { face_signature, .. }
-            | FeatureKind::SplitFace { face_signature, .. } => face_signature.is_some(),
+            | FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Groove {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                ..
+            } => *face_id > 0 || face_signature.is_some(),
             _ => false,
         }
     }
@@ -406,14 +436,21 @@ impl DependencyGraph {
 
         let remaining_without_id: Vec<&FeatureNode> =
             features.iter().filter(|f| f.id != id).collect();
-        let mut has_solid_after_delete = false;
+        let mut has_active_solid_after_delete = false;
+        let mut has_any_solid_after_delete = false;
         let mut orphaned_body_mods: HashSet<FeatureId> = HashSet::new();
         for f in &remaining_without_id {
-            if !f.suppressed && Self::requires_base_body(&f.kind) && !has_solid_after_delete {
+            if Self::requires_base_body(&f.kind)
+                && ((!f.suppressed && !has_active_solid_after_delete)
+                    || (f.suppressed && !has_any_solid_after_delete))
+            {
                 orphaned_body_mods.insert(f.id);
             }
-            if !f.suppressed && Self::creates_base_solid(&f.kind) {
-                has_solid_after_delete = true;
+            if Self::creates_base_solid(&f.kind) {
+                has_any_solid_after_delete = true;
+                if !f.suppressed {
+                    has_active_solid_after_delete = true;
+                }
             }
         }
 
@@ -542,5 +579,75 @@ impl DependencyGraph {
             }
         }
         ordered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BasePlane, PartDocument, PlaneRef};
+    use hainbuch_sketch::Sketch2D;
+
+    #[test]
+    fn wave4_dag_enforces_structural_body_history_in_can_move_and_can_delete() {
+        let mut doc = PartDocument::empty("DagStructuralTest");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk_id = doc.push_feature(
+            "SkBase",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        let boss_id = doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let hole_id = doc.push_feature(
+            "Hole",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 0.0,
+                y_mm: 0.0,
+                diameter_mm: 8.0,
+                depth_mm: 20.0,
+                through_all: true,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: None,
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        let fillet_id = doc.push_feature(
+            "EdgeFillet",
+            FeatureKind::Fillet {
+                edge_ids: vec![1],
+                edge_signatures: Vec::new(),
+                radius_mm: 1.0,
+            },
+        );
+
+        // Topological edge_ids dependency blocks moving EdgeFillet before Hole AND deleting Hole
+        assert!(DependencyGraph::can_move(&doc.features, fillet_id, 2).is_err());
+        assert!(DependencyGraph::can_move(&doc.features, hole_id, 3).is_err());
+        assert!(DependencyGraph::can_delete(&doc.features, hole_id).is_err());
+
+        // Even when Hole & EdgeFillet are suppressed, deleting the sole Boss is blocked consistently
+        doc.feature_mut(hole_id).unwrap().suppressed = true;
+        doc.feature_mut(fillet_id).unwrap().suppressed = true;
+        assert!(DependencyGraph::can_move(&doc.features, hole_id, 0).is_err());
+        assert!(
+            DependencyGraph::can_delete(&doc.features, boss_id).is_err(),
+            "deleting sole base solid must be blocked even when downstream body-mods are suppressed"
+        );
     }
 }

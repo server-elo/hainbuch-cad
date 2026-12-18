@@ -829,36 +829,53 @@ impl PlaneFrame {
             .rotated_around_v(angle_v_deg)
     }
 
-    /// Constructs the exact symmetric midplane between two planar frames (supports both parallel
-    /// and angled planes; rejects degenerate coincident normals only when inputs are invalid).
+    /// Constructs the exact symmetric midplane between two planar frames (supports parallel,
+    /// anti-parallel, and angled planes; rejects degenerate/non-finite normals and guards against
+    /// `NaN`/`Inf` in `u_axis` so `u_axis`/`v_axis` are always finite and orthonormal).
     pub fn midplane(a: &Self, b: &Self) -> Option<Self> {
         let oa = DVec3::from_array(a.origin);
         let ob = DVec3::from_array(b.origin);
-        let na = DVec3::from_array(a.normal).normalize_or_zero();
-        let mut nb = DVec3::from_array(b.normal).normalize_or_zero();
-        if !oa.is_finite()
-            || !ob.is_finite()
-            || na.length_squared() < 0.5
-            || nb.length_squared() < 0.5
-        {
+        let raw_na = DVec3::from_array(a.normal);
+        let raw_nb = DVec3::from_array(b.normal);
+        if !oa.is_finite() || !ob.is_finite() || !raw_na.is_finite() || !raw_nb.is_finite() {
+            return None;
+        }
+        let na = raw_na.normalize_or_zero();
+        let mut nb = raw_nb.normalize_or_zero();
+        if na.length_squared() < 0.5 || nb.length_squared() < 0.5 {
             return None;
         }
         if na.dot(nb) < 0.0 {
             nb = -nb;
         }
         let n = (na + nb).normalize_or_zero();
-        if n.length_squared() < 0.5 {
+        if !n.is_finite() || n.length_squared() < 0.5 {
             return None;
         }
-        let origin = (oa + ob) * 0.5;
-        let cand_u = DVec3::from_array(a.u_axis);
-        let mut u = cand_u - n * cand_u.dot(n);
-        if u.length_squared() < 1e-6 {
+        let origin = oa * 0.5 + ob * 0.5;
+        if !origin.is_finite() {
+            return None;
+        }
+        let mut u = DVec3::ZERO;
+        for raw_u in [DVec3::from_array(a.u_axis), DVec3::from_array(b.u_axis)] {
+            if raw_u.is_finite() {
+                let proj = raw_u - n * raw_u.dot(n);
+                if proj.is_finite() && proj.length_squared() >= 1e-6 {
+                    u = proj;
+                    break;
+                }
+            }
+        }
+        if !u.is_finite() || u.length_squared() < 1e-6 {
             let fallback = if n.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
             u = fallback - n * fallback.dot(n);
         }
-        let u = u.normalize();
-        let v = n.cross(u).normalize();
+        let u = u.normalize_or_zero();
+        let v = n.cross(u).normalize_or_zero();
+        if !u.is_finite() || !v.is_finite() || u.length_squared() < 0.5 || v.length_squared() < 0.5
+        {
+            return None;
+        }
         Some(Self {
             origin: origin.to_array(),
             u_axis: u.to_array(),
@@ -4506,6 +4523,176 @@ mod tests {
         assert!(
             step_text.is_ascii(),
             "STEP AP214 output must remain strict ASCII"
+        );
+    }
+
+    #[test]
+    fn wave4_midplane_handles_antiparallel_parallel_and_nan_u_axis() {
+        // 1) Parallel planes
+        let top0 = PlaneFrame::top();
+        let top40 = PlaneFrame::top().offset(40.0);
+        let mp_par = PlaneFrame::midplane(&top0, &top40).expect("parallel midplane");
+        assert!((mp_par.origin[1] - 20.0).abs() < 1e-9);
+        assert!(mp_par.u_axis.iter().all(|v| v.is_finite()));
+        assert!(mp_par.v_axis.iter().all(|v| v.is_finite()));
+        assert!(mp_par.normal.iter().all(|v| v.is_finite()));
+
+        // 2) Anti-parallel planes (top normal +Y vs bottom normal -Y)
+        let bot40 = PlaneFrame {
+            origin: [0.0, 40.0, 0.0],
+            ..PlaneFrame::bottom()
+        };
+        let mp_anti = PlaneFrame::midplane(&top0, &bot40).expect("anti-parallel midplane");
+        assert!((mp_anti.origin[1] - 20.0).abs() < 1e-9);
+        assert!(mp_anti.normal[1].abs() > 0.999999);
+        let u = DVec3::from_array(mp_anti.u_axis);
+        let v = DVec3::from_array(mp_anti.v_axis);
+        let n = DVec3::from_array(mp_anti.normal);
+        assert!(u.is_finite() && v.is_finite() && n.is_finite());
+        assert!((u.length() - 1.0).abs() < 1e-9);
+        assert!((v.length() - 1.0).abs() < 1e-9);
+        assert!(u.dot(n).abs() < 1e-9);
+        assert!(v.dot(n).abs() < 1e-9);
+        assert!(u.dot(v).abs() < 1e-9);
+
+        // 3) NaN / Inf u_axis must NOT poison midplane u_axis/v_axis
+        let nan_u_a = PlaneFrame {
+            u_axis: [f64::NAN, 0.0, 0.0],
+            ..top0
+        };
+        let nan_u_b = PlaneFrame {
+            u_axis: [f64::INFINITY, 0.0, 0.0],
+            ..bot40
+        };
+        let mp_clean =
+            PlaneFrame::midplane(&nan_u_a, &nan_u_b).expect("midplane recovers from NaN u_axis");
+        let uc = DVec3::from_array(mp_clean.u_axis);
+        let vc = DVec3::from_array(mp_clean.v_axis);
+        let nc = DVec3::from_array(mp_clean.normal);
+        assert!(uc.is_finite() && vc.is_finite() && nc.is_finite());
+        assert!((uc.length() - 1.0).abs() < 1e-9);
+        assert!((vc.length() - 1.0).abs() < 1e-9);
+        assert!(uc.dot(nc).abs() < 1e-9);
+        assert!(vc.dot(nc).abs() < 1e-9);
+
+        // 4) Degenerate / NaN normals must return None cleanly
+        let zero_n = PlaneFrame {
+            normal: [0.0, 0.0, 0.0],
+            ..top0
+        };
+        let nan_n = PlaneFrame {
+            normal: [f64::NAN, 1.0, 0.0],
+            ..top0
+        };
+        assert!(PlaneFrame::midplane(&zero_n, &top40).is_none());
+        assert!(PlaneFrame::midplane(&top0, &nan_n).is_none());
+    }
+
+    #[test]
+    fn wave4_boolean_finalize_unify_and_per_solid_volume_guards() {
+        // 1) Coplanar boolean fuse exercises finalize_boolean_result + unify_same_domain_guarded(known_v_old):
+        //    adjacent identical 20x20x20 cubes should unify cleanly while preserving exact volume (16_000 mm^3)
+        let left = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).expect("left");
+        let right = BrepSolid::make_box([20.0, 20.0, 20.0], [20.0, 0.0, 0.0]).expect("right");
+        let fused = left.fuse(&right).expect("coplanar fuse");
+        let props = fused.mass_properties();
+        assert!(
+            (props.volume_mm3 - 16_000.0).abs() < 1e-3,
+            "unexpected fused volume: {}",
+            props.volume_mm3
+        );
+        // UnifySameDomain should merge coplanar faces back to 6 faces on the 40x20x20 prism
+        let mesh = fused.tessellate(0.2, 0.25);
+        assert_eq!(
+            mesh.faces.len(),
+            6,
+            "coplanar fused box should unify to 6 faces"
+        );
+
+        // 2) Multi-solid cut (splitting a bar into two disjoint positive solids) passes per-solid volume checks
+        let bar = BrepSolid::make_box([60.0, 10.0, 10.0], [0.0, 0.0, 0.0]).expect("bar");
+        let slot = BrepSolid::make_box([10.0, 20.0, 20.0], [25.0, -5.0, -5.0]).expect("slot");
+        let split = bar.cut(&slot).expect("split cut produces two valid solids");
+        let split_vol = split.mass_properties().volume_mm3;
+        assert!(
+            (split_vol - 5_000.0).abs() < 1e-2,
+            "split bar volume should be 5000 mm^3, got {split_vol}"
+        );
+
+        // 3) Degenerate empty cut (cutting a solid completely away) is cleanly rejected
+        let full_cover =
+            BrepSolid::make_box([80.0, 30.0, 30.0], [-10.0, -10.0, -10.0]).expect("cover");
+        let err = bar
+            .cut(&full_cover)
+            .err()
+            .expect("empty boolean cut must fail cleanly");
+        assert!(
+            matches!(
+                err.code,
+                KernelErrorCode::NoSolid
+                    | KernelErrorCode::ZeroVolume
+                    | KernelErrorCode::OperationFailed
+            ),
+            "unexpected error code for empty cut: {:?}",
+            err.code
+        );
+
+        // 4) Draft angle works cleanly on valid solid and rejects invalid angles/planes
+        let drafted = left
+            .draft(PlaneFrame::top(), 5.0)
+            .expect("valid 5-deg draft on box");
+        assert!(drafted.mass_properties().volume_mm3 > 1000.0);
+        assert!(left.draft(PlaneFrame::top(), 89.0).is_err());
+        assert!(left.draft(PlaneFrame::top(), f64::NAN).is_err());
+    }
+
+    #[test]
+    fn wave4_tilted_circle_projection_uses_strict_normal_threshold() {
+        // Cylinder along +Y with radius 25 mm, height 20 mm -> top face is circular in XZ plane (normal +Y).
+        let cyl = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 25.0, 20.0, false)
+            .expect("cylinder");
+        let mesh = cyl.tessellate(0.2, 0.25);
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.99 && f.centroid[1] > 19.0)
+            .expect("top circular face");
+
+        // 1) Coplanar projection (0° tilt, dot == 1.0 > 0.999999) -> exact analytical Circle
+        let coplanar_curves =
+            cyl.project_face_boundary_2d(top_face.id, PlaneFrame::top().offset(20.0));
+        assert!(
+            coplanar_curves
+                .iter()
+                .any(|c| matches!(c, ProjectedCurve2D::Circle { radius, .. } if (*radius - 25.0).abs() < 1e-4)),
+            "coplanar circular face must project as exact Circle, got {coplanar_curves:?}"
+        );
+
+        // 2) Slightly tilted plane (5° tilt -> cos(5°) ≈ 0.9962, previously > 0.99 but now <= 0.999999!):
+        //    must project as discretized ellipse polyline (Line segments), NOT a distorted Circle!
+        let tilted_plane = PlaneFrame::top().offset(20.0).rotated_around_u(5.0);
+        let tilted_curves = cyl.project_face_boundary_2d(top_face.id, tilted_plane);
+        assert!(
+            !tilted_curves.is_empty(),
+            "5-deg tilted circle projection must produce polyline segments"
+        );
+        assert!(
+            tilted_curves
+                .iter()
+                .all(|c| matches!(c, ProjectedCurve2D::Line { .. })),
+            "5-deg tilted circle must discretize as ellipse polyline, not distorted Circle: {tilted_curves:?}"
+        );
+        // Verify minor axis foreshortening matches cos(5°) * 25 mm
+        let mut max_v = 0.0_f64;
+        for c in &tilted_curves {
+            if let ProjectedCurve2D::Line { start, end } = *c {
+                max_v = max_v.max(start[1].abs()).max(end[1].abs());
+            }
+        }
+        let expected_minor = 25.0 * 5.0_f64.to_radians().cos();
+        assert!(
+            (max_v - expected_minor).abs() < 0.15,
+            "tilted circle projected minor semi-axis {max_v} should match cos(5°)*25={expected_minor}"
         );
     }
 }

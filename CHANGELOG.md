@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v4.7.0] - 2026-12-18
+
+### Security
+- **MCP Agent Sandbox & Strict Parameter Validation (`hainbuch-agent`):**
+  - Canonicalized embedded `ImportedStep` and assembly `StepFile` paths in-place under `--workspace-root` so relative or uncanonicalized paths cannot escape the workspace sandbox.
+  - Explicitly permitted each session's private `.hcproj` extraction temp directory inside `resolve_sandboxed_path`, enabling seamless opening and re-saving of `.hcproj` project packages with bundled STEP assemblies under `--workspace-root`.
+  - Added strict `u32` ID validation in `cad_direct_edit` (`delete_face` `face_ids`) and `cad_edit_sketch` (`remove_entity_ids`), rejecting negative, fractional, non-integer, or out-of-range values with clear diagnostics.
+  - Cleared stale assembly and rebuild caches cleanly in `cad_new_part` and `cad_motion_study`.
+
+### Fixed
+- **2D Sketch Solver & Geometry Engine (`hainbuch-sketch`, `hainbuch-kernel`):**
+  - Replaced floating-point partial angle sorting in `extract_profiles` with strict total angle ordering (`u64` quantized modulo 2*pi + `f64::total_cmp`) to prevent boundary-angle panics or corrupted face loops.
+  - Rejected collinear / 0-degree degenerate segments in `fillet_corner` and `chamfer_corner`, preserved axisymmetric arc sweep orientation in `mirror_all`, eliminated floating-point cancellation in `add_arc_3pt` / `add_projected_entities` circumcircle computation, bounded solver writeback with `MAX_SKETCH_DIM_MM`, and guarded pattern spacing/coordinate inputs.
+  - Tightened tilted-circle projection alignment threshold to `0.999999`, added per-solid volume validation in `finalize_boolean_result` with pre-computed `known_v_old` in `unify_same_domain_guarded`, added `IsNull()` guards in `apply_draft_angle`, guarded `PlaneFrame::midplane` against anti-parallel/degenerate `NaN` axes, and added `VCPKG_ROOT` + `TKernel` probing in `build.rs`.
+- **FEM, CAM, Assembly Kinematics & Core Persistence (`hainbuch-core`):**
+  - Fixed Voxel-Hex8 FEM lockstep pruning (`elems`, `elem_nodes`, `visited`, `node_map`), anchored-node filtering, and CSR diagonal assembly; restricted `AutoConformalTet4` modal fallback strictly to Gmsh meshing failures so invalid boundary conditions are never silently swallowed.
+  - Hardened CNC postprocessors: Fanuc 3+2 emits `G53.1` after `G68.2` and rotary home reset after `G69`; Siemens 840D emits modal feed `F...` before `CYCLE83`; postprocessor validator blocks any `G53.1` leak in Siemens 840D or Heidenhain TNC output.
+  - Implemented exact Swing-Twist decomposition (`shaft_spin_angle`) for `MateKind::GearRatio` in both assembly solving and motion studies, plus atomic temp-file-and-rename persistence and finite quaternion/ID validation in `AssemblyDocument` and `DrawingDocument`.
+  - Added baseline parameter reset (`config_baseline_parameters`) on configuration switches, unified mirrored/patterned thread & knurl callout updates (including RH/LH mirroring) across 2D drawings and CAM, extended internal sweep cutter spines by `0.5 mm`, sharpened feature recognition (`featureworks` blind-hole vs. sleeve discrimination, face-normal chamfer/pocket measurements, inclined-shaft thread detection), enforced structural DAG rules in `can_move`/`can_delete`, verified `.hcproj` `history/revisions.json` integrity, and added owner-token lockfile safety in `live_sync`.
+- **Desktop App Unification, Overlay Cleanup & Undo Hygiene (`hainbuch-app`):**
+  - Unified `OpenHcad`, `OpenProjectPackage`, Task Pane file explorer, and CLI startup file opening into `open_part_or_project_path(&mut self, path: &Path)` supporting `.hcad`/`.hcpart`, `.hcproj`, `.hcasm`, `.step`/`.stp`, `.iges`/`.igs`, `.brep`/`.brp`, and `.stl`.
+  - Added unified `clear_analysis_overlays(&mut self)` clearing FEM heatmap/results, modal overlay, CAM toolpath overlay, geometry/feature-recognition modal report, section view, pending command, and extracted `.hcproj` temp directories on every document switch (`NewEmptyPart`, `LoadSampleFlange`, `open_part_or_project_path`, live-sync replace, and autosave restore).
+  - Eliminated phantom Undo snapshots on blocked/failed feature deletions, no-op/failed configuration switches, and failed suppress/delete operations.
+- **Web CAD State Guards & German Input Support (`hainbuch-web`):**
+  - Clamped `doc.rollback_count <= doc.features.len()` across backend `POST /api/doc` and frontend feature deletion paths.
+  - Added monotonic request-sequence guards for async CAM, preset loading, and Section-View requests, synchronized 3D deselect face/edge signatures, and added German decimal comma support in `parseMultiDim`.
+
+### Changed
+- **Portable Linux `DT_RUNPATH` & Verified macOS Release Packaging (`.github/workflows/build-windows.yml`, `installer/hainbuch-cad.nsi`):**
+  - Upgraded Linux release packaging (`build-linux`) with `patchelf`, an explicit base-system `SYSTEM_LIB_PREFIXES` allowlist bundling all non-system shared libraries (OCCT, Gmsh, TBB, FreeImage, codecs) into `lib/`, embedded `$ORIGIN/../lib` & `$ORIGIN` `DT_RUNPATH` entries, strict `ldd` verification **without `LD_LIBRARY_PATH`**, native 512x512 `assets/HainbuchCAD.png`, and a portable `install-desktop.sh` installer script.
+  - Added strict pre-`codesign` `otool -L` relocation verification in `build-macos` guaranteeing zero `/opt/homebrew/` or `/usr/local/` references remain across `Contents/MacOS/` and `Contents/Frameworks/`.
+  - Updated default NSIS `PRODUCT_VERSION` in `installer/hainbuch-cad.nsi` to `4.7.0`.
+
+---
+
 ## [v4.6.0] - 2026-12-17
 
 ### Security

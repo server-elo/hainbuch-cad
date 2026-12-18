@@ -841,50 +841,56 @@ impl Sketch2D {
         added
     }
 
-    /// Mirrors all non-construction entities across the Y-axis (`mirror_x = true`: `x -> -x`)
-    /// or across the X-axis (`mirror_x = false`: `y -> -y`).
+    /// Mirrors all non-construction entities across the Y-axis (`mirror_across_y_axis = true`: `x -> -x`)
+    /// or across the X-axis (`mirror_across_y_axis = false`: `y -> -y`).
+    /// Preserves axisymmetric entities without creating overlapping duplicates, and correctly reflects
+    /// half-circle / off-axis arcs by reflecting endpoints and swapping sweep orientation.
     pub fn mirror_all(&mut self, mirror_across_y_axis: bool) -> usize {
+        const AXIS_TOL: f64 = 1e-4;
         let snapshot = self.entities.clone();
+        let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
+            .iter()
+            .filter_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+                _ => None,
+            })
+            .collect();
         let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
         let mut added = 0;
 
         let map_xy = |x: f64, y: f64| -> (f64, f64) {
-            if mirror_across_y_axis {
+            let (mx, my) = if mirror_across_y_axis {
                 (-x, y)
             } else {
                 (x, -y)
-            }
+            };
+            (
+                if mx == 0.0 { 0.0 } else { mx },
+                if my == 0.0 { 0.0 } else { my },
+            )
         };
+        let pt_dist = |a: [f64; 2], b: [f64; 2]| -> f64 { (a[0] - b[0]).hypot(a[1] - b[1]) };
 
-        // Mirror points referenced by lines/arcs first
-        let mut line_arc_pts: HashSet<EntityId> = HashSet::new();
-        for ent in &snapshot {
-            if ent.is_construction() {
-                continue;
+        let get_or_mirror_pt = |sk: &mut Sketch2D,
+                                pt_map: &mut HashMap<EntityId, EntityId>,
+                                pid: EntityId|
+         -> Option<EntityId> {
+            if let Some(&mapped) = pt_map.get(&pid) {
+                return Some(mapped);
             }
-            match *ent {
-                SketchEntity::Line { start, end, .. } => {
-                    line_arc_pts.insert(start);
-                    line_arc_pts.insert(end);
-                }
-                SketchEntity::Arc {
-                    center, start, end, ..
-                } => {
-                    line_arc_pts.insert(center);
-                    line_arc_pts.insert(start);
-                    line_arc_pts.insert(end);
-                }
-                _ => {}
+            let [x, y] = *pt_snapshot.get(&pid)?;
+            if !is_valid_coord(x) || !is_valid_coord(y) {
+                return None;
             }
-        }
-
-        for pid in line_arc_pts {
-            if let Some([x, y]) = self.point_coords(pid) {
-                let (mx, my) = map_xy(x, y);
-                let new_pid = self.add_point(mx, my, false);
-                pt_map.insert(pid, new_pid);
-            }
-        }
+            let (mx, my) = map_xy(x, y);
+            let mapped = if (mx - x).abs() <= AXIS_TOL && (my - y).abs() <= AXIS_TOL {
+                pid
+            } else {
+                sk.add_point(mx, my, false)
+            };
+            pt_map.insert(pid, mapped);
+            Some(mapped)
+        };
 
         for ent in snapshot {
             if ent.is_construction() {
@@ -892,9 +898,12 @@ impl Sketch2D {
             }
             match ent {
                 SketchEntity::Circle { center, radius, .. } => {
-                    if let Some([cx, cy]) = self.point_coords(center) {
+                    if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
+                        if !is_valid_coord(cx) || !is_valid_coord(cy) || !is_valid_pos_dim(radius) {
+                            continue;
+                        }
                         let (mx, my) = map_xy(cx, cy);
-                        if (mx - cx).abs() > 1e-4 || (my - cy).abs() > 1e-4 {
+                        if (mx - cx).abs() > AXIS_TOL || (my - cy).abs() > AXIS_TOL {
                             self.add_circle(mx, my, radius, false);
                             added += 1;
                         }
@@ -907,8 +916,11 @@ impl Sketch2D {
                     height,
                     ..
                 } => {
+                    if !is_valid_rectangle(cx, cy, width, height) {
+                        continue;
+                    }
                     let (mx, my) = map_xy(cx, cy);
-                    if (mx - cx).abs() > 1e-4 || (my - cy).abs() > 1e-4 {
+                    if (mx - cx).abs() > AXIS_TOL || (my - cy).abs() > AXIS_TOL {
                         self.add_rectangle(mx, my, width, height, false);
                         added += 1;
                     }
@@ -921,15 +933,43 @@ impl Sketch2D {
                     width,
                     ..
                 } => {
+                    if !is_valid_slot(x1, y1, x2, y2, width) {
+                        continue;
+                    }
                     let (mx1, my1) = map_xy(x1, y1);
                     let (mx2, my2) = map_xy(x2, y2);
-                    self.add_slot(mx1, my1, mx2, my2, width, false);
-                    added += 1;
+                    let same_dir = pt_dist([mx1, my1], [x1, y1]) <= AXIS_TOL
+                        && pt_dist([mx2, my2], [x2, y2]) <= AXIS_TOL;
+                    let swap_dir = pt_dist([mx1, my1], [x2, y2]) <= AXIS_TOL
+                        && pt_dist([mx2, my2], [x1, y1]) <= AXIS_TOL;
+                    if !same_dir && !swap_dir {
+                        self.add_slot(mx1, my1, mx2, my2, width, false);
+                        added += 1;
+                    }
                 }
                 SketchEntity::Line { start, end, .. } => {
-                    if let (Some(&ns), Some(&ne)) = (pt_map.get(&start), pt_map.get(&end)) {
-                        self.add_line(ns, ne, false);
-                        added += 1;
+                    if let (Some(&s), Some(&e)) = (pt_snapshot.get(&start), pt_snapshot.get(&end)) {
+                        if !is_valid_xy(s) || !is_valid_xy(e) {
+                            continue;
+                        }
+                        let (msx, msy) = map_xy(s[0], s[1]);
+                        let (mex, mey) = map_xy(e[0], e[1]);
+                        let ms = [msx, msy];
+                        let me = [mex, mey];
+                        let same_seg = (pt_dist(ms, s) <= AXIS_TOL && pt_dist(me, e) <= AXIS_TOL)
+                            || (pt_dist(ms, e) <= AXIS_TOL && pt_dist(me, s) <= AXIS_TOL);
+                        if same_seg {
+                            continue;
+                        }
+                        if let (Some(ns), Some(ne)) = (
+                            get_or_mirror_pt(self, &mut pt_map, start),
+                            get_or_mirror_pt(self, &mut pt_map, end),
+                        ) {
+                            if ns != ne {
+                                self.add_line(ns, ne, false);
+                                added += 1;
+                            }
+                        }
                     }
                 }
                 SketchEntity::Arc {
@@ -939,11 +979,61 @@ impl Sketch2D {
                     ccw,
                     ..
                 } => {
-                    if let (Some(&nc), Some(&ns), Some(&ne)) =
-                        (pt_map.get(&center), pt_map.get(&start), pt_map.get(&end))
-                    {
-                        self.add_arc(nc, ns, ne, !ccw, false);
-                        added += 1;
+                    if let (Some(&c), Some(&s), Some(&e)) = (
+                        pt_snapshot.get(&center),
+                        pt_snapshot.get(&start),
+                        pt_snapshot.get(&end),
+                    ) {
+                        if !is_valid_xy(c) || !is_valid_xy(s) || !is_valid_xy(e) {
+                            continue;
+                        }
+                        let mid = arc_midpoint(c, s, e, ccw);
+                        if !is_valid_xy(mid) {
+                            continue;
+                        }
+                        let (mcx, mcy) = map_xy(c[0], c[1]);
+                        let (msx, msy) = map_xy(s[0], s[1]);
+                        let (mex, mey) = map_xy(e[0], e[1]);
+                        let (mmx, mmy) = map_xy(mid[0], mid[1]);
+                        let mc = [mcx, mcy];
+                        let ms = [msx, msy];
+                        let me = [mex, mey];
+                        let mmid = [mmx, mmy];
+
+                        // Preserve axisymmetric arcs that map onto themselves without duplicating.
+                        // Half-circles whose endpoints lie on the mirror axis have mmid != mid,
+                        // so they are NOT skipped and mirror cleanly into the opposite semicircle.
+                        let endpoints_invariant = (pt_dist(ms, s) <= AXIS_TOL
+                            && pt_dist(me, e) <= AXIS_TOL)
+                            || (pt_dist(ms, e) <= AXIS_TOL && pt_dist(me, s) <= AXIS_TOL);
+                        if pt_dist(mc, c) <= AXIS_TOL
+                            && pt_dist(mmid, mid) <= AXIS_TOL
+                            && endpoints_invariant
+                        {
+                            continue;
+                        }
+
+                        if let (Some(nc), Some(ns), Some(ne)) = (
+                            get_or_mirror_pt(self, &mut pt_map, center),
+                            get_or_mirror_pt(self, &mut pt_map, start),
+                            get_or_mirror_pt(self, &mut pt_map, end),
+                        ) {
+                            if ns == ne {
+                                continue;
+                            }
+                            // Reflection reverses orientation: choose sweep whose midpoint matches
+                            // the exact reflected midpoint (swapping !ccw for reflections).
+                            let swapped_mid = arc_midpoint(mc, ms, me, !ccw);
+                            let kept_mid = arc_midpoint(mc, ms, me, ccw);
+                            let mirrored_ccw =
+                                if pt_dist(swapped_mid, mmid) <= pt_dist(kept_mid, mmid) {
+                                    !ccw
+                                } else {
+                                    ccw
+                                };
+                            self.add_arc(nc, ns, ne, mirrored_ccw, false);
+                            added += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -1062,6 +1152,8 @@ impl Sketch2D {
     }
 
     /// Adds an exact analytical 3-point circular arc through `(x1, y1) -> (xm, ym) -> (x2, y2)`.
+    /// Translates coordinates relative to `(x1, y1)` before solving the 2x2 circumcenter system
+    /// to avoid catastrophic floating-point cancellation at large coordinates.
     #[allow(clippy::too_many_arguments)]
     pub fn add_arc_3pt(
         &mut self,
@@ -1073,21 +1165,10 @@ impl Sketch2D {
         y2: f64,
         construction: bool,
     ) -> Option<EntityId> {
-        let d = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym));
-        if d.abs() < 1e-6 {
+        let ([cx, cy], r, ccw) = circumcircle_3pt([x1, y1], [xm, ym], [x2, y2])?;
+        if !r.is_finite() || !(0.05..=50_000.0).contains(&r) {
             return None;
         }
-        let s1 = x1 * x1 + y1 * y1;
-        let sm = xm * xm + ym * ym;
-        let s2 = x2 * x2 + y2 * y2;
-        let cx = (s1 * (ym - y2) + sm * (y2 - y1) + s2 * (y1 - ym)) / d;
-        let cy = (s1 * (x2 - xm) + sm * (x1 - x2) + s2 * (xm - x1)) / d;
-        let r = ((x1 - cx).powi(2) + (y1 - cy).powi(2)).sqrt();
-        if !r.is_finite() || r < 0.05 || r > 50_000.0 {
-            return None;
-        }
-        let cross = (xm - x1) * (y2 - y1) - (ym - y1) * (x2 - x1);
-        let ccw = cross > 0.0;
         let pc = self.add_point(cx, cy, false);
         let ps = self.add_point(x1, y1, false);
         let pe = self.add_point(x2, y2, false);
@@ -1467,7 +1548,7 @@ impl Sketch2D {
                 _ => {}
             }
         }
-        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        ts.sort_by(|x, y| x.total_cmp(y));
         ts.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
 
         if ts.len() <= 2 {
@@ -1648,24 +1729,38 @@ impl Sketch2D {
         lines
     }
 
-    /// Creates a tangent 2D sketch fillet arc between two lines sharing a corner vertex.
-    pub fn fillet_corner(
+    /// Creates a tangent 2D sketch fillet arc between two lines sharing a corner vertex,
+    /// returning a descriptive error when the lines are parallel, collinear, 0°, or degenerate.
+    pub fn try_fillet_corner(
         &mut self,
         line_a: EntityId,
         line_b: EntityId,
         radius: f64,
-    ) -> Option<EntityId> {
-        if radius <= 1e-4 {
-            return None;
+    ) -> Result<EntityId, String> {
+        if line_a == line_b {
+            return Err("Fillet requires two distinct lines".to_string());
         }
-        let (a_s, a_e) = self.entities.iter().find_map(|e| match *e {
-            SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
-            _ => None,
-        })?;
-        let (b_s, b_e) = self.entities.iter().find_map(|e| match *e {
-            SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
-            _ => None,
-        })?;
+        if !is_valid_pos_dim(radius) {
+            return Err(
+                "Fillet radius must be finite, > 1e-4 mm, and <= MAX_SKETCH_DIM_MM".to_string(),
+            );
+        }
+        let (a_s, a_e) = self
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+                _ => None,
+            })
+            .ok_or_else(|| "First line entity not found".to_string())?;
+        let (b_s, b_e) = self
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+                _ => None,
+            })
+            .ok_or_else(|| "Second line entity not found".to_string())?;
 
         let (shared, other_a, other_b) = if a_s == b_s {
             (a_s, a_e, b_e)
@@ -1676,27 +1771,52 @@ impl Sketch2D {
         } else if a_e == b_e {
             (a_e, a_s, b_s)
         } else {
-            return None;
+            return Err("Lines do not share a corner vertex".to_string());
         };
 
-        let v = self.point_coords(shared)?;
-        let pa = self.point_coords(other_a)?;
-        let pb = self.point_coords(other_b)?;
+        let v = self
+            .point_coords(shared)
+            .ok_or_else(|| "Shared corner point not found".to_string())?;
+        let pa = self
+            .point_coords(other_a)
+            .ok_or_else(|| "Line A endpoint not found".to_string())?;
+        let pb = self
+            .point_coords(other_b)
+            .ok_or_else(|| "Line B endpoint not found".to_string())?;
+        if !is_valid_xy(v) || !is_valid_xy(pa) || !is_valid_xy(pb) {
+            return Err("Corner coordinates must be finite and within sketch bounds".to_string());
+        }
 
         let da = [pa[0] - v[0], pa[1] - v[1]];
         let db = [pb[0] - v[0], pb[1] - v[1]];
-        let la = (da[0] * da[0] + da[1] * da[1]).sqrt();
-        let lb = (db[0] * db[0] + db[1] * db[1]).sqrt();
-        if la < 1e-6 || lb < 1e-6 {
-            return None;
+        let la = da[0].hypot(da[1]);
+        let lb = db[0].hypot(db[1]);
+        if !la.is_finite() || !lb.is_finite() || la < 1e-6 || lb < 1e-6 {
+            return Err("Cannot fillet degenerate zero-length line segment".to_string());
         }
         let ua = [da[0] / la, da[1] / la];
         let ub = [db[0] / lb, db[1] / lb];
-        let dot = (ua[0] * ub[0] + ua[1] * ub[1]).clamp(-0.9999, 0.9999);
+        let cross = ua[0] * ub[1] - ua[1] * ub[0];
+        if !cross.is_finite() || cross.abs() < 1e-9 {
+            return Err(
+                "Cannot fillet parallel, collinear, or 0° overlapping segments (|cross| < 1e-9)"
+                    .to_string(),
+            );
+        }
+        let dot = (ua[0] * ub[0] + ua[1] * ub[1]).clamp(-1.0, 1.0);
         let half_angle = dot.acos() * 0.5;
-        let trim_dist = radius / half_angle.tan();
-        if trim_dist >= la * 0.95 || trim_dist >= lb * 0.95 {
-            return None;
+        let tan_half = half_angle.tan();
+        let sin_half = half_angle.sin();
+        if !tan_half.is_finite()
+            || !sin_half.is_finite()
+            || tan_half.abs() < 1e-9
+            || sin_half.abs() < 1e-9
+        {
+            return Err("Corner angle is degenerate for fillet".to_string());
+        }
+        let trim_dist = radius / tan_half;
+        if !trim_dist.is_finite() || trim_dist >= la * 0.95 || trim_dist >= lb * 0.95 {
+            return Err("Fillet radius exceeds available segment length".to_string());
         }
 
         let ta = [v[0] + ua[0] * trim_dist, v[1] + ua[1] * trim_dist];
@@ -1704,15 +1824,18 @@ impl Sketch2D {
 
         // Bisector direction toward arc center
         let bis = [ua[0] + ub[0], ua[1] + ub[1]];
-        let blen = (bis[0] * bis[0] + bis[1] * bis[1]).sqrt();
-        if blen < 1e-9 {
-            return None;
+        let blen = bis[0].hypot(bis[1]);
+        if !blen.is_finite() || blen < 1e-9 {
+            return Err("Degenerate corner bisector".to_string());
         }
-        let center_dist = radius / half_angle.sin();
+        let center_dist = radius / sin_half;
         let center_xy = [
             v[0] + (bis[0] / blen) * center_dist,
             v[1] + (bis[1] / blen) * center_dist,
         ];
+        if !is_valid_xy(ta) || !is_valid_xy(tb) || !is_valid_xy(center_xy) {
+            return Err("Computed fillet geometry exceeds sketch bounds".to_string());
+        }
 
         let p_ta = self.add_point(ta[0], ta[1], false);
         let p_tb = self.add_point(tb[0], tb[1], false);
@@ -1740,27 +1863,51 @@ impl Sketch2D {
         let v1 = [ta[0] - center_xy[0], ta[1] - center_xy[1]];
         let v2 = [tb[0] - center_xy[0], tb[1] - center_xy[1]];
         let ccw = (v1[0] * v2[1] - v1[1] * v2[0]) > 0.0;
-        Some(self.add_arc(p_c, p_ta, p_tb, ccw, false))
+        Ok(self.add_arc(p_c, p_ta, p_tb, ccw, false))
     }
 
-    /// Creates a 2D sketch chamfer between two lines sharing a corner vertex.
-    pub fn chamfer_corner(
+    /// Creates a tangent 2D sketch fillet arc between two lines sharing a corner vertex.
+    pub fn fillet_corner(
+        &mut self,
+        line_a: EntityId,
+        line_b: EntityId,
+        radius: f64,
+    ) -> Option<EntityId> {
+        self.try_fillet_corner(line_a, line_b, radius).ok()
+    }
+
+    /// Creates a 2D sketch chamfer between two lines sharing a corner vertex,
+    /// returning a descriptive error when the lines are parallel, collinear, 0°, or degenerate.
+    pub fn try_chamfer_corner(
         &mut self,
         line_a: EntityId,
         line_b: EntityId,
         dist: f64,
-    ) -> Option<EntityId> {
-        if dist <= 1e-4 {
-            return None;
+    ) -> Result<EntityId, String> {
+        if line_a == line_b {
+            return Err("Chamfer requires two distinct lines".to_string());
         }
-        let (a_s, a_e) = self.entities.iter().find_map(|e| match *e {
-            SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
-            _ => None,
-        })?;
-        let (b_s, b_e) = self.entities.iter().find_map(|e| match *e {
-            SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
-            _ => None,
-        })?;
+        if !is_valid_pos_dim(dist) {
+            return Err(
+                "Chamfer distance must be finite, > 1e-4 mm, and <= MAX_SKETCH_DIM_MM".to_string(),
+            );
+        }
+        let (a_s, a_e) = self
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Line { id, start, end, .. } if id == line_a => Some((start, end)),
+                _ => None,
+            })
+            .ok_or_else(|| "First line entity not found".to_string())?;
+        let (b_s, b_e) = self
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Line { id, start, end, .. } if id == line_b => Some((start, end)),
+                _ => None,
+            })
+            .ok_or_else(|| "Second line entity not found".to_string())?;
 
         let (shared, other_a, other_b) = if a_s == b_s {
             (a_s, a_e, b_e)
@@ -1771,22 +1918,50 @@ impl Sketch2D {
         } else if a_e == b_e {
             (a_e, a_s, b_s)
         } else {
-            return None;
+            return Err("Lines do not share a corner vertex".to_string());
         };
 
-        let v = self.point_coords(shared)?;
-        let pa = self.point_coords(other_a)?;
-        let pb = self.point_coords(other_b)?;
-        let da = [pa[0] - v[0], pa[1] - v[1]];
-        let db = [pb[0] - v[0], pb[1] - v[1]];
-        let la = (da[0] * da[0] + da[1] * da[1]).sqrt();
-        let lb = (db[0] * db[0] + db[1] * db[1]).sqrt();
-        if dist >= la * 0.95 || dist >= lb * 0.95 {
-            return None;
+        let v = self
+            .point_coords(shared)
+            .ok_or_else(|| "Shared corner point not found".to_string())?;
+        let pa = self
+            .point_coords(other_a)
+            .ok_or_else(|| "Line A endpoint not found".to_string())?;
+        let pb = self
+            .point_coords(other_b)
+            .ok_or_else(|| "Line B endpoint not found".to_string())?;
+        if !is_valid_xy(v) || !is_valid_xy(pa) || !is_valid_xy(pb) {
+            return Err("Corner coordinates must be finite and within sketch bounds".to_string());
         }
 
-        let p_ta = self.add_point(v[0] + da[0] / la * dist, v[1] + da[1] / la * dist, false);
-        let p_tb = self.add_point(v[0] + db[0] / lb * dist, v[1] + db[1] / lb * dist, false);
+        let da = [pa[0] - v[0], pa[1] - v[1]];
+        let db = [pb[0] - v[0], pb[1] - v[1]];
+        let la = da[0].hypot(da[1]);
+        let lb = db[0].hypot(db[1]);
+        if !la.is_finite() || !lb.is_finite() || la < 1e-6 || lb < 1e-6 {
+            return Err("Cannot chamfer degenerate zero-length line segment".to_string());
+        }
+        let ua = [da[0] / la, da[1] / la];
+        let ub = [db[0] / lb, db[1] / lb];
+        let cross = ua[0] * ub[1] - ua[1] * ub[0];
+        if !cross.is_finite() || cross.abs() < 1e-9 {
+            return Err(
+                "Cannot chamfer parallel, collinear, or 0° overlapping segments (|cross| < 1e-9)"
+                    .to_string(),
+            );
+        }
+        if dist >= la * 0.95 || dist >= lb * 0.95 {
+            return Err("Chamfer distance exceeds available segment length".to_string());
+        }
+
+        let ta = [v[0] + ua[0] * dist, v[1] + ua[1] * dist];
+        let tb = [v[0] + ub[0] * dist, v[1] + ub[1] * dist];
+        if !is_valid_xy(ta) || !is_valid_xy(tb) || (tb[0] - ta[0]).hypot(tb[1] - ta[1]) < 1e-6 {
+            return Err("Computed chamfer geometry is degenerate or out of bounds".to_string());
+        }
+
+        let p_ta = self.add_point(ta[0], ta[1], false);
+        let p_tb = self.add_point(tb[0], tb[1], false);
         for e in &mut self.entities {
             if let SketchEntity::Line { id, start, end, .. } = e {
                 if *id == line_a {
@@ -1804,10 +1979,22 @@ impl Sketch2D {
                 }
             }
         }
-        Some(self.add_line(p_ta, p_tb, false))
+        Ok(self.add_line(p_ta, p_tb, false))
+    }
+
+    /// Creates a 2D sketch chamfer between two lines sharing a corner vertex.
+    pub fn chamfer_corner(
+        &mut self,
+        line_a: EntityId,
+        line_b: EntityId,
+        dist: f64,
+    ) -> Option<EntityId> {
+        self.try_chamfer_corner(line_a, line_b, dist).ok()
     }
 
     /// Duplicates all non-construction sketch entities in a 2D linear pattern.
+    /// Cleanly rejects invalid counts, zero/non-finite spacing along active axes,
+    /// or patterned coordinates that would exceed `MAX_SKETCH_DIM_MM`.
     pub fn linear_pattern_all(
         &mut self,
         count_x: usize,
@@ -1815,13 +2002,92 @@ impl Sketch2D {
         count_y: usize,
         spacing_y: f64,
     ) -> usize {
-        let snapshot = self.entities.clone();
-        let nx = count_x.max(1);
-        let ny = count_y.max(1);
-        let mut added = 0;
+        if count_x == 0
+            || count_y == 0
+            || (count_x == 1 && count_y == 1)
+            || count_x.saturating_mul(count_y) > 1024
+        {
+            return 0;
+        }
+        if !spacing_x.is_finite()
+            || !spacing_y.is_finite()
+            || spacing_x.abs() > MAX_SKETCH_DIM_MM
+            || spacing_y.abs() > MAX_SKETCH_DIM_MM
+        {
+            return 0;
+        }
+        if (count_x > 1 && spacing_x.abs() < 1e-6) || (count_y > 1 && spacing_y.abs() < 1e-6) {
+            return 0;
+        }
 
-        for ix in 0..nx {
-            for iy in 0..ny {
+        let snapshot = self.entities.clone();
+        let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
+            .iter()
+            .filter_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+                _ => None,
+            })
+            .collect();
+
+        // Pre-validate that all resulting coordinates stay finite and within MAX_SKETCH_DIM_MM.
+        for ix in 0..count_x {
+            for iy in 0..count_y {
+                if ix == 0 && iy == 0 {
+                    continue;
+                }
+                let dx = ix as f64 * spacing_x;
+                let dy = iy as f64 * spacing_y;
+                if !is_valid_coord(dx) || !is_valid_coord(dy) {
+                    return 0;
+                }
+                for ent in &snapshot {
+                    if ent.is_construction() {
+                        continue;
+                    }
+                    match *ent {
+                        SketchEntity::Circle { center, radius, .. } => {
+                            if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
+                                if !is_valid_coord(cx + dx)
+                                    || !is_valid_coord(cy + dy)
+                                    || !is_valid_pos_dim(radius)
+                                {
+                                    return 0;
+                                }
+                            }
+                        }
+                        SketchEntity::Rectangle {
+                            cx,
+                            cy,
+                            width,
+                            height,
+                            ..
+                        } => {
+                            if !is_valid_rectangle(cx + dx, cy + dy, width, height) {
+                                return 0;
+                            }
+                        }
+                        SketchEntity::Line { start, end, .. } => {
+                            if let (Some(&s), Some(&e)) =
+                                (pt_snapshot.get(&start), pt_snapshot.get(&end))
+                            {
+                                if !is_valid_coord(s[0] + dx)
+                                    || !is_valid_coord(s[1] + dy)
+                                    || !is_valid_coord(e[0] + dx)
+                                    || !is_valid_coord(e[1] + dy)
+                                {
+                                    return 0;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut added = 0;
+        for ix in 0..count_x {
+            for iy in 0..count_y {
                 if ix == 0 && iy == 0 {
                     continue;
                 }
@@ -1830,7 +2096,9 @@ impl Sketch2D {
                 let mut pt_map: HashMap<EntityId, EntityId> = HashMap::new();
                 for ent in &snapshot {
                     if let SketchEntity::Point { id, x, y, .. } = *ent {
-                        pt_map.insert(id, self.add_point(x + dx, y + dy, false));
+                        if is_valid_coord(x + dx) && is_valid_coord(y + dy) {
+                            pt_map.insert(id, self.add_point(x + dx, y + dy, false));
+                        }
                     }
                 }
                 for ent in &snapshot {
@@ -1839,7 +2107,7 @@ impl Sketch2D {
                     }
                     match *ent {
                         SketchEntity::Circle { center, radius, .. } => {
-                            if let Some([cx, cy]) = self.point_coords(center) {
+                            if let Some(&[cx, cy]) = pt_snapshot.get(&center) {
                                 self.add_circle(cx + dx, cy + dy, radius, false);
                                 added += 1;
                             }
@@ -1869,6 +2137,7 @@ impl Sketch2D {
     }
 
     /// Duplicates all non-construction sketch entities around `(cx, cy)` in a circular pattern.
+    /// Cleanly rejects invalid counts, zero/non-finite/out-of-range angles, or invalid coordinates.
     pub fn circular_pattern_all(
         &mut self,
         cx: f64,
@@ -1876,16 +2145,82 @@ impl Sketch2D {
         count: usize,
         total_angle_deg: f64,
     ) -> usize {
-        if count <= 1 {
+        if count <= 1 || count > 1024 {
             return 0;
         }
-        let snapshot = self.entities.clone();
-        let mut added = 0;
-        let step_deg = if (total_angle_deg - 360.0).abs() < 1e-3 {
-            360.0 / count as f64
+        if !is_valid_coord(cx) || !is_valid_coord(cy) {
+            return 0;
+        }
+        if !total_angle_deg.is_finite()
+            || total_angle_deg.abs() < 1e-6
+            || total_angle_deg.abs() > 360.0
+        {
+            return 0;
+        }
+        let step_deg = if (total_angle_deg.abs() - 360.0).abs() < 1e-3 {
+            total_angle_deg / count as f64
         } else {
             total_angle_deg / (count - 1) as f64
         };
+        if !step_deg.is_finite() || step_deg.abs() < 1e-6 {
+            return 0;
+        }
+
+        let snapshot = self.entities.clone();
+        let pt_snapshot: HashMap<EntityId, [f64; 2]> = snapshot
+            .iter()
+            .filter_map(|e| match *e {
+                SketchEntity::Point { id, x, y, .. } => Some((id, [x, y])),
+                _ => None,
+            })
+            .collect();
+
+        // Pre-validate that all rotated coordinates remain finite and within MAX_SKETCH_DIM_MM.
+        for k in 1..count {
+            let rad = (k as f64 * step_deg).to_radians();
+            let (s, c) = rad.sin_cos();
+            let rot = |x: f64, y: f64| -> (f64, f64) {
+                let rx = x - cx;
+                let ry = y - cy;
+                (cx + rx * c - ry * s, cy + rx * s + ry * c)
+            };
+            for ent in &snapshot {
+                if ent.is_construction() {
+                    continue;
+                }
+                match *ent {
+                    SketchEntity::Circle { center, radius, .. } => {
+                        if let Some(&[px, py]) = pt_snapshot.get(&center) {
+                            let (nx, ny) = rot(px, py);
+                            if !is_valid_coord(nx)
+                                || !is_valid_coord(ny)
+                                || !is_valid_pos_dim(radius)
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    SketchEntity::Line { start, end, .. } => {
+                        if let (Some(&ps), Some(&pe)) =
+                            (pt_snapshot.get(&start), pt_snapshot.get(&end))
+                        {
+                            let (sx, sy) = rot(ps[0], ps[1]);
+                            let (ex, ey) = rot(pe[0], pe[1]);
+                            if !is_valid_coord(sx)
+                                || !is_valid_coord(sy)
+                                || !is_valid_coord(ex)
+                                || !is_valid_coord(ey)
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut added = 0;
         for k in 1..count {
             let rad = (k as f64 * step_deg).to_radians();
             let (s, c) = rad.sin_cos();
@@ -1898,7 +2233,9 @@ impl Sketch2D {
             for ent in &snapshot {
                 if let SketchEntity::Point { id, x, y, .. } = *ent {
                     let (nx, ny) = rot(x, y);
-                    pt_map.insert(id, self.add_point(nx, ny, false));
+                    if is_valid_coord(nx) && is_valid_coord(ny) {
+                        pt_map.insert(id, self.add_point(nx, ny, false));
+                    }
                 }
             }
             for ent in &snapshot {
@@ -1907,7 +2244,7 @@ impl Sketch2D {
                 }
                 match *ent {
                     SketchEntity::Circle { center, radius, .. } => {
-                        if let Some([px, py]) = self.point_coords(center) {
+                        if let Some(&[px, py]) = pt_snapshot.get(&center) {
                             let (nx, ny) = rot(px, py);
                             self.add_circle(nx, ny, radius, false);
                             added += 1;
@@ -1927,8 +2264,18 @@ impl Sketch2D {
     }
 
     /// Infers geometric relations (Horizontal, Vertical, Coincident, Concentric) within
-    /// tolerances and accepts only non-conflicting, non-redundant relations.
+    /// tolerances and accepts only non-conflicting, non-redundant relations measured against
+    /// the pre-inference solver baseline delta.
     pub fn infer_relations(&mut self, tol_mm: f64, tol_deg: f64) -> usize {
+        if !tol_mm.is_finite()
+            || tol_mm < 0.0
+            || tol_mm > MAX_SKETCH_DIM_MM
+            || !tol_deg.is_finite()
+            || tol_deg < 0.0
+            || tol_deg >= 45.0
+        {
+            return 0;
+        }
         struct PtSnap {
             id: EntityId,
             x: f64,
@@ -1941,7 +2288,7 @@ impl Sketch2D {
             .filter_map(|e| match *e {
                 SketchEntity::Point {
                     id, x, y, fixed, ..
-                } => Some(PtSnap { id, x, y, fixed }),
+                } if is_valid_coord(x) && is_valid_coord(y) => Some(PtSnap { id, x, y, fixed }),
                 _ => None,
             })
             .collect();
@@ -2040,6 +2387,7 @@ impl Sketch2D {
             }
         }
 
+        let mut baseline = self.clone().solve();
         let mut accepted = 0usize;
         for cand in candidates {
             let duplicate = match cand {
@@ -2063,11 +2411,17 @@ impl Sketch2D {
             let mut trial = self.clone();
             trial.add_constraint(cand.clone());
             let rep = trial.solve();
-            if !matches!(
-                rep.status,
-                SolveStatus::Inconsistent | SolveStatus::NotConverged | SolveStatus::OverDefined
-            ) {
+            let no_new_redundancy = rep.redundant_equations <= baseline.redundant_equations;
+            let no_new_conflicts =
+                rep.conflicting_constraints.len() <= baseline.conflicting_constraints.len();
+            let residual_ok = rep.max_residual.is_finite()
+                && rep.max_residual <= baseline.max_residual.max(1e-6) + 1e-6;
+            let rank_increased = rep.rank > baseline.rank;
+            let severity_ok = status_severity(rep.status) <= status_severity(baseline.status);
+            if no_new_redundancy && no_new_conflicts && residual_ok && rank_increased && severity_ok
+            {
                 self.add_constraint(cand);
+                baseline = rep;
                 accepted += 1;
             }
         }
@@ -2655,12 +3009,21 @@ impl Sketch2D {
                         let mut accepted = false;
                         let mut alpha = 1.0_f64;
                         for _ls in 0..6 {
+                            let mut step_in_bounds = true;
                             for (k, &g) in vars.iter().enumerate() {
                                 let mut cand = x_best_comp[k] + alpha * dx[k];
                                 if is_rad_var[g] && cand < 0.05 {
                                     cand = 0.05;
                                 }
+                                if !cand.is_finite() || cand.abs() > MAX_SKETCH_DIM_MM {
+                                    step_in_bounds = false;
+                                    break;
+                                }
                                 x_vec[g] = cand;
+                            }
+                            if !step_in_bounds {
+                                alpha *= 0.5;
+                                continue;
                             }
                             let (r_try, _) = sys.residuals_subset(&x_vec, c_indices);
                             if max_abs_residual(&r_try).is_none() {
@@ -2808,12 +3171,21 @@ impl Sketch2D {
                                     let mut acc = false;
                                     let mut alpha = 1.0_f64;
                                     for _ in 0..6 {
+                                        let mut step_in_bounds = true;
                                         for (k, &g) in vars.iter().enumerate() {
                                             let mut cand = x_try_best[k] + alpha * dx[k];
                                             if is_rad_var[g] && cand < 0.05 {
                                                 cand = 0.05;
                                             }
+                                            if !cand.is_finite() || cand.abs() > MAX_SKETCH_DIM_MM {
+                                                step_in_bounds = false;
+                                                break;
+                                            }
                                             x_vec[g] = cand;
+                                        }
+                                        if !step_in_bounds {
+                                            alpha *= 0.5;
+                                            continue;
                                         }
                                         let (rt, _) = sys.residuals_subset(&x_vec, c_indices);
                                         if max_abs_residual(&rt).is_none() {
@@ -2869,17 +3241,22 @@ impl Sketch2D {
                     }
                 }
 
-                // Roll back only if the trajectory produced non-finite values or genuinely
-                // diverged in both max residual AND unscaled L2 cost (avoiding false rollbacks
-                // when row equilibration improves mixed-unit max residual).
+                // Roll back if the trajectory produced non-finite / out-of-bounds values
+                // (> MAX_SKETCH_DIM_MM) or genuinely diverged in both max residual AND unscaled
+                // L2 cost (avoiding false rollbacks when row equilibration improves mixed-unit
+                // max residual).
+                let out_of_bounds = vars
+                    .iter()
+                    .any(|&g| !x_vec[g].is_finite() || x_vec[g].abs() > MAX_SKETCH_DIM_MM);
                 let final_max_opt = max_abs_residual(&r_comp);
-                let diverged = match (final_max_opt, initial_max_res) {
-                    (None, _) => true,
-                    (Some(fm), Some(im)) => {
-                        !cost_cur.is_finite() || (fm > im && cost_cur > initial_cost)
-                    }
-                    (Some(_), None) => !cost_cur.is_finite(),
-                };
+                let diverged = out_of_bounds
+                    || match (final_max_opt, initial_max_res) {
+                        (None, _) => true,
+                        (Some(fm), Some(im)) => {
+                            !cost_cur.is_finite() || (fm > im && cost_cur > initial_cost)
+                        }
+                        (Some(_), None) => !cost_cur.is_finite(),
+                    };
                 if diverged {
                     for (k, &g) in vars.iter().enumerate() {
                         x_vec[g] = x_comp_init[k];
@@ -2984,13 +3361,13 @@ impl Sketch2D {
             }
         }
 
-        // Write solved finite coordinates and radii back to entities.
+        // Write solved finite, in-bounds coordinates and radii back to entities.
         if n > 0 {
             for ent in &mut self.entities {
                 match ent {
                     SketchEntity::Point { id, x, y, .. } => {
                         if let Some(&idx) = sys.var_map_pt.get(id) {
-                            if x_vec[idx].is_finite() && x_vec[idx + 1].is_finite() {
+                            if is_valid_coord(x_vec[idx]) && is_valid_coord(x_vec[idx + 1]) {
                                 *x = x_vec[idx];
                                 *y = x_vec[idx + 1];
                             }
@@ -2998,8 +3375,8 @@ impl Sketch2D {
                     }
                     SketchEntity::Circle { id, radius, .. } => {
                         if let Some(&idx) = sys.var_map_rad.get(id) {
-                            if x_vec[idx].is_finite() {
-                                *radius = x_vec[idx].max(0.05);
+                            if x_vec[idx].is_finite() && x_vec[idx] <= MAX_SKETCH_DIM_MM {
+                                *radius = x_vec[idx].clamp(0.05, MAX_SKETCH_DIM_MM);
                             }
                         }
                     }
@@ -3427,28 +3804,12 @@ impl Sketch2D {
                     }
                     let s_xy = s_match.map(|(_, xy)| xy).unwrap_or(start);
                     let e_xy = e_match.map(|(_, xy)| xy).unwrap_or(end);
-                    let [x1, y1] = s_xy;
-                    let [xm, ym] = mid;
-                    let [x2, y2] = e_xy;
-                    let d = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym));
-                    if !d.is_finite() || d.abs() < 1e-6 {
+                    let Some(([cx, cy], r, ccw)) = circumcircle_3pt(s_xy, mid, e_xy) else {
+                        continue;
+                    };
+                    if !r.is_finite() || !(0.05..=MAX_SKETCH_DIM_MM).contains(&r) {
                         continue;
                     }
-                    let s1 = x1 * x1 + y1 * y1;
-                    let sm = xm * xm + ym * ym;
-                    let s2 = x2 * x2 + y2 * y2;
-                    let cx = (s1 * (ym - y2) + sm * (y2 - y1) + s2 * (y1 - ym)) / d;
-                    let cy = (s1 * (x2 - xm) + sm * (x1 - x2) + s2 * (xm - x1)) / d;
-                    let r = (x1 - cx).hypot(y1 - cy);
-                    if !is_valid_coord(cx)
-                        || !is_valid_coord(cy)
-                        || !r.is_finite()
-                        || !(0.05..=MAX_SKETCH_DIM_MM).contains(&r)
-                    {
-                        continue;
-                    }
-                    let cross = (xm - x1) * (y2 - y1) - (ym - y1) * (x2 - x1);
-                    let ccw = cross > 0.0;
 
                     let ps = get_or_add_endpoint(self, &mut endpoint_pool, start);
                     let pe = get_or_add_endpoint(self, &mut endpoint_pool, end);
@@ -3678,8 +4039,9 @@ impl Sketch2D {
             }
             endpoint_indices.sort_by(|&a, &b| {
                 pt_xy[a][0]
-                    .partial_cmp(&pt_xy[b][0])
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&pt_xy[b][0])
+                    .then_with(|| pt_xy[a][1].total_cmp(&pt_xy[b][1]))
+                    .then_with(|| a.cmp(&b))
             });
             for a_pos in 0..endpoint_indices.len() {
                 let ia = endpoint_indices[a_pos];
@@ -3721,113 +4083,276 @@ impl Sketch2D {
                     let rs = dsu.find(*pt_to_idx.get(&s)?);
                     let re = dsu.find(*pt_to_idx.get(&e)?);
                     if rs == re {
-                        None
-                    } else {
-                        Some((rs, re))
+                        return None;
                     }
+                    let (a, _) = canon_coords.get(&rs)?;
+                    let (b, _) = canon_coords.get(&re)?;
+                    if !is_valid_xy(*a) || !is_valid_xy(*b) {
+                        return None;
+                    }
+                    if let EdgePiece::Arc { center, .. } = *p {
+                        let c = self.point_coords(center)?;
+                        if !is_valid_xy(c) {
+                            return None;
+                        }
+                    }
+                    Some((rs, re))
                 })
                 .collect();
 
-            let mut used = vec![false; pieces.len()];
-            for i in 0..pieces.len() {
-                if used[i] {
+            // Peel degree-1 vertices (dangling open edges) so open tails do not corrupt
+            // planar half-edge face loops.
+            let mut piece_active: Vec<bool> = piece_roots.iter().map(|r| r.is_some()).collect();
+            let mut vert_pieces: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut vert_deg: HashMap<usize, usize> = HashMap::new();
+            for (i, roots) in piece_roots.iter().enumerate() {
+                if let Some((rs, re)) = *roots {
+                    vert_pieces.entry(rs).or_default().push(i);
+                    vert_pieces.entry(re).or_default().push(i);
+                    *vert_deg.entry(rs).or_insert(0) += 1;
+                    *vert_deg.entry(re).or_insert(0) += 1;
+                }
+            }
+            let mut peel_queue: Vec<usize> = vert_deg
+                .iter()
+                .filter_map(|(&v, &d)| if d == 1 { Some(v) } else { None })
+                .collect();
+            while let Some(v) = peel_queue.pop() {
+                if vert_deg.get(&v).copied().unwrap_or(0) != 1 {
                     continue;
                 }
-                let Some((s0, mut cur)) = piece_roots[i] else {
-                    used[i] = true;
+                if let Some(incident) = vert_pieces.get(&v) {
+                    for &pi in incident {
+                        if !piece_active[pi] {
+                            continue;
+                        }
+                        piece_active[pi] = false;
+                        if let Some((rs, re)) = piece_roots[pi] {
+                            for u in [rs, re] {
+                                if let Some(d) = vert_deg.get_mut(&u) {
+                                    *d = d.saturating_sub(1);
+                                    if *d == 1 {
+                                        peel_queue.push(u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Build planar directed half-edges (2*i = forward, 2*i+1 = backward) and sort
+            // outgoing half-edges at every vertex using strict total angle ordering
+            // (u64 quantized bucket modulo 2*PI + f64::total_cmp).
+            #[derive(Clone, Copy)]
+            struct OutHalfEdge {
+                he: usize,
+                bucket: u64,
+                key_angle: f64,
+                curvature: f64,
+            }
+
+            let num_he = pieces.len() * 2;
+            let mut he_endpoints: Vec<Option<(usize, usize)>> = vec![None; num_he];
+            let mut outgoing: HashMap<usize, Vec<OutHalfEdge>> = HashMap::new();
+
+            for (i, roots) in piece_roots.iter().enumerate() {
+                if !piece_active[i] {
+                    continue;
+                }
+                let Some((rs, re)) = *roots else {
                     continue;
                 };
-                used[i] = true;
-                let mut chain: Vec<(EdgePiece, bool, usize, usize)> =
-                    vec![(pieces[i].clone(), false, s0, cur)];
-                let mut closed = cur == s0;
-
-                while !closed {
-                    let mut found = None;
-                    for j in 0..pieces.len() {
-                        if used[j] {
-                            continue;
+                for (rev, (from_r, to_r)) in [(false, (rs, re)), (true, (re, rs))] {
+                    let he = 2 * i + usize::from(rev);
+                    he_endpoints[he] = Some((from_r, to_r));
+                    let a = canon_coords[&from_r].0;
+                    let b = canon_coords[&to_r].0;
+                    let (theta, curvature) = match pieces[i] {
+                        EdgePiece::Line { .. } => ((b[1] - a[1]).atan2(b[0] - a[0]), 0.0),
+                        EdgePiece::Arc { center, ccw, .. } => {
+                            let dir_ccw = if rev { !ccw } else { ccw };
+                            if let Some(c) = self.point_coords(center) {
+                                let rx = a[0] - c[0];
+                                let ry = a[1] - c[1];
+                                let r = rx.hypot(ry);
+                                if r.is_finite() && r > 1e-9 {
+                                    let (tx, ty) = if dir_ccw { (-ry, rx) } else { (ry, -rx) };
+                                    let curv = if dir_ccw { 1.0 / r } else { -1.0 / r };
+                                    (ty.atan2(tx), curv)
+                                } else {
+                                    ((b[1] - a[1]).atan2(b[0] - a[0]), 0.0)
+                                }
+                            } else {
+                                ((b[1] - a[1]).atan2(b[0] - a[0]), 0.0)
+                            }
                         }
-                        let Some((sj, ej)) = piece_roots[j] else {
-                            continue;
-                        };
-                        if sj == cur {
-                            found = Some((j, cur, ej, false));
-                            break;
-                        } else if ej == cur {
-                            found = Some((j, cur, sj, true));
-                            break;
-                        }
-                    }
-                    if let Some((j, from_r, next_r, reversed)) = found {
-                        used[j] = true;
-                        chain.push((pieces[j].clone(), reversed, from_r, next_r));
-                        cur = next_r;
-                        if cur == s0 {
-                            closed = true;
-                        }
+                    };
+                    let (bucket, key_angle) = quantize_angle_bucket(theta);
+                    let safe_curv = if curvature.is_finite() {
+                        curvature
                     } else {
+                        0.0
+                    };
+                    outgoing.entry(from_r).or_default().push(OutHalfEdge {
+                        he,
+                        bucket,
+                        key_angle,
+                        curvature: safe_curv,
+                    });
+                }
+            }
+
+            let mut next_he: Vec<Option<usize>> = vec![None; num_he];
+            for out_list in outgoing.values_mut() {
+                out_list.sort_by(|a, b| {
+                    a.bucket
+                        .cmp(&b.bucket)
+                        .then_with(|| a.curvature.total_cmp(&b.curvature))
+                        .then_with(|| a.key_angle.total_cmp(&b.key_angle))
+                        .then_with(|| a.he.cmp(&b.he))
+                });
+                let deg = out_list.len();
+                if deg == 0 {
+                    continue;
+                }
+                for pos in 0..deg {
+                    let out_edge = out_list[pos].he;
+                    let incoming_twin = out_edge ^ 1;
+                    let next_cw = out_list[(pos + deg - 1) % deg].he;
+                    next_he[incoming_twin] = Some(next_cw);
+                }
+            }
+
+            let mut visited_he = vec![false; num_he];
+            for start_he in 0..num_he {
+                if visited_he[start_he] || he_endpoints[start_he].is_none() {
+                    continue;
+                }
+                let mut loop_hes: Vec<usize> = Vec::new();
+                let mut cur = start_he;
+                let mut closed = false;
+                while loop_hes.len() <= num_he {
+                    if visited_he[cur] {
                         break;
+                    }
+                    visited_he[cur] = true;
+                    loop_hes.push(cur);
+                    match next_he[cur] {
+                        Some(nxt) => {
+                            if nxt == start_he {
+                                closed = true;
+                                break;
+                            }
+                            cur = nxt;
+                        }
+                        None => break,
                     }
                 }
 
-                if closed && !chain.is_empty() {
-                    let has_arc = chain
-                        .iter()
-                        .any(|(p, _, _, _)| matches!(p, EdgePiece::Arc { .. }));
-                    let eids: Vec<EntityId> = chain.iter().map(|(p, _, _, _)| p.id()).collect();
-                    if !has_arc && chain.len() >= 3 {
-                        let mut pts = Vec::with_capacity(chain.len());
-                        for (_, _, from_r, _) in &chain {
-                            if let Some(&(xy, _)) = canon_coords.get(from_r) {
-                                pts.push(xy);
+                if !closed || loop_hes.is_empty() {
+                    continue;
+                }
+
+                // Reject non-simple pinched loops that traverse the same edge piece twice.
+                let mut seen_pieces: HashSet<usize> = HashSet::with_capacity(loop_hes.len());
+                if !loop_hes.iter().all(|&he| seen_pieces.insert(he / 2)) {
+                    continue;
+                }
+
+                // Compute exact signed area (shoelace + circular segment areas) so only
+                // positive-area CCW interior faces are emitted (outer CW boundaries skipped).
+                let mut signed_area = 0.0_f64;
+                let mut area_valid = true;
+                let mut chain: Vec<(EdgePiece, bool, usize, usize)> =
+                    Vec::with_capacity(loop_hes.len());
+                for &he in &loop_hes {
+                    let Some((from_r, to_r)) = he_endpoints[he] else {
+                        area_valid = false;
+                        break;
+                    };
+                    let (Some(&(a, _)), Some(&(b, _))) =
+                        (canon_coords.get(&from_r), canon_coords.get(&to_r))
+                    else {
+                        area_valid = false;
+                        break;
+                    };
+                    let pi = he / 2;
+                    let rev = (he & 1) == 1;
+                    signed_area += 0.5 * (a[0] * b[1] - b[0] * a[1]);
+                    if let EdgePiece::Arc { center, ccw, .. } = pieces[pi] {
+                        if let Some(c) = self.point_coords(center) {
+                            let dir_ccw = if rev { !ccw } else { ccw };
+                            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                            let sweep = arc_sweep_angle(c, a, b, dir_ccw);
+                            signed_area += 0.5 * r * r * (sweep - sweep.sin());
+                        } else {
+                            area_valid = false;
+                            break;
+                        }
+                    }
+                    chain.push((pieces[pi].clone(), rev, from_r, to_r));
+                }
+
+                if !area_valid || !signed_area.is_finite() || signed_area <= 1e-6 {
+                    continue;
+                }
+
+                let has_arc = chain
+                    .iter()
+                    .any(|(p, _, _, _)| matches!(p, EdgePiece::Arc { .. }));
+                let eids: Vec<EntityId> = chain.iter().map(|(p, _, _, _)| p.id()).collect();
+                if !has_arc && chain.len() >= 3 {
+                    let mut pts = Vec::with_capacity(chain.len());
+                    for (_, _, from_r, _) in &chain {
+                        if let Some(&(xy, _)) = canon_coords.get(from_r) {
+                            pts.push(xy);
+                        }
+                    }
+                    if pts.len() >= 3 {
+                        profiles.push(ClosedProfile2D::Polygon {
+                            entity_ids: eids,
+                            points: pts,
+                        });
+                    }
+                } else {
+                    let mut segs = Vec::with_capacity(chain.len());
+                    let mut valid = true;
+                    for (p, rev, from_r, to_r) in &chain {
+                        match *p {
+                            EdgePiece::Line { .. } => {
+                                if let (Some(&(a, _)), Some(&(b, _))) =
+                                    (canon_coords.get(from_r), canon_coords.get(to_r))
+                                {
+                                    segs.push(WireSegment2D::Line { start: a, end: b });
+                                } else {
+                                    valid = false;
+                                }
+                            }
+                            EdgePiece::Arc { center, ccw, .. } => {
+                                if let (Some(c), Some(&(a, _)), Some(&(b, _))) = (
+                                    self.point_coords(center),
+                                    canon_coords.get(from_r),
+                                    canon_coords.get(to_r),
+                                ) {
+                                    let dir_ccw = if *rev { !ccw } else { ccw };
+                                    let mid = arc_midpoint(c, a, b, dir_ccw);
+                                    segs.push(WireSegment2D::Arc3Pt {
+                                        start: a,
+                                        mid,
+                                        end: b,
+                                    });
+                                } else {
+                                    valid = false;
+                                }
                             }
                         }
-                        if pts.len() >= 3 {
-                            profiles.push(ClosedProfile2D::Polygon {
-                                entity_ids: eids,
-                                points: pts,
-                            });
-                        }
-                    } else {
-                        let mut segs = Vec::with_capacity(chain.len());
-                        let mut valid = true;
-                        for (p, rev, from_r, to_r) in &chain {
-                            match *p {
-                                EdgePiece::Line { .. } => {
-                                    if let (Some(&(a, _)), Some(&(b, _))) =
-                                        (canon_coords.get(from_r), canon_coords.get(to_r))
-                                    {
-                                        segs.push(WireSegment2D::Line { start: a, end: b });
-                                    } else {
-                                        valid = false;
-                                    }
-                                }
-                                EdgePiece::Arc { center, ccw, .. } => {
-                                    if let (Some(c), Some(&(a, _)), Some(&(b, _))) = (
-                                        self.point_coords(center),
-                                        canon_coords.get(from_r),
-                                        canon_coords.get(to_r),
-                                    ) {
-                                        let dir_ccw = if *rev { !ccw } else { ccw };
-                                        let mid = arc_midpoint(c, a, b, dir_ccw);
-                                        segs.push(WireSegment2D::Arc3Pt {
-                                            start: a,
-                                            mid,
-                                            end: b,
-                                        });
-                                    } else {
-                                        valid = false;
-                                    }
-                                }
-                            }
-                        }
-                        if valid && !segs.is_empty() {
-                            profiles.push(ClosedProfile2D::WireLoop {
-                                entity_ids: eids,
-                                segments: segs,
-                            });
-                        }
+                    }
+                    if valid && !segs.is_empty() {
+                        profiles.push(ClosedProfile2D::WireLoop {
+                            entity_ids: eids,
+                            segments: segs,
+                        });
                     }
                 }
             }
@@ -3837,8 +4362,64 @@ impl Sketch2D {
     }
 }
 
-fn arc_midpoint(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> [f64; 2] {
-    let r = ((start[0] - center[0]).powi(2) + (start[1] - center[1]).powi(2)).sqrt();
+const ANGLE_ORDER_BUCKETS: u64 = 1_000_000_000;
+
+/// Quantizes an angle in radians into a strict total ordering key `(u64 bucket mod 2*PI, f64)`
+/// so sorting outgoing half-edges never panics on `NaN`/`Inf` or `±PI` boundary wraparound.
+fn quantize_angle_bucket(theta: f64) -> (u64, f64) {
+    if !theta.is_finite() {
+        return (u64::MAX, f64::INFINITY);
+    }
+    let mut norm = theta.rem_euclid(std::f64::consts::TAU);
+    if !norm.is_finite() || norm >= std::f64::consts::TAU || norm < 0.0 {
+        norm = 0.0;
+    }
+    let bucket = ((norm / std::f64::consts::TAU) * (ANGLE_ORDER_BUCKETS as f64)).round() as u64
+        % ANGLE_ORDER_BUCKETS;
+    let key_angle = if bucket == 0 && norm > std::f64::consts::PI {
+        norm - std::f64::consts::TAU
+    } else {
+        norm
+    };
+    (bucket, key_angle)
+}
+
+/// Computes the circumcircle `(center, radius, ccw)` of 3 points `p1 -> pm -> p2` by translating
+/// coordinates relative to `p1` before solving the 2x2 system to prevent catastrophic cancellation
+/// at large coordinate offsets (e.g. `10_000 mm`).
+fn circumcircle_3pt(p1: [f64; 2], pm: [f64; 2], p2: [f64; 2]) -> Option<([f64; 2], f64, bool)> {
+    if !is_valid_xy(p1) || !is_valid_xy(pm) || !is_valid_xy(p2) {
+        return None;
+    }
+    let ax = pm[0] - p1[0];
+    let ay = pm[1] - p1[1];
+    let bx = p2[0] - p1[0];
+    let by = p2[1] - p1[1];
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let cross = ax * by - ay * bx;
+    let d = 2.0 * cross;
+    let scale = a2.sqrt() * b2.sqrt();
+    if !d.is_finite()
+        || !scale.is_finite()
+        || d.abs() < 1e-9
+        || scale < 1e-9
+        || (cross.abs() / scale) < 1e-9
+    {
+        return None;
+    }
+    let ux = (by * a2 - ay * b2) / d;
+    let uy = (ax * b2 - bx * a2) / d;
+    let cx = p1[0] + ux;
+    let cy = p1[1] + uy;
+    let r = ux.hypot(uy);
+    if !is_valid_coord(cx) || !is_valid_coord(cy) || !r.is_finite() {
+        return None;
+    }
+    Some(([cx, cy], r, cross > 0.0))
+}
+
+fn arc_sweep_angle(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> f64 {
     let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
     let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
     let mut sweep = a1 - a0;
@@ -3849,6 +4430,13 @@ fn arc_midpoint(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> 
     } else if sweep >= 0.0 {
         sweep -= std::f64::consts::TAU;
     }
+    sweep
+}
+
+fn arc_midpoint(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> [f64; 2] {
+    let r = (start[0] - center[0]).hypot(start[1] - center[1]);
+    let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+    let sweep = arc_sweep_angle(center, start, end, ccw);
     let am = a0 + 0.5 * sweep;
     [center[0] + r * am.cos(), center[1] + r * am.sin()]
 }
@@ -6645,5 +7233,329 @@ mod tests {
         assert!(sk.update_dimension_value(hdist_id, 0.0));
         assert!(!sk.update_dimension_value(ang_id, 400.0));
         assert!(sk.update_dimension_value(ang_id, 45.0));
+    }
+
+    #[test]
+    fn wave4_strict_total_angle_ordering_and_planar_face_loops() {
+        // 1) Verify quantize_angle_bucket forms a strict total order on NaN, Inf, ±PI, ±0, 2*PI-eps
+        let mut angles = vec![
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -std::f64::consts::PI,
+            std::f64::consts::PI,
+            -std::f64::consts::PI + 1e-12,
+            std::f64::consts::PI - 1e-12,
+            -0.0,
+            0.0,
+            1e-12,
+            std::f64::consts::TAU - 1e-12,
+            std::f64::consts::FRAC_PI_2,
+            -std::f64::consts::FRAC_PI_2,
+        ];
+        angles.sort_by(|&a, &b| {
+            let (ba, ka) = quantize_angle_bucket(a);
+            let (bb, kb) = quantize_angle_bucket(b);
+            ba.cmp(&bb).then_with(|| ka.total_cmp(&kb))
+        });
+        // Non-finite angles sort deterministically to the end (u64::MAX bucket)
+        assert!(!angles[angles.len() - 1].is_finite());
+        // -PI and +PI map to the same quantized PI bucket (halfway around the circle)
+        assert_eq!(
+            quantize_angle_bucket(-std::f64::consts::PI).0,
+            quantize_angle_bucket(std::f64::consts::PI).0
+        );
+        // 2*PI - 1e-12 wraps cleanly into bucket 0 just before 0.0
+        let (b_wrap, k_wrap) = quantize_angle_bucket(std::f64::consts::TAU - 1e-12);
+        let (b_zero, k_zero) = quantize_angle_bucket(0.0);
+        assert_eq!(b_wrap, 0);
+        assert_eq!(b_zero, 0);
+        assert!(k_wrap < k_zero);
+
+        // 2) Divided rectangle with horizontal edges right along ±PI / 0 and shared interior edge
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(20.0, 0.0, true);
+        let p2 = sk.add_point(40.0, 0.0, true);
+        let p3 = sk.add_point(40.0, 15.0, true);
+        let p4 = sk.add_point(20.0, 15.0, true);
+        let p5 = sk.add_point(0.0, 15.0, true);
+        // Also attach a dangling tail at p2 to verify degree-1 peeling
+        let p_tail = sk.add_point(55.0, 0.0, false);
+        sk.add_line(p0, p1, false);
+        sk.add_line(p1, p2, false);
+        sk.add_line(p2, p3, false);
+        sk.add_line(p3, p4, false);
+        sk.add_line(p4, p5, false);
+        sk.add_line(p5, p0, false);
+        sk.add_line(p1, p4, false); // shared interior divider
+        sk.add_line(p2, p_tail, false); // dangling tail
+
+        let profiles = sk.extract_profiles();
+        assert_eq!(
+            profiles.len(),
+            2,
+            "divided rectangle must yield 2 minimal interior faces, got {profiles:?}"
+        );
+        for prof in &profiles {
+            match prof {
+                ClosedProfile2D::Polygon { points, .. } => assert_eq!(points.len(), 4),
+                other => panic!("expected Polygon face, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_fillet_and_chamfer_reject_collinear_and_zero_degree_lines() {
+        // 180-degree collinear segments sharing p1
+        let mut sk_col = Sketch2D::new();
+        let p0 = sk_col.add_point(0.0, 0.0, true);
+        let p1 = sk_col.add_point(20.0, 0.0, true);
+        let p2 = sk_col.add_point(40.0, 0.0, true);
+        let la = sk_col.add_line(p0, p1, false);
+        let lb = sk_col.add_line(p1, p2, false);
+        let before_count = sk_col.entities.len();
+        assert!(sk_col.try_fillet_corner(la, lb, 3.0).is_err());
+        assert!(sk_col.fillet_corner(la, lb, 3.0).is_none());
+        assert!(sk_col.try_chamfer_corner(la, lb, 3.0).is_err());
+        assert!(sk_col.chamfer_corner(la, lb, 3.0).is_none());
+        assert_eq!(
+            sk_col.entities.len(),
+            before_count,
+            "rejected collinear fillet/chamfer must not mutate sketch"
+        );
+
+        // 0-degree overlapping segments sharing p0
+        let mut sk_zero = Sketch2D::new();
+        let q0 = sk_zero.add_point(0.0, 0.0, true);
+        let q1 = sk_zero.add_point(30.0, 0.0, true);
+        let q2 = sk_zero.add_point(50.0, 0.0, true);
+        let qa = sk_zero.add_line(q0, q1, false);
+        let qb = sk_zero.add_line(q0, q2, false);
+        assert!(sk_zero.try_fillet_corner(qa, qb, 2.0).is_err());
+        assert!(sk_zero.try_chamfer_corner(qa, qb, 2.0).is_err());
+        assert!(sk_zero.fillet_corner(qa, qa, 2.0).is_none());
+        assert!(sk_zero.chamfer_corner(qa, qb, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn wave4_mirror_all_preserves_axisymmetric_and_half_circle_arcs() {
+        // 1) Axisymmetric upper semicircle across Y-axis must not duplicate or invert
+        let mut sk_sym = Sketch2D::new();
+        let c = sk_sym.add_point(0.0, 0.0, true);
+        let s = sk_sym.add_point(10.0, 0.0, true);
+        let e = sk_sym.add_point(-10.0, 0.0, true);
+        sk_sym.add_arc(c, s, e, true, false);
+        assert_eq!(
+            sk_sym.mirror_all(true),
+            0,
+            "axisymmetric arc across Y-axis must be preserved without duplication"
+        );
+
+        // 2) Right half-circle with endpoints ON Y-axis must mirror into left half-circle
+        //    (midpoint (-10, 0)), forming a closed circular WireLoop
+        let mut sk_half = Sketch2D::new();
+        let hc = sk_half.add_point(0.0, 0.0, true);
+        let hs = sk_half.add_point(0.0, -10.0, true);
+        let he = sk_half.add_point(0.0, 10.0, true);
+        sk_half.add_arc(hc, hs, he, true, false);
+        assert_eq!(sk_half.mirror_all(true), 1);
+
+        let arcs: Vec<(EntityId, EntityId, EntityId, bool)> = sk_half
+            .entities
+            .iter()
+            .filter_map(|ent| match *ent {
+                SketchEntity::Arc {
+                    center,
+                    start,
+                    end,
+                    ccw,
+                    ..
+                } => Some((center, start, end, ccw)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arcs.len(), 2);
+        let (mc, ms, me, mccw) = arcs[1];
+        let mid = arc_midpoint(
+            sk_half.point_coords(mc).unwrap(),
+            sk_half.point_coords(ms).unwrap(),
+            sk_half.point_coords(me).unwrap(),
+            mccw,
+        );
+        assert!(
+            (mid[0] - (-10.0)).abs() < 1e-6 && mid[1].abs() < 1e-6,
+            "mirrored half-circle midpoint should be (-10, 0), got {mid:?}"
+        );
+        let profiles = sk_half.extract_profiles();
+        assert_eq!(
+            profiles.len(),
+            1,
+            "two mirrored half-circles must form 1 closed circular WireLoop, got {profiles:?}"
+        );
+        assert!(matches!(
+            &profiles[0],
+            ClosedProfile2D::WireLoop { segments, .. } if segments.len() == 2
+        ));
+    }
+
+    #[test]
+    fn wave4_circumcircle_large_coordinates_no_cancellation() {
+        // R = 5 mm arc centered at (100_000, -100_000)
+        let cx0 = 100_000.0;
+        let cy0 = -100_000.0;
+        let r0 = 5.0;
+        let p1 = [cx0 + r0, cy0];
+        let pm = [cx0, cy0 + r0];
+        let p2 = [cx0 - r0, cy0];
+
+        let mut sk = Sketch2D::new();
+        let aid = sk
+            .add_arc_3pt(p1[0], p1[1], pm[0], pm[1], p2[0], p2[1], false)
+            .expect("large-coord add_arc_3pt must succeed");
+        let center = sk
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Arc { id, center, .. } if id == aid => sk.point_coords(center),
+                _ => None,
+            })
+            .expect("arc center");
+        assert!(
+            (center[0] - cx0).abs() < 1e-9 && (center[1] - cy0).abs() < 1e-9,
+            "add_arc_3pt circumcenter drifted: {center:?}"
+        );
+
+        let mut sk_proj = Sketch2D::new();
+        let added = sk_proj.add_projected_entities(
+            &[ProjectedInput2D::Arc3Pt {
+                start: p1,
+                mid: pm,
+                end: p2,
+            }],
+            false,
+            true,
+        );
+        assert_eq!(added.len(), 1);
+        let proj_center = sk_proj
+            .entities
+            .iter()
+            .find_map(|e| match *e {
+                SketchEntity::Arc { id, center, .. } if id == added[0] => {
+                    sk_proj.point_coords(center)
+                }
+                _ => None,
+            })
+            .expect("projected arc center");
+        assert!(
+            (proj_center[0] - cx0).abs() < 1e-9 && (proj_center[1] - cy0).abs() < 1e-9,
+            "projected arc circumcenter drifted: {proj_center:?}"
+        );
+    }
+
+    #[test]
+    fn wave4_solver_writeback_respects_max_sketch_dim_bounds() {
+        // Two nearly-parallel lines constrained to meet via Coincident at an intersection
+        // far beyond MAX_SKETCH_DIM_MM (> 1e6 mm) must never write out-of-bounds coords.
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(100.0, 0.0, true);
+        let p2 = sk.add_point(0.0, 10.0, true);
+        let p3 = sk.add_point(100.0, 10.0 - 1e-8, true);
+        let q = sk.add_point(50.0, 5.0, false);
+        let l1 = sk.add_line(p0, p1, false);
+        let l2 = sk.add_line(p2, p3, false);
+        let lq1 = sk.add_line(p0, q, false);
+        let lq2 = sk.add_line(p2, q, false);
+        sk.add_constraint(SketchConstraint::Parallel {
+            id: 0,
+            line_a: l1,
+            line_b: lq1,
+        });
+        sk.add_constraint(SketchConstraint::Parallel {
+            id: 0,
+            line_a: l2,
+            line_b: lq2,
+        });
+
+        let _rep = sk.solve();
+        let q_xy = sk.point_coords(q).expect("point q");
+        assert!(
+            is_valid_xy(q_xy),
+            "solver writeback must stay finite and <= MAX_SKETCH_DIM_MM, got {q_xy:?}"
+        );
+        assert!(
+            sk.validate_inputs().is_empty(),
+            "sketch must remain valid after bounded solve: {:?}",
+            sk.validate_inputs()
+        );
+    }
+
+    #[test]
+    fn wave4_infer_relations_baseline_delta_and_pattern_guards() {
+        // 1) Baseline delta: existing unrelated OverDefined component must not block
+        //    inferring valid relations on another healthy component
+        let mut sk = Sketch2D::new();
+        let f0 = sk.add_point(0.0, 0.0, true);
+        let f1 = sk.add_point(10.0, 0.0, true);
+        sk.add_line(f0, f1, false);
+        // Redundant constraint on already-fixed points -> OverDefined baseline
+        sk.add_constraint(SketchConstraint::Horizontal {
+            id: 0,
+            a: f0,
+            b: f1,
+        });
+        // Independent healthy nearly-horizontal line
+        let h0 = sk.add_point(50.0, 20.0, true);
+        let h1 = sk.add_point(90.0, 20.2, false);
+        sk.add_line(h0, h1, false);
+
+        assert_eq!(sk.infer_relations(-1.0, 3.0), 0);
+        assert_eq!(sk.infer_relations(1.0, 45.0), 0);
+        assert_eq!(sk.infer_relations(f64::NAN, 3.0), 0);
+        let inferred = sk.infer_relations(1.0, 3.0);
+        assert_eq!(
+            inferred, 1,
+            "baseline delta must allow inferring healthy Horizontal despite unrelated OverDefined"
+        );
+
+        // 2) Linear pattern guards: zero count, zero spacing on active axis, NaN, out-of-bounds
+        let mut sk_lin = Sketch2D::new();
+        sk_lin.add_circle(0.0, 0.0, 5.0, false);
+        let orig_len = sk_lin.entities.len();
+        assert_eq!(sk_lin.linear_pattern_all(0, 10.0, 2, 10.0), 0);
+        assert_eq!(sk_lin.linear_pattern_all(3, 0.0, 1, 0.0), 0);
+        assert_eq!(sk_lin.linear_pattern_all(1, 0.0, 3, 0.0), 0);
+        assert_eq!(sk_lin.linear_pattern_all(2, f64::NAN, 1, 0.0), 0);
+        assert_eq!(
+            sk_lin.linear_pattern_all(3, MAX_SKETCH_DIM_MM * 0.75, 1, 0.0),
+            0
+        );
+        assert_eq!(
+            sk_lin.entities.len(),
+            orig_len,
+            "rejected linear patterns must not mutate sketch"
+        );
+        // Active X with inactive Y (count_y == 1, spacing_y == 0.0) IS valid
+        assert_eq!(sk_lin.linear_pattern_all(3, 20.0, 1, 0.0), 2);
+
+        // 3) Circular pattern guards: count <= 1, zero angle, NaN, > 360 deg, invalid center
+        let mut sk_circ = Sketch2D::new();
+        sk_circ.add_circle(25.0, 0.0, 4.0, false);
+        let orig_c_len = sk_circ.entities.len();
+        assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 1, 360.0), 0);
+        assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 4, 0.0), 0);
+        assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 4, f64::NAN), 0);
+        assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 4, 720.0), 0);
+        assert_eq!(
+            sk_circ.circular_pattern_all(f64::INFINITY, 0.0, 4, 360.0),
+            0
+        );
+        assert_eq!(
+            sk_circ.entities.len(),
+            orig_c_len,
+            "rejected circular patterns must not mutate sketch"
+        );
+        assert_eq!(sk_circ.circular_pattern_all(0.0, 0.0, 4, 360.0), 3);
     }
 }

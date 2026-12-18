@@ -1,4 +1,4 @@
-//! Hierarchical SOLIDWORKS-style FeatureManager (Left Panel):
+//! Hierarchical Hainbuch CAD FeatureManager (Left Panel):
 //! - Collapsible & resizable panel with `<<` / `>>` toggle buttons
 //! - Bauteil root (inline rename), Volumenkoerper (N), Bezugselemente (6 standard planes + RefPlane/RefAxis/RefPoint),
 //!   Ursprung (X/Y/Z axes), and Parametric Feature History
@@ -191,7 +191,7 @@ pub fn draw_feature_manager(
     action
 }
 
-/// Renders the inner body of the hierarchical SOLIDWORKS FeatureManager tree inside any `egui::Ui`
+/// Renders the inner body of the hierarchical Hainbuch CAD FeatureManager tree inside any `egui::Ui`
 /// (reused by both the standalone left panel and the unified 4-tab Manager).
 pub fn draw_feature_manager_contents(
     ui: &mut egui::Ui,
@@ -289,8 +289,7 @@ pub fn draw_feature_manager_contents(
                 }
             });
         if let Some(cname) = chosen {
-            ctrl.push_undo_atomic();
-            if ctrl.doc.activate_configuration(&cname) {
+            if ctrl.activate_configuration_with_undo(&cname) {
                 ctrl.rebuild();
                 action = FeatureTreeAction::Toast(format!("Konfiguration '{cname}' aktiviert"));
             }
@@ -931,7 +930,7 @@ pub fn draw_feature_manager_contents(
                                         feat_count,
                                     );
                                     state.drag_drop_gap = target;
-                                    // Paint crisp SOLIDWORKS drop-insertion line with end caps
+                                    // Paint crisp Hainbuch CAD drop-insertion line with end caps
                                     let p_left = Pos2::new(r_rect.left(), line_y);
                                     let p_right = Pos2::new(r_rect.right(), line_y);
                                     let line_col = if target.is_some() {
@@ -1068,8 +1067,7 @@ pub fn draw_feature_manager_contents(
         }
     }
     if let Some((fid, sup)) = suppress_op {
-        ctrl.push_undo_atomic();
-        match ctrl.doc.set_feature_suppressed_checked(fid, sup) {
+        match ctrl.set_feature_suppressed_checked_with_undo(fid, sup) {
             Ok(cascaded) => {
                 if !cascaded.is_empty() {
                     action = FeatureTreeAction::Toast(format!(
@@ -1101,8 +1099,7 @@ pub fn draw_feature_manager_contents(
         ctrl.dirty = true;
     }
     if let Some(did) = delete_id {
-        ctrl.push_undo_atomic();
-        match ctrl.doc.delete_feature_checked(did) {
+        match ctrl.delete_feature_checked_with_undo(did) {
             Ok(()) => {
                 if state.selected_feature == Some(did) {
                     state.selected_feature = None;
@@ -1122,7 +1119,7 @@ pub fn draw_feature_manager_contents(
     action
 }
 
-/// Renders the interactive SOLIDWORKS blue/gold horizontal Rollback Bar.
+/// Renders the interactive Hainbuch CAD blue/gold horizontal Rollback Bar.
 fn draw_rollback_bar(
     ui: &mut egui::Ui,
     state: &mut FeatureManagerState,
@@ -1155,7 +1152,7 @@ fn draw_rollback_bar(
         Stroke::new(1.0_f32, CAD_BLUE),
         egui::StrokeKind::Inside,
     );
-    // Bold SOLIDWORKS gold top rule
+    // Bold Hainbuch CAD gold top rule
     ui.painter().line_segment(
         [bar_inner.left_top(), bar_inner.right_top()],
         Stroke::new(2.0_f32, CAD_GOLD),

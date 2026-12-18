@@ -126,19 +126,63 @@ pub fn publish_assembly_to(
     )
 }
 
-fn acquire_sync_lock(path: &Path) -> Result<PathBuf, String> {
+struct SyncLockGuard {
+    lock_path: PathBuf,
+    owner_token: String,
+}
+
+impl Drop for SyncLockGuard {
+    fn drop(&mut self) {
+        release_sync_lock(&self.lock_path, &self.owner_token);
+    }
+}
+
+fn release_sync_lock(lock_path: &Path, owner_token: &str) {
+    // Only unlink the lockfile if its current contents still match our unique owner token,
+    // ensuring a slow holder never deletes another process's reclaimed lock!
+    if let Ok(current) = std::fs::read_to_string(lock_path) {
+        if current == owner_token {
+            let _ = std::fs::remove_file(lock_path);
+        }
+    }
+}
+
+fn acquire_sync_lock(path: &Path) -> Result<SyncLockGuard, String> {
+    use std::io::Write;
+    static LOCK_TOKEN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("live_sync.json");
     let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    let seq = LOCK_TOKEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owner_token = format!(
+        "pid={}:seq={}:ts={}\n",
+        std::process::id(),
+        seq,
+        now_unix_ms()
+    );
+
     for _ in 0..25 {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock_path)
         {
-            Ok(_) => return Ok(lock_path),
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(owner_token.as_bytes()).and_then(|()| f.flush()) {
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(format!(
+                        "Live-Sync-Lock-Token '{}' konnte nicht geschrieben werden: {e}",
+                        lock_path.display()
+                    ));
+                }
+                return Ok(SyncLockGuard {
+                    lock_path,
+                    owner_token,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Reclaim stale lock older than 5 seconds (crashed writer)
                 if let Ok(meta) = std::fs::metadata(&lock_path) {
@@ -180,40 +224,36 @@ fn publish_envelope_to(
         }
     }
 
-    let lock_path = acquire_sync_lock(path)?;
-    let result = (|| {
-        let existing_seq = read_from(path).map(|e| e.seq).unwrap_or(0);
-        let next_seq = existing_seq.max(min_seq).saturating_add(1);
-        let pid = std::process::id();
+    let _lock_guard = acquire_sync_lock(path)?;
+    let existing_seq = read_from(path).map(|e| e.seq).unwrap_or(0);
+    let next_seq = existing_seq.max(min_seq).saturating_add(1);
+    let pid = std::process::id();
 
-        let env = LiveSyncEnvelope {
-            schema_version: LIVE_SYNC_SCHEMA_VERSION,
-            seq: next_seq,
-            timestamp_ms: now_unix_ms(),
-            source,
-            source_pid: pid,
-            event: event.into(),
-            fit_camera,
-            doc: doc.clone(),
-            assembly: assembly.cloned(),
-        };
+    let env = LiveSyncEnvelope {
+        schema_version: LIVE_SYNC_SCHEMA_VERSION,
+        seq: next_seq,
+        timestamp_ms: now_unix_ms(),
+        source,
+        source_pid: pid,
+        event: event.into(),
+        fit_camera,
+        doc: doc.clone(),
+        assembly: assembly.cloned(),
+    };
 
-        let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("live_sync.json");
-        let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{next_seq}.tmp"));
+    let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("live_sync.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{next_seq}.tmp"));
 
-        std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.to_string());
-        }
-        Ok(next_seq)
-    })();
-    let _ = std::fs::remove_file(lock_path);
-    result
+    std::fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(next_seq)
 }
 
 #[cfg(test)]
@@ -366,6 +406,49 @@ mod tests {
         assert!(
             !path.exists(),
             "live_sync.json must NOT be written when lock acquisition times out"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4_live_sync_lock_owner_token_prevents_deleting_another_holders_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_live_sync_owner_token_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live_sync.json");
+
+        // 1. Holder A acquires lock and writes its unique owner token
+        let guard_a = acquire_sync_lock(&path).expect("acquire lock A");
+        let lock_path = guard_a.lock_path.clone();
+        let on_disk_a = std::fs::read_to_string(&lock_path).expect("read lock token A");
+        assert_eq!(on_disk_a, guard_a.owner_token);
+        assert!(on_disk_a.starts_with("pid="));
+
+        // 2. Simulate Holder B reclaiming stale lock and writing its own distinct token
+        let other_token = "pid=999999:seq=42:ts=999999999\n";
+        std::fs::write(&lock_path, other_token).unwrap();
+
+        // 3. When slow Holder A drops its guard, it MUST NOT delete Holder B's lockfile!
+        drop(guard_a);
+        assert!(
+            lock_path.exists(),
+            "slow holder must NOT delete another process's lockfile"
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), other_token);
+
+        // 4. Normal acquire + drop deletes the lockfile cleanly when owner token matches
+        std::fs::remove_file(&lock_path).unwrap();
+        {
+            let _guard_b = acquire_sync_lock(&path).expect("acquire lock B");
+            assert!(lock_path.exists());
+        }
+        assert!(
+            !lock_path.exists(),
+            "matching owner token must cleanly unlink lockfile on drop"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1038,6 +1038,10 @@ pub struct PartDocument {
     pub configurations: Vec<PartConfiguration>,
     #[serde(default)]
     pub active_configuration: Option<String>,
+    /// Baseline global parameters snapshotted before configuration overrides are applied,
+    /// ensuring switching configurations cleanly resets previous overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_baseline_parameters: Vec<GlobalParameter>,
     #[serde(default)]
     pub parameters: Vec<GlobalParameter>,
     #[serde(default)]
@@ -1325,6 +1329,7 @@ impl PartDocument {
             rollback_count: None,
             configurations: Vec::new(),
             active_configuration: None,
+            config_baseline_parameters: Vec::new(),
             parameters: Vec::new(),
             parameter_bindings: Vec::new(),
             standard_plane_visibility: default_std_plane_visibility(),
@@ -1803,6 +1808,9 @@ impl PartDocument {
     }
 
     pub fn save_configuration(&mut self, name: impl Into<String>) {
+        if self.config_baseline_parameters.is_empty() && self.active_configuration.is_none() {
+            self.config_baseline_parameters = self.parameters.clone();
+        }
         let name = name.into();
         let suppressed_features: Vec<FeatureId> = self
             .features
@@ -1835,6 +1843,9 @@ impl PartDocument {
         let Some(cfg) = self.configurations.iter().find(|c| c.name == name).cloned() else {
             return false;
         };
+        if self.config_baseline_parameters.is_empty() && self.active_configuration.is_none() {
+            self.config_baseline_parameters = self.parameters.clone();
+        }
         for feat in &mut self.features {
             feat.suppressed = cfg.suppressed_features.contains(&feat.id);
         }
@@ -1852,6 +1863,11 @@ impl PartDocument {
                     f.suppressed = true;
                 }
             }
+        }
+        // Cleanly reset parameters to baseline before applying target configuration overrides
+        // so previous configuration overrides never leak into the next configuration.
+        if !self.config_baseline_parameters.is_empty() {
+            self.parameters = self.config_baseline_parameters.clone();
         }
         // Apply per-configuration parameter expression overrides.
         for (pname, pexpr) in &cfg.parameter_overrides {
@@ -3296,8 +3312,28 @@ impl EvalState {
                         "Spiegelebene enthält ungültigen Versatz oder Winkel",
                     ));
                 } else if let Some(base) = self.take_solid() {
-                    match base.mirror(plane.to_frame(), *fuse) {
-                        Ok(res) => self.set_solid(Some(res)),
+                    let mirror_frame = plane.to_frame();
+                    match base.mirror(mirror_frame, *fuse) {
+                        Ok(res) => {
+                            let mirrored_threads: Vec<DetectedThread> = self
+                                .explicit_threads
+                                .iter()
+                                .map(|t| t.mirrored(mirror_frame.origin, mirror_frame.normal))
+                                .collect();
+                            let mirrored_knurls: Vec<DetectedKnurl> = self
+                                .detected_knurls
+                                .iter()
+                                .map(|k| k.mirrored(mirror_frame.origin, mirror_frame.normal))
+                                .collect();
+                            if *fuse {
+                                self.explicit_threads.extend(mirrored_threads);
+                                self.detected_knurls.extend(mirrored_knurls);
+                            } else {
+                                self.explicit_threads = mirrored_threads;
+                                self.detected_knurls = mirrored_knurls;
+                            }
+                            self.set_solid(Some(res));
+                        }
                         Err(e) => {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
@@ -3345,7 +3381,12 @@ impl EvalState {
                     } else {
                         0.0
                     };
-                    match BrepSolid::sweep_pipe(spine_points, r_out, r_in) {
+                    let eff_spine = if *cut {
+                        extend_sweep_cutter_spine(spine_points, 0.5)
+                    } else {
+                        spine_points.clone()
+                    };
+                    match BrepSolid::sweep_pipe(&eff_spine, r_out, r_in) {
                         Ok(pipe) => {
                             let next_solid = match self.take_solid() {
                                 None => Some(pipe),
@@ -3422,7 +3463,26 @@ impl EvalState {
                     ));
                 } else if let Some(base) = self.take_solid() {
                     match base.linear_pattern(*count_x, *spacing_x_mm, *count_z, *spacing_z_mm) {
-                        Ok(res) => self.set_solid(Some(res)),
+                        Ok(res) => {
+                            let orig_threads = self.explicit_threads.clone();
+                            let orig_knurls = self.detected_knurls.clone();
+                            for ix in 0..*count_x {
+                                for iz in 0..*count_z {
+                                    if ix == 0 && iz == 0 {
+                                        continue;
+                                    }
+                                    let delta =
+                                        [ix as f64 * *spacing_x_mm, 0.0, iz as f64 * *spacing_z_mm];
+                                    for t in &orig_threads {
+                                        self.explicit_threads.push(t.translated(delta));
+                                    }
+                                    for k in &orig_knurls {
+                                        self.detected_knurls.push(k.translated(delta));
+                                    }
+                                }
+                            }
+                            self.set_solid(Some(res));
+                        }
                         Err(e) => {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
@@ -3473,7 +3533,25 @@ impl EvalState {
                     if let Some((origin, dir)) = axis_resolved {
                         let base = self.take_solid().unwrap();
                         match base.circular_pattern(origin, dir, *count, *total_angle_deg) {
-                            Ok(res) => self.set_solid(Some(res)),
+                            Ok(res) => {
+                                if *count > 1 {
+                                    let step_rad = total_angle_deg.to_radians() / (*count as f64);
+                                    let orig_threads = self.explicit_threads.clone();
+                                    let orig_knurls = self.detected_knurls.clone();
+                                    for i in 1..*count {
+                                        let ang = step_rad * (i as f64);
+                                        for t in &orig_threads {
+                                            self.explicit_threads
+                                                .push(t.rotated_around_axis(origin, dir, ang));
+                                        }
+                                        for k in &orig_knurls {
+                                            self.detected_knurls
+                                                .push(k.rotated_around_axis(origin, dir, ang));
+                                        }
+                                    }
+                                }
+                                self.set_solid(Some(res));
+                            }
                             Err(e) => {
                                 self.diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e));
@@ -4414,7 +4492,12 @@ impl EvalState {
                                 ));
                                 continue;
                             }
-                            match BrepSolid::sweep_polygon(spine_points, &poly) {
+                            let eff_spine = if *cut {
+                                extend_sweep_cutter_spine(spine_points, 0.5)
+                            } else {
+                                spine_points.clone()
+                            };
+                            match BrepSolid::sweep_polygon(&eff_spine, &poly) {
                                 Ok(swept) => {
                                     let next_solid = match self.take_solid() {
                                         None => Some(swept),
@@ -5855,6 +5938,303 @@ impl UndoHistory {
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
+}
+
+/// Extends an open 3D sweep cutter spine cleanly by `ext_mm` at both ends along its
+/// start/end tangents so coplanar boolean entry/exit faces never leave thin membrane slivers.
+fn extend_sweep_cutter_spine(spine_points: &[[f64; 3]], ext_mm: f64) -> Vec<[f64; 3]> {
+    if spine_points.len() < 2 || !ext_mm.is_finite() || ext_mm <= 0.0 {
+        return spine_points.to_vec();
+    }
+    let first = spine_points[0];
+    let last = spine_points[spine_points.len() - 1];
+    let close_dist = ((last[0] - first[0]).powi(2)
+        + (last[1] - first[1]).powi(2)
+        + (last[2] - first[2]).powi(2))
+    .sqrt();
+    if close_dist < 1e-3 {
+        // Closed loop spine: do not extend start/end
+        return spine_points.to_vec();
+    }
+
+    let mut out = spine_points.to_vec();
+    if let Some(d_start) = spine_points.iter().skip(1).find_map(|p| {
+        let d = [p[0] - first[0], p[1] - first[1], p[2] - first[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 1e-6 {
+            Some([d[0] / len, d[1] / len, d[2] / len])
+        } else {
+            None
+        }
+    }) {
+        out[0] = [
+            first[0] - d_start[0] * ext_mm,
+            first[1] - d_start[1] * ext_mm,
+            first[2] - d_start[2] * ext_mm,
+        ];
+    }
+
+    let n = out.len();
+    if let Some(d_end) = spine_points.iter().rev().skip(1).find_map(|p| {
+        let d = [last[0] - p[0], last[1] - p[1], last[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 1e-6 {
+            Some([d[0] / len, d[1] / len, d[2] / len])
+        } else {
+            None
+        }
+    }) {
+        out[n - 1] = [
+            last[0] + d_end[0] * ext_mm,
+            last[1] + d_end[1] * ext_mm,
+            last[2] + d_end[2] * ext_mm,
+        ];
+    }
+    out
+}
+
+/// Unified explicit + mirrored + patterned thread and knurl resolver shared by 2D drawings
+/// and CAM toolpath generation.
+pub fn collect_resolved_explicit_threads_and_knurls(
+    part_doc: &PartDocument,
+    mesh: &RenderMesh,
+) -> (Vec<DetectedThread>, Vec<DetectedKnurl>) {
+    let mut threads = Vec::new();
+    let mut knurls = Vec::new();
+    let mut ref_axes: HashMap<FeatureId, ([f64; 3], [f64; 3])> = HashMap::new();
+    let limit = part_doc
+        .rollback_count
+        .unwrap_or(part_doc.features.len())
+        .min(part_doc.features.len());
+
+    for feat in &part_doc.features[..limit] {
+        if feat.suppressed {
+            continue;
+        }
+        match &feat.kind {
+            FeatureKind::RefAxis { origin, direction } => {
+                let len = (direction[0] * direction[0]
+                    + direction[1] * direction[1]
+                    + direction[2] * direction[2])
+                    .sqrt();
+                if len > 1e-9 && len.is_finite() {
+                    ref_axes.insert(
+                        feat.id,
+                        (
+                            *origin,
+                            [direction[0] / len, direction[1] / len, direction[2] / len],
+                        ),
+                    );
+                }
+            }
+            FeatureKind::Thread {
+                face_id,
+                plane,
+                x_mm,
+                y_mm,
+                designation,
+                nominal_dia_mm,
+                pitch_mm,
+                length_mm,
+                is_internal,
+                left_hand,
+                modeled_3d,
+                ..
+            } => {
+                let face = if *face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == *face_id && f.is_cylindrical)
+                } else {
+                    None
+                };
+                let (origin, dir, resolved_internal) = if let Some(f) = face {
+                    (
+                        [
+                            f.axis_origin[0] as f64,
+                            f.axis_origin[1] as f64,
+                            f.axis_origin[2] as f64,
+                        ],
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                        f.is_internal,
+                    )
+                } else {
+                    let pf = plane.to_frame();
+                    (
+                        pf.to_world(*x_mm, *y_mm).to_array(),
+                        pf.normal,
+                        *is_internal,
+                    )
+                };
+                let core_dia = lookup_thread_spec(designation)
+                    .map(|s| s.core_drill_mm)
+                    .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
+                let eff_left_hand = *left_hand || designation.to_ascii_uppercase().contains("LH");
+                threads.push(DetectedThread::explicit(
+                    *face_id,
+                    designation,
+                    *nominal_dia_mm,
+                    *pitch_mm,
+                    core_dia,
+                    *length_mm,
+                    origin,
+                    dir,
+                    resolved_internal,
+                    eff_left_hand,
+                    *modeled_3d,
+                ));
+            }
+            FeatureKind::HoleWizard {
+                plane,
+                x_mm,
+                y_mm,
+                diameter_mm,
+                depth_mm,
+                thread_designation: Some(desig),
+                modeled_thread_3d,
+                ..
+            } if !desig.trim().is_empty() => {
+                let spec = lookup_thread_spec(desig);
+                let nom = spec
+                    .map(|s| s.nominal_dia_mm)
+                    .unwrap_or_else(|| (*diameter_mm / 0.85).max(*diameter_mm + 0.5));
+                let pitch = spec.map(|s| s.pitch_mm).unwrap_or(1.0);
+                let core = spec.map(|s| s.core_drill_mm).unwrap_or(*diameter_mm);
+                let pf = plane.to_frame();
+                let origin = pf.to_world(*x_mm, *y_mm).to_array();
+                let left_hand = desig.to_ascii_uppercase().contains("LH");
+                threads.push(DetectedThread::explicit(
+                    0,
+                    desig,
+                    nom,
+                    pitch,
+                    core,
+                    *depth_mm,
+                    origin,
+                    pf.normal,
+                    true,
+                    left_hand,
+                    *modeled_thread_3d,
+                ));
+            }
+            FeatureKind::Knurl {
+                face_id,
+                plane,
+                pattern,
+                pitch_mm,
+                length_mm,
+                offset_mm,
+                ..
+            } => {
+                let face = if *face_id > 0 {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == *face_id && f.is_cylindrical)
+                } else {
+                    None
+                };
+                let (origin, dir, diameter) = if let Some(f) = face {
+                    (
+                        [
+                            f.axis_origin[0] as f64,
+                            f.axis_origin[1] as f64,
+                            f.axis_origin[2] as f64,
+                        ],
+                        [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                        (f.radius_mm * 2.0).max(3.0),
+                    )
+                } else {
+                    let pf = plane.to_frame();
+                    let orig = [
+                        pf.origin[0] + pf.normal[0] * offset_mm,
+                        pf.origin[1] + pf.normal[1] * offset_mm,
+                        pf.origin[2] + pf.normal[2] * offset_mm,
+                    ];
+                    (orig, pf.normal, 20.0)
+                };
+                knurls.push(DetectedKnurl::new(
+                    *face_id, *pattern, *pitch_mm, diameter, *length_mm, origin, dir,
+                ));
+            }
+            FeatureKind::MirrorBody { plane, fuse } if plane.is_valid() => {
+                let mf = plane.to_frame();
+                let mirrored_threads: Vec<DetectedThread> = threads
+                    .iter()
+                    .map(|t| t.mirrored(mf.origin, mf.normal))
+                    .collect();
+                let mirrored_knurls: Vec<DetectedKnurl> = knurls
+                    .iter()
+                    .map(|k| k.mirrored(mf.origin, mf.normal))
+                    .collect();
+                if *fuse {
+                    threads.extend(mirrored_threads);
+                    knurls.extend(mirrored_knurls);
+                } else {
+                    threads = mirrored_threads;
+                    knurls = mirrored_knurls;
+                }
+            }
+            FeatureKind::LinearPattern {
+                count_x,
+                spacing_x_mm,
+                count_z,
+                spacing_z_mm,
+            } if *count_x > 0
+                && *count_z > 0
+                && (*count_x as u64).saturating_mul(*count_z as u64) <= 256
+                && spacing_x_mm.is_finite()
+                && spacing_z_mm.is_finite() =>
+            {
+                let orig_threads = threads.clone();
+                let orig_knurls = knurls.clone();
+                for ix in 0..*count_x {
+                    for iz in 0..*count_z {
+                        if ix == 0 && iz == 0 {
+                            continue;
+                        }
+                        let delta = [ix as f64 * *spacing_x_mm, 0.0, iz as f64 * *spacing_z_mm];
+                        for t in &orig_threads {
+                            threads.push(t.translated(delta));
+                        }
+                        for k in &orig_knurls {
+                            knurls.push(k.translated(delta));
+                        }
+                    }
+                }
+            }
+            FeatureKind::CircularBodyPattern {
+                axis_plane,
+                axis_ref,
+                count,
+                total_angle_deg,
+            } if *count > 1 && *count <= 256 && total_angle_deg.is_finite() => {
+                let axis_resolved = if let Some(aid) = axis_ref {
+                    ref_axes.get(aid).copied()
+                } else if axis_plane.is_valid() {
+                    let f = axis_plane.to_frame();
+                    Some((f.origin, f.normal))
+                } else {
+                    None
+                };
+                if let Some((origin, dir)) = axis_resolved {
+                    let step_rad = total_angle_deg.to_radians() / (*count as f64);
+                    let orig_threads = threads.clone();
+                    let orig_knurls = knurls.clone();
+                    for i in 1..*count {
+                        let ang = step_rad * (i as f64);
+                        for t in &orig_threads {
+                            threads.push(t.rotated_around_axis(origin, dir, ang));
+                        }
+                        for k in &orig_knurls {
+                            knurls.push(k.rotated_around_axis(origin, dir, ang));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (threads, knurls)
 }
 
 #[cfg(test)]
@@ -8772,5 +9152,198 @@ mod tests {
         let _ = std::fs::remove_file(&iges_path);
         let _ = std::fs::remove_file(&brep_path);
         let _ = std::fs::remove_file(&stl_path);
+    }
+
+    #[test]
+    fn wave4_config_baseline_reset_prevents_override_leakage() {
+        let mut doc = PartDocument::empty("ConfigResetTest");
+        doc.parameters.push(GlobalParameter::new("D", "20"));
+        doc.parameters.push(GlobalParameter::new("L", "100"));
+
+        // Add two partial configurations: A overrides only D, B overrides only L
+        let mut ov_a = HashMap::new();
+        ov_a.insert("D".to_string(), "35".to_string());
+        doc.configurations.push(PartConfiguration {
+            name: "CfgA".into(),
+            suppressed_features: Vec::new(),
+            parameter_overrides: ov_a,
+            material_override: None,
+        });
+        let mut ov_b = HashMap::new();
+        ov_b.insert("L".to_string(), "180".to_string());
+        doc.configurations.push(PartConfiguration {
+            name: "CfgB".into(),
+            suppressed_features: Vec::new(),
+            parameter_overrides: ov_b,
+            material_override: None,
+        });
+
+        assert!(doc.activate_configuration("CfgA"));
+        assert_eq!(
+            doc.parameters.iter().find(|p| p.name == "D").unwrap().expr,
+            "35"
+        );
+        assert_eq!(
+            doc.parameters.iter().find(|p| p.name == "L").unwrap().expr,
+            "100"
+        );
+
+        // Switching to CfgB must cleanly reset D back to baseline "20" (no leak from CfgA!)
+        assert!(doc.activate_configuration("CfgB"));
+        assert_eq!(
+            doc.parameters.iter().find(|p| p.name == "D").unwrap().expr,
+            "20",
+            "D leaked from CfgA into CfgB!"
+        );
+        assert_eq!(
+            doc.parameters.iter().find(|p| p.name == "L").unwrap().expr,
+            "180"
+        );
+
+        // Backward compatibility: legacy JSON without config_baseline_parameters deserializes cleanly
+        let mut val = serde_json::to_value(&doc).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .remove("config_baseline_parameters");
+        let legacy: PartDocument = serde_json::from_value(val).unwrap();
+        assert!(legacy.config_baseline_parameters.is_empty());
+    }
+
+    #[test]
+    fn wave4_mirrored_and_patterned_thread_knurl_callouts_and_sweep_cutter_extension() {
+        // 1. Part with M8 RH thread + RBL knurl mirrored (fuse: true) -> RH + LH threads & RBL + RBR knurls
+        let mut doc = PartDocument::empty("MirrorThreadKnurl");
+        let mut sk = Sketch2D::new();
+        sk.add_circle(25.0, 0.0, 12.0, false);
+        let sk_id = doc.push_feature(
+            "SkBoss",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc.push_feature(
+            "M8Gewinde",
+            FeatureKind::HoleWizard {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                x_mm: 25.0,
+                y_mm: 0.0,
+                diameter_mm: 6.8,
+                depth_mm: 20.0,
+                through_all: false,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: Some("M8".into()),
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        doc.push_feature(
+            "LinksRaendel",
+            FeatureKind::Knurl {
+                face_id: 0,
+                face_signature: None,
+                plane: PlaneRef::new(BasePlane::Top, 5.0),
+                pattern: KnurlPattern::LeftRBL,
+                pitch_mm: 0.8,
+                length_mm: 15.0,
+                offset_mm: 0.0,
+                depth_mm: 0.3,
+                modeled_3d: false,
+            },
+        );
+        doc.push_feature(
+            "Spiegeln",
+            FeatureKind::MirrorBody {
+                plane: PlaneRef::new(BasePlane::Right, 0.0),
+                fuse: true,
+            },
+        );
+
+        let out = doc.rebuild(0.35);
+        assert!(!out.has_errors(), "mirror errors: {:?}", out.diagnostics);
+
+        let (resolved_threads, resolved_knurls) =
+            collect_resolved_explicit_threads_and_knurls(&doc, &out.mesh);
+        assert_eq!(resolved_threads.len(), 2);
+        assert!(
+            resolved_threads
+                .iter()
+                .any(|t| !t.left_hand && t.designation == "M8"),
+            "expected original RH M8, got: {:?}",
+            resolved_threads
+        );
+        assert!(
+            resolved_threads
+                .iter()
+                .any(|t| t.left_hand && t.designation == "M8 LH" && t.label_de.contains("LH")),
+            "expected mirrored LH M8 with updated callout, got: {:?}",
+            resolved_threads
+        );
+        assert_eq!(resolved_knurls.len(), 2);
+        assert!(resolved_knurls
+            .iter()
+            .any(|k| k.callout == "RBL 0,8 DIN 82"));
+        assert!(resolved_knurls
+            .iter()
+            .any(|k| k.callout == "RBR 0,8 DIN 82"));
+
+        // 2. Sweep cutter spine extension prevents coplanar entry/exit membrane slivers
+        let extended = extend_sweep_cutter_spine(&[[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]], 0.5);
+        assert!((extended[0][1] - (-0.5)).abs() < 1e-9);
+        assert!((extended[1][1] - 20.5).abs() < 1e-9);
+
+        let mut sw_doc = PartDocument::empty("SweepCutSliverGuard");
+        let mut sk_blk = Sketch2D::new();
+        sk_blk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+        let sk_blk_id = sw_doc.push_feature(
+            "SkBlk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk_blk,
+            },
+        );
+        sw_doc.push_feature(
+            "Block",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_blk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        sw_doc.push_feature(
+            "ThroughPipeCut",
+            FeatureKind::SweepPipe {
+                spine_points: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+                outer_dia_mm: 10.0,
+                wall_mm: 0.0,
+                cut: true,
+            },
+        );
+        let sw_out = sw_doc.rebuild(0.35);
+        assert!(
+            !sw_out.has_errors(),
+            "sweep cut errors: {:?}",
+            sw_out.diagnostics
+        );
+        let expected_vol = 40.0 * 40.0 * 20.0 - std::f64::consts::PI * 25.0 * 20.0;
+        assert!(
+            (sw_out.mass_props.volume_mm3 - expected_vol).abs() < 50.0,
+            "expected clean through channel vol ~{expected_vol:.1}, got {:.1}",
+            sw_out.mass_props.volume_mm3
+        );
     }
 }

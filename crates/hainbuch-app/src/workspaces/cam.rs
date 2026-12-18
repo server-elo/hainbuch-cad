@@ -36,6 +36,13 @@ impl Default for CamWorkspaceState {
 }
 
 impl CamWorkspaceState {
+    pub fn clear_results(&mut self) {
+        self.cam_out = None;
+        self.cam_draft_ack = false;
+        self.show_3d_toolpath = false;
+        self.overlay_revision = self.overlay_revision.wrapping_add(1);
+    }
+
     /// Builds GPU line segments `(a, b, rgba)` for rendering CAM toolpaths, stock box,
     /// and fixture clamps directly in the main `wgpu` 3D viewport.
     pub fn build_3d_overlay_lines(&self) -> Vec<([f32; 3], [f32; 3], [f32; 4])> {

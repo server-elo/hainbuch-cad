@@ -1,4 +1,4 @@
-//! Unified SOLIDWORKS-Style Left 4-Tab Manager Panel:
+//! Unified Hainbuch CAD Left 4-Tab Manager Panel:
 //! - Tab 1 (`Baum`): FeatureManager Design Tree (delegates to `draw_feature_manager_contents`)
 //! - Tab 2 (`Eigensch.`): PropertyManager (delegates to `draw_property_manager_contents`)
 //! - Tab 3 (`Konfig.`): ConfigurationManager (activate, create, duplicate, delete, CSV import/export)
@@ -253,7 +253,7 @@ pub fn next_duplicate_config_name(base: &str, existing: &[PartConfiguration]) ->
     format!("{base}_copy")
 }
 
-/// Renders the unified SOLIDWORKS-style left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
+/// Renders the unified Hainbuch CAD left 4-tab Manager (`Baum`, `Eigensch.`, `Konfig.`, `DimXpert`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_left_manager_panel(
     ctx: &egui::Context,
@@ -340,7 +340,7 @@ pub fn draw_left_manager_panel(
         .max_width(440.0)
         .frame(panel_frame)
         .show(ctx, |ui| {
-            // 4-tab SOLIDWORKS top strip + collapse `<<` button
+            // 4-tab Hainbuch CAD top strip + collapse `<<` button
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for tab in [
@@ -467,7 +467,7 @@ pub fn draw_left_manager_panel(
     out
 }
 
-/// Tab 3: Dedicated SOLIDWORKS ConfigurationManager.
+/// Tab 3: Dedicated Hainbuch CAD ConfigurationManager.
 pub fn draw_configuration_manager_contents(
     ui: &mut egui::Ui,
     ctrl: &mut DocumentController,
@@ -739,8 +739,7 @@ pub fn draw_configuration_manager_contents(
 
     // Apply deferred configuration mutations with full Undo support
     if let Some(cname) = activate_name {
-        ctrl.push_undo_labeled("Konfiguration aktivieren");
-        if ctrl.doc.activate_configuration(&cname) {
+        if ctrl.activate_configuration_with_undo(&cname) {
             ctrl.rebuild();
             action = ConfigManagerAction::Activated(cname);
         }
@@ -761,9 +760,7 @@ pub fn draw_configuration_manager_contents(
             action = ConfigManagerAction::Duplicated(copy_name);
         }
     } else if let Some(del_name) = delete_name {
-        ctrl.push_undo_labeled("Konfiguration loeschen");
-        if ctrl.doc.delete_configuration(&del_name) {
-            ctrl.dirty = true;
+        if ctrl.delete_configuration_with_undo(&del_name) {
             action = ConfigManagerAction::Deleted(del_name);
         }
     }
@@ -771,7 +768,7 @@ pub fn draw_configuration_manager_contents(
     action
 }
 
-/// Tab 4: Dedicated SOLIDWORKS DimXpert / ISO Toleranz-Manager.
+/// Tab 4: Dedicated Hainbuch CAD DimXpert / ISO Toleranz-Manager.
 pub fn draw_dimxpert_manager_contents(
     ui: &mut egui::Ui,
     ctrl: &DocumentController,

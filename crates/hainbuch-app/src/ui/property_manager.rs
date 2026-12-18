@@ -1,4 +1,4 @@
-//! Dedicated Right-Hand PropertyManager Panel (SOLIDWORKS-style):
+//! Dedicated Right-Hand PropertyManager Panel (Hainbuch CAD):
 //! Collapsible & resizable (`>>` / `<<` toggle buttons).
 //! Automatically adapts to:
 //! 1. Active Pending Feature Creation Command (Live 3D Preview + [OK] / [Abbrechen])
@@ -113,7 +113,7 @@ pub fn draw_property_manager_panel(
     action
 }
 
-/// Renders the inner body of the SOLIDWORKS PropertyManager inside any `egui::Ui`
+/// Renders the inner body of the Hainbuch CAD PropertyManager inside any `egui::Ui`
 /// (reused by both the standalone right panel and Tab 2 of the unified left 4-tab Manager).
 pub fn draw_property_manager_contents(
     ui: &mut egui::Ui,

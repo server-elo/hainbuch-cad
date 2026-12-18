@@ -995,7 +995,7 @@ fn draw_assembly_3d_preview(
         cam.zoom(scroll);
     }
 
-    // Clean SOLIDWORKS studio backdrop gradient behind the wgpu 3D assembly pass
+    // Clean Hainbuch CAD studio backdrop gradient behind the wgpu 3D assembly pass
     let mut bg = egui::Mesh::default();
     let top_col = Color32::from_rgb(STUDIO_BG_TOP[0], STUDIO_BG_TOP[1], STUDIO_BG_TOP[2]);
     let bot_col = Color32::from_rgb(

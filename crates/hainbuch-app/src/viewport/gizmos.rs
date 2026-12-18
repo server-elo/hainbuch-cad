@@ -1,4 +1,4 @@
-//! Interactive 3D Direct-Manipulation Drag-Handle Gizmos (SOLIDWORKS Instant3D Style):
+//! Interactive 3D Direct-Manipulation Drag-Handle Gizmos (Hainbuch CAD Direct-3D Style):
 //! - Projected 3D axis drag handle with live 2D Overlay Ruler (1 mm / 5 mm / 0.1 mm snapping)
 //!   for `ExtrudeBoss`/`ExtrudeCut` depth, `RefPlane` offset, and `SectionView` plane offset.
 //! - 3-Axis XYZ Interactive Triad Gizmo with XY/XZ/YZ plane-drag arc cues for direct
@@ -23,7 +23,7 @@ pub struct DragGizmoSpec {
     pub color: Color32,
 }
 
-/// Snaps a raw millimeter drag value according to SOLIDWORKS Instant3D modifier keys:
+/// Snaps a raw millimeter drag value according to Hainbuch CAD Direct-3D modifier keys:
 /// - Default: `1.0` mm snap
 /// - `shift`: `5.0` mm coarse snap
 /// - `alt`: `0.1` mm fine precision
@@ -99,10 +99,10 @@ pub fn screen_drag_to_axis_delta_mm(
     }
 }
 
-/// Renders the SOLIDWORKS Instant3D 2D Overlay Ruler parallel to the screen-space drag axis
+/// Renders the Hainbuch CAD Direct-3D 2D Overlay Ruler parallel to the screen-space drag axis
 /// with 1 mm / 5 mm / 10 mm tick marks and a live HAINBUCH-Red value indicator.
 #[allow(clippy::too_many_arguments)]
-fn draw_instant3d_ruler(
+fn draw_direct3d_ruler(
     painter: &egui::Painter,
     viewport_rect: Rect,
     handle_px: Pos2,
@@ -242,7 +242,7 @@ fn draw_instant3d_ruler(
 }
 
 /// Draws a live 3D drag-arrow gizmo in `viewport_rect` and returns `Some(snapped_delta_mm)`
-/// while dragged, rendering a SOLIDWORKS Instant3D 2D Overlay Ruler with live snapping.
+/// while dragged, rendering a Hainbuch CAD Direct-3D 2D Overlay Ruler with live snapping.
 pub fn draw_drag_gizmo(
     ui: &mut egui::Ui,
     viewport_rect: Rect,
@@ -359,7 +359,7 @@ pub fn draw_drag_gizmo(
             let axis_px = Vec2::new(s1.x - s0.x, s1.y - s0.y);
             let axis_px_len = axis_px.length();
             if axis_px_len > 1.2 && axis_px_len.is_finite() {
-                draw_instant3d_ruler(
+                draw_direct3d_ruler(
                     &painter,
                     viewport_rect,
                     handle_px,

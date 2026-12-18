@@ -1074,7 +1074,7 @@ impl CadGpuResources {
     }
 }
 
-/// Builds SOLIDWORKS-style 3D cosmetic thread rings (DIN ISO 6410-1 270-deg thin rings
+/// Builds Hainbuch CAD 3D cosmetic thread rings (DIN ISO 6410-1 270-deg thin rings
 /// at entry & exit of every non-3D-modeled detected thread) for the wgpu line pipeline.
 pub fn build_cosmetic_thread_rings(
     threads: &[DetectedThread],

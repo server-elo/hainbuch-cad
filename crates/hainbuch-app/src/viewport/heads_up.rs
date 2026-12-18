@@ -1,4 +1,4 @@
-//! SOLIDWORKS-Style Heads-Up View Toolbar:
+//! Hainbuch CAD Heads-Up View Toolbar:
 //! Floating translucent action strip anchored top-center inside the 3D viewport
 //! providing one-click access to Zoom-to-Fit, Previous View, Section View, Normal-To,
 //! Standard Views, Display Style, Visibility toggles, and Persp/Ortho projection.
@@ -121,7 +121,7 @@ fn compact_btn(label: &str, active: bool, accent: Color32) -> Button<'_> {
         .min_size(egui::vec2(0.0, 22.0))
 }
 
-/// Renders the floating SOLIDWORKS-style Heads-Up View Toolbar anchored at top-center
+/// Renders the floating Hainbuch CAD Heads-Up View Toolbar anchored at top-center
 /// of `viewport_rect` and returns any triggered `HeadsUpAction`.
 pub fn draw_heads_up_toolbar(
     ctx: &egui::Context,

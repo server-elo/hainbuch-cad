@@ -691,6 +691,16 @@ impl KnurlPattern {
         }
     }
 
+    /// Returns the mirrored DIN 82 knurling pattern (`LeftRBL` <-> `RightRBR`).
+    pub fn mirrored(self) -> Self {
+        match self {
+            KnurlPattern::LeftRBL => KnurlPattern::RightRBR,
+            KnurlPattern::RightRBR => KnurlPattern::LeftRBL,
+            KnurlPattern::StraightRAA => KnurlPattern::StraightRAA,
+            KnurlPattern::DiamondRGE => KnurlPattern::DiamondRGE,
+        }
+    }
+
     /// Standardized DIN 82 drawing callout string, e.g. `"RGE 0,8 DIN 82"`.
     pub fn din82_callout(&self, pitch_mm: f64) -> String {
         let p_str = if (pitch_mm * 10.0 - (pitch_mm * 10.0).round()).abs() < 1e-4 {
@@ -752,24 +762,14 @@ impl DetectedThread {
         left_hand: bool,
         modeled_3d: bool,
     ) -> Self {
-        let base_desig = designation.trim();
-        let has_lh = base_desig.to_ascii_uppercase().ends_with("LH");
-        let full_desig = if left_hand && !has_lh {
+        let base_desig = strip_handedness_suffix(designation);
+        let full_desig = if left_hand {
             format!("{base_desig} LH")
         } else {
             base_desig.to_string()
         };
-        let label_base = if has_lh {
-            base_desig
-                .trim_end_matches("LH")
-                .trim_end_matches("lh")
-                .trim_end_matches('-')
-                .trim()
-        } else {
-            base_desig
-        };
         let label_de = format_thread_label_de(
-            label_base,
+            base_desig,
             is_internal,
             left_hand,
             pitch_mm,
@@ -793,6 +793,113 @@ impl DetectedThread {
             label_de,
         }
     }
+
+    /// Mirrors this thread across a plane `(plane_origin, plane_normal)`, flipping handedness
+    /// (`RH` <-> `LH`) and updating `designation` and `label_de` accordingly.
+    pub fn mirrored(&self, plane_origin: [f64; 3], plane_normal: [f64; 3]) -> Self {
+        let n = normalize_or_default(plane_normal);
+        let d_o = v3_dot(v3_sub(self.axis_origin, plane_origin), n);
+        let new_origin = v3_sub(self.axis_origin, v3_scale(n, 2.0 * d_o));
+        let d_v = v3_dot(self.axis_dir, n);
+        let new_dir = normalize_or_default(v3_sub(self.axis_dir, v3_scale(n, 2.0 * d_v)));
+        let new_left_hand = !self.left_hand;
+        let base_desig = strip_handedness_suffix(&self.designation);
+        let new_desig = if new_left_hand {
+            format!("{base_desig} LH")
+        } else {
+            base_desig.to_string()
+        };
+        let new_label_de = format_thread_label_de(
+            base_desig,
+            self.is_internal,
+            new_left_hand,
+            self.pitch_mm,
+            self.core_dia_mm,
+            self.source,
+        );
+        Self {
+            face_id: 0,
+            designation: new_desig,
+            nominal_dia_mm: self.nominal_dia_mm,
+            pitch_mm: self.pitch_mm,
+            core_dia_mm: self.core_dia_mm,
+            length_mm: self.length_mm,
+            axis_origin: new_origin,
+            axis_dir: new_dir,
+            is_internal: self.is_internal,
+            left_hand: new_left_hand,
+            modeled_3d: self.modeled_3d,
+            source: self.source,
+            confidence: self.confidence,
+            label_de: new_label_de,
+        }
+    }
+
+    /// Translates this thread by `delta` (for linear patterns).
+    pub fn translated(&self, delta: [f64; 3]) -> Self {
+        let mut copy = self.clone();
+        copy.face_id = 0;
+        copy.axis_origin = v3_add(self.axis_origin, delta);
+        copy
+    }
+
+    /// Rotates this thread around an axis `(origin, axis_dir)` by `angle_rad` (for circular patterns).
+    pub fn rotated_around_axis(
+        &self,
+        origin: [f64; 3],
+        axis_dir: [f64; 3],
+        angle_rad: f64,
+    ) -> Self {
+        let u = normalize_or_default(axis_dir);
+        let rel = v3_sub(self.axis_origin, origin);
+        let rot_rel = rodrigues_rotate(rel, u, angle_rad);
+        let rot_dir = normalize_or_default(rodrigues_rotate(self.axis_dir, u, angle_rad));
+        let mut copy = self.clone();
+        copy.face_id = 0;
+        copy.axis_origin = v3_add(origin, rot_rel);
+        copy.axis_dir = rot_dir;
+        copy
+    }
+}
+
+fn strip_handedness_suffix(designation: &str) -> &str {
+    let mut s = designation.trim();
+    loop {
+        let upper = s.to_ascii_uppercase();
+        if let Some(prefix) = upper
+            .strip_suffix(" LH")
+            .or_else(|| upper.strip_suffix("-LH"))
+            .or_else(|| upper.strip_suffix(" RH"))
+            .or_else(|| upper.strip_suffix("-RH"))
+        {
+            s = s[..prefix.len()].trim_end();
+        } else if upper.len() > 2 && (upper.ends_with("LH") || upper.ends_with("RH")) {
+            let cut = s.len() - 2;
+            s = s[..cut].trim_end_matches([' ', '-']);
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn rodrigues_rotate(v: [f64; 3], unit_axis: [f64; 3], angle_rad: f64) -> [f64; 3] {
+    let (s, c) = angle_rad.sin_cos();
+    let k_cross_v = v3_cross(unit_axis, v);
+    let k_dot_v = v3_dot(unit_axis, v);
+    [
+        v[0] * c + k_cross_v[0] * s + unit_axis[0] * k_dot_v * (1.0 - c),
+        v[1] * c + k_cross_v[1] * s + unit_axis[1] * k_dot_v * (1.0 - c),
+        v[2] * c + k_cross_v[2] * s + unit_axis[2] * k_dot_v * (1.0 - c),
+    ]
 }
 
 /// A recognized or explicitly authored DIN 82 knurled cylindrical surface.
@@ -829,6 +936,53 @@ impl DetectedKnurl {
             axis_dir: normalize_or_default(axis_dir),
             callout,
         }
+    }
+
+    /// Mirrors this knurl across a plane `(plane_origin, plane_normal)`, flipping helical
+    /// handedness (`RBL` <-> `RBR`) and updating the DIN 82 `callout`.
+    pub fn mirrored(&self, plane_origin: [f64; 3], plane_normal: [f64; 3]) -> Self {
+        let n = normalize_or_default(plane_normal);
+        let d_o = v3_dot(v3_sub(self.axis_origin, plane_origin), n);
+        let new_origin = v3_sub(self.axis_origin, v3_scale(n, 2.0 * d_o));
+        let d_v = v3_dot(self.axis_dir, n);
+        let new_dir = normalize_or_default(v3_sub(self.axis_dir, v3_scale(n, 2.0 * d_v)));
+        let new_pattern = self.pattern.mirrored();
+        Self {
+            face_id: 0,
+            pattern: new_pattern,
+            pitch_mm: self.pitch_mm,
+            diameter_mm: self.diameter_mm,
+            length_mm: self.length_mm,
+            axis_origin: new_origin,
+            axis_dir: new_dir,
+            callout: new_pattern.din82_callout(self.pitch_mm),
+        }
+    }
+
+    /// Translates this knurl by `delta` (for linear patterns).
+    pub fn translated(&self, delta: [f64; 3]) -> Self {
+        let mut copy = self.clone();
+        copy.face_id = 0;
+        copy.axis_origin = v3_add(self.axis_origin, delta);
+        copy
+    }
+
+    /// Rotates this knurl around an axis `(origin, axis_dir)` by `angle_rad` (for circular patterns).
+    pub fn rotated_around_axis(
+        &self,
+        origin: [f64; 3],
+        axis_dir: [f64; 3],
+        angle_rad: f64,
+    ) -> Self {
+        let u = normalize_or_default(axis_dir);
+        let rel = v3_sub(self.axis_origin, origin);
+        let rot_rel = rodrigues_rotate(rel, u, angle_rad);
+        let rot_dir = normalize_or_default(rodrigues_rotate(self.axis_dir, u, angle_rad));
+        let mut copy = self.clone();
+        copy.face_id = 0;
+        copy.axis_origin = v3_add(origin, rot_rel);
+        copy.axis_dir = rot_dir;
+        copy
     }
 }
 
@@ -1869,45 +2023,106 @@ pub fn recognize_threads_from_mesh(
         let shaft_r = g.avg_radius();
         let end_tol = (2.0 * spec.pitch_mm).max(2.0);
         let radial_tol = (0.25 * shaft_r).max(0.6);
+        let has_mesh_verts =
+            !mesh.positions.is_empty() && mesh.positions.len() == mesh.vert_face_ids.len();
         let has_thread_end_evidence = mesh.faces.iter().any(|f| {
             if g.face_ids.contains(&f.id) {
                 return false;
             }
-            let fc = to_f64_3(f.centroid);
-            if point_to_axis_dist(fc, g.axis_ref, g.axis_dir) > radial_tol {
+            if !matches!(f.surface_type, SurfaceKind::Cone | SurfaceKind::Cylinder) {
                 return false;
             }
-            let bmin = to_f64_3(f.bbox_min);
-            let bmax = to_f64_3(f.bbox_max);
+            let fc = to_f64_3(f.centroid);
+            let f_ax_orig = to_f64_3(f.axis_origin);
+            let centroid_coaxial = point_to_axis_dist(fc, g.axis_ref, g.axis_dir) <= radial_tol;
+            let axis_orig_coaxial = (f_ax_orig[0].abs() + f_ax_orig[1].abs() + f_ax_orig[2].abs()
+                > 1e-6
+                || point_to_axis_dist(fc, f_ax_orig, g.axis_dir) <= shaft_r + 1.0)
+                && point_to_axis_dist(f_ax_orig, g.axis_ref, g.axis_dir) <= radial_tol;
+            if !centroid_coaxial && !axis_orig_coaxial {
+                return false;
+            }
+
+            // Compute exact axial span [ft_min, ft_max] along inclined `g.axis_dir`:
+            // 1) exact mesh vertex projection when triangulation is available (zero AABB radial leak!),
+            // 2) exact `cylinder_face_axial_interval` for cylinders,
+            // 3) radial-leak-compensated AABB projection fallback for metadata-only inclined faces.
             let mut ft_min = f64::INFINITY;
             let mut ft_max = f64::NEG_INFINITY;
-            for &x in &[bmin[0], bmax[0]] {
-                for &y in &[bmin[1], bmax[1]] {
-                    for &z in &[bmin[2], bmax[2]] {
-                        let t = v3_dot(v3_sub([x, y, z], g.axis_ref), g.axis_dir);
+            if has_mesh_verts {
+                let mut v_cnt = 0usize;
+                for (pos, &fid) in mesh.positions.iter().zip(mesh.vert_face_ids.iter()) {
+                    if fid == f.id {
+                        let t = v3_dot(v3_sub(to_f64_3(*pos), g.axis_ref), g.axis_dir);
                         ft_min = ft_min.min(t);
                         ft_max = ft_max.max(t);
+                        v_cnt += 1;
                     }
                 }
+                if v_cnt < 2 {
+                    ft_min = f64::INFINITY;
+                    ft_max = f64::NEG_INFINITY;
+                }
             }
-            let near_start =
-                (ft_max - g.t_min).abs() <= end_tol || (ft_min - g.t_min).abs() <= end_tol;
-            let near_end =
-                (ft_min - g.t_max).abs() <= end_tol || (ft_max - g.t_max).abs() <= end_tol;
+            if (!ft_min.is_finite() || !ft_max.is_finite())
+                && f.surface_type == SurfaceKind::Cylinder
+            {
+                if let Some((c_ref, c_dir, c_tmin, c_tmax)) = cylinder_face_axial_interval(f, mesh)
+                {
+                    let p_lo = v3_add(c_ref, v3_scale(c_dir, c_tmin));
+                    let p_hi = v3_add(c_ref, v3_scale(c_dir, c_tmax));
+                    let ta = v3_dot(v3_sub(p_lo, g.axis_ref), g.axis_dir);
+                    let tb = v3_dot(v3_sub(p_hi, g.axis_ref), g.axis_dir);
+                    ft_min = ta.min(tb);
+                    ft_max = ta.max(tb);
+                }
+            }
+            if !ft_min.is_finite() || !ft_max.is_finite() {
+                let bmin = to_f64_3(f.bbox_min);
+                let bmax = to_f64_3(f.bbox_max);
+                let dx = (bmax[0] - bmin[0]).abs();
+                let dy = (bmax[1] - bmin[1]).abs();
+                let dz = (bmax[2] - bmin[2]).abs();
+                let u = g.axis_dir;
+                let span_aabb = u[0].abs() * dx + u[1].abs() * dy + u[2].abs() * dz;
+                let est_r = if f.radius_mm.is_finite() && f.radius_mm > 1e-4 {
+                    f.radius_mm
+                } else {
+                    shaft_r
+                };
+                let radial_leak = 2.0
+                    * est_r
+                    * (u[0].abs() * (1.0 - u[0] * u[0]).max(0.0).sqrt()
+                        + u[1].abs() * (1.0 - u[1] * u[1]).max(0.0).sqrt()
+                        + u[2].abs() * (1.0 - u[2] * u[2]).max(0.0).sqrt());
+                let len_comp = (span_aabb - radial_leak).max(0.0);
+                let bbox_mid = v3_scale(v3_add(bmin, bmax), 0.5);
+                let t_mid = v3_dot(v3_sub(bbox_mid, g.axis_ref), g.axis_dir);
+                ft_min = t_mid - 0.5 * len_comp;
+                ft_max = t_mid + 0.5 * len_comp;
+            }
+
+            let near_start = (ft_max - g.t_min).abs() <= end_tol
+                || (ft_min - g.t_min).abs() <= end_tol
+                || (ft_min <= g.t_min + end_tol && ft_max >= g.t_min - end_tol);
+            let near_end = (ft_min - g.t_max).abs() <= end_tol
+                || (ft_max - g.t_max).abs() <= end_tol
+                || (ft_min <= g.t_max + end_tol && ft_max >= g.t_max - end_tol);
             if !near_start && !near_end {
                 return false;
             }
             match f.surface_type {
                 SurfaceKind::Cone => {
-                    // Coaxial lead-in chamfer cone at shaft end
+                    // Coaxial lead-in chamfer cone at shaft end (supports arbitrary inclined axes)
                     let fnrm = v3_normalize(to_f64_3(f.normal)).unwrap_or(g.axis_dir);
-                    v3_dot(fnrm, g.axis_dir).abs() > 0.5
-                        || point_to_axis_dist(fc, g.axis_ref, g.axis_dir) <= radial_tol
+                    v3_dot(fnrm, g.axis_dir).abs() > 0.5 || centroid_coaxial || axis_orig_coaxial
                 }
                 SurfaceKind::Cylinder if !f.is_internal => {
                     // Coaxial DIN 76 thread undercut groove (smaller diameter neck beside shaft end)
+                    let f_dir = v3_normalize(to_f64_3(f.normal)).unwrap_or(g.axis_dir);
                     let f_len = (ft_max - ft_min).max(0.0);
-                    f.radius_mm >= 0.65 * shaft_r
+                    v3_dot(f_dir, g.axis_dir).abs() > 0.96
+                        && f.radius_mm >= 0.65 * shaft_r
                         && f.radius_mm <= 0.96 * shaft_r
                         && f_len <= 4.5 * spec.pitch_mm
                 }
@@ -2491,5 +2706,83 @@ mod tests {
         assert_eq!(found[0].designation, "M8");
         assert!((found[0].pitch_mm - 1.25).abs() < 1e-6);
         assert_eq!(found[0].source, ThreadDetectionSource::Modeled3DHelix);
+    }
+
+    #[test]
+    fn wave4_mirrored_thread_and_knurl_flip_handedness_and_callouts() {
+        // RH thread mirrored across YZ plane (X=0) -> LH thread with updated designation & label_de
+        let t_rh = DetectedThread::explicit(
+            7,
+            "M10",
+            10.0,
+            1.5,
+            8.5,
+            20.0,
+            [15.0, 5.0, 0.0],
+            [0.0, 1.0, 0.0],
+            true,
+            false,
+            false,
+        );
+        assert_eq!(t_rh.designation, "M10");
+        assert!(!t_rh.left_hand);
+        assert!(!t_rh.label_de.contains("LH"));
+
+        let t_lh = t_rh.mirrored([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(t_lh.left_hand);
+        assert_eq!(t_lh.designation, "M10 LH");
+        assert!(t_lh.label_de.contains("LH"), "label_de={}", t_lh.label_de);
+        assert!((t_lh.axis_origin[0] - (-15.0)).abs() < 1e-6);
+
+        // Mirroring LH back -> RH with no "LH" left in designation or label_de
+        let t_back = t_lh.mirrored([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!(!t_back.left_hand);
+        assert_eq!(t_back.designation, "M10");
+        assert!(
+            !t_back.label_de.contains("LH"),
+            "label_de={}",
+            t_back.label_de
+        );
+
+        // Helical knurl RBL <-> RBR flip updates pattern & DIN 82 callout
+        let k_rbl = DetectedKnurl::new(
+            3,
+            KnurlPattern::LeftRBL,
+            0.8,
+            20.0,
+            15.0,
+            [10.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert_eq!(k_rbl.callout, "RBL 0,8 DIN 82");
+        let k_rbr = k_rbl.mirrored([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(k_rbr.pattern, KnurlPattern::RightRBR);
+        assert_eq!(k_rbr.callout, "RBR 0,8 DIN 82");
+        assert!((k_rbr.axis_origin[0] - (-10.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wave4_inclined_shaft_thread_end_evidence_with_din76_undercut() {
+        // M20 external shaft (R=10 mm, length=24 mm) inclined at 45 deg in XY plane
+        // with a coaxial DIN 76 undercut groove (R=8.25 mm, width=6.5 mm) at its end.
+        // Without radial-leak compensation / vertex projection, the 45-deg AABB inflates
+        // the undercut's axial length from 6.5 mm to ~23 mm (> 4.5 * 2.5 = 11.25 mm)!
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let axis = [inv_s2, inv_s2, 0.0];
+        let mut mesh = RenderMesh::default();
+        let shaft_mid = [12.0 * inv_s2, 12.0 * inv_s2, 0.0];
+        let undercut_mid = [27.25 * inv_s2, 27.25 * inv_s2, 0.0];
+        mesh.faces
+            .push(make_cyl_face(1, 10.0, 24.0, shaft_mid, axis, false, 1.0));
+        mesh.faces
+            .push(make_cyl_face(2, 8.25, 6.5, undercut_mid, axis, false, 1.0));
+        let found = recognize_threads_from_mesh(&mesh, &[]);
+        assert!(
+            found
+                .iter()
+                .any(|t| t.designation == "M20" && !t.is_internal),
+            "inclined M20 shaft with DIN 76 undercut must be recognized, got: {:?}",
+            found
+        );
     }
 }
