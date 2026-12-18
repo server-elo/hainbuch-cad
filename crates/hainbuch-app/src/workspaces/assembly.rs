@@ -12,10 +12,10 @@ use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::Vec4;
 use hainbuch_core::assembly::{
     bom_to_csv, run_motion_study, AssemblyBuildOutput, AssemblyComponent, AssemblyDocument,
-    AssemblyMate, AssemblySolveStatus, ComponentDofStatus, ComponentSource, MateAxis, MateKind,
-    MateStatus, MotionKind, MotionStudyReport,
+    AssemblyMate, AssemblyPattern, AssemblySolveStatus, ComponentDofStatus, ComponentSource,
+    MateAxis, MateKind, MateStatus, MotionKind, MotionStudyReport,
 };
-use hainbuch_core::PartDocument;
+use hainbuch_core::{generate_toolbox_part_document, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -129,6 +129,25 @@ impl AssemblyWorkspaceState {
         self.fit_camera_on_next_solve = true;
     }
 
+    /// Inserts a parametric DIN/ISO Toolbox standard part directly into the active assembly.
+    pub fn insert_toolbox_component(&mut self, spec: &ToolboxSpec) -> Result<u32, String> {
+        let part_doc = generate_toolbox_part_document(spec).map_err(|e| e.to_string())?;
+        let offset_x = (self.assembly.components.len() as f64) * 55.0;
+        let id = self.assembly.add_part_component(
+            spec.display_name(),
+            spec.part_number(),
+            part_doc,
+            [offset_x, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            self.assembly.components.is_empty(),
+            [0.64, 0.68, 0.74],
+        );
+        self.selected_comp = Some(id);
+        self.assembly_out = None;
+        self.revision = self.revision.saturating_add(1);
+        Ok(id)
+    }
+
     /// Rebuilds the merged per-vertex colored `RenderMesh` for the hardware-accelerated `wgpu`
     /// 3D assembly viewport (using each component's exact `.hcasm` RGB color, collision highlight,
     /// and selection highlight).
@@ -176,6 +195,7 @@ pub fn ui_assembly(
                 translation_mm: [offset_x, 0.0, 0.0],
                 rotation_deg: [0.0, 0.0, 0.0],
                 fixed: state.assembly.components.is_empty(),
+                flexible: false,
                 suppressed: false,
                 color: [0.55, 0.62, 0.72],
                 material: None,
@@ -221,6 +241,7 @@ pub fn ui_assembly(
                             translation_mm: [offset_x, 0.0, 0.0],
                             rotation_deg: [0.0, 0.0, 0.0],
                             fixed: state.assembly.components.is_empty(),
+                            flexible: false,
                             suppressed: false,
                             color: [0.46, 0.56, 0.70],
                             material: None,
@@ -376,6 +397,7 @@ pub fn ui_assembly(
     let mut comp_changed = false;
     let mut remove_comp_id: Option<u32> = None;
     let mut remove_mate_idx: Option<usize> = None;
+    let mut remove_pattern_id: Option<u32> = None;
 
     ui.columns(2, |cols| {
         // Left Column: Components + Interactive Move/Rotate/Fix
@@ -403,6 +425,16 @@ pub fn ui_assembly(
                 if ui.checkbox(&mut c.fixed, "Fixiert").changed() {
                     comp_changed = true;
                 }
+                if matches!(c.source, ComponentSource::SubAssembly(_))
+                    && ui
+                        .checkbox(&mut c.flexible, "Flexible")
+                        .on_hover_text(
+                            "Unterbaugruppe flexibel loesen (interne Freiheitsgrade aktivieren)",
+                        )
+                        .changed()
+                {
+                    comp_changed = true;
+                }
                 if ui.small_button("×").on_hover_text("Komponente entfernen").clicked() {
                     remove_comp_id = Some(c.id);
                 }
@@ -424,6 +456,110 @@ pub fn ui_assembly(
                     comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[0]).prefix("Rx ").speed(2.0)).changed();
                     comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[1]).prefix("Ry ").speed(2.0)).changed();
                     comp_changed |= ui.add(egui::DragValue::new(&mut comp.rotation_deg[2]).prefix("Rz ").speed(2.0)).changed();
+                });
+            }
+        }
+
+        // Komponenten-Muster (Linear / Kreis / Spiegeln)
+        cols[0].add_space(6.0);
+        cols[0].separator();
+        cols[0].strong("Komponenten-Muster (Linear / Kreis / Spiegeln)");
+        let pat_source_id = state
+            .selected_comp
+            .filter(|id| state.assembly.components.iter().any(|c| c.id == *id))
+            .or_else(|| state.assembly.components.first().map(|c| c.id));
+        cols[0].horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(pat_source_id.is_some(), egui::Button::new("+ Linear-Muster"))
+                .on_hover_text("Lineares 3x-Komponentenmuster entlang +X (60 mm) erzeugen")
+                .clicked()
+            {
+                if let Some(src_id) = pat_source_id {
+                    let pid = state.assembly.add_linear_pattern(
+                        format!("Linear-Muster #{src_id}"),
+                        src_id,
+                        [1.0, 0.0, 0.0],
+                        60.0,
+                        3,
+                        [0.0, 0.0, 1.0],
+                        60.0,
+                        1,
+                    );
+                    comp_changed = true;
+                    *status_toast = format!("Lineares Komponentenmuster #{pid} hinzugefuegt");
+                }
+            }
+            if ui
+                .add_enabled(pat_source_id.is_some(), egui::Button::new("+ Kreis-Muster"))
+                .on_hover_text("Kreismuster (4x 360 Grad um Y-Achse) erzeugen")
+                .clicked()
+            {
+                if let Some(src_id) = pat_source_id {
+                    let pid = state.assembly.add_circular_pattern(
+                        format!("Kreis-Muster #{src_id}"),
+                        src_id,
+                        [0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        4,
+                        360.0,
+                    );
+                    comp_changed = true;
+                    *status_toast = format!("Kreis-Komponentenmuster #{pid} hinzugefuegt");
+                }
+            }
+            if ui
+                .add_enabled(pat_source_id.is_some(), egui::Button::new("+ Spiegeln"))
+                .on_hover_text("Komponente an der YZ-Spiegelebene (X=0) spiegeln")
+                .clicked()
+            {
+                if let Some(src_id) = pat_source_id {
+                    let pid = state.assembly.add_mirror_pattern(
+                        format!("Spiegeln #{src_id}"),
+                        src_id,
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                    );
+                    comp_changed = true;
+                    *status_toast = format!("Spiegelmuster #{pid} hinzugefuegt");
+                }
+            }
+        });
+        if state.assembly.patterns.is_empty() {
+            cols[0].label(
+                RichText::new("(Keine Komponenten-Muster aktiv)")
+                    .small()
+                    .color(CAD_MUTED),
+            );
+        } else {
+            for pat in &state.assembly.patterns {
+                let desc = match pat {
+                    AssemblyPattern::Linear {
+                        id,
+                        name,
+                        count_1,
+                        step_1_mm,
+                        ..
+                    } => format!("#{id} {name} ({count_1}x, {step_1_mm:.0} mm)"),
+                    AssemblyPattern::Circular {
+                        id,
+                        name,
+                        count,
+                        total_angle_deg,
+                        ..
+                    } => format!("#{id} {name} ({count}x, {total_angle_deg:.0}°)"),
+                    AssemblyPattern::Mirror { id, name, .. } => {
+                        format!("#{id} {name} (Spiegelebene)")
+                    }
+                };
+                cols[0].horizontal(|ui| {
+                    ui.label(RichText::new(desc).small().color(CAD_NAVY));
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Komponenten-Muster entfernen")
+                        .clicked()
+                    {
+                        remove_pattern_id = Some(pat.id());
+                    }
                 });
             }
         }
@@ -821,9 +957,17 @@ pub fn ui_assembly(
             .assembly
             .mates
             .retain(|m| m.comp_a != cid && m.comp_b != cid);
+        state
+            .assembly
+            .patterns
+            .retain(|p| p.source_component_id() != cid);
         if state.selected_comp == Some(cid) {
             state.selected_comp = None;
         }
+        comp_changed = true;
+    }
+    if let Some(pid) = remove_pattern_id {
+        state.assembly.patterns.retain(|p| p.id() != pid);
         comp_changed = true;
     }
     if let Some(mi) = remove_mate_idx {

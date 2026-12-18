@@ -8,8 +8,9 @@ use crate::ui::theme::{CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::drawing::{
     compute_part_model_fingerprint, export_drawing_dxf, export_drawing_pdf, generate_drawing,
-    DatumTag, DrawingApprovalChecklist, DrawingDocument, DrawingOutput, GdtCallout, GdtSymbol,
-    ManualDimension, ManualDimensionKind, SheetSize,
+    AuxiliaryViewSpec, DatumTag, DetailViewSpec, DrawingApprovalChecklist, DrawingDocument,
+    DrawingOutput, DrawingSheetSpec, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
+    SheetOrientation, SheetSize,
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
@@ -101,37 +102,107 @@ pub fn ui_drawing(
             .color(HAINBUCH_RED),
     );
 
-    // Row 1: Sheet, Views, Title block fields & Export
+    // Row 1: Sheet, Orientation, Multi-Sheet, Views, Title block fields & Export
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("drw_sheet_cb_v3")
-            .selected_text(state.drawing_cfg.sheet_size.label())
+            .selected_text(
+                state
+                    .drawing_cfg
+                    .sheet_size
+                    .label_with_orientation(state.drawing_cfg.orientation),
+            )
             .show_ui(ui, |ui| {
-                if ui
-                    .selectable_value(
-                        &mut state.drawing_cfg.sheet_size,
-                        SheetSize::A4Landscape,
-                        "A4 Quer",
-                    )
-                    .changed()
-                {
-                    need_regen = true;
-                }
-                if ui
-                    .selectable_value(
-                        &mut state.drawing_cfg.sheet_size,
-                        SheetSize::A3Landscape,
-                        "A3 Quer",
-                    )
-                    .changed()
-                {
-                    need_regen = true;
+                for sz in SheetSize::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut state.drawing_cfg.sheet_size,
+                            sz,
+                            sz.label_with_orientation(state.drawing_cfg.orientation),
+                        )
+                        .changed()
+                    {
+                        if let Some(first) = state.drawing_cfg.sheets.first_mut() {
+                            first.size = sz;
+                        }
+                        need_regen = true;
+                    }
                 }
             });
+        // ISO 216 Orientation toggle (Querformat / Hochformat)
+        let orient_lbl = state.drawing_cfg.orientation.label_de();
+        if ui
+            .button(orient_lbl)
+            .on_hover_text("Blattausrichtung umschalten (Querformat <-> Hochformat)")
+            .clicked()
+        {
+            state.drawing_cfg.orientation = match state.drawing_cfg.orientation {
+                SheetOrientation::Landscape => SheetOrientation::Portrait,
+                SheetOrientation::Portrait => SheetOrientation::Landscape,
+            };
+            if let Some(first) = state.drawing_cfg.sheets.first_mut() {
+                first.orientation = state.drawing_cfg.orientation;
+            }
+            need_regen = true;
+        }
+        // Multi-Sheet controls (+ Blatt & sheet count indicator)
+        ui.label(
+            RichText::new(format!(
+                "Blatt {}/{}",
+                state.drawing_cfg.active_sheet_number(),
+                state.drawing_cfg.sheet_count()
+            ))
+            .small()
+            .strong()
+            .color(CAD_BLUE),
+        );
+        if ui
+            .small_button("+ Blatt")
+            .on_hover_text("Weiteres Zeichnungsblatt zur Zeichnungsmappe hinzufuegen")
+            .clicked()
+        {
+            if state.drawing_cfg.sheets.is_empty() {
+                state.drawing_cfg.sheets.push(DrawingSheetSpec {
+                    sheet_number: 1,
+                    title: "Blatt 1 (Hauptansichten)".into(),
+                    size: state.drawing_cfg.sheet_size,
+                    orientation: state.drawing_cfg.orientation,
+                    scale: 1.0,
+                });
+            }
+            let next_no = state.drawing_cfg.sheets.len() as u32 + 1;
+            state.drawing_cfg.sheets.push(DrawingSheetSpec {
+                sheet_number: next_no,
+                title: format!("Blatt {next_no} (Details)"),
+                size: state.drawing_cfg.sheet_size,
+                orientation: state.drawing_cfg.orientation,
+                scale: 1.0,
+            });
+            need_regen = true;
+            *status_toast = format!(
+                "Zeichnungsblatt #{next_no} hinzugefuegt (Gesamt: {} Blaetter)",
+                state.drawing_cfg.sheet_count()
+            );
+        }
+        if state.drawing_cfg.sheets.len() > 1
+            && ui
+                .small_button("- Blatt")
+                .on_hover_text("Letztes Zusatzblatt entfernen")
+                .clicked()
+        {
+            state.drawing_cfg.sheets.pop();
+            need_regen = true;
+        }
         need_regen |= ui
             .checkbox(&mut state.drawing_cfg.show_hidden_lines, "Verdeckte")
             .changed();
         need_regen |= ui
             .checkbox(&mut state.drawing_cfg.include_section_view, "Schnitt A-A")
+            .changed();
+        need_regen |= ui
+            .checkbox(
+                &mut state.drawing_cfg.show_hole_table,
+                "Bohrungstabelle anzeigen",
+            )
             .changed();
         need_regen |= ui
             .checkbox(&mut state.drawing_cfg.exploded, "Explosionsansicht")
@@ -241,21 +312,78 @@ pub fn ui_drawing(
         ui.add(egui::Slider::new(&mut state.sheet_zoom, 0.7..=2.2).show_value(false));
     });
 
-    // Row 3: Manual GD&T bar (zero fabricated defaults)
+    // Row 2B: Detail Views & Auxiliary Views (Zeichnungen 2.0)
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Zusatzansichten:");
+        let next_detail_char = (b'A' + (state.drawing_cfg.detail_views.len() as u8 % 26)) as char;
+        if ui
+            .small_button(format!("+ Detailansicht {next_detail_char}"))
+            .on_hover_text("Vergroesserte kreisfoermige Detailansicht (2:1) hinzufuegen")
+            .clicked()
+        {
+            state.drawing_cfg.detail_views.push(DetailViewSpec {
+                label: next_detail_char.to_string(),
+                source_view: "front".into(),
+                center_u_mm: 0.0,
+                center_v_mm: 0.0,
+                radius_mm: 20.0,
+                zoom_scale: 2.0,
+            });
+            need_regen = true;
+            *status_toast = format!("Detailansicht {next_detail_char} (M 2:1) hinzugefuegt");
+        }
+        if !state.drawing_cfg.detail_views.is_empty() && ui.small_button("- Detail").clicked() {
+            state.drawing_cfg.detail_views.pop();
+            need_regen = true;
+        }
+        let next_aux_char = (b'B' + (state.drawing_cfg.auxiliary_views.len() as u8 % 25)) as char;
+        if ui
+            .small_button(format!("+ Hilfsansicht {next_aux_char}"))
+            .on_hover_text(
+                "Schraege HLR-Hilfsansicht entlang 45-Grad-Projektionsrichtung hinzufuegen",
+            )
+            .clicked()
+        {
+            state.drawing_cfg.auxiliary_views.push(AuxiliaryViewSpec {
+                label: next_aux_char.to_string(),
+                direction: [1.0, 0.6, 1.0],
+            });
+            need_regen = true;
+            *status_toast = format!("Hilfsansicht {next_aux_char} (HLR) hinzugefuegt");
+        }
+        if !state.drawing_cfg.auxiliary_views.is_empty()
+            && ui.small_button("- Hilfsansicht").clicked()
+        {
+            state.drawing_cfg.auxiliary_views.pop();
+            need_regen = true;
+        }
+        if !state.drawing_cfg.detail_views.is_empty()
+            || !state.drawing_cfg.auxiliary_views.is_empty()
+        {
+            ui.label(
+                RichText::new(format!(
+                    "Aktiv: {} Detail | {} Hilfsansicht",
+                    state.drawing_cfg.detail_views.len(),
+                    state.drawing_cfg.auxiliary_views.len()
+                ))
+                .small()
+                .color(CAD_BLUE),
+            );
+        }
+    });
+
+    // Row 3: Manual GD&T bar (all 12 ISO-GPS symbols, zero fabricated defaults)
     ui.horizontal_wrapped(|ui| {
         ui.strong("GD&T:");
         egui::ComboBox::from_id_salt("gdt_sym_cb_v3")
             .selected_text(state.new_gdt_sym.ascii_code())
             .show_ui(ui, |ui| {
-                for s in [
-                    GdtSymbol::Flatness,
-                    GdtSymbol::Parallelism,
-                    GdtSymbol::Perpendicularity,
-                    GdtSymbol::Concentricity,
-                    GdtSymbol::Runout,
-                    GdtSymbol::Position,
-                ] {
-                    ui.selectable_value(&mut state.new_gdt_sym, s, s.label_de());
+                for s in GdtSymbol::ALL {
+                    ui.selectable_value(
+                        &mut state.new_gdt_sym,
+                        s,
+                        format!("{} - {}", s.ascii_code(), s.label_de()),
+                    );
                 }
             });
         ui.add(
@@ -379,6 +507,51 @@ pub fn ui_drawing(
                 &state.drawing_cfg,
             ));
             state.last_mesh_revision = mesh_revision;
+        }
+    }
+
+    // Optional extracted Hole Table panel when `show_hole_table` is enabled
+    if state.drawing_cfg.show_hole_table {
+        if let Some(ref drw) = state.drawing_out {
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Bohrungstabelle (DIN) - {} Bohrung(en)",
+                    drw.hole_table.len()
+                ))
+                .strong()
+                .color(CAD_NAVY),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                if drw.hole_table.is_empty() {
+                    ui.label(
+                        RichText::new("(Keine zylindrischen Bohrungen im Bauteil erkannt)")
+                            .small()
+                            .color(CAD_MUTED),
+                    );
+                } else {
+                    egui::Grid::new("drw_hole_table_grid")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Pos");
+                            ui.strong("X (mm)");
+                            ui.strong("Y (mm)");
+                            ui.strong("Durchm.");
+                            ui.strong("Tiefe");
+                            ui.strong("Gewinde");
+                            ui.end_row();
+                            for row in &drw.hole_table {
+                                ui.label(&row.tag);
+                                ui.label(format!("{:.2}", row.x_mm));
+                                ui.label(format!("{:.2}", row.y_mm));
+                                ui.label(format!("Ø{:.2}", row.diameter_mm));
+                                ui.label(format!("{:.1} mm", row.depth_mm));
+                                ui.label(row.thread_label.as_deref().unwrap_or("-"));
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
         }
     }
 

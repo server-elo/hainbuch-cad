@@ -1,5 +1,6 @@
 pub mod dialogs;
 pub mod feature_manager;
+pub mod i18n;
 pub mod icons;
 pub mod manager_tabs;
 pub mod property_manager;
@@ -8,10 +9,13 @@ pub mod status_bar;
 pub mod task_pane;
 pub mod theme;
 
+pub use i18n::{tr, UiLanguage, UnitSystem};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RibbonTab {
     Features,
     Sketch,
+    SheetMetal,
     Evaluate,
     View,
     Assembly,
@@ -50,12 +54,13 @@ pub enum LeftManagerTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskPaneTab {
     DesignLibrary,
+    Toolbox,
     FileExplorer,
     Appearances,
 }
 
 /// Visibility state for collapsible Hainbuch CAD left/right side panels,
-/// unified 4-tab Manager, Task Pane, and radial Mouse Gestures.
+/// unified 4-tab Manager, Task Pane, radial Mouse Gestures, units, and language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelVisibility {
     pub show_feature_manager: bool,
@@ -65,6 +70,8 @@ pub struct PanelVisibility {
     pub show_task_pane: bool,
     pub active_task_tab: TaskPaneTab,
     pub mouse_gestures_enabled: bool,
+    pub unit_system: UnitSystem,
+    pub ui_lang: UiLanguage,
 }
 
 impl Default for PanelVisibility {
@@ -77,6 +84,8 @@ impl Default for PanelVisibility {
             show_task_pane: false,
             active_task_tab: TaskPaneTab::DesignLibrary,
             mouse_gestures_enabled: true,
+            unit_system: UnitSystem::Mm,
+            ui_lang: UiLanguage::De,
         }
     }
 }

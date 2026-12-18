@@ -118,11 +118,15 @@ impl DependencyGraph {
                 | FeatureKind::Groove { .. }
                 | FeatureKind::DeleteFace { .. }
                 | FeatureKind::MoveFace { .. }
-                | FeatureKind::DeepHeal => {
+                | FeatureKind::DeepHeal
+                | FeatureKind::ThickenSurface { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
                 FeatureKind::SplitFace {
+                    plane_feature_id, ..
+                }
+                | FeatureKind::TextEngrave {
                     plane_feature_id, ..
                 } => {
                     produces_solid = true;
@@ -154,7 +158,10 @@ impl DependencyGraph {
                     }
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
-                FeatureKind::LoftConic { .. } | FeatureKind::ImportedStep { .. } => {
+                FeatureKind::LoftConic { .. }
+                | FeatureKind::ImportedStep { .. }
+                | FeatureKind::SheetMetal { .. }
+                | FeatureKind::FillPatch { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
@@ -238,7 +245,9 @@ impl DependencyGraph {
             | FeatureKind::LoftConic { .. }
             | FeatureKind::MultiSketchLoft { .. }
             | FeatureKind::Rib { .. }
-            | FeatureKind::ImportedStep { .. } => true,
+            | FeatureKind::ImportedStep { .. }
+            | FeatureKind::SheetMetal { .. }
+            | FeatureKind::FillPatch { .. } => true,
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
@@ -267,7 +276,9 @@ impl DependencyGraph {
             | FeatureKind::DeleteFace { .. }
             | FeatureKind::MoveFace { .. }
             | FeatureKind::SplitFace { .. }
-            | FeatureKind::DeepHeal => true,
+            | FeatureKind::DeepHeal
+            | FeatureKind::TextEngrave { .. }
+            | FeatureKind::ThickenSurface { .. } => true,
             FeatureKind::RefPlane {
                 definition:
                     Some(RefPlaneDef::ParallelToFace { .. })
@@ -340,7 +351,17 @@ impl DependencyGraph {
                 face_id,
                 face_signature,
                 ..
+            }
+            | FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
             } => *face_id > 0 || face_signature.is_some(),
+            FeatureKind::TextEngrave {
+                face_id,
+                face_signature,
+                ..
+            } => face_id.is_some_and(|id| id > 0) || face_signature.is_some(),
             _ => false,
         }
     }
@@ -377,6 +398,9 @@ impl DependencyGraph {
                     plane_feature_id, ..
                 }
                 | FeatureKind::SplitFace {
+                    plane_feature_id, ..
+                }
+                | FeatureKind::TextEngrave {
                     plane_feature_id, ..
                 } => plane_feature_id.iter().copied().collect(),
                 FeatureKind::RefPlane {
@@ -504,6 +528,9 @@ impl DependencyGraph {
                 }
                 | FeatureKind::SplitFace {
                     plane_feature_id, ..
+                }
+                | FeatureKind::TextEngrave {
+                    plane_feature_id, ..
                 } => *plane_feature_id == Some(id),
                 FeatureKind::RefPlane {
                     definition:
@@ -573,6 +600,9 @@ impl DependencyGraph {
                         plane_feature_id, ..
                     }
                     | FeatureKind::SplitFace {
+                        plane_feature_id, ..
+                    }
+                    | FeatureKind::TextEngrave {
                         plane_feature_id, ..
                     } => plane_feature_id.is_some_and(|pid| to_suppress.contains(&pid)),
                     FeatureKind::RefPlane {

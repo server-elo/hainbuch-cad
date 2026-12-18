@@ -1,7 +1,7 @@
 use crate::{CoreError, MaterialKind, PartDocument};
 use hainbuch_kernel::{
     AssemblyStepPart, BrepSolid, CollisionReport, KernelError, KernelErrorCode, MassProperties,
-    RenderMesh,
+    PlaneFrame, RenderMesh,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -299,6 +299,8 @@ pub struct AssemblyComponent {
     #[serde(default)]
     pub fixed: bool,
     #[serde(default)]
+    pub flexible: bool,
+    #[serde(default)]
     pub suppressed: bool,
     #[serde(default = "default_comp_color")]
     pub color: [f32; 3],
@@ -454,6 +456,80 @@ pub enum AssemblyFeature {
     },
 }
 
+fn default_one() -> usize {
+    1
+}
+
+/// Parametric assembly-level component pattern or mirror expanded during `solve_and_build`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AssemblyPattern {
+    Linear {
+        id: u32,
+        name: String,
+        source_component_id: ComponentId,
+        dir_1: [f64; 3],
+        step_1_mm: f64,
+        count_1: usize,
+        #[serde(default)]
+        dir_2: [f64; 3],
+        #[serde(default)]
+        step_2_mm: f64,
+        #[serde(default = "default_one")]
+        count_2: usize,
+    },
+    Circular {
+        id: u32,
+        name: String,
+        source_component_id: ComponentId,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        count: usize,
+        total_angle_deg: f64,
+    },
+    Mirror {
+        id: u32,
+        name: String,
+        source_component_id: ComponentId,
+        plane_origin: [f64; 3],
+        plane_normal: [f64; 3],
+    },
+}
+
+impl AssemblyPattern {
+    pub fn id(&self) -> u32 {
+        match self {
+            AssemblyPattern::Linear { id, .. }
+            | AssemblyPattern::Circular { id, .. }
+            | AssemblyPattern::Mirror { id, .. } => *id,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            AssemblyPattern::Linear { name, .. }
+            | AssemblyPattern::Circular { name, .. }
+            | AssemblyPattern::Mirror { name, .. } => name.as_str(),
+        }
+    }
+
+    pub fn source_component_id(&self) -> ComponentId {
+        match self {
+            AssemblyPattern::Linear {
+                source_component_id,
+                ..
+            }
+            | AssemblyPattern::Circular {
+                source_component_id,
+                ..
+            }
+            | AssemblyPattern::Mirror {
+                source_component_id,
+                ..
+            } => *source_component_id,
+        }
+    }
+}
+
 /// Motion sweep type for kinematic interference & clearance studies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MotionKind {
@@ -514,6 +590,8 @@ pub struct AssemblyDocument {
     #[serde(default)]
     pub mates: Vec<AssemblyMate>,
     #[serde(default)]
+    pub patterns: Vec<AssemblyPattern>,
+    #[serde(default)]
     pub assembly_features: Vec<AssemblyFeature>,
     #[serde(default)]
     pub exploded_factor: f64,
@@ -521,6 +599,8 @@ pub struct AssemblyDocument {
     next_comp_id: ComponentId,
     #[serde(default = "default_next_id")]
     next_mate_id: MateId,
+    #[serde(default = "default_next_id")]
+    next_pattern_id: u32,
 }
 
 fn default_asm_version() -> u32 {
@@ -645,10 +725,12 @@ impl AssemblyDocument {
             name: name.into(),
             components: Vec::new(),
             mates: Vec::new(),
+            patterns: Vec::new(),
             assembly_features: Vec::new(),
             exploded_factor: 0.0,
             next_comp_id: 1,
             next_mate_id: 1,
+            next_pattern_id: 1,
         }
     }
 
@@ -673,6 +755,7 @@ impl AssemblyDocument {
             translation_mm,
             rotation_deg,
             fixed,
+            flexible: false,
             suppressed: false,
             color,
             material: None,
@@ -701,6 +784,7 @@ impl AssemblyDocument {
             translation_mm,
             rotation_deg,
             fixed,
+            flexible: false,
             suppressed: false,
             color,
             material: None,
@@ -729,9 +813,119 @@ impl AssemblyDocument {
             translation_mm,
             rotation_deg,
             fixed,
+            flexible: false,
             suppressed: false,
             color,
             material: None,
+        });
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_flexible_subassembly_component(
+        &mut self,
+        name: impl Into<String>,
+        part_number: impl Into<String>,
+        sub: AssemblyDocument,
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+        fixed: bool,
+        color: [f32; 3],
+    ) -> ComponentId {
+        let id = self.next_comp_id;
+        self.next_comp_id += 1;
+        self.components.push(AssemblyComponent {
+            id,
+            name: name.into(),
+            part_number: part_number.into(),
+            source: ComponentSource::SubAssembly(Box::new(sub)),
+            translation_mm,
+            rotation_deg,
+            fixed,
+            flexible: true,
+            suppressed: false,
+            color,
+            material: None,
+        });
+        id
+    }
+
+    /// Toggles whether a sub-assembly component solves flexibly (propagating internal DOF).
+    pub fn set_component_flexible(&mut self, comp_id: ComponentId, flexible: bool) -> bool {
+        if let Some(c) = self.components.iter_mut().find(|c| c.id == comp_id) {
+            c.flexible = flexible;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_linear_pattern(
+        &mut self,
+        name: impl Into<String>,
+        source_component_id: ComponentId,
+        dir_1: [f64; 3],
+        step_1_mm: f64,
+        count_1: usize,
+        dir_2: [f64; 3],
+        step_2_mm: f64,
+        count_2: usize,
+    ) -> u32 {
+        let id = self.next_pattern_id;
+        self.next_pattern_id += 1;
+        self.patterns.push(AssemblyPattern::Linear {
+            id,
+            name: name.into(),
+            source_component_id,
+            dir_1,
+            step_1_mm,
+            count_1,
+            dir_2,
+            step_2_mm,
+            count_2,
+        });
+        id
+    }
+
+    pub fn add_circular_pattern(
+        &mut self,
+        name: impl Into<String>,
+        source_component_id: ComponentId,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        count: usize,
+        total_angle_deg: f64,
+    ) -> u32 {
+        let id = self.next_pattern_id;
+        self.next_pattern_id += 1;
+        self.patterns.push(AssemblyPattern::Circular {
+            id,
+            name: name.into(),
+            source_component_id,
+            axis_origin,
+            axis_dir,
+            count,
+            total_angle_deg,
+        });
+        id
+    }
+
+    pub fn add_mirror_pattern(
+        &mut self,
+        name: impl Into<String>,
+        source_component_id: ComponentId,
+        plane_origin: [f64; 3],
+        plane_normal: [f64; 3],
+    ) -> u32 {
+        let id = self.next_pattern_id;
+        self.next_pattern_id += 1;
+        self.patterns.push(AssemblyPattern::Mirror {
+            id,
+            name: name.into(),
+            source_component_id,
+            plane_origin,
+            plane_normal,
         });
         id
     }
@@ -913,6 +1107,100 @@ impl AssemblyDocument {
                 )));
             }
         }
+
+        const MAX_PATTERN_INSTANCES: usize = 128;
+        let mut pattern_ids: HashSet<u32> = HashSet::with_capacity(self.patterns.len());
+        for pat in &self.patterns {
+            let pid = pat.id();
+            if !pattern_ids.insert(pid) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Doppelte Muster-ID {} in Baugruppe '{}'.",
+                    pid, self.name
+                )));
+            }
+            let src_id = pat.source_component_id();
+            if !comp_ids.contains(&src_id) {
+                return Err(CoreError::InvalidDocument(format!(
+                    "Muster '{}' (ID {}) referenziert unbekannte Komponenten-ID {}.",
+                    pat.name(),
+                    pid,
+                    src_id
+                )));
+            }
+            match pat {
+                AssemblyPattern::Linear {
+                    name,
+                    dir_1,
+                    step_1_mm,
+                    count_1,
+                    dir_2,
+                    step_2_mm,
+                    count_2,
+                    ..
+                } => {
+                    if *count_1 == 0
+                        || *count_2 == 0
+                        || *count_1 > MAX_PATTERN_INSTANCES
+                        || *count_2 > MAX_PATTERN_INSTANCES
+                        || count_1.saturating_mul(*count_2) > MAX_PATTERN_INSTANCES
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Lineares Muster '{name}': Instanzanzahl ({count_1} × {count_2}) muss zwischen 1 und {MAX_PATTERN_INSTANCES} liegen."
+                        )));
+                    }
+                    if !step_1_mm.is_finite()
+                        || !step_2_mm.is_finite()
+                        || !dir_1.iter().all(|v| v.is_finite())
+                        || !dir_2.iter().all(|v| v.is_finite())
+                        || v3_dot(*dir_1, *dir_1) <= 1e-12
+                        || (*count_2 > 1 && v3_dot(*dir_2, *dir_2) <= 1e-12)
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Lineares Muster '{name}': ungültige Richtung oder nicht-finiter Abstand."
+                        )));
+                    }
+                }
+                AssemblyPattern::Circular {
+                    name,
+                    axis_origin,
+                    axis_dir,
+                    count,
+                    total_angle_deg,
+                    ..
+                } => {
+                    if *count == 0 || *count > MAX_PATTERN_INSTANCES {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Kreismuster '{name}': Instanzanzahl ({count}) muss zwischen 1 und {MAX_PATTERN_INSTANCES} liegen."
+                        )));
+                    }
+                    if !axis_origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !total_angle_deg.is_finite()
+                        || total_angle_deg.abs() > 360.0
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Kreismuster '{name}': ungültige Drehachse oder Gesamtwinkel."
+                        )));
+                    }
+                }
+                AssemblyPattern::Mirror {
+                    name,
+                    plane_origin,
+                    plane_normal,
+                    ..
+                } => {
+                    if !plane_origin.iter().all(|v| v.is_finite())
+                        || !plane_normal.iter().all(|v| v.is_finite())
+                        || v3_dot(*plane_normal, *plane_normal) <= 1e-12
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Spiegelmuster '{name}': ungültige Spiegelebene oder Nullnormale."
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -932,6 +1220,10 @@ impl AssemblyDocument {
         let max_mid = doc.mates.iter().map(|m| m.id).max().unwrap_or(0);
         if doc.next_mate_id <= max_mid {
             doc.next_mate_id = max_mid + 1;
+        }
+        let max_pid = doc.patterns.iter().map(|p| p.id()).max().unwrap_or(0);
+        if doc.next_pattern_id <= max_pid {
+            doc.next_pattern_id = max_pid + 1;
         }
         Ok(doc)
     }
@@ -1125,6 +1417,12 @@ impl AssemblyDocument {
         let t0 = Instant::now();
         let mut diagnostics = Vec::new();
 
+        // 0. Flatten flexible SubAssemblies into the parent solver so internal sub-assembly
+        // components & mates keep their true internal DOF inside the parent assembly.
+        let flattened = flatten_assembly_for_solve(self);
+        let solved_comps = &flattened.components;
+        let solved_mates = &flattened.mates;
+
         // 1. Build 6-DOF SE(3) pose state (translation + unit quaternion) for all active components
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
@@ -1134,12 +1432,9 @@ impl AssemblyDocument {
         let mut free_index: HashMap<ComponentId, usize> = HashMap::new();
         let mut free_ids: Vec<ComponentId> = Vec::new();
         let mut free_poses: Vec<Pose3D> = Vec::new();
-        for c in &self.components {
+        for c in solved_comps {
             pos.insert(c.id, c.translation_mm);
             rot.insert(c.id, c.rotation_deg);
-            if c.suppressed {
-                continue;
-            }
             active_ids.insert(c.id);
             let p3 = Pose3D {
                 t: c.translation_mm,
@@ -1160,18 +1455,16 @@ impl AssemblyDocument {
         // Characteristic length L_CHAR scales angular residuals (rad) into mm-equivalent units
         // for well-conditioned least-squares solves without mixing units in diagnostics.
         const L_CHAR_MM: f64 = 50.0;
-        let comp_meta: HashMap<ComponentId, (&str, bool)> = self
-            .components
+        let comp_meta: HashMap<ComponentId, (&str, bool)> = solved_comps
             .iter()
-            .map(|c| (c.id, (c.name.as_str(), c.fixed)))
+            .map(|c| (c.id, (c.display_name.as_str(), c.fixed)))
             .collect();
-        let active_mates: Vec<(usize, &AssemblyMate)> = self
-            .mates
+        let active_mates: Vec<(usize, &AssemblyMate)> = solved_mates
             .iter()
-            .enumerate()
             .filter(|(_, m)| {
                 !m.suppressed && active_ids.contains(&m.comp_a) && active_ids.contains(&m.comp_b)
             })
+            .map(|(orig_idx, m)| (*orig_idx, m))
             .collect();
 
         let eval_pose = |poses: &[Pose3D], cid: ComponentId| -> Pose3D {
@@ -1672,7 +1965,7 @@ impl AssemblyDocument {
         // chains (e.g. two unfixed rigidly-mated parts each have 6 remaining DOF, not 0).
         let mut dof_status = HashMap::new();
         let d_null = null_basis.len();
-        for c in &self.components {
+        for c in solved_comps {
             let st = if c.fixed {
                 ComponentDofStatus::Fixed
             } else if let Some(&k) = free_index.get(&c.id) {
@@ -1697,6 +1990,45 @@ impl AssemblyDocument {
             };
             dof_status.insert(c.id, st);
         }
+        // Populate top-level DOF entries for suppressed components and aggregated flexible sub-assemblies
+        for c in &self.components {
+            if let Some(child_ids) = flattened.flex_children.get(&c.id) {
+                let free_ks: Vec<usize> = child_ids
+                    .iter()
+                    .filter_map(|cid| free_index.get(cid).copied())
+                    .collect();
+                let st = if free_ks.is_empty() {
+                    ComponentDofStatus::Fixed
+                } else if d_null == 0 {
+                    ComponentDofStatus::FullyConstrained
+                } else {
+                    let rows = free_ks.len() * 6;
+                    let mut sub = vec![0.0_f64; rows * d_null];
+                    for (ci, &k) in free_ks.iter().enumerate() {
+                        for (j, vec_j) in null_basis.iter().enumerate() {
+                            for r in 0..6 {
+                                sub[(ci * 6 + r) * d_null + j] = vec_j[6 * k + r];
+                            }
+                        }
+                    }
+                    let sub_dof = dense_rank(sub, rows, d_null, 1e-6);
+                    if sub_dof == 0 {
+                        ComponentDofStatus::FullyConstrained
+                    } else {
+                        ComponentDofStatus::UnderConstrained(sub_dof.min(255) as u8)
+                    }
+                };
+                dof_status.insert(c.id, st);
+            } else {
+                dof_status.entry(c.id).or_insert_with(|| {
+                    if c.fixed {
+                        ComponentDofStatus::Fixed
+                    } else {
+                        ComponentDofStatus::UnderConstrained(6)
+                    }
+                });
+            }
+        }
 
         // 3. Build local B-Rep solids (via thread-safe LRU cache) and apply solved + exploded transforms
         // Note: `BrepSolid` is `Send`, and all OCCT C++ FFI entrypoints serialize through
@@ -1704,7 +2036,10 @@ impl AssemblyDocument {
         // calling thread while reusing cached B-Rep solids, mass properties, and local meshes.
         struct BuiltComp {
             id: ComponentId,
+            root_comp_id: ComponentId,
+            is_pattern_instance: bool,
             name: String,
+            bom_name: String,
             part_number: String,
             material_name: String,
             density_g_cm3: f64,
@@ -1725,16 +2060,13 @@ impl AssemblyDocument {
         }
 
         let mut built: Vec<BuiltComp> = Vec::new();
-        let active_count = self.components.iter().filter(|c| !c.suppressed).count();
+        let active_count = solved_comps.len();
         let exp_f = self.exploded_factor.clamp(0.0, 2.5);
         let deflection_bits = linear_deflection.to_bits();
 
-        for (ord, comp) in self.components.iter().enumerate() {
-            if comp.suppressed {
-                continue;
-            }
+        for (ord, comp) in solved_comps.iter().enumerate() {
             let (local_solid_opt, local_mp_opt, local_mesh_opt, mat_kind, sub_override, cache_key) =
-                match &comp.source {
+                match comp.source {
                     ComponentSource::EmbeddedPart(part) => {
                         let key_opt = embedded_part_cache_key(part);
                         if let Some(ref key) = key_opt {
@@ -1742,7 +2074,7 @@ impl AssemblyDocument {
                                 lookup_cached_part(key, deflection_bits)
                             {
                                 for d in diags {
-                                    diagnostics.push(format!("{}: {}", comp.name, d));
+                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
                                 }
                                 (Some(solid), Some(mp), mesh, part.material, None, key_opt)
                             } else {
@@ -1751,7 +2083,7 @@ impl AssemblyDocument {
                                 let raw_diags: Vec<String> =
                                     out.diagnostics.iter().map(|d| d.message.clone()).collect();
                                 for d in &raw_diags {
-                                    diagnostics.push(format!("{}: {}", comp.name, d));
+                                    diagnostics.push(format!("{}: {}", comp.display_name, d));
                                 }
                                 if let Some(ref solid) = out.solid {
                                     insert_cached_part(
@@ -1774,7 +2106,7 @@ impl AssemblyDocument {
                         } else {
                             let out = part.rebuild(linear_deflection);
                             for d in &out.diagnostics {
-                                diagnostics.push(format!("{}: {}", comp.name, d.message));
+                                diagnostics.push(format!("{}: {}", comp.display_name, d.message));
                             }
                             (
                                 out.solid,
@@ -1805,7 +2137,7 @@ impl AssemblyDocument {
                                     Err(e) => {
                                         diagnostics.push(format!(
                                             "{}: STEP-Import fehlgeschlagen ({})",
-                                            comp.name, e
+                                            comp.display_name, e
                                         ));
                                         (None, None, None, step_mat, None, None)
                                     }
@@ -1820,7 +2152,7 @@ impl AssemblyDocument {
                                 Err(e) => {
                                     diagnostics.push(format!(
                                         "{}: STEP-Import fehlgeschlagen ({})",
-                                        comp.name, e
+                                        comp.display_name, e
                                     ));
                                     (None, None, None, step_mat, None, None)
                                 }
@@ -1830,7 +2162,7 @@ impl AssemblyDocument {
                     ComponentSource::SubAssembly(sub) => {
                         let sub_out = sub.solve_and_build(linear_deflection);
                         for d in sub_out.diagnostics {
-                            diagnostics.push(format!("{} > {}", comp.name, d));
+                            diagnostics.push(format!("{} > {}", comp.display_name, d));
                         }
                         let sub_vol_mm3: f64 = sub_out
                             .bom
@@ -1890,7 +2222,7 @@ impl AssemblyDocument {
                     Err(e) => {
                         diagnostics.push(format!(
                             "{}: Transformation fehlgeschlagen ({})",
-                            comp.name, e
+                            comp.display_name, e
                         ));
                         continue;
                     }
@@ -1935,7 +2267,10 @@ impl AssemblyDocument {
 
             built.push(BuiltComp {
                 id: comp.id,
-                name: comp.name.clone(),
+                root_comp_id: comp.root_comp_id,
+                is_pattern_instance: false,
+                name: comp.display_name.clone(),
+                bom_name: comp.bom_name.clone(),
                 part_number: comp.part_number.clone(),
                 material_name: mat_kind.name().to_string(),
                 density_g_cm3: mat_kind.density_g_cm3(),
@@ -1954,6 +2289,337 @@ impl AssemblyDocument {
                 cached_mesh,
                 cache_key: if display_is_identity { cache_key } else { None },
             });
+        }
+
+        // 3a. Expand Assembly Component Patterns & Mirrors (Linear, Circular, Mirror)
+        // Generates real positioned B-Rep instances for merged 3D mesh, total mass/CoG,
+        // pairwise collision detection, STEP export, and rolled-up BOM quantities.
+        let mut next_pattern_comp_id: ComponentId = built
+            .iter()
+            .map(|b| b.id)
+            .chain(self.components.iter().map(|c| c.id))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let all_patterns: Vec<AssemblyPattern> = self
+            .patterns
+            .iter()
+            .cloned()
+            .chain(
+                flattened.propagated_patterns.into_iter().map(
+                    |(pat, anchor_info)| match anchor_info {
+                        Some((anc_id, init_pose)) => {
+                            let solved_pose = Pose3D {
+                                t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
+                                q: rot
+                                    .get(&anc_id)
+                                    .map(|r| Quat::from_euler_xyz_deg(*r))
+                                    .unwrap_or(init_pose.q),
+                            };
+                            let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
+                            let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
+                            transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
+                        }
+                        None => pat,
+                    },
+                ),
+            )
+            .collect();
+
+        for pat in &all_patterns {
+            let src_id = pat.source_component_id();
+            let src_indices: Vec<usize> = built
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    !b.is_pattern_instance && (b.id == src_id || b.root_comp_id == src_id)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if src_indices.is_empty() {
+                continue;
+            }
+
+            match pat {
+                AssemblyPattern::Linear {
+                    name,
+                    dir_1,
+                    step_1_mm,
+                    count_1,
+                    dir_2,
+                    step_2_mm,
+                    count_2,
+                    ..
+                } => {
+                    if !step_1_mm.is_finite()
+                        || !step_2_mm.is_finite()
+                        || !dir_1.iter().all(|v| v.is_finite())
+                        || !dir_2.iter().all(|v| v.is_finite())
+                        || v3_dot(*dir_1, *dir_1) <= 1e-12
+                        || (*count_2 > 1 && v3_dot(*dir_2, *dir_2) <= 1e-12)
+                    {
+                        diagnostics.push(format!(
+                            "Lineares Muster '{name}': ungültige Richtung oder Abstand – übersprungen."
+                        ));
+                        continue;
+                    }
+                    let c1 = (*count_1).clamp(1, 128);
+                    let c2 = (*count_2).clamp(1, 128);
+                    if c1.saturating_mul(c2) > 128 {
+                        diagnostics.push(format!(
+                            "Lineares Muster '{name}': Instanzanzahl ({c1} × {c2}) überschreitet Limit 128 – übersprungen."
+                        ));
+                        continue;
+                    }
+                    let d1 = v3_norm(*dir_1);
+                    let d2 = if c2 > 1 { v3_norm(*dir_2) } else { [0.0; 3] };
+                    let mut inst_num = 1usize;
+                    let mut appended: Vec<BuiltComp> = Vec::new();
+                    for i2 in 0..c2 {
+                        for i1 in 0..c1 {
+                            if i1 == 0 && i2 == 0 {
+                                continue;
+                            }
+                            inst_num += 1;
+                            let s1 = (i1 as f64) * (*step_1_mm);
+                            let s2 = (i2 as f64) * (*step_2_mm);
+                            let offset = [
+                                d1[0] * s1 + d2[0] * s2,
+                                d1[1] * s1 + d2[1] * s2,
+                                d1[2] * s1 + d2[2] * s2,
+                            ];
+                            for &si in &src_indices {
+                                let src = &built[si];
+                                let inst_solid = if is_zero_vec3(offset) {
+                                    src.solid.deep_copy()
+                                } else {
+                                    src.solid.transformed(offset, [0.0; 3])
+                                };
+                                let solid = match inst_solid {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        diagnostics.push(format!(
+                                            "Lineares Muster '{name}' Instanz #{inst_num}: Transformation fehlgeschlagen ({e})"
+                                        ));
+                                        continue;
+                                    }
+                                };
+                                let display_solid = src.display_solid.as_ref().and_then(|ds| {
+                                    if is_zero_vec3(offset) {
+                                        ds.deep_copy().ok()
+                                    } else {
+                                        ds.transformed(offset, [0.0; 3]).ok()
+                                    }
+                                });
+                                let id = next_pattern_comp_id;
+                                next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                                appended.push(BuiltComp {
+                                    id,
+                                    root_comp_id: src.root_comp_id,
+                                    is_pattern_instance: true,
+                                    name: format!("{} [{} #{}]", src.name, name, inst_num),
+                                    bom_name: src.bom_name.clone(),
+                                    part_number: src.part_number.clone(),
+                                    material_name: src.material_name.clone(),
+                                    density_g_cm3: src.density_g_cm3,
+                                    color: src.color,
+                                    translation: v3_add(src.translation, offset),
+                                    assembled_translation: v3_add(
+                                        src.assembled_translation,
+                                        offset,
+                                    ),
+                                    rotation: src.rotation,
+                                    mass_grams: src.mass_grams,
+                                    volume_mm3: src.volume_mm3,
+                                    center_of_mass: v3_add(src.center_of_mass, offset),
+                                    bbox_min: v3_add(src.bbox_min, offset),
+                                    bbox_max: v3_add(src.bbox_max, offset),
+                                    sub_bom: src.sub_bom.clone(),
+                                    solid,
+                                    display_solid,
+                                    cached_mesh: None,
+                                    cache_key: None,
+                                });
+                            }
+                        }
+                    }
+                    built.extend(appended);
+                }
+                AssemblyPattern::Circular {
+                    name,
+                    axis_origin,
+                    axis_dir,
+                    count,
+                    total_angle_deg,
+                    ..
+                } => {
+                    if !axis_origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !total_angle_deg.is_finite()
+                        || total_angle_deg.abs() > 360.0
+                    {
+                        diagnostics.push(format!(
+                            "Kreismuster '{name}': ungültige Drehachse oder Gesamtwinkel – übersprungen."
+                        ));
+                        continue;
+                    }
+                    let cnt = (*count).clamp(1, 128);
+                    if cnt <= 1 {
+                        continue;
+                    }
+                    let ax = v3_norm(*axis_dir);
+                    let denom = if (total_angle_deg.abs() - 360.0).abs() > 1e-4 {
+                        (cnt - 1) as f64
+                    } else {
+                        cnt as f64
+                    };
+                    let step_rad = total_angle_deg.to_radians() / denom;
+                    let mut appended: Vec<BuiltComp> = Vec::new();
+                    for i in 1..cnt {
+                        let theta = step_rad * (i as f64);
+                        let q_rot =
+                            Quat::from_rotvec([ax[0] * theta, ax[1] * theta, ax[2] * theta]);
+                        let delta_t = v3_sub(*axis_origin, q_rot.rot_vec(*axis_origin));
+                        let delta_euler = q_rot.to_euler_xyz_deg();
+                        for &si in &src_indices {
+                            let src = &built[si];
+                            let inst_solid = if theta.abs() < 1e-9 {
+                                src.solid.deep_copy()
+                            } else {
+                                src.solid.transformed(delta_t, delta_euler)
+                            };
+                            let solid = match inst_solid {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    diagnostics.push(format!(
+                                        "Kreismuster '{name}' Instanz #{}: Transformation fehlgeschlagen ({e})",
+                                        i + 1
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let inst_mp = solid.mass_properties();
+                            let display_solid = src.display_solid.as_ref().and_then(|ds| {
+                                if theta.abs() < 1e-9 {
+                                    ds.deep_copy().ok()
+                                } else {
+                                    ds.transformed(delta_t, delta_euler).ok()
+                                }
+                            });
+                            let inst_assembled_t =
+                                v3_add(delta_t, q_rot.rot_vec(src.assembled_translation));
+                            let inst_display_t = v3_add(delta_t, q_rot.rot_vec(src.translation));
+                            let inst_rot = q_rot
+                                .mul(Quat::from_euler_xyz_deg(src.rotation))
+                                .normalized()
+                                .to_euler_xyz_deg();
+                            let inst_cog = v3_add(delta_t, q_rot.rot_vec(src.center_of_mass));
+                            let id = next_pattern_comp_id;
+                            next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                            appended.push(BuiltComp {
+                                id,
+                                root_comp_id: src.root_comp_id,
+                                is_pattern_instance: true,
+                                name: format!("{} [{} #{}]", src.name, name, i + 1),
+                                bom_name: src.bom_name.clone(),
+                                part_number: src.part_number.clone(),
+                                material_name: src.material_name.clone(),
+                                density_g_cm3: src.density_g_cm3,
+                                color: src.color,
+                                translation: inst_display_t,
+                                assembled_translation: inst_assembled_t,
+                                rotation: inst_rot,
+                                mass_grams: src.mass_grams,
+                                volume_mm3: src.volume_mm3,
+                                center_of_mass: inst_cog,
+                                bbox_min: inst_mp.bbox_min,
+                                bbox_max: inst_mp.bbox_max,
+                                sub_bom: src.sub_bom.clone(),
+                                solid,
+                                display_solid,
+                                cached_mesh: None,
+                                cache_key: None,
+                            });
+                        }
+                    }
+                    built.extend(appended);
+                }
+                AssemblyPattern::Mirror {
+                    name,
+                    plane_origin,
+                    plane_normal,
+                    ..
+                } => {
+                    if !plane_origin.iter().all(|v| v.is_finite())
+                        || !plane_normal.iter().all(|v| v.is_finite())
+                        || v3_dot(*plane_normal, *plane_normal) <= 1e-12
+                    {
+                        diagnostics.push(format!(
+                            "Spiegelmuster '{name}': ungültige Spiegelebene – übersprungen."
+                        ));
+                        continue;
+                    }
+                    let n = v3_norm(*plane_normal);
+                    let (u, v) = ortho_basis(n);
+                    let mirror_frame = PlaneFrame {
+                        origin: *plane_origin,
+                        u_axis: u,
+                        v_axis: v,
+                        normal: n,
+                    };
+                    let mut appended: Vec<BuiltComp> = Vec::new();
+                    for &si in &src_indices {
+                        let src = &built[si];
+                        let solid = match src.solid.mirror(mirror_frame, false) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                diagnostics.push(format!(
+                                    "Spiegelmuster '{name}': Spiegelung fehlgeschlagen ({e})"
+                                ));
+                                continue;
+                            }
+                        };
+                        let mir_mp = solid.mass_properties();
+                        let display_solid = src
+                            .display_solid
+                            .as_ref()
+                            .and_then(|ds| ds.mirror(mirror_frame, false).ok());
+                        let mir_assembled_t =
+                            reflect_point(src.assembled_translation, *plane_origin, n);
+                        let mir_display_t = reflect_point(src.translation, *plane_origin, n);
+                        let mir_cog = reflect_point(src.center_of_mass, *plane_origin, n);
+                        let id = next_pattern_comp_id;
+                        next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                        appended.push(BuiltComp {
+                            id,
+                            root_comp_id: src.root_comp_id,
+                            is_pattern_instance: true,
+                            name: format!("{} [{}]", src.name, name),
+                            bom_name: src.bom_name.clone(),
+                            part_number: src.part_number.clone(),
+                            material_name: src.material_name.clone(),
+                            density_g_cm3: src.density_g_cm3,
+                            color: src.color,
+                            translation: mir_display_t,
+                            assembled_translation: mir_assembled_t,
+                            rotation: src.rotation,
+                            mass_grams: src.mass_grams,
+                            volume_mm3: src.volume_mm3,
+                            center_of_mass: mir_cog,
+                            bbox_min: mir_mp.bbox_min,
+                            bbox_max: mir_mp.bbox_max,
+                            sub_bom: src.sub_bom.clone(),
+                            solid,
+                            display_solid,
+                            cached_mesh: None,
+                            cache_key: None,
+                        });
+                    }
+                    built.extend(appended);
+                }
+            }
         }
 
         // 3b. Apply Assembly-Level Machining Features (e.g. aligned CutHole across assembled solids)
@@ -2231,7 +2897,7 @@ impl AssemblyDocument {
             } else {
                 let key = (
                     b.part_number.clone(),
-                    b.name.clone(),
+                    b.bom_name.clone(),
                     b.material_name.clone(),
                 );
                 if !bom_map.contains_key(&key) {
@@ -3204,6 +3870,406 @@ pub fn run_motion_study(
         overall_min_clearance_mm,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         warnings,
+    }
+}
+
+struct SolvedCompSpec<'a> {
+    id: ComponentId,
+    root_comp_id: ComponentId,
+    display_name: String,
+    bom_name: String,
+    part_number: String,
+    source: &'a ComponentSource,
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+    fixed: bool,
+    color: [f32; 3],
+    material: Option<MaterialKind>,
+}
+
+struct FlattenedAssembly<'a> {
+    components: Vec<SolvedCompSpec<'a>>,
+    mates: Vec<(usize, AssemblyMate)>,
+    flex_children: HashMap<ComponentId, Vec<ComponentId>>,
+    propagated_patterns: Vec<(AssemblyPattern, Option<(ComponentId, Pose3D)>)>,
+}
+
+fn mate_default_axis(kind: &MateKind) -> [f64; 3] {
+    match kind {
+        MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+        MateKind::Coincident { axis, .. }
+        | MateKind::Concentric { axis }
+        | MateKind::Distance { axis, .. }
+        | MateKind::Revolute { axis, .. }
+        | MateKind::Slider { axis, .. }
+        | MateKind::Parallel { axis }
+        | MateKind::Perpendicular { axis }
+        | MateKind::Angle { axis, .. }
+        | MateKind::LimitDistance { axis, .. }
+        | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+    }
+}
+
+fn remap_anchor_to_local(
+    anchor: Option<MateAnchor>,
+    default_axis: [f64; 3],
+    anchor_local_pose: Pose3D,
+) -> MateAnchor {
+    let anc = anchor.unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis));
+    let q_inv = anchor_local_pose.q.conjugate();
+    let local_origin = q_inv.rot_vec(v3_sub(anc.origin_mm, anchor_local_pose.t));
+    let local_axis = v3_norm(q_inv.rot_vec(anc.axis));
+    MateAnchor {
+        origin_mm: local_origin,
+        axis: local_axis,
+    }
+}
+
+fn transform_pattern_world(pat: &AssemblyPattern, pose: Pose3D) -> AssemblyPattern {
+    match pat {
+        AssemblyPattern::Linear {
+            id,
+            name,
+            source_component_id,
+            dir_1,
+            step_1_mm,
+            count_1,
+            dir_2,
+            step_2_mm,
+            count_2,
+        } => AssemblyPattern::Linear {
+            id: *id,
+            name: name.clone(),
+            source_component_id: *source_component_id,
+            dir_1: pose.q.rot_vec(*dir_1),
+            step_1_mm: *step_1_mm,
+            count_1: *count_1,
+            dir_2: pose.q.rot_vec(*dir_2),
+            step_2_mm: *step_2_mm,
+            count_2: *count_2,
+        },
+        AssemblyPattern::Circular {
+            id,
+            name,
+            source_component_id,
+            axis_origin,
+            axis_dir,
+            count,
+            total_angle_deg,
+        } => AssemblyPattern::Circular {
+            id: *id,
+            name: name.clone(),
+            source_component_id: *source_component_id,
+            axis_origin: v3_add(pose.t, pose.q.rot_vec(*axis_origin)),
+            axis_dir: pose.q.rot_vec(*axis_dir),
+            count: *count,
+            total_angle_deg: *total_angle_deg,
+        },
+        AssemblyPattern::Mirror {
+            id,
+            name,
+            source_component_id,
+            plane_origin,
+            plane_normal,
+        } => AssemblyPattern::Mirror {
+            id: *id,
+            name: name.clone(),
+            source_component_id: *source_component_id,
+            plane_origin: v3_add(pose.t, pose.q.rot_vec(*plane_origin)),
+            plane_normal: pose.q.rot_vec(*plane_normal),
+        },
+    }
+}
+
+fn remap_pattern_source(pat: &AssemblyPattern, new_source_id: ComponentId) -> AssemblyPattern {
+    let mut out = pat.clone();
+    match &mut out {
+        AssemblyPattern::Linear {
+            source_component_id,
+            ..
+        }
+        | AssemblyPattern::Circular {
+            source_component_id,
+            ..
+        }
+        | AssemblyPattern::Mirror {
+            source_component_id,
+            ..
+        } => *source_component_id = new_source_id,
+    }
+    out
+}
+
+fn reflect_point(p: [f64; 3], plane_origin: [f64; 3], unit_normal: [f64; 3]) -> [f64; 3] {
+    let d = v3_dot(v3_sub(p, plane_origin), unit_normal);
+    [
+        p[0] - 2.0 * d * unit_normal[0],
+        p[1] - 2.0 * d * unit_normal[1],
+        p[2] - 2.0 * d * unit_normal[2],
+    ]
+}
+
+struct FlattenCtx<'a> {
+    components: Vec<SolvedCompSpec<'a>>,
+    mates: Vec<(usize, AssemblyMate)>,
+    propagated_patterns: Vec<(AssemblyPattern, Option<(ComponentId, Pose3D)>)>,
+    next_comp_id: ComponentId,
+    next_mate_id: MateId,
+    next_mate_idx: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_flexible_sub<'a>(
+    sub: &'a AssemblyDocument,
+    parent_pose: Pose3D,
+    parent_fixed: bool,
+    name_prefix: &str,
+    root_comp_id: ComponentId,
+    depth: usize,
+    ctx: &mut FlattenCtx<'a>,
+    collected_children: &mut Vec<ComponentId>,
+) -> Option<(ComponentId, Pose3D)> {
+    const MAX_FLEX_DEPTH: usize = 16;
+    if depth >= MAX_FLEX_DEPTH {
+        return None;
+    }
+
+    // Determine the representative anchor component inside `sub` (first active fixed component,
+    // or first active component if none is fixed).
+    let anchor_orig_id = sub
+        .components
+        .iter()
+        .find(|c| !c.suppressed && c.fixed)
+        .or_else(|| sub.components.iter().find(|c| !c.suppressed))
+        .map(|c| c.id)?;
+
+    // Maps original inner component ID -> (flattened ID, local pose inside `sub`, was_inner_fixed)
+    let mut local_map: HashMap<ComponentId, (ComponentId, Pose3D, bool)> = HashMap::new();
+
+    for inner in &sub.components {
+        if inner.suppressed {
+            continue;
+        }
+        let inner_local = Pose3D {
+            t: inner.translation_mm,
+            q: Quat::from_euler_xyz_deg(inner.rotation_deg),
+        };
+        let world_pose = Pose3D {
+            t: v3_add(parent_pose.t, parent_pose.q.rot_vec(inner_local.t)),
+            q: parent_pose.q.mul(inner_local.q).normalized(),
+        };
+        let eff_fixed = parent_fixed && inner.fixed;
+        let child_prefix = format!("{name_prefix} / {}", inner.name);
+
+        if inner.flexible {
+            if let ComponentSource::SubAssembly(nested_sub) = &inner.source {
+                if let Some((nested_anc_id, nested_anc_local)) = flatten_flexible_sub(
+                    nested_sub,
+                    world_pose,
+                    eff_fixed,
+                    &child_prefix,
+                    root_comp_id,
+                    depth + 1,
+                    ctx,
+                    collected_children,
+                ) {
+                    let combined_local = Pose3D {
+                        t: v3_add(inner_local.t, inner_local.q.rot_vec(nested_anc_local.t)),
+                        q: inner_local.q.mul(nested_anc_local.q).normalized(),
+                    };
+                    local_map.insert(inner.id, (nested_anc_id, combined_local, inner.fixed));
+                }
+                continue;
+            }
+        }
+
+        let flat_id = ctx.next_comp_id;
+        ctx.next_comp_id = ctx.next_comp_id.saturating_add(1);
+        ctx.components.push(SolvedCompSpec {
+            id: flat_id,
+            root_comp_id,
+            display_name: child_prefix,
+            bom_name: inner.name.clone(),
+            part_number: inner.part_number.clone(),
+            source: &inner.source,
+            translation_mm: world_pose.t,
+            rotation_deg: world_pose.q.to_euler_xyz_deg(),
+            fixed: eff_fixed,
+            color: inner.color,
+            material: inner.material,
+        });
+        collected_children.push(flat_id);
+        local_map.insert(inner.id, (flat_id, inner_local, inner.fixed));
+    }
+
+    let (anchor_flat_id, anchor_local_pose, _) = *local_map.get(&anchor_orig_id)?;
+    let anchor_world_pose = Pose3D {
+        t: v3_add(parent_pose.t, parent_pose.q.rot_vec(anchor_local_pose.t)),
+        q: parent_pose.q.mul(anchor_local_pose.q).normalized(),
+    };
+
+    // When the flexible sub-assembly is NOT fixed in the parent, keep any multiple internal
+    // grounded (`inner.fixed`) parts locked rigidly to the sub-assembly anchor so they move as
+    // a single sub-assembly ground frame.
+    if !parent_fixed {
+        for (&orig_id, &(flat_id, local_pose, was_fixed)) in &local_map {
+            if was_fixed && orig_id != anchor_orig_id {
+                let rel_offset = anchor_local_pose
+                    .q
+                    .conjugate()
+                    .rot_vec(v3_sub(local_pose.t, anchor_local_pose.t));
+                let mate_id = ctx.next_mate_id;
+                ctx.next_mate_id = ctx.next_mate_id.saturating_add(1);
+                let mate_idx = ctx.next_mate_idx;
+                ctx.next_mate_idx += 1;
+                ctx.mates.push((
+                    mate_idx,
+                    AssemblyMate {
+                        id: mate_id,
+                        name: format!("{name_prefix} / Grundrahmen-Verbindung"),
+                        comp_a: anchor_flat_id,
+                        comp_b: flat_id,
+                        kind: MateKind::Rigid {
+                            offset_mm: rel_offset,
+                        },
+                        anchor_a: None,
+                        anchor_b: None,
+                        suppressed: false,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Propagate internal mates into the parent constraint solver
+    for m in &sub.mates {
+        if m.suppressed {
+            continue;
+        }
+        let (Some(&(flat_a, _, _)), Some(&(flat_b, _, _))) =
+            (local_map.get(&m.comp_a), local_map.get(&m.comp_b))
+        else {
+            continue;
+        };
+        let mate_id = ctx.next_mate_id;
+        ctx.next_mate_id = ctx.next_mate_id.saturating_add(1);
+        let mate_idx = ctx.next_mate_idx;
+        ctx.next_mate_idx += 1;
+        let mut remapped = m.clone();
+        remapped.id = mate_id;
+        remapped.name = format!("{name_prefix} / {}", m.name);
+        remapped.comp_a = flat_a;
+        remapped.comp_b = flat_b;
+        ctx.mates.push((mate_idx, remapped));
+    }
+
+    // Propagate internal patterns of the flexible sub-assembly
+    for pat in &sub.patterns {
+        if let Some(&(flat_src, _, _)) = local_map.get(&pat.source_component_id()) {
+            let remapped = remap_pattern_source(pat, flat_src);
+            let world_pat = transform_pattern_world(&remapped, parent_pose);
+            ctx.propagated_patterns
+                .push((world_pat, Some((anchor_flat_id, anchor_world_pose))));
+        }
+    }
+
+    Some((anchor_flat_id, anchor_local_pose))
+}
+
+fn flatten_assembly_for_solve(doc: &AssemblyDocument) -> FlattenedAssembly<'_> {
+    let next_comp_id = doc
+        .components
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let next_mate_id = doc
+        .mates
+        .iter()
+        .map(|m| m.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let mut ctx = FlattenCtx {
+        components: Vec::with_capacity(doc.components.len()),
+        mates: Vec::with_capacity(doc.mates.len()),
+        propagated_patterns: Vec::new(),
+        next_comp_id,
+        next_mate_id,
+        next_mate_idx: doc.mates.len(),
+    };
+    let mut flex_anchors: HashMap<ComponentId, (ComponentId, Pose3D)> = HashMap::new();
+    let mut flex_children: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
+
+    for c in &doc.components {
+        if c.suppressed {
+            continue;
+        }
+        if c.flexible {
+            if let ComponentSource::SubAssembly(sub) = &c.source {
+                let parent_pose = Pose3D {
+                    t: c.translation_mm,
+                    q: Quat::from_euler_xyz_deg(c.rotation_deg),
+                };
+                let mut children = Vec::new();
+                if let Some(anc) = flatten_flexible_sub(
+                    sub,
+                    parent_pose,
+                    c.fixed,
+                    &c.name,
+                    c.id,
+                    0,
+                    &mut ctx,
+                    &mut children,
+                ) {
+                    flex_anchors.insert(c.id, anc);
+                    flex_children.insert(c.id, children);
+                }
+                continue;
+            }
+        }
+        ctx.components.push(SolvedCompSpec {
+            id: c.id,
+            root_comp_id: c.id,
+            display_name: c.name.clone(),
+            bom_name: c.name.clone(),
+            part_number: c.part_number.clone(),
+            source: &c.source,
+            translation_mm: c.translation_mm,
+            rotation_deg: c.rotation_deg,
+            fixed: c.fixed,
+            color: c.color,
+            material: c.material,
+        });
+    }
+
+    // Remap top-level mates onto flexible sub-assembly anchor components where applicable
+    let mut top_mates: Vec<(usize, AssemblyMate)> = Vec::with_capacity(doc.mates.len());
+    for (orig_idx, m) in doc.mates.iter().enumerate() {
+        if m.suppressed {
+            continue;
+        }
+        let mut rm = m.clone();
+        let default_ax = mate_default_axis(&rm.kind);
+        if let Some(&(flat_a, anc_pose_a)) = flex_anchors.get(&rm.comp_a) {
+            rm.comp_a = flat_a;
+            rm.anchor_a = Some(remap_anchor_to_local(rm.anchor_a, default_ax, anc_pose_a));
+        }
+        if let Some(&(flat_b, anc_pose_b)) = flex_anchors.get(&rm.comp_b) {
+            rm.comp_b = flat_b;
+            rm.anchor_b = Some(remap_anchor_to_local(rm.anchor_b, default_ax, anc_pose_b));
+        }
+        top_mates.push((orig_idx, rm));
+    }
+    top_mates.extend(ctx.mates);
+
+    FlattenedAssembly {
+        components: ctx.components,
+        mates: top_mates,
+        flex_children,
+        propagated_patterns: ctx.propagated_patterns,
     }
 }
 
@@ -5452,5 +6518,350 @@ mod tests {
             "expected Follower <-> Obstacle collision, got {:?}",
             mot.frames.last().unwrap().colliding_pairs
         );
+    }
+
+    fn make_test_box_part(name: &str, w: f64, d: f64, h: f64) -> PartDocument {
+        let mut part = PartDocument::empty(name);
+        part.material = MaterialKind::AlloySteel42CrMo4;
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, w, d, false);
+        let sk_id = part.push_feature(
+            "Skizze",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        part.push_feature(
+            "Körper",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        part
+    }
+
+    #[test]
+    fn v500_circular_linear_and_mirror_patterns_update_mesh_mass_collisions_and_bom() {
+        use crate::toolbox::{generate_toolbox_part_document, ToolboxSpec};
+
+        // 1. Circular pattern: 6x DIN 912 M8x30 socket screws on a Ø80 bolt circle (R = 40 mm)
+        let bolt_spec = ToolboxSpec::Din912SocketScrew {
+            metric_size: 8,
+            length_mm: 30.0,
+        };
+        let bolt_part = generate_toolbox_part_document(&bolt_spec).expect("DIN 912 M8x30 part");
+        let single_bolt_vol = bolt_spec.analytical_volume_mm3().expect("bolt volume");
+        let single_bolt_mass =
+            (single_bolt_vol / 1000.0) * MaterialKind::AlloySteel42CrMo4.density_g_cm3();
+
+        let mut circ_asm = AssemblyDocument::empty("Lochkreis_6x_M8");
+        let bolt_id = circ_asm.add_part_component(
+            bolt_spec.display_name(),
+            bolt_spec.part_number(),
+            bolt_part,
+            [40.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.45, 0.48, 0.52],
+        );
+        circ_asm.add_circular_pattern(
+            "Lochkreis Ø80",
+            bolt_id,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            6,
+            360.0,
+        );
+        circ_asm.validate().expect("circular pattern valid");
+
+        let circ_out = circ_asm.solve_and_build(0.35);
+        assert_eq!(
+            circ_out.components.len(),
+            6,
+            "6x circular pattern must produce 6 rendered components"
+        );
+        assert!(circ_out.compound_solid.is_some());
+        for c in &circ_out.components {
+            assert!(!c.mesh.positions.is_empty());
+            assert!(!c.mesh.indices.is_empty());
+        }
+        assert!(
+            (circ_out.total_mass_grams - 6.0 * single_bolt_mass).abs() < 0.25,
+            "total mass expected {:.3} g, got {:.3} g",
+            6.0 * single_bolt_mass,
+            circ_out.total_mass_grams
+        );
+        // Symmetric 6-bolt circle around Y axis must place CoG on (X=0, Z=0)
+        assert!(circ_out.center_of_gravity_mm[0].abs() < 1e-2);
+        assert!(circ_out.center_of_gravity_mm[2].abs() < 1e-2);
+        assert!(
+            circ_out.collisions.iter().all(|c| !c.report.interferes),
+            "6 bolts on Ø80 circle must not collide"
+        );
+        assert_eq!(
+            circ_out.bom.len(),
+            1,
+            "BOM must roll up all 6 bolts into 1 row"
+        );
+        assert_eq!(circ_out.bom[0].quantity, 6);
+        assert!((circ_out.bom[0].total_mass_grams - circ_out.total_mass_grams).abs() < 0.1);
+
+        // Place an obstacle at the 60-deg bolt position (X=20, Z=-34.641 or +34.641) to confirm
+        // patterned instances participate in exact OCCT collision detection!
+        let obstacle = make_test_box_part("Hindernis", 12.0, 12.0, 12.0);
+        let bolt2_pos = circ_out.components[1].translation_mm;
+        circ_asm.add_part_component(
+            "Hindernis",
+            "OBS-CIRC",
+            obstacle,
+            [bolt2_pos[0], -5.0, bolt2_pos[2]],
+            [0.0; 3],
+            true,
+            [0.9, 0.2, 0.2],
+        );
+        let circ_hit_out = circ_asm.solve_and_build(0.35);
+        assert!(
+            circ_hit_out.collisions.iter().any(|c| c.report.interferes),
+            "patterned circular instance must detect collision with obstacle"
+        );
+
+        // 2. Linear 2D pattern: 3 × 2 = 6 steel blocks (10×10×10 mm, mass 7.85 g each)
+        let block = make_test_box_part("Spannklotz", 10.0, 10.0, 10.0);
+        let mut lin_asm = AssemblyDocument::empty("Linearmuster_3x2");
+        let blk_id = lin_asm.add_part_component(
+            "Spannklotz",
+            "HB-BLK-10",
+            block.clone(),
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.6, 0.65, 0.7],
+        );
+        lin_asm.add_linear_pattern(
+            "Raster 3x2",
+            blk_id,
+            [1.0, 0.0, 0.0],
+            25.0,
+            3,
+            [0.0, 0.0, 1.0],
+            20.0,
+            2,
+        );
+        lin_asm.validate().expect("linear pattern valid");
+        let lin_out = lin_asm.solve_and_build(0.35);
+        assert_eq!(lin_out.components.len(), 6);
+        assert!((lin_out.total_mass_grams - 6.0 * 7.85).abs() < 0.05);
+        assert!((lin_out.center_of_gravity_mm[0] - 25.0).abs() < 1e-2);
+        assert!((lin_out.center_of_gravity_mm[2] - 10.0).abs() < 1e-2);
+        assert!(lin_out.collisions.iter().all(|c| !c.report.interferes));
+        assert_eq!(lin_out.bom.len(), 1);
+        assert_eq!(lin_out.bom[0].quantity, 6);
+
+        // Tight linear step (5 mm on 10 mm block) must detect self-collision between instances!
+        let mut overlap_asm = AssemblyDocument::empty("LinearOverlap");
+        let ov_id = overlap_asm.add_part_component(
+            "Spannklotz",
+            "HB-BLK-10",
+            block.clone(),
+            [0.0; 3],
+            [0.0; 3],
+            true,
+            [0.6; 3],
+        );
+        overlap_asm.add_linear_pattern("Eng", ov_id, [1.0, 0.0, 0.0], 5.0, 2, [0.0; 3], 0.0, 1);
+        let ov_out = overlap_asm.solve_and_build(0.35);
+        assert!(
+            ov_out.collisions.iter().any(|c| c.report.interferes),
+            "overlapping linear pattern instances must report volumetric collision"
+        );
+
+        // 3. Mirror pattern across YZ plane (X = 0): block at X = +30 mirrors to X = -30
+        let mut mir_asm = AssemblyDocument::empty("Spiegelbaugruppe");
+        let m_id = mir_asm.add_part_component(
+            "Spannklotz",
+            "HB-BLK-10",
+            block,
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.5, 0.6, 0.7],
+        );
+        mir_asm.add_mirror_pattern("Spiegel YZ", m_id, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        mir_asm.validate().expect("mirror pattern valid");
+        let mir_out = mir_asm.solve_and_build(0.35);
+        assert_eq!(mir_out.components.len(), 2);
+        assert!((mir_out.total_mass_grams - 2.0 * 7.85).abs() < 0.05);
+        assert!(
+            mir_out.center_of_gravity_mm[0].abs() < 1e-2,
+            "mirrored pair CoG X must be 0, got {}",
+            mir_out.center_of_gravity_mm[0]
+        );
+        assert!((mir_out.components[1].translation_mm[0] - (-30.0)).abs() < 1e-2);
+        assert!(mir_out.collisions.iter().all(|c| !c.report.interferes));
+        assert_eq!(mir_out.bom.len(), 1);
+        assert_eq!(mir_out.bom[0].quantity, 2);
+
+        // 4. JSON round-trip & pattern validation limits
+        let json = serde_json::to_string(&circ_asm).unwrap();
+        let reloaded = AssemblyDocument::from_json_str(&json).unwrap();
+        assert_eq!(reloaded.patterns.len(), 1);
+
+        let mut bad_count = lin_asm.clone();
+        bad_count.patterns[0] = AssemblyPattern::Linear {
+            id: 1,
+            name: "ZuGross".into(),
+            source_component_id: blk_id,
+            dir_1: [1.0, 0.0, 0.0],
+            step_1_mm: 10.0,
+            count_1: 200,
+            dir_2: [0.0; 3],
+            step_2_mm: 0.0,
+            count_2: 1,
+        };
+        assert!(
+            bad_count.validate().is_err(),
+            "pattern count > 128 must be rejected"
+        );
+
+        let mut bad_src = mir_asm.clone();
+        bad_src.patterns[0] = AssemblyPattern::Mirror {
+            id: 1,
+            name: "FehlendeQuelle".into(),
+            source_component_id: 9999,
+            plane_origin: [0.0; 3],
+            plane_normal: [1.0, 0.0, 0.0],
+        };
+        assert!(
+            bad_src.validate().is_err(),
+            "pattern with unknown source_component_id must be rejected"
+        );
+    }
+
+    #[test]
+    fn v500_flexible_subassembly_preserves_internal_dof_compared_to_rigid() {
+        let base_part = make_test_box_part("Grundplatte", 80.0, 80.0, 10.0);
+        let housing_part = make_test_box_part("Zylindergehaeuse", 30.0, 30.0, 20.0);
+        let slider_part = make_test_box_part("Schieber", 14.0, 14.0, 16.0);
+
+        // Build sub-assembly with 1 internal translational DOF (Slider mate along Y)
+        let mut sub = AssemblyDocument::empty("Hubmodul");
+        let h_id = sub.add_part_component(
+            "Zylindergehaeuse",
+            "SUB-H01",
+            housing_part,
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.55, 0.60, 0.66],
+        );
+        let s_id = sub.add_part_component(
+            "Schieber",
+            "SUB-S02",
+            slider_part,
+            [0.0, 30.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.82, 0.44, 0.18],
+        );
+        sub.add_mate(
+            "Fuehrung_Y",
+            h_id,
+            s_id,
+            MateKind::Slider {
+                axis: MateAxis::Y,
+                angle_deg: 0.0,
+            },
+        );
+        let sub_direct = sub.solve_and_build(0.35);
+        assert_eq!(sub_direct.total_remaining_dof, 1);
+
+        // Case A: Sub-assembly mounted via Rigid mate onto fixed parent base
+        let mut parent = AssemblyDocument::empty("Hauptvorrichtung");
+        let parent_base = parent.add_part_component(
+            "Grundplatte",
+            "TOP-001",
+            base_part,
+            [0.0, -15.0, 0.0],
+            [0.0; 3],
+            true,
+            [0.70, 0.74, 0.78],
+        );
+        let sub_comp_id = parent.add_subassembly_component(
+            "Hubmodul",
+            "ASM-HUB",
+            sub,
+            [25.0, 5.0, 0.0],
+            [0.0; 3],
+            false,
+            [0.6, 0.6, 0.65],
+        );
+        parent.add_mate(
+            "Aufnahme_Hubmodul",
+            parent_base,
+            sub_comp_id,
+            MateKind::Rigid {
+                offset_mm: [25.0, 20.0, 0.0],
+            },
+        );
+
+        // Rigid (flexible = false): internal slider DOF is frozen -> 0 remaining DOF
+        let rigid_out = parent.solve_and_build(0.35);
+        assert_eq!(rigid_out.total_remaining_dof, 0);
+        assert_eq!(
+            rigid_out.solve_status,
+            AssemblySolveStatus::FullyConstrained
+        );
+        assert_eq!(
+            rigid_out.dof_status.get(&sub_comp_id),
+            Some(&ComponentDofStatus::FullyConstrained)
+        );
+        assert_eq!(rigid_out.components.len(), 2);
+
+        // Flexible (flexible = true): internal slider DOF is preserved in parent solver -> 1 DOF!
+        assert!(parent.set_component_flexible(sub_comp_id, true));
+        let flex_out = parent.solve_and_build(0.35);
+        assert_eq!(
+            flex_out.total_remaining_dof, 1,
+            "flexible sub-assembly must preserve its 1 internal Slider DOF in parent assembly"
+        );
+        assert_eq!(flex_out.solve_status, AssemblySolveStatus::UnderConstrained);
+        assert_eq!(
+            flex_out.dof_status.get(&sub_comp_id),
+            Some(&ComponentDofStatus::UnderConstrained(1))
+        );
+        assert_eq!(
+            flex_out.components.len(),
+            3,
+            "flexible sub-assembly expands its 2 internal parts alongside parent base"
+        );
+        assert!(flex_out.mate_residual_mm < 1e-3);
+        assert!(flex_out.mate_angular_residual_deg < 1e-2);
+        // Total mass and BOM quantities must match rigid mode identically
+        assert!(
+            (flex_out.total_mass_grams - rigid_out.total_mass_grams).abs() < 0.05,
+            "flexible vs rigid mass mismatch: {} vs {}",
+            flex_out.total_mass_grams,
+            rigid_out.total_mass_grams
+        );
+        assert_eq!(flex_out.bom.len(), rigid_out.bom.len());
+
+        // Case B: Backward-compatible legacy .hcasm JSON without `flexible` or `patterns`
+        let mut legacy_val = serde_json::to_value(&parent).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("patterns");
+        obj.remove("next_pattern_id");
+        for comp in obj.get_mut("components").unwrap().as_array_mut().unwrap() {
+            comp.as_object_mut().unwrap().remove("flexible");
+        }
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        let loaded_legacy =
+            AssemblyDocument::from_json_str(&legacy_json).expect("legacy hcasm must deserialize");
+        assert!(loaded_legacy.patterns.is_empty());
+        assert!(loaded_legacy.components.iter().all(|c| !c.flexible));
     }
 }

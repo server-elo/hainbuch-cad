@@ -24,15 +24,8 @@ use hainbuch_core::drawing::GdtSymbol;
 use hainbuch_core::threads::ThreadDetectionSource;
 use hainbuch_core::PartConfiguration;
 
-/// All supported GD&T symbols in deterministic display order.
-pub const ALL_GDT_SYMBOLS: [GdtSymbol; 6] = [
-    GdtSymbol::Flatness,
-    GdtSymbol::Parallelism,
-    GdtSymbol::Perpendicularity,
-    GdtSymbol::Concentricity,
-    GdtSymbol::Runout,
-    GdtSymbol::Position,
-];
+/// All 12 supported ISO-GPS GD&T symbols in canonical display order.
+pub const ALL_GDT_SYMBOLS: [GdtSymbol; 12] = GdtSymbol::ALL;
 
 /// Inline UI state for the ConfigurationManager tab.
 #[derive(Debug, Clone, Default)]

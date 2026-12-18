@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v5.0.0] - 2026-12-18
+
+### Added
+- **Block 1 — Skizzierer 2.0 (2D Ellipses, B-Splines & 3D Sketches):**
+  - Analytical 2D **Ellipses** (`gp_Elips`, major/minor radii & rotation angle) and closed/open 2D **B-Splines** (`GeomAPI_Interpolate`) across `hainbuch-sketch`, `hainbuch-kernel`, `hainbuch-core`, Desktop 2D Sketcher, and MCP (`cad_add_sketch` / `cad_edit_sketch`).
+  - Full parametric **`Sketch3D`** (`Line3D`, `Spline3D`, `Helix3D`) plus smooth $C^2$ 3D B-Spline sweeps (`sweep_pipe_bspline` / `sweep_polygon_bspline`) via `spine_sketch_3d_id` in `SweepPipe` and `SweepProfile`.
+- **Block 2 — Blechkonstruktion (Sheet Metal, DIN 6935):**
+  - Parametric **DIN 6935** bend allowance / bend deduction and **K-factor** engine (`crates/hainbuch-core/src/sheet_metal.rs`) generating true 3D bent B-Rep solids with corner reliefs and laser-cut holes.
+  - Exact 2D **Flat Pattern (`FlatPattern2D`)** unfolding with industrial multi-layer **Laser-DXF** export (`CUT_OUTER`, `CUT_HOLES`, `BEND_UP`, `BEND_DOWN`, `BEND_TEXT`) and SVG flat-pattern export.
+  - Dedicated **`Blech`** CommandManager Ribbon tab in `hainbuch-app` and new **`cad_sheet_metal`** MCP tool.
+- **Block 3 — Technische Zeichnungen 2.0 (ISO 216, Multi-Sheet, Detail/Auxiliary Views, Hole Tables & 12 GD&T Symbols):**
+  - Full **ISO 216** sheet formats (**`A4`–`A0`** × **Landscape / Portrait**) and **Multi-Sheet** drawing support.
+  - **Detail Views (`EINZELHEIT`)** with circular callout boundary & configurable zoom scale, plus **Auxiliary Views (`HILFSANSICHT`)** projected along arbitrary 3D directions via OpenCASCADE HLR.
+  - Automatic **Hole Tables (`BOHRUNGSTABELLE`)** with indexed hole markers (`A1`, `A2`, ...) and coordinate/diameter listings.
+  - Complete set of all **12 ISO-GPS / GD&T** geometric tolerance symbols (`straightness`, `flatness`, `circularity`, `cylindricity`, `profile_line`, `profile_surface`, `parallelism`, `perpendicularity`, `angularity`, `position`, `concentricity`, `runout`) with full parity across SVG, PDF, DXF, Desktop Toleranz-Manager, and MCP (`cad_drawing_annotate` / `cad_generate_drawing`).
+- **Block 4 — Baugruppen 2.0 & DIN/ISO Normteil-Toolbox:**
+  - Component **Linear**, **Circular**, and **Mirror** assembly patterns with automatic recursive **BOM rollups** and full OCCT **collision checks**.
+  - **Flexible Sub-Assemblies (`flexible: bool`)** allowing nested sub-assembly degrees of freedom to solve directly within the parent assembly.
+  - Parametric 3D **DIN/ISO Standard Parts Toolbox (`crates/hainbuch-core/src/toolbox.rs`)** generating editable B-Rep parts and assembly components for **`DIN 912`** (socket head cap screw), **`DIN 933`** (hex bolt), **`DIN 934`** (hex nut), **`DIN 125`** (washer), **`DIN 7`** (dowel pin), and **`DIN 625`** (deep groove ball bearing), integrated in the Desktop Task Pane and new **`cad_toolbox`** MCP tool.
+- **Block 5 — 3D-Gravur, Flächen-Tools, Internationalisierung & 101 Vektor-Icons:**
+  - 3D vector stroke **Text Engraving & Embossing** (`FeatureKind::TextEngrave`, raised emboss or cut engrave on standard/reference planes or planar 3D faces).
+  - **Surface Thicken (`FeatureKind::ThickenSurface`)** with optional symmetric `both_sides` thickening and **3D Boundary Fill (`FeatureKind::FillPatch`)** turning closed 3D boundary loops into thickened B-Rep solids.
+  - Live **MMGS (mm) / IPS (Inch)** unit system switch and live **DE / EN** UI language toggle across the Desktop application.
+  - Expanded HiDPI vector CAD iconography to **101** crisp `egui::Painter` icons (`CadIcon`).
+- **AI-Agent Platform — 28 MCP Tools (`hainbuch-agent`):**
+  - Expanded `hainbuch-mcp` from 26 to **28 typed CAD tools** with **`cad_sheet_metal`** and **`cad_toolbox`**, plus full schema support for `ellipse`/`spline` entities in `cad_add_sketch`/`cad_edit_sketch`, `sketch_3d`/`text_engrave`/`thicken_surface`/`fill_patch` in `cad_add_feature`, and Drawing 2.0 options (`A4`–`A0`, `orientation`, `detail_views`, `auxiliary_views`, `show_hole_table`, all 12 ISO-GPS GD&T symbols) in `cad_drawing_annotate` and `cad_generate_drawing`.
+
+### Changed
+- **Windows Installer (`installer/hainbuch-cad.nsi`):**
+  - Updated default NSIS `PRODUCT_VERSION` to `5.0.0`.
+
+---
+
 ## [v4.8.1] - 2026-12-18
 
 ### Security

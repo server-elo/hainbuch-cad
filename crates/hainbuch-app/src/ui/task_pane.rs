@@ -15,7 +15,8 @@ use crate::ui::theme::{
 use crate::ui::{PanelVisibility, TaskPaneTab};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::library::{builtin_library, DesignLibraryItem};
-use hainbuch_core::MaterialKind;
+use hainbuch_core::toolbox::{BEARING_CODES, METRIC_SIZES};
+use hainbuch_core::{list_toolbox_catalog, MaterialKind, ToolboxSpec};
 use std::path::PathBuf;
 
 /// Industrial PBR surface appearance preset for the Hainbuch CAD Appearances tab.
@@ -110,6 +111,10 @@ pub struct TaskPaneState {
     pub dir_loaded: bool,
     pub library_filter: String,
     pub active_appearance: usize,
+    pub toolbox_metric_size: u32,
+    pub toolbox_length_mm: f64,
+    pub toolbox_pin_dia_mm: f64,
+    pub toolbox_bearing_code: String,
 }
 
 impl Default for TaskPaneState {
@@ -121,6 +126,10 @@ impl Default for TaskPaneState {
             dir_loaded: false,
             library_filter: String::new(),
             active_appearance: 0,
+            toolbox_metric_size: 8,
+            toolbox_length_mm: 30.0,
+            toolbox_pin_dia_mm: 6.0,
+            toolbox_bearing_code: "6204".to_string(),
         }
     }
 }
@@ -214,6 +223,8 @@ impl TaskPaneState {
 pub enum TaskPaneAction {
     None,
     InsertLibraryItem(String),
+    CreateToolboxPart(ToolboxSpec),
+    InsertToolboxIntoAssembly(ToolboxSpec),
     OpenPartFile(PathBuf),
     ImportStepFile(PathBuf),
     ApplyAppearance(AppearancePreset),
@@ -224,6 +235,7 @@ pub enum TaskPaneAction {
 pub fn task_tab_rail_label(tab: TaskPaneTab) -> &'static str {
     match tab {
         TaskPaneTab::DesignLibrary => "Lib",
+        TaskPaneTab::Toolbox => "Norm",
         TaskPaneTab::FileExplorer => "Dat",
         TaskPaneTab::Appearances => "Opt",
     }
@@ -233,6 +245,7 @@ pub fn task_tab_rail_label(tab: TaskPaneTab) -> &'static str {
 pub fn task_tab_title_de(tab: TaskPaneTab) -> &'static str {
     match tab {
         TaskPaneTab::DesignLibrary => "Design Library",
+        TaskPaneTab::Toolbox => "DIN/ISO Normteile",
         TaskPaneTab::FileExplorer => "Datei-Explorer",
         TaskPaneTab::Appearances => "Erscheinungsbilder",
     }
@@ -242,6 +255,7 @@ pub fn task_tab_title_de(tab: TaskPaneTab) -> &'static str {
 pub fn task_tab_icon(tab: TaskPaneTab) -> CadIcon {
     match tab {
         TaskPaneTab::DesignLibrary => CadIcon::Library,
+        TaskPaneTab::Toolbox => CadIcon::Toolbox,
         TaskPaneTab::FileExplorer => CadIcon::FileExplorer,
         TaskPaneTab::Appearances => CadIcon::Appearances,
     }
@@ -272,6 +286,10 @@ pub fn draw_task_pane(
                     (
                         TaskPaneTab::DesignLibrary,
                         "Design Library (DIN/ISO Norm-Bausteine)",
+                    ),
+                    (
+                        TaskPaneTab::Toolbox,
+                        "DIN/ISO Normteil-Toolbox (Schrauben, Muttern, Scheiben, Stifte, Lager)",
                     ),
                     (
                         TaskPaneTab::FileExplorer,
@@ -344,6 +362,9 @@ pub fn draw_task_pane(
             match panels.active_task_tab {
                 TaskPaneTab::DesignLibrary => {
                     action = draw_design_library_tab(ui, state);
+                }
+                TaskPaneTab::Toolbox => {
+                    action = draw_toolbox_tab(ui, state);
                 }
                 TaskPaneTab::FileExplorer => {
                     action = draw_file_explorer_tab(ui, state);
@@ -444,6 +465,146 @@ fn draw_design_library_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> Task
                         ui.add_space(3.0);
                     }
                 });
+            }
+        });
+
+    action
+}
+
+fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
+    let mut action = TaskPaneAction::None;
+
+    ui.label(
+        RichText::new("Parametrische DIN/ISO Normteile (3D B-Rep):")
+            .small()
+            .color(CAD_MUTED),
+    );
+    ui.add_space(4.0);
+
+    // Parameter selectors shared cleanly across DIN families
+    Frame::NONE
+        .fill(SW_SURFACE_WHITE)
+        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Gewinde:").small().strong());
+                egui::ComboBox::from_id_salt("tb_metric_size_cb")
+                    .selected_text(format!("M{}", state.toolbox_metric_size))
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for m in METRIC_SIZES {
+                            ui.selectable_value(&mut state.toolbox_metric_size, m, format!("M{m}"));
+                        }
+                    });
+                ui.label(RichText::new("L:").small().strong());
+                ui.add(
+                    egui::DragValue::new(&mut state.toolbox_length_mm)
+                        .speed(1.0)
+                        .range(4.0..=300.0)
+                        .suffix(" mm"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Stift-D:").small().strong());
+                ui.add(
+                    egui::DragValue::new(&mut state.toolbox_pin_dia_mm)
+                        .speed(0.5)
+                        .range(2.0..=50.0)
+                        .suffix(" mm"),
+                );
+                ui.label(RichText::new("Lager:").small().strong());
+                egui::ComboBox::from_id_salt("tb_bearing_code_cb")
+                    .selected_text(&state.toolbox_bearing_code)
+                    .width(68.0)
+                    .show_ui(ui, |ui| {
+                        for code in BEARING_CODES {
+                            ui.selectable_value(
+                                &mut state.toolbox_bearing_code,
+                                code.to_string(),
+                                code,
+                            );
+                        }
+                    });
+            });
+        });
+    ui.add_space(5.0);
+
+    let catalog = list_toolbox_catalog();
+    egui::ScrollArea::vertical()
+        .id_salt("sw_task_toolbox_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for entry in &catalog {
+                let spec = match entry.id.as_str() {
+                    "din912" => ToolboxSpec::Din912SocketScrew {
+                        metric_size: state.toolbox_metric_size,
+                        length_mm: state.toolbox_length_mm,
+                    },
+                    "din933" => ToolboxSpec::Din933HexBolt {
+                        metric_size: state.toolbox_metric_size,
+                        length_mm: state.toolbox_length_mm,
+                    },
+                    "din934" => ToolboxSpec::Din934HexNut {
+                        metric_size: state.toolbox_metric_size,
+                    },
+                    "din125" => ToolboxSpec::Din125Washer {
+                        metric_size: state.toolbox_metric_size,
+                    },
+                    "din7" => ToolboxSpec::Din7DowelPin {
+                        diameter_mm: state.toolbox_pin_dia_mm,
+                        length_mm: state.toolbox_length_mm,
+                    },
+                    "din625" => ToolboxSpec::Din625BallBearing {
+                        code: state.toolbox_bearing_code.clone(),
+                    },
+                    _ => entry.default_spec.clone(),
+                };
+                Frame::NONE
+                    .fill(SW_SURFACE_WHITE)
+                    .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} - {}", entry.standard, entry.name_de))
+                                .small()
+                                .strong()
+                                .color(CAD_NAVY),
+                        );
+                        ui.label(
+                            RichText::new(format!("Auswahl: {}", spec.display_name()))
+                                .small()
+                                .color(CAD_BLUE),
+                        );
+                        ui.label(
+                            RichText::new(&entry.description_de)
+                                .small()
+                                .color(CAD_MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(
+                                    RichText::new("Als Teil oeffnen").strong().color(CAD_GREEN),
+                                )
+                                .on_hover_text("Normteil als neues aktives 3D-Bauteil erzeugen")
+                                .clicked()
+                            {
+                                action = TaskPaneAction::CreateToolboxPart(spec.clone());
+                            }
+                            if ui
+                                .small_button(
+                                    RichText::new("+ In Baugruppe").strong().color(CAD_BLUE),
+                                )
+                                .on_hover_text("Normteil direkt in die aktive Baugruppe einfuegen")
+                                .clicked()
+                            {
+                                action = TaskPaneAction::InsertToolboxIntoAssembly(spec.clone());
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
             }
         });
 
@@ -736,6 +897,7 @@ mod tests {
     fn task_pane_ui_labels_are_strictly_ascii_or_latin1() {
         for tab in [
             TaskPaneTab::DesignLibrary,
+            TaskPaneTab::Toolbox,
             TaskPaneTab::FileExplorer,
             TaskPaneTab::Appearances,
         ] {
@@ -747,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn task_pane_renders_rail_and_all_three_drawer_tabs_without_panic() {
+    fn task_pane_renders_rail_and_all_four_drawer_tabs_without_panic() {
         let ctx = egui::Context::default();
         let mut panels = PanelVisibility::default();
         let mut state = TaskPaneState::default();
@@ -761,9 +923,10 @@ mod tests {
             assert_eq!(act, TaskPaneAction::None);
         });
 
-        // Expanded across all 3 tabs
+        // Expanded across all 4 tabs including DIN/ISO Toolbox
         for tab in [
             TaskPaneTab::DesignLibrary,
+            TaskPaneTab::Toolbox,
             TaskPaneTab::FileExplorer,
             TaskPaneTab::Appearances,
         ] {

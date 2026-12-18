@@ -16,7 +16,7 @@ use std::f32::consts::{PI, TAU};
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CadIcon {
-    // 3D Features (26)
+    // 3D Features (31)
     ExtrudeBoss,
     ExtrudeCut,
     RevolveBoss,
@@ -43,6 +43,11 @@ pub enum CadIcon {
     RefPoint,
     BooleanCombine,
     Library,
+    SheetMetal,
+    FlatPattern,
+    TextEngrave,
+    Thicken,
+    FillPatch,
 
     // 2D & 3D Sketch (27)
     NewSketch,
@@ -103,7 +108,7 @@ pub enum CadIcon {
     Cam,
     Parameters,
 
-    // Tree, Panels & Quick Access (16)
+    // Tree, Panels & Quick Access (17)
     PartRoot,
     SolidBody,
     Origin,
@@ -112,6 +117,7 @@ pub enum CadIcon {
     Tolerance,
     FileExplorer,
     Appearances,
+    Toolbox,
     Undo,
     Redo,
     Rebuild,
@@ -152,6 +158,11 @@ pub const ALL_CAD_ICONS: &[CadIcon] = &[
     CadIcon::RefPoint,
     CadIcon::BooleanCombine,
     CadIcon::Library,
+    CadIcon::SheetMetal,
+    CadIcon::FlatPattern,
+    CadIcon::TextEngrave,
+    CadIcon::Thicken,
+    CadIcon::FillPatch,
     // 2D & 3D Sketch
     CadIcon::NewSketch,
     CadIcon::Sketch3D,
@@ -217,6 +228,7 @@ pub const ALL_CAD_ICONS: &[CadIcon] = &[
     CadIcon::Tolerance,
     CadIcon::FileExplorer,
     CadIcon::Appearances,
+    CadIcon::Toolbox,
     CadIcon::Undo,
     CadIcon::Redo,
     CadIcon::Rebuild,
@@ -265,6 +277,10 @@ pub fn cad_icon_for_feature(kind: &FeatureKind) -> CadIcon {
         FeatureKind::SplitFace { .. } => CadIcon::SplitFace,
         FeatureKind::DeepHeal => CadIcon::DeepHeal,
         FeatureKind::Sketch3D { .. } => CadIcon::Sketch3D,
+        FeatureKind::SheetMetal { .. } => CadIcon::SheetMetal,
+        FeatureKind::TextEngrave { .. } => CadIcon::TextEngrave,
+        FeatureKind::ThickenSurface { .. } => CadIcon::Thicken,
+        FeatureKind::FillPatch { .. } => CadIcon::FillPatch,
     }
 }
 
@@ -2777,6 +2793,157 @@ pub fn paint_cad_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, tint: 
                 painter.line_segment([pt(0.40, v), pt(0.74, v)], Stroke::new(sw, pal.navy));
             }
         }
+        CadIcon::SheetMetal => {
+            // Crisp U-bent sheet metal bracket with highlighted bend lines
+            poly(
+                painter,
+                vec![
+                    pt(0.12, 0.22),
+                    pt(0.26, 0.22),
+                    pt(0.26, 0.78),
+                    pt(0.12, 0.78),
+                ],
+                pal.steel,
+                Stroke::new(sw, pal.navy),
+            );
+            poly(
+                painter,
+                vec![
+                    pt(0.74, 0.22),
+                    pt(0.88, 0.22),
+                    pt(0.88, 0.78),
+                    pt(0.74, 0.78),
+                ],
+                pal.steel,
+                Stroke::new(sw, pal.navy),
+            );
+            poly(
+                painter,
+                vec![
+                    pt(0.26, 0.64),
+                    pt(0.74, 0.64),
+                    pt(0.74, 0.78),
+                    pt(0.26, 0.78),
+                ],
+                pal.blue_fill,
+                Stroke::new(sw, pal.navy),
+            );
+            painter.line_segment([pt(0.26, 0.64), pt(0.26, 0.78)], Stroke::new(bold, pal.red));
+            painter.line_segment([pt(0.74, 0.64), pt(0.74, 0.78)], Stroke::new(bold, pal.red));
+        }
+        CadIcon::FlatPattern => {
+            // Unfolded sheet-metal blank with dashed bend lines and circular laser holes
+            let sheet = Rect::from_min_max(pt(0.10, 0.22), pt(0.90, 0.78));
+            painter.rect_filled(sheet, 1.0, pal.blue_fill);
+            painter.rect_stroke(
+                sheet,
+                1.0,
+                Stroke::new(sw, pal.navy),
+                egui::StrokeKind::Middle,
+            );
+            draw_dashed(
+                painter,
+                pt(0.30, 0.22),
+                pt(0.30, 0.78),
+                Stroke::new(sw, pal.red),
+                side * 0.12,
+                side * 0.08,
+            );
+            draw_dashed(
+                painter,
+                pt(0.70, 0.22),
+                pt(0.70, 0.78),
+                Stroke::new(sw, pal.red),
+                side * 0.12,
+                side * 0.08,
+            );
+            painter.circle_stroke(pt(0.50, 0.50), side * 0.09, Stroke::new(sw, pal.navy));
+        }
+        CadIcon::TextEngrave => {
+            // Crisp geometric 'A' + engraving baseline rule
+            let plate = Rect::from_min_max(pt(0.12, 0.14), pt(0.88, 0.86));
+            painter.rect_filled(plate, 1.5, pal.gold_top);
+            painter.rect_stroke(
+                plate,
+                1.5,
+                Stroke::new(sw, pal.navy),
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([pt(0.30, 0.72), pt(0.50, 0.24)], Stroke::new(bold, pal.red));
+            painter.line_segment([pt(0.50, 0.24), pt(0.70, 0.72)], Stroke::new(bold, pal.red));
+            painter.line_segment([pt(0.37, 0.54), pt(0.63, 0.54)], Stroke::new(bold, pal.red));
+        }
+        CadIcon::Thicken => {
+            // Curved surface offset into thickened solid with upward thickness arrow
+            let top_pts = vec![
+                pt(0.12, 0.44),
+                pt(0.38, 0.34),
+                pt(0.64, 0.34),
+                pt(0.88, 0.44),
+            ];
+            let bot_pts = vec![
+                pt(0.12, 0.72),
+                pt(0.38, 0.62),
+                pt(0.64, 0.62),
+                pt(0.88, 0.72),
+            ];
+            poly(
+                painter,
+                vec![
+                    top_pts[0], top_pts[1], top_pts[2], top_pts[3], bot_pts[3], bot_pts[2],
+                    bot_pts[1], bot_pts[0],
+                ],
+                pal.blue_fill,
+                Stroke::NONE,
+            );
+            painter.add(Shape::line(top_pts, Stroke::new(bold, pal.blue)));
+            painter.add(Shape::line(bot_pts, Stroke::new(sw, pal.navy)));
+            painter.line_segment([pt(0.12, 0.44), pt(0.12, 0.72)], Stroke::new(sw, pal.navy));
+            painter.line_segment([pt(0.88, 0.44), pt(0.88, 0.72)], Stroke::new(sw, pal.navy));
+            draw_arrow(
+                painter,
+                pt(0.50, 0.58),
+                pt(0.50, 0.14),
+                side * 0.15,
+                Stroke::new(bold, pal.green),
+            );
+        }
+        CadIcon::FillPatch => {
+            // 3D boundary loop filled with translucent patch & interior UV cross lines
+            poly(
+                painter,
+                vec![
+                    pt(0.16, 0.34),
+                    pt(0.54, 0.14),
+                    pt(0.86, 0.60),
+                    pt(0.42, 0.84),
+                ],
+                pal.green_fill,
+                Stroke::new(bold, pal.green),
+            );
+            painter.line_segment([pt(0.35, 0.24), pt(0.64, 0.72)], Stroke::new(sw, pal.blue));
+            painter.line_segment([pt(0.29, 0.59), pt(0.70, 0.37)], Stroke::new(sw, pal.blue));
+        }
+        CadIcon::Toolbox => {
+            // DIN/ISO standard bolt head (hex) + threaded shank icon
+            let mut hex_pts = Vec::with_capacity(6);
+            for i in 0..6 {
+                let a = (i as f32) * TAU / 6.0 - PI / 6.0;
+                hex_pts.push(pt(0.50 + 0.26 * a.cos(), 0.32 + 0.20 * a.sin()));
+            }
+            poly(painter, hex_pts, pal.gold_top, Stroke::new(sw, pal.navy));
+            let shank = Rect::from_min_max(pt(0.38, 0.50), pt(0.62, 0.88));
+            painter.rect_filled(shank, 1.0, pal.steel);
+            painter.rect_stroke(
+                shank,
+                1.0,
+                Stroke::new(sw, pal.navy),
+                egui::StrokeKind::Middle,
+            );
+            for y in [0.60, 0.70, 0.80] {
+                painter.line_segment([pt(0.38, y), pt(0.62, y)], Stroke::new(sw, pal.blue));
+            }
+        }
     }
 }
 
@@ -2949,8 +3116,8 @@ mod tests {
     fn headless_egui_paints_all_cad_icons_without_panic() {
         assert_eq!(
             ALL_CAD_ICONS.len(),
-            95,
-            "ALL_CAD_ICONS should cover all 95 CadIcon variants"
+            101,
+            "ALL_CAD_ICONS should cover all 101 CadIcon variants"
         );
 
         let ctx = egui::Context::default();
@@ -3215,8 +3382,37 @@ mod tests {
             FeatureKind::Sketch3D {
                 sketch: Sketch3D::new(),
             },
+            FeatureKind::SheetMetal {
+                part: hainbuch_core::SheetMetalPart::sample_bracket(),
+            },
+            FeatureKind::TextEngrave {
+                text: "HAINBUCH".to_string(),
+                plane,
+                plane_feature_id: None,
+                face_id: None,
+                face_signature: None,
+                height_mm: 8.0,
+                depth_mm: 1.0,
+                spacing_mm: 1.5,
+                emboss: false,
+            },
+            FeatureKind::ThickenSurface {
+                face_id: 1,
+                face_signature: None,
+                thickness_mm: 2.0,
+                both_sides: false,
+            },
+            FeatureKind::FillPatch {
+                boundary_3d: vec![
+                    [0.0, 0.0, 0.0],
+                    [20.0, 0.0, 0.0],
+                    [20.0, 0.0, 20.0],
+                    [0.0, 0.0, 20.0],
+                ],
+                thickness_mm: 2.0,
+            },
         ];
-        assert_eq!(sample_features.len(), 34);
+        assert_eq!(sample_features.len(), 38);
         for f in &sample_features {
             assert!(ALL_CAD_ICONS.contains(&cad_icon_for_feature(f)));
         }

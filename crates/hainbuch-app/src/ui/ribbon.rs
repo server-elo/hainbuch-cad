@@ -10,7 +10,7 @@ use crate::ui::theme::{
     CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_MENUBAR_BG, SW_RIBBON_BG,
     SW_TAB_ACTIVE_BG,
 };
-use crate::ui::{CenterMode, PanelVisibility, RibbonTab, ViewportTool};
+use crate::ui::{tr, CenterMode, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
     DisplayMode, OrbitCamera, PlaneTarget, ProjectionMode, SectionViewManager, SelectionEngine,
     SelectionFilter, StandardView,
@@ -186,6 +186,8 @@ pub enum RibbonAction {
     ExportBrep,
     ExportObj,
     ExportGltf,
+    ExportFlatPatternDxf,
+    ExportFlatPatternSvg,
     RestoreAutosave,
     QuitApp,
     ClearSelection,
@@ -279,8 +281,9 @@ pub fn draw_command_ribbon(
                 );
                 ui.separator();
 
-                // 1. Datei
-                ui.menu_button("Datei", |ui| {
+                // 1. Datei / File
+                let lang = panels.ui_lang;
+                ui.menu_button(tr(lang, "Datei", "File"), |ui| {
                     if ui.button("Neu (Leeres Teil mit Ebenen)").clicked() {
                         action = RibbonAction::NewEmptyPart;
                         ui.close_menu();
@@ -383,8 +386,8 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // 2. Bearbeiten
-                ui.menu_button("Bearbeiten", |ui| {
+                // 2. Bearbeiten / Edit
+                ui.menu_button(tr(lang, "Bearbeiten", "Edit"), |ui| {
                     if ui
                         .add_enabled(
                             ctrl.undo.can_undo() || ctrl.in_transaction(),
@@ -439,8 +442,8 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // 3. Ansicht
-                ui.menu_button("Ansicht", |ui| {
+                // 3. Ansicht / View
+                ui.menu_button(tr(lang, "Ansicht", "View"), |ui| {
                     ui.menu_button("Standardansichten", |ui| {
                         for (lbl, view) in [
                             ("Vorne (1)", StandardView::Front),
@@ -510,8 +513,8 @@ pub fn draw_command_ribbon(
                     );
                 });
 
-                // 4. Einfuegen
-                ui.menu_button("Einfuegen", |ui| {
+                // 4. Einfuegen / Insert
+                ui.menu_button(tr(lang, "Einfuegen", "Insert"), |ui| {
                     if ui
                         .button(RichText::new("Skizze (Neue Skizze)").strong().color(HAINBUCH_RED))
                         .clicked()
@@ -566,6 +569,10 @@ pub fn draw_command_ribbon(
                             ("Spiegeln (Koerper)", PendingFeatureType::MirrorBody),
                             ("Formschraege (Draft)", PendingFeatureType::Draft),
                             ("Boolesche Operation", PendingFeatureType::BooleanCombine),
+                            ("Basis-Blech (DIN 6935)", PendingFeatureType::SheetMetal),
+                            ("3D-Gravur / Praegen", PendingFeatureType::TextEngrave),
+                            ("Flaeche aufdicken", PendingFeatureType::ThickenSurface),
+                            ("Flaeche fuellen (3D-Patch)", PendingFeatureType::FillPatch),
                         ] {
                             if ui.button(lbl).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -650,8 +657,8 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // 5. Extras
-                ui.menu_button("Extras", |ui| {
+                // 5. Extras / Tools
+                ui.menu_button(tr(lang, "Extras", "Tools"), |ui| {
                     let measuring = tool == ViewportTool::Measure;
                     if ui.selectable_label(measuring, "Messen (MMGS)").clicked() {
                         action = RibbonAction::ToggleMeasure;
@@ -712,8 +719,8 @@ pub fn draw_command_ribbon(
                     });
                 });
 
-                // 6. Fenster
-                ui.menu_button("Fenster", |ui| {
+                // 6. Fenster / Window
+                ui.menu_button(tr(lang, "Fenster", "Window"), |ui| {
                     let mut unified = panels.unified_left_tabs;
                     if ui
                         .checkbox(&mut unified, "Linke 4-Tab-Leiste (Hainbuch CAD Kompakt)")
@@ -748,8 +755,8 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // 7. Hilfe
-                ui.menu_button("Hilfe", |ui| {
+                // 7. Hilfe / Help
+                ui.menu_button(tr(lang, "Hilfe", "Help"), |ui| {
                     if ui.button("Tastenkuerzel & Maussteuerung...").clicked() {
                         action = RibbonAction::OpenShortcutsDialog;
                         ui.close_menu();
@@ -842,16 +849,18 @@ pub fn draw_command_ribbon(
         .frame(ribbon_frame)
         .show(ctx, |ui| {
             // Tab strip row
+            let lang = panels.ui_lang;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for (tab, label, target_mode) in [
-                    (RibbonTab::Features, "Features", Some(CenterMode::Viewport3D)),
-                    (RibbonTab::Sketch, "Skizze", None),
-                    (RibbonTab::Evaluate, "Auswerten", Some(CenterMode::Viewport3D)),
-                    (RibbonTab::View, "Ansicht", Some(CenterMode::Viewport3D)),
-                    (RibbonTab::Assembly, "Baugruppe", Some(CenterMode::Assembly)),
-                    (RibbonTab::Drawing, "Zeichnung", Some(CenterMode::Drawing)),
-                    (RibbonTab::Engineering, "Engineering", None),
+                    (RibbonTab::Features, tr(lang, "Features", "Features"), Some(CenterMode::Viewport3D)),
+                    (RibbonTab::Sketch, tr(lang, "Skizze", "Sketch"), None),
+                    (RibbonTab::SheetMetal, tr(lang, "Blech", "Sheet Metal"), Some(CenterMode::Viewport3D)),
+                    (RibbonTab::Evaluate, tr(lang, "Auswerten", "Evaluate"), Some(CenterMode::Viewport3D)),
+                    (RibbonTab::View, tr(lang, "Ansicht", "View"), Some(CenterMode::Viewport3D)),
+                    (RibbonTab::Assembly, tr(lang, "Baugruppe", "Assembly"), Some(CenterMode::Assembly)),
+                    (RibbonTab::Drawing, tr(lang, "Zeichnung", "Drawing"), Some(CenterMode::Drawing)),
+                    (RibbonTab::Engineering, tr(lang, "Engineering", "Engineering"), None),
                 ] {
                     let is_active = *ribbon_tab == tab;
                     let text = if is_active {
@@ -1235,7 +1244,54 @@ pub fn draw_command_ribbon(
                         }
                         ui.separator();
 
-                        // Group 5: Reference Geometry & More
+                        // Group 5: 3D Engraving & Surface Tools (Block 5)
+                        ui.label(RichText::new("Gravur & Flaechen:").small().color(CAD_MUTED));
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::TextEngrave,
+                            "3D-Gravur",
+                            ctx_info.has_solid,
+                            ctx_info.highlight_sketch_on_face(),
+                            no_solid_tip,
+                            Some("Planare Flaeche gewaehlt -> 3D-Text gravieren oder praegen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::TextEngrave);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::Thicken,
+                            "Flaeche aufdicken",
+                            ctx_info.has_solid,
+                            hl_direct,
+                            no_solid_tip,
+                            Some("Ausgewaehlte 3D-Flaeche zu einem Volumenkoerper aufdicken"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action =
+                                RibbonAction::StartFeatureCmd(PendingFeatureType::ThickenSurface);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::FillPatch,
+                            "Flaeche fuellen",
+                            true,
+                            false,
+                            "",
+                            Some("3D-Randkurve als Flaechen-Patch fuellen und aufdicken"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::FillPatch);
+                        }
+                        ui.separator();
+
+                        // Group 6: Reference Geometry & More
                         draw_inline_icon(ui, CadIcon::RefPlane, 14.0, None);
                         ui.menu_button("Referenz", |ui| {
                             if ui.button("Ref-Ebene").clicked() {
@@ -1593,6 +1649,56 @@ pub fn draw_command_ribbon(
                         .clicked()
                         {
                             action = RibbonAction::ToggleSketchConstruction;
+                        }
+                    }
+
+                    RibbonTab::SheetMetal => {
+                        let has_sheet_metal = ctrl.doc.features.iter().any(|f| {
+                            !f.suppressed && matches!(f.kind, FeatureKind::SheetMetal { .. })
+                        });
+                        let no_sm_tip = "Erstelle zuerst ein Basis-Blech-Feature im Bauteil";
+                        ui.label(RichText::new("Blechkonstruktion (DIN 6935):").small().color(CAD_MUTED));
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::SheetMetal,
+                            "Basis-Blech (U-Winkel)",
+                            true,
+                            !has_sheet_metal,
+                            "",
+                            Some("Parametrisches Blechbauteil mit Kantenlaschen & Laser-Bohrungen erstellen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::SheetMetal);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Abwicklung / Laser:").small().color(CAD_MUTED));
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::FlatPattern,
+                            "Abwicklung DXF",
+                            has_sheet_metal,
+                            has_sheet_metal,
+                            no_sm_tip,
+                            Some("DIN 6935 2D-Blechabwicklung als Laser-DXF (CUT/BEND) exportieren"),
+                        )
+                        .clicked()
+                        {
+                            action = RibbonAction::ExportFlatPatternDxf;
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::FlatPattern,
+                            "Abwicklung SVG",
+                            has_sheet_metal,
+                            false,
+                            no_sm_tip,
+                            Some("DIN 6935 2D-Blechabwicklung als vektorisiertes SVG exportieren"),
+                        )
+                        .clicked()
+                        {
+                            action = RibbonAction::ExportFlatPatternSvg;
                         }
                     }
 

@@ -1582,6 +1582,71 @@ impl HainbuchCadApp {
         }
     }
 
+    fn export_sheet_metal_flat_pattern(&mut self, specific_fid: Option<FeatureId>, as_svg: bool) {
+        let part = specific_fid
+            .or(self.tree_state.selected_feature)
+            .and_then(|fid| self.ctrl.doc.feature(fid))
+            .and_then(|f| match &f.kind {
+                FeatureKind::SheetMetal { part } => Some(part.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.ctrl
+                    .doc
+                    .features
+                    .iter()
+                    .rev()
+                    .find_map(|f| match &f.kind {
+                        FeatureKind::SheetMetal { part } if !f.suppressed => Some(part.clone()),
+                        _ => None,
+                    })
+            });
+        let Some(sm_part) = part else {
+            self.status_toast =
+                "Kein aktives Blech-Feature im Bauteil fuer Abwicklung gefunden".into();
+            return;
+        };
+        let fp = match hainbuch_core::sheet_metal::compute_flat_pattern(&sm_part) {
+            Ok(fp) => fp,
+            Err(err) => {
+                self.status_toast = format!("Blech-Abwicklung fehlgeschlagen: {err}");
+                return;
+            }
+        };
+        let (ext, filter_name, content) = if as_svg {
+            (
+                "svg",
+                "Blechabwicklung SVG",
+                hainbuch_core::sheet_metal::export_flat_pattern_svg(&fp),
+            )
+        } else {
+            (
+                "dxf",
+                "Laser-DXF Abwicklung",
+                hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp),
+            )
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}_abwicklung.{ext}", self.ctrl.doc.name))
+            .add_filter(filter_name, &[ext])
+            .save_file()
+        {
+            match std::fs::write(&path, content) {
+                Ok(()) => {
+                    self.status_toast = format!(
+                        "Abwicklung ({:.1} x {:.1} mm) exportiert: {}",
+                        fp.flat_width_mm,
+                        fp.flat_height_mm,
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_toast = format!("Abwicklung-Export fehlgeschlagen: {e}");
+                }
+            }
+        }
+    }
+
     fn handle_property_action(&mut self, prop_act: PropertyAction) {
         match prop_act {
             PropertyAction::None => {}
@@ -1606,6 +1671,9 @@ impl HainbuchCadApp {
             }
             PropertyAction::ChangeSketchPlane { feature_id, target } => {
                 self.change_sketch_plane(feature_id, target);
+            }
+            PropertyAction::ExportSheetMetalDxf(fid) => {
+                self.export_sheet_metal_flat_pattern(Some(fid), false);
             }
             PropertyAction::Toast(msg) => self.status_toast = msg,
         }
@@ -1973,6 +2041,12 @@ impl HainbuchCadApp {
                         Err(e) => self.status_toast = format!("glTF-Export fehlgeschlagen: {e}"),
                     }
                 }
+            }
+            RibbonAction::ExportFlatPatternDxf => {
+                self.export_sheet_metal_flat_pattern(None, false);
+            }
+            RibbonAction::ExportFlatPatternSvg => {
+                self.export_sheet_metal_flat_pattern(None, true);
             }
             RibbonAction::RestoreAutosave => {
                 if let Some(rec) = autosave::load_autosave() {
@@ -4588,6 +4662,7 @@ impl eframe::App for HainbuchCadApp {
         draw_status_bar(
             ctx,
             &self.ctrl,
+            &mut self.panels,
             self.pending_cmd.as_ref(),
             self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some(),
             self.worker.active_label(),
@@ -4695,6 +4770,44 @@ impl eframe::App for HainbuchCadApp {
             TaskPaneAction::None => {}
             TaskPaneAction::InsertLibraryItem(item_id) => {
                 self.insert_library_item_by_id(&item_id);
+            }
+            TaskPaneAction::CreateToolboxPart(spec) => {
+                match hainbuch_core::generate_toolbox_part_document(&spec) {
+                    Ok(part_doc) => {
+                        let label = spec.display_name();
+                        self.clear_analysis_overlays_keep_temp_dir();
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                        self.tree_state.selected_feature = None;
+                        self.selection.clear();
+                        self.selected_plane = None;
+                        self.appearance_override_rgb = None;
+                        self.ctrl.replace_document(part_doc, None, None, true);
+                        self.camera
+                            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                        self.status_toast =
+                            format!("Normteil '{label}' als aktives 3D-Bauteil erzeugt");
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Normteil-Erzeugung fehlgeschlagen: {e}");
+                    }
+                }
+            }
+            TaskPaneAction::InsertToolboxIntoAssembly(spec) => {
+                let label = spec.display_name();
+                match self.workspaces.assembly.insert_toolbox_component(&spec) {
+                    Ok(cid) => {
+                        self.center_mode = CenterMode::Assembly;
+                        self.ribbon_tab = RibbonTab::Assembly;
+                        self.status_toast = format!(
+                            "Normteil '{label}' als Komponente #{cid} in Baugruppe eingefuegt"
+                        );
+                    }
+                    Err(e) => {
+                        self.status_toast =
+                            format!("Normteil-Einfuegen in Baugruppe fehlgeschlagen: {e}");
+                    }
+                }
             }
             TaskPaneAction::OpenPartFile(path) => {
                 self.open_part_or_project_path(&path);

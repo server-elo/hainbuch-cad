@@ -1,9 +1,10 @@
 use crate::assembly::{AssemblyBuildOutput, BomItem};
 use crate::threads::{
-    lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread,
+    cylinder_face_axial_interval, lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl,
+    DetectedThread,
 };
 use crate::{collect_resolved_explicit_threads_and_knurls, CoreError, PartDocument};
-use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh};
+use hainbuch_kernel::{BrepSolid, HlrView2D, MassProperties, PlaneFrame, RenderMesh, SurfaceKind};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -12,15 +13,70 @@ pub const DRAWING_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SheetSize {
+    #[serde(alias = "A4")]
     A4Landscape,
+    #[serde(alias = "A3")]
     A3Landscape,
+    #[serde(alias = "A2Landscape")]
+    A2,
+    #[serde(alias = "A1Landscape")]
+    A1,
+    #[serde(alias = "A0Landscape")]
+    A0,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SheetOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+}
+
+impl SheetOrientation {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            SheetOrientation::Landscape => "Querformat",
+            SheetOrientation::Portrait => "Hochformat",
+        }
+    }
 }
 
 impl SheetSize {
+    pub const ALL: [SheetSize; 5] = [
+        SheetSize::A4Landscape,
+        SheetSize::A3Landscape,
+        SheetSize::A2,
+        SheetSize::A1,
+        SheetSize::A0,
+    ];
+
+    /// Standard ISO 216 landscape dimensions `(width_mm, height_mm)`.
     pub fn dims_mm(self) -> (f64, f64) {
         match self {
             SheetSize::A4Landscape => (297.0, 210.0),
             SheetSize::A3Landscape => (420.0, 297.0),
+            SheetSize::A2 => (594.0, 420.0),
+            SheetSize::A1 => (841.0, 594.0),
+            SheetSize::A0 => (1189.0, 841.0),
+        }
+    }
+
+    /// ISO 216 sheet dimensions `(width_mm, height_mm)` respecting `orientation` (swapped when `Portrait`).
+    pub fn dims_mm_with_orientation(self, orientation: SheetOrientation) -> (f64, f64) {
+        let (w, h) = self.dims_mm();
+        match orientation {
+            SheetOrientation::Landscape => (w, h),
+            SheetOrientation::Portrait => (h, w),
+        }
+    }
+
+    pub fn format_code(self) -> &'static str {
+        match self {
+            SheetSize::A4Landscape => "A4",
+            SheetSize::A3Landscape => "A3",
+            SheetSize::A2 => "A2",
+            SheetSize::A1 => "A1",
+            SheetSize::A0 => "A0",
         }
     }
 
@@ -28,8 +84,60 @@ impl SheetSize {
         match self {
             SheetSize::A4Landscape => "ISO A4 Quer",
             SheetSize::A3Landscape => "ISO A3 Quer",
+            SheetSize::A2 => "ISO A2 Quer",
+            SheetSize::A1 => "ISO A1 Quer",
+            SheetSize::A0 => "ISO A0 Quer",
         }
     }
+
+    pub fn label_with_orientation(self, orientation: SheetOrientation) -> String {
+        let orient = match orientation {
+            SheetOrientation::Landscape => "Quer",
+            SheetOrientation::Portrait => "Hoch",
+        };
+        format!("ISO {} {}", self.format_code(), orient)
+    }
+}
+
+/// Specification for an individual sheet within a multi-sheet technical drawing package.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingSheetSpec {
+    pub sheet_number: u32,
+    pub title: String,
+    pub size: SheetSize,
+    #[serde(default)]
+    pub orientation: SheetOrientation,
+    pub scale: f64,
+}
+
+/// Magnified circular detail view specification (`EINZELHEIT <label> (M X:1)`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailViewSpec {
+    pub label: String,
+    pub source_view: String,
+    pub center_u_mm: f64,
+    pub center_v_mm: f64,
+    pub radius_mm: f64,
+    pub zoom_scale: f64,
+}
+
+/// Auxiliary orthographic view projected via OpenCASCADE HLR along an arbitrary 3D direction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuxiliaryViewSpec {
+    pub label: String,
+    pub direction: [f64; 3],
+}
+
+/// Automatic DIN-style hole coordinate table entry (`BOHRUNGSTABELLE`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoleTableEntry {
+    pub tag: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+    #[serde(default)]
+    pub thread_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,9 +148,30 @@ pub enum GdtSymbol {
     Concentricity,
     Runout,
     Position,
+    Straightness,
+    Circularity,
+    Cylindricity,
+    Angularity,
+    ProfileLine,
+    ProfileSurface,
 }
 
 impl GdtSymbol {
+    pub const ALL: [GdtSymbol; 12] = [
+        GdtSymbol::Straightness,
+        GdtSymbol::Flatness,
+        GdtSymbol::Circularity,
+        GdtSymbol::Cylindricity,
+        GdtSymbol::ProfileLine,
+        GdtSymbol::ProfileSurface,
+        GdtSymbol::Parallelism,
+        GdtSymbol::Perpendicularity,
+        GdtSymbol::Angularity,
+        GdtSymbol::Position,
+        GdtSymbol::Concentricity,
+        GdtSymbol::Runout,
+    ];
+
     pub fn label_de(self) -> &'static str {
         match self {
             GdtSymbol::Flatness => "Ebenheit",
@@ -51,6 +180,12 @@ impl GdtSymbol {
             GdtSymbol::Concentricity => "Konzentrizität",
             GdtSymbol::Runout => "Rundlauf",
             GdtSymbol::Position => "Position",
+            GdtSymbol::Straightness => "Geradheit",
+            GdtSymbol::Circularity => "Rundheit",
+            GdtSymbol::Cylindricity => "Zylinderform",
+            GdtSymbol::Angularity => "Neigung",
+            GdtSymbol::ProfileLine => "Linienprofil",
+            GdtSymbol::ProfileSurface => "Flaechenprofil",
         }
     }
 
@@ -62,6 +197,12 @@ impl GdtSymbol {
             GdtSymbol::Concentricity => "◎",
             GdtSymbol::Runout => "↗",
             GdtSymbol::Position => "⌖",
+            GdtSymbol::Straightness => "⏤",
+            GdtSymbol::Circularity => "○",
+            GdtSymbol::Cylindricity => "⌭",
+            GdtSymbol::Angularity => "∠",
+            GdtSymbol::ProfileLine => "⌒",
+            GdtSymbol::ProfileSurface => "⌓",
         }
     }
 
@@ -73,6 +214,12 @@ impl GdtSymbol {
             GdtSymbol::Concentricity => "CONC",
             GdtSymbol::Runout => "RUN",
             GdtSymbol::Position => "POS",
+            GdtSymbol::Straightness => "STR",
+            GdtSymbol::Circularity => "CIRC",
+            GdtSymbol::Cylindricity => "CYL",
+            GdtSymbol::Angularity => "ANG",
+            GdtSymbol::ProfileLine => "PROFL",
+            GdtSymbol::ProfileSurface => "PROFS",
         }
     }
 }
@@ -553,6 +700,45 @@ pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &st
             let _ = write!(payload, "|tf:{}={}", k.trim(), v.trim());
         }
     }
+    if cfg.orientation != SheetOrientation::Landscape {
+        let _ = write!(payload, "|orient:{:?}", cfg.orientation);
+    }
+    for s in &cfg.sheets {
+        let _ = write!(
+            payload,
+            "|sheet_spec:{}:{}:{:?}:{:?}:{:.4}",
+            s.sheet_number,
+            s.title.trim(),
+            s.size,
+            s.orientation,
+            s.scale
+        );
+    }
+    for dv in &cfg.detail_views {
+        let _ = write!(
+            payload,
+            "|detail:{}:{}:{:.3},{:.3}:{:.3}:{:.3}",
+            dv.label.trim(),
+            dv.source_view.trim(),
+            dv.center_u_mm,
+            dv.center_v_mm,
+            dv.radius_mm,
+            dv.zoom_scale
+        );
+    }
+    for av in &cfg.auxiliary_views {
+        let _ = write!(
+            payload,
+            "|aux:{}:{:.4},{:.4},{:.4}",
+            av.label.trim(),
+            av.direction[0],
+            av.direction[1],
+            av.direction[2]
+        );
+    }
+    if cfg.show_hole_table {
+        payload.push_str("|hole_table:true");
+    }
     sha256_hex(payload.as_bytes())
 }
 
@@ -584,6 +770,16 @@ pub struct DrawingDocument {
     pub author: String,
     #[serde(default = "default_sheet_size")]
     pub sheet_size: SheetSize,
+    #[serde(default)]
+    pub orientation: SheetOrientation,
+    #[serde(default)]
+    pub sheets: Vec<DrawingSheetSpec>,
+    #[serde(default)]
+    pub detail_views: Vec<DetailViewSpec>,
+    #[serde(default)]
+    pub auxiliary_views: Vec<AuxiliaryViewSpec>,
+    #[serde(default)]
+    pub show_hole_table: bool,
     #[serde(default = "default_show_hidden")]
     pub show_hidden_lines: bool,
     #[serde(default = "default_show_section")]
@@ -648,6 +844,11 @@ impl Default for DrawingDocument {
             revision: default_revision(),
             author: "Hainbuch CAD".into(),
             sheet_size: SheetSize::A4Landscape,
+            orientation: SheetOrientation::Landscape,
+            sheets: Vec::new(),
+            detail_views: Vec::new(),
+            auxiliary_views: Vec::new(),
+            show_hole_table: false,
             show_hidden_lines: true,
             include_section_view: true,
             surface_finish: default_surface_finish(),
@@ -666,6 +867,35 @@ impl Default for DrawingDocument {
 }
 
 impl DrawingDocument {
+    /// Returns the active sheet `(width_mm, height_mm)` respecting ISO 216 format, orientation,
+    /// and multi-sheet specification (`sheets[0]` when present).
+    pub fn active_sheet_dims(&self) -> (f64, f64) {
+        let (size, orient) = self.active_sheet_size_and_orientation();
+        size.dims_mm_with_orientation(orient)
+    }
+
+    /// Returns the active `(SheetSize, SheetOrientation)` (`sheets[0]` when present, else document fields).
+    pub fn active_sheet_size_and_orientation(&self) -> (SheetSize, SheetOrientation) {
+        if let Some(first) = self.sheets.first() {
+            (first.size, first.orientation)
+        } else {
+            (self.sheet_size, self.orientation)
+        }
+    }
+
+    /// Returns the total sheet count in the drawing package (`self.sheets.len().max(1)`).
+    pub fn sheet_count(&self) -> usize {
+        self.sheets.len().max(1)
+    }
+
+    /// Returns the 1-based active sheet number (`sheets[0].sheet_number` when present, else `1`).
+    pub fn active_sheet_number(&self) -> u32 {
+        self.sheets
+            .first()
+            .map(|s| s.sheet_number.max(1))
+            .unwrap_or(1)
+    }
+
     /// Returns `None` if and only if the recorded manufacturing sign-off is complete,
     /// has a valid calendar date, matches the current revision, AND matches the immutable
     /// SHA-256 fingerprint of BOTH the source 3D model and the current drawing configuration.
@@ -914,6 +1144,8 @@ pub struct DrawingOutput {
     #[serde(default)]
     pub detected_knurls: Vec<DetectedKnurl>,
     #[serde(default)]
+    pub hole_table: Vec<HoleTableEntry>,
+    #[serde(default)]
     pub model_fingerprint: String,
     #[serde(default)]
     pub content_fingerprint: String,
@@ -959,7 +1191,7 @@ pub fn generate_drawing(
     mass_grams: f64,
     config: &DrawingDocument,
 ) -> DrawingOutput {
-    let (sw, sh) = config.sheet_size.dims_mm();
+    let (sw, sh) = config.active_sheet_dims();
 
     // 1. Project 4 views via OpenCASCADE HLRBRep_Algo (ISO 128-30 First-Angle / Method E):
     //    - Front (+Z) top-left
@@ -1075,6 +1307,50 @@ pub fn generate_drawing(
         });
     }
 
+    // Optional Auxiliary Views via real OpenCASCADE HLR projection along arbitrary 3D direction
+    for (idx, aux) in config.auxiliary_views.iter().enumerate() {
+        let len =
+            (aux.direction[0].powi(2) + aux.direction[1].powi(2) + aux.direction[2].powi(2)).sqrt();
+        let dir = if len > 1e-9 && len.is_finite() {
+            [
+                aux.direction[0] / len,
+                aux.direction[1] / len,
+                aux.direction[2] / len,
+            ]
+        } else {
+            let inv = 1.0 / 3.0_f64.sqrt();
+            [inv, inv, inv]
+        };
+        let up_dir = if dir[1].abs() < 0.95 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let aux_hlr = solid.project_hlr(dir, up_dir, 0.25);
+        let lbl = if aux.label.trim().is_empty() {
+            format!("H{}", idx + 1)
+        } else {
+            aux.label.trim().to_string()
+        };
+        let view_name = format!("aux_{}", lbl.to_ascii_lowercase());
+        let aux_span = (aux_hlr.max_x - aux_hlr.min_x)
+            .max(aux_hlr.max_y - aux_hlr.min_y)
+            .max(1.0);
+        let max_aux_box = (sw * 0.22).min(sh * 0.28).max(24.0);
+        let aux_scale = scale.min(max_aux_box / aux_span);
+        let base_y = (sh * 0.48 + ((idx % 2) as f64) * 26.0 - ((idx / 2) as f64) * 22.0)
+            .clamp(30.0, sh - 46.0);
+        let base_x = (sw * 0.49 + ((idx / 2) as f64) * 24.0).clamp(36.0, sw - 36.0);
+        let c_aux = shift_view(&view_name, [base_x, base_y]);
+        views.push(DrawingViewSheet {
+            name: view_name,
+            label: format!("HILFSANSICHT {lbl}"),
+            center_mm: c_aux,
+            scale: aux_scale,
+            hlr: aux_hlr,
+        });
+    }
+
     // Extract automatic ISO reference dimensions — explicitly marked as (REF) / non-binding
     let dx = (mass_props.bbox_max[0] - mass_props.bbox_min[0]).abs();
     let dy = (mass_props.bbox_max[1] - mass_props.bbox_min[1]).abs();
@@ -1137,6 +1413,7 @@ pub fn generate_drawing(
     let (explicit_threads, detected_knurls) =
         collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
+    let hole_table = extract_hole_table(mesh, &detected_threads);
 
     let model_fingerprint = compute_part_model_fingerprint(part_doc, Some(solid), mass_props, mesh);
     let content_fingerprint = compute_drawing_fingerprint(&cfg, &model_fingerprint);
@@ -1157,6 +1434,7 @@ pub fn generate_drawing(
         dimensions,
         detected_threads,
         detected_knurls,
+        hole_table,
         model_fingerprint,
         content_fingerprint,
         approval_valid,
@@ -1487,6 +1765,379 @@ fn bom_balloon_geometry(drw: &DrawingOutput, idx: usize) -> Option<(f64, f64, f6
     Some((bx_c, by_c, anchor_x, anchor_y))
 }
 
+/// Automatically extracts cylindrical internal bores and recognized internal threads into
+/// a sorted DIN-style hole table (`A1`, `A2`, ...).
+fn extract_hole_table(
+    mesh: &RenderMesh,
+    detected_threads: &[DetectedThread],
+) -> Vec<HoleTableEntry> {
+    struct RawHole {
+        axis_ref: [f64; 3],
+        axis_dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        radius_mm: f64,
+        thread_label: Option<String>,
+    }
+
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let add_scaled =
+        |a: [f64; 3], b: [f64; 3], s: f64| [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+    let pt_axis_dist = |p: [f64; 3], orig: [f64; 3], dir: [f64; 3]| -> f64 {
+        let d = sub3(p, orig);
+        let proj = dot3(d, dir);
+        let rx = d[0] - proj * dir[0];
+        let ry = d[1] - proj * dir[1];
+        let rz = d[2] - proj * dir[2];
+        (rx * rx + ry * ry + rz * rz).sqrt()
+    };
+
+    let mut groups: Vec<RawHole> = Vec::new();
+    for face in &mesh.faces {
+        if !face.is_internal
+            || !(face.is_cylindrical || face.surface_type == SurfaceKind::Cylinder)
+            || !face.radius_mm.is_finite()
+            || face.radius_mm <= 0.25
+        {
+            continue;
+        }
+        let Some((axis_ref, dir, t_min, t_max)) = cylinder_face_axial_interval(face, mesh) else {
+            continue;
+        };
+        let p0 = add_scaled(axis_ref, dir, t_min);
+        let p1 = add_scaled(axis_ref, dir, t_max);
+
+        let mut merged = false;
+        for g in &mut groups {
+            if dot3(g.axis_dir, dir).abs() > 0.98
+                && (g.radius_mm - face.radius_mm).abs() < 0.15
+                && pt_axis_dist(axis_ref, g.axis_ref, g.axis_dir) < 0.25
+            {
+                let gp0 = dot3(sub3(p0, g.axis_ref), g.axis_dir);
+                let gp1 = dot3(sub3(p1, g.axis_ref), g.axis_dir);
+                g.t_min = g.t_min.min(gp0).min(gp1);
+                g.t_max = g.t_max.max(gp0).max(gp1);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            groups.push(RawHole {
+                axis_ref,
+                axis_dir: dir,
+                t_min,
+                t_max,
+                radius_mm: face.radius_mm,
+                thread_label: None,
+            });
+        }
+    }
+
+    // Match internal detected threads to coaxial cylindrical bores (or add directly if 3D-modeled)
+    for th in detected_threads {
+        if !th.is_internal {
+            continue;
+        }
+        let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2)).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let tdir = [
+            th.axis_dir[0] / len,
+            th.axis_dir[1] / len,
+            th.axis_dir[2] / len,
+        ];
+        let th_lbl = if th.left_hand && !th.designation.to_ascii_uppercase().ends_with("LH") {
+            format!("{} LH", th.designation.trim())
+        } else {
+            th.designation.trim().to_string()
+        };
+
+        let mut matched = false;
+        for g in &mut groups {
+            let tol_r = g.radius_mm.max(th.nominal_dia_mm * 0.5) + 0.6;
+            if dot3(g.axis_dir, tdir).abs() > 0.94
+                && pt_axis_dist(th.axis_origin, g.axis_ref, g.axis_dir) < tol_r
+            {
+                g.thread_label = Some(th_lbl.clone());
+                if (g.t_max - g.t_min).abs() < 0.1 && th.length_mm > 0.1 {
+                    g.t_min = -0.5 * th.length_mm;
+                    g.t_max = 0.5 * th.length_mm;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched && th.nominal_dia_mm > 0.5 {
+            let half_l = (th.length_mm * 0.5).max(0.5);
+            groups.push(RawHole {
+                axis_ref: th.axis_origin,
+                axis_dir: tdir,
+                t_min: -half_l,
+                t_max: half_l,
+                radius_mm: th.nominal_dia_mm * 0.5,
+                thread_label: Some(th_lbl),
+            });
+        }
+    }
+
+    let clean = |v: f64| -> f64 {
+        if v.abs() < 1e-4 {
+            0.0
+        } else {
+            (v * 100.0).round() / 100.0
+        }
+    };
+
+    let mut raw_entries: Vec<(f64, f64, f64, f64, Option<String>)> = groups
+        .into_iter()
+        .map(|g| {
+            let t_mid = 0.5 * (g.t_min + g.t_max);
+            let mid = add_scaled(g.axis_ref, g.axis_dir, t_mid);
+            let ax = g.axis_dir[0].abs();
+            let ay = g.axis_dir[1].abs();
+            let az = g.axis_dir[2].abs();
+            // Project onto the canonical orthogonal view plane aligned with the bore axis
+            let (u, v) = if ay >= ax && ay >= az {
+                (mid[0], -mid[2]) // Top plane (PlaneFrame::top)
+            } else if az >= ax {
+                (mid[0], mid[1]) // Front plane (PlaneFrame::front)
+            } else {
+                (mid[2], mid[1]) // Left plane
+            };
+            (
+                clean(u),
+                clean(v),
+                clean(g.radius_mm * 2.0),
+                clean((g.t_max - g.t_min).abs()),
+                g.thread_label,
+            )
+        })
+        .collect();
+
+    raw_entries.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+
+    raw_entries
+        .into_iter()
+        .enumerate()
+        .map(
+            |(idx, (x_mm, y_mm, diameter_mm, depth_mm, thread_label))| HoleTableEntry {
+                tag: format!("A{}", idx + 1),
+                x_mm,
+                y_mm,
+                diameter_mm,
+                depth_mm,
+                thread_label,
+            },
+        )
+        .collect()
+}
+
+/// Picks the best orthogonal view on which to place hole callout tags (`A1`, `A2`, ...).
+fn hole_table_callout_view(drw: &DrawingOutput) -> Option<&DrawingViewSheet> {
+    if drw.hole_table.is_empty() {
+        return drw.views.first();
+    }
+    let mut best: Option<(&DrawingViewSheet, usize)> = None;
+    for cand_name in ["top", "front", "left"] {
+        if let Some(v) = drw.views.iter().find(|v| v.name == cand_name) {
+            let hits = drw
+                .hole_table
+                .iter()
+                .filter(|h| {
+                    h.x_mm > v.hlr.min_x + 0.1
+                        && h.x_mm < v.hlr.max_x - 0.1
+                        && h.y_mm > v.hlr.min_y + 0.1
+                        && h.y_mm < v.hlr.max_y - 0.1
+                })
+                .count();
+            let replace = match best {
+                None => true,
+                Some((_, best_hits)) => hits > best_hits,
+            };
+            if replace {
+                best = Some((v, hits));
+            }
+        }
+    }
+    best.map(|(v, _)| v).or_else(|| drw.views.first())
+}
+
+/// Analytically clips a 2D line segment `(x0, y0)-(x1, y1)` against the interior of a circle
+/// `(cx, cy, r)`. Returns `None` if the segment lies entirely outside.
+fn clip_segment_to_circle(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let a = dx * dx + dy * dy;
+    if a < 1e-12 || r <= 1e-9 {
+        return None;
+    }
+    let fx = x0 - cx;
+    let fy = y0 - cy;
+    let b = 2.0 * (fx * dx + fy * dy);
+    let c = fx * fx + fy * fy - r * r;
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t0 = ((-b - sqrt_d) / (2.0 * a)).max(0.0);
+    let t1 = ((-b + sqrt_d) / (2.0 * a)).min(1.0);
+    if t1 <= t0 + 1e-9 {
+        return None;
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
+fn format_detail_scale(zoom_scale: f64) -> String {
+    let z = zoom_scale.abs().max(0.1);
+    if (z - z.round()).abs() < 1e-3 {
+        format!("M {:.0}:1", z.round())
+    } else {
+        format!("M {z:.1}:1")
+    }
+}
+
+struct ResolvedDetailView {
+    label: String,
+    title_text: String,
+    src_cx: f64,
+    src_cy: f64,
+    src_r: f64,
+    det_cx: f64,
+    det_cy: f64,
+    det_r: f64,
+    visible_segs: Vec<[f64; 4]>,
+    hidden_segs: Vec<[f64; 4]>,
+}
+
+/// Resolves all configured `DetailViewSpec` entries into sheet-space callout circles and
+/// magnified, analytically clipped detail geometry for SVG, PDF & DXF parity.
+fn resolve_detail_views(drw: &DrawingOutput) -> Vec<ResolvedDetailView> {
+    let bx = 18.0;
+    let by = 8.0;
+    let sw = drw.sheet_width_mm;
+    let sh = drw.sheet_height_mm;
+    let mut out = Vec::new();
+    for (idx, spec) in drw.config.detail_views.iter().enumerate() {
+        let Some(src_view) = drw
+            .views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(spec.source_view.trim()))
+            .or_else(|| drw.views.first())
+        else {
+            continue;
+        };
+        let label = if spec.label.trim().is_empty() {
+            ((b'A' + (idx as u8 % 26)) as char).to_string()
+        } else {
+            spec.label.trim().to_string()
+        };
+        let cu = spec.center_u_mm;
+        let cv = spec.center_v_mm;
+        let r_model = spec.radius_mm.abs().max(1.0);
+        let zoom = spec.zoom_scale.abs().max(1.0);
+
+        let (src_cx, src_cy) = map_view_pt(src_view, cu as f32, cv as f32);
+        let src_r = (r_model * src_view.scale).max(2.5);
+
+        let max_det_r = (sw.min(sh) * 0.16).max(16.0);
+        let det_r = (r_model * src_view.scale * zoom).clamp(11.0, max_det_r);
+        let eff_scale = det_r / r_model;
+
+        let base_x = (sw - 12.0 - det_r - 4.0).max(bx + det_r + 6.0);
+        let base_y = (by + 18.0 + det_r + (idx as f64) * (2.0 * det_r + 14.0))
+            .min(sh - 46.0 - det_r)
+            .max(by + det_r + 10.0);
+        let key = format!("detail_{}", label.to_ascii_lowercase());
+        let off = drw
+            .config
+            .view_offsets_mm
+            .get(&key)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        let det_cx = (base_x + off[0]).clamp(bx + det_r + 2.0, sw - 10.0 - det_r);
+        let det_cy = (base_y + off[1]).clamp(by + det_r + 8.0, sh - 40.0 - det_r);
+
+        let mut visible_segs = Vec::new();
+        for s in &src_view.hlr.visible {
+            if let Some((u0, v0, u1, v1)) = clip_segment_to_circle(
+                s[0] as f64,
+                s[1] as f64,
+                s[2] as f64,
+                s[3] as f64,
+                cu,
+                cv,
+                r_model,
+            ) {
+                visible_segs.push([
+                    det_cx + (u0 - cu) * eff_scale,
+                    det_cy - (v0 - cv) * eff_scale,
+                    det_cx + (u1 - cu) * eff_scale,
+                    det_cy - (v1 - cv) * eff_scale,
+                ]);
+            }
+        }
+        let mut hidden_segs = Vec::new();
+        if drw.config.show_hidden_lines {
+            for s in &src_view.hlr.hidden {
+                if let Some((u0, v0, u1, v1)) = clip_segment_to_circle(
+                    s[0] as f64,
+                    s[1] as f64,
+                    s[2] as f64,
+                    s[3] as f64,
+                    cu,
+                    cv,
+                    r_model,
+                ) {
+                    hidden_segs.push([
+                        det_cx + (u0 - cu) * eff_scale,
+                        det_cy - (v0 - cv) * eff_scale,
+                        det_cx + (u1 - cu) * eff_scale,
+                        det_cy - (v1 - cv) * eff_scale,
+                    ]);
+                }
+            }
+        }
+
+        let title_text = format!("EINZELHEIT {} ({})", label, format_detail_scale(zoom));
+        out.push(ResolvedDetailView {
+            label,
+            title_text,
+            src_cx,
+            src_cy,
+            src_r,
+            det_cx,
+            det_cy,
+            det_r,
+            visible_segs,
+            hidden_segs,
+        });
+    }
+    out
+}
+
+fn format_hole_dia_col(h: &HoleTableEntry) -> String {
+    if let Some(ref th) = h.thread_label {
+        format!("{th} (Ø{:.1})", h.diameter_mm)
+    } else {
+        format!("Ø{:.1}", h.diameter_mm)
+    }
+}
+
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1698,6 +2349,56 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
             r##"<text x="{cx:.2}" y="{lbl_y:.2}" font-size="3.0" font-weight="bold" fill="#374151" text-anchor="middle">{} ({})</text>"##,
             escape_xml(&v.label),
             escape_xml(&drw.scale_label)
+        );
+    }
+
+    // Magnified Detail Views (`DetailViewSpec`): source callout circle + circular clipped magnified view
+    for dv in resolve_detail_views(drw) {
+        // Dashed callout circle & letter on source view
+        let _ = writeln!(
+            svg,
+            r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="none" stroke="#c8102e" stroke-width="0.30" stroke-dasharray="2.4,1.2"/>"##,
+            dv.src_cx, dv.src_cy, dv.src_r
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.4" font-weight="bold" fill="#c8102e">{}</text>"##,
+            dv.src_cx + dv.src_r * 0.78 + 1.2,
+            dv.src_cy - dv.src_r * 0.78 - 0.8,
+            escape_xml(&dv.label)
+        );
+        // Magnified circular frame
+        let _ = writeln!(
+            svg,
+            r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="#ffffff" stroke="#111827" stroke-width="0.35" stroke-dasharray="3.0,1.2"/>"##,
+            dv.det_cx, dv.det_cy, dv.det_r
+        );
+        if !dv.hidden_segs.is_empty() {
+            let _ = write!(
+                svg,
+                r##"<path fill="none" stroke="#64748b" stroke-width="0.22" stroke-dasharray="1.8,1.1" d=""##
+            );
+            for s in &dv.hidden_segs {
+                let _ = write!(svg, "M{:.2} {:.2}L{:.2} {:.2}", s[0], s[1], s[2], s[3]);
+            }
+            let _ = writeln!(svg, r##""/>"##);
+        }
+        if !dv.visible_segs.is_empty() {
+            let _ = write!(
+                svg,
+                r##"<path fill="none" stroke="#111827" stroke-width="0.45" stroke-linecap="round" d=""##
+            );
+            for s in &dv.visible_segs {
+                let _ = write!(svg, "M{:.2} {:.2}L{:.2} {:.2}", s[0], s[1], s[2], s[3]);
+            }
+            let _ = writeln!(svg, r##""/>"##);
+        }
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.0" font-weight="bold" fill="#374151" text-anchor="middle">{}</text>"##,
+            dv.det_cx,
+            dv.det_cy - dv.det_r - 2.4,
+            escape_xml(&dv.title_text)
         );
     }
 
@@ -1918,10 +2619,20 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         tb_y + 6.4,
         escape_xml(&drw.config.title)
     );
+    let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
+    let sheet_lbl = active_sz.label_with_orientation(active_orient);
+    let sheet_page_lbl = format!(
+        "Blatt {} / {}",
+        drw.config.active_sheet_number(),
+        drw.config.sheet_count()
+    );
     let mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {}", drw.material_name)
+        format!("Werkstoff: {}  |  {}", drw.material_name, sheet_page_lbl)
     } else {
-        format!("Werkstoff: {}  |  Norm: {}", drw.material_name, tb_standard)
+        format!(
+            "Werkstoff: {}  |  Norm: {}  |  {}",
+            drw.material_name, tb_standard, sheet_page_lbl
+        )
     };
     let _ = writeln!(
         svg,
@@ -1940,7 +2651,7 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         drw.mass_grams,
         escape_xml(&drw.config.general_tolerance),
         escape_xml(&drw.config.surface_finish),
-        drw.config.sheet_size.label()
+        escape_xml(&sheet_lbl)
     );
     if !tb_extras.is_empty() {
         let _ = writeln!(
@@ -2004,6 +2715,79 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
                     item.item_no
                 );
             }
+        }
+    }
+
+    // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags on main view
+    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+        if let Some(tv) = hole_table_callout_view(drw) {
+            for (idx, h) in drw.hole_table.iter().enumerate() {
+                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{hx:.2}" y1="{hy:.2}" x2="{lx:.2}" y2="{ly:.2}" stroke="#155ec2" stroke-width="0.22"/><circle cx="{hx:.2}" cy="{hy:.2}" r="0.55" fill="#155ec2"/><text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#155ec2">{}</text>"##,
+                    lx + 1.0,
+                    ly - 0.6,
+                    escape_xml(&h.tag)
+                );
+            }
+        }
+        let bom_offset = if drw.config.bom_items.is_empty() {
+            0.0
+        } else {
+            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
+        };
+        let row_h = 4.4;
+        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
+        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{tb_x:.1}" y="{ht_y:.1}" width="{tb_w:.1}" height="{ht_h:.1}" fill="#ffffff" stroke="#111827" stroke-width="0.4"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{tb_x:.1}" y="{ht_y:.1}" width="{tb_w:.1}" height="{row_h:.1}" fill="#e5e7eb" stroke="#111827" stroke-width="0.3"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.5" font-weight="bold" fill="#111827">BOHRUNGSTABELLE</text>"##,
+            tb_x + 2.0,
+            ht_y + 3.1
+        );
+        let hdr_y = ht_y + row_h;
+        let _ = writeln!(
+            svg,
+            r##"<rect x="{tb_x:.1}" y="{hdr_y:.1}" width="{tb_w:.1}" height="{row_h:.1}" fill="#f3f4f6" stroke="#111827" stroke-width="0.25"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.1}" y="{:.1}" font-size="2.3" font-weight="bold" fill="#111827">Pos | X | Y | Ø / Gewinde | Tiefe</text>"##,
+            tb_x + 2.0,
+            hdr_y + 3.1
+        );
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let ry = ht_y + row_h * ((idx + 2) as f64);
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{tb_x:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="#9ca3af" stroke-width="0.2"/>"##,
+                tb_x + tb_w
+            );
+            let dia_col = format_hole_dia_col(h);
+            let _ = writeln!(
+                svg,
+                r##"<text x="{:.1}" y="{:.1}" font-size="2.2" fill="#1f2937">{} | {:.1} | {:.1} | {} | {:.1}</text>"##,
+                tb_x + 2.0,
+                ry + 3.1,
+                escape_xml(&h.tag),
+                h.x_mm,
+                h.y_mm,
+                escape_xml(&dia_col),
+                h.depth_mm
+            );
         }
     }
 
@@ -2242,6 +3026,84 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         );
     }
 
+    // Magnified Detail Views (`DetailViewSpec`) in PDF
+    for dv in resolve_detail_views(drw) {
+        let segs = 32usize;
+        // Source view dashed callout circle + label
+        let _ = writeln!(content, "0.78 0.06 0.18 RG 0.65 w [4 2] 0 d");
+        for s in 0..segs {
+            let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
+            let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
+            let _ = writeln!(
+                content,
+                "{:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(dv.src_cx + dv.src_r * a0.cos()),
+                y_pdf(dv.src_cy + dv.src_r * a0.sin()),
+                x_pdf(dv.src_cx + dv.src_r * a1.cos()),
+                y_pdf(dv.src_cy + dv.src_r * a1.sin())
+            );
+        }
+        let _ = writeln!(content, "[] 0 d");
+        let _ = writeln!(
+            content,
+            "BT /F1 8.5 Tf 0.78 0.06 0.18 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(dv.src_cx + dv.src_r * 0.78 + 1.2),
+            y_pdf(dv.src_cy - dv.src_r * 0.78 - 0.8),
+            pdf_escape(&dv.label)
+        );
+
+        // Magnified circular frame
+        let _ = writeln!(content, "0.07 0.09 0.13 RG 0.75 w [5 2] 0 d");
+        for s in 0..segs {
+            let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
+            let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
+            let _ = writeln!(
+                content,
+                "{:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(dv.det_cx + dv.det_r * a0.cos()),
+                y_pdf(dv.det_cy + dv.det_r * a0.sin()),
+                x_pdf(dv.det_cx + dv.det_r * a1.cos()),
+                y_pdf(dv.det_cy + dv.det_r * a1.sin())
+            );
+        }
+        let _ = writeln!(content, "[] 0 d");
+
+        if !dv.hidden_segs.is_empty() {
+            let _ = writeln!(content, "0.40 0.45 0.55 RG 0.5 w [3 2] 0 d");
+            for s in &dv.hidden_segs {
+                let _ = writeln!(
+                    content,
+                    "{:.2} {:.2} m {:.2} {:.2} l S",
+                    x_pdf(s[0]),
+                    y_pdf(s[1]),
+                    x_pdf(s[2]),
+                    y_pdf(s[3])
+                );
+            }
+            let _ = writeln!(content, "[] 0 d");
+        }
+        if !dv.visible_segs.is_empty() {
+            let _ = writeln!(content, "0.07 0.09 0.13 RG 1.1 w");
+            for s in &dv.visible_segs {
+                let _ = writeln!(
+                    content,
+                    "{:.2} {:.2} m {:.2} {:.2} l S",
+                    x_pdf(s[0]),
+                    y_pdf(s[1]),
+                    x_pdf(s[2]),
+                    y_pdf(s[3])
+                );
+            }
+        }
+        let _ = writeln!(
+            content,
+            "BT /F1 8 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(dv.det_cx - 18.0),
+            y_pdf(dv.det_cy - dv.det_r - 2.4),
+            pdf_escape(&dv.title_text)
+        );
+    }
+
     // Manual verified manufacturing dimensions (lines + arrowheads + value/tolerance text)
     if !drw.config.manual_dimensions.is_empty() {
         let _ = writeln!(content, "0.06 0.09 0.16 RG 0.7 w");
@@ -2363,10 +3225,20 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         y_pdf(tb_y + 6.5),
         pdf_escape(&drw.config.title)
     );
+    let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
+    let pdf_sheet_lbl = active_sz.label_with_orientation(active_orient);
+    let pdf_sheet_page = format!(
+        "Blatt {} / {}",
+        drw.config.active_sheet_number(),
+        drw.config.sheet_count()
+    );
     let pdf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {}", drw.material_name)
+        format!("Werkstoff: {} | {}", drw.material_name, pdf_sheet_page)
     } else {
-        format!("Werkstoff: {} | Norm: {}", drw.material_name, tb_standard)
+        format!(
+            "Werkstoff: {} | Norm: {} | {}",
+            drw.material_name, tb_standard, pdf_sheet_page
+        )
     };
     let _ = writeln!(
         content,
@@ -2377,12 +3249,13 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
     );
     let _ = writeln!(
         content,
-        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Massstab: {} | Masse: {:.1} g) Tj ET",
+        "BT /F1 7.5 Tf 0.2 0.22 0.26 rg {:.2} {:.2} Td (Nr: {} | Massstab: {} | Masse: {:.1} g | {}) Tj ET",
         x_pdf(tb_x + 3.0),
         y_pdf(tb_y + 25.5),
         pdf_escape(&drw.config.part_number),
         pdf_escape(&drw.scale_label),
-        drw.mass_grams
+        drw.mass_grams,
+        pdf_escape(&pdf_sheet_lbl)
     );
     if !tb_extras.is_empty() {
         let extra_line = format_title_block_extras(&tb_extras);
@@ -2539,6 +3412,98 @@ pub fn export_drawing_pdf(drw: &DrawingOutput) -> Vec<u8> {
         }
     }
 
+    // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in PDF
+    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+        if let Some(tv) = hole_table_callout_view(drw) {
+            for (idx, h) in drw.hole_table.iter().enumerate() {
+                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+                let _ = writeln!(
+                    content,
+                    "0.08 0.37 0.76 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S",
+                    x_pdf(hx),
+                    y_pdf(hy),
+                    x_pdf(lx),
+                    y_pdf(ly)
+                );
+                let _ = writeln!(
+                    content,
+                    "BT /F1 7 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
+                    x_pdf(lx + 1.0),
+                    y_pdf(ly - 0.6),
+                    pdf_escape(&h.tag)
+                );
+            }
+        }
+        let bom_offset = if drw.config.bom_items.is_empty() {
+            0.0
+        } else {
+            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
+        };
+        let row_h = 4.4;
+        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
+        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.8 w {:.2} {:.2} {:.2} {:.2} re S",
+            x_pdf(tb_x),
+            y_pdf(ht_y + ht_h),
+            tb_w * MM_TO_PT,
+            ht_h * MM_TO_PT
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 7 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td (BOHRUNGSTABELLE) Tj ET",
+            x_pdf(tb_x + 2.0),
+            y_pdf(ht_y + 3.1)
+        );
+        let hdr_y = ht_y + row_h;
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S",
+            x_pdf(tb_x),
+            y_pdf(hdr_y),
+            x_pdf(tb_x + tb_w),
+            y_pdf(hdr_y)
+        );
+        let _ = writeln!(
+            content,
+            "BT /F1 6.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(tb_x + 2.0),
+            y_pdf(hdr_y + 3.1),
+            pdf_escape("Pos | X | Y | Ø / Gewinde | Tiefe")
+        );
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let ry = ht_y + row_h * ((idx + 2) as f64);
+            let _ = writeln!(
+                content,
+                "0.6 0.64 0.69 RG 0.4 w {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(tb_x),
+                y_pdf(ry),
+                x_pdf(tb_x + tb_w),
+                y_pdf(ry)
+            );
+            let row_txt = format!(
+                "{} | {:.1} | {:.1} | {} | {:.1}",
+                h.tag,
+                h.x_mm,
+                h.y_mm,
+                format_hole_dia_col(h),
+                h.depth_mm
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 6.5 Tf 0.12 0.16 0.22 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(tb_x + 2.0),
+                y_pdf(ry + 3.1),
+                pdf_escape(&row_txt)
+            );
+        }
+    }
+
     // Assemble valid PDF 1.4 objects
     let mut pdf = Vec::with_capacity(content.len() + 2048);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -2612,7 +3577,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
          0\nLTYPE\n2\nDASHED\n70\n0\n3\nDashed __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n\
          0\nLTYPE\n2\nCENTER\n70\n0\n3\nCenter ____ _ ____\n72\n65\n73\n4\n40\n10.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n\
          0\nENDTAB\n\
-         0\nTABLE\n2\nLAYER\n70\n13\n\
+         0\nTABLE\n2\nLAYER\n70\n15\n\
          0\nLAYER\n2\nBORDER\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nVISIBLE\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n\
@@ -2626,6 +3591,8 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
          0\nLAYER\n2\nGDT\n70\n0\n62\n1\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nBOM\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nBALLOONS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nDETAIL\n70\n0\n62\n1\n6\nDASHED\n\
+         0\nLAYER\n2\nHOLE_TABLE\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nENDTAB\n\
          0\nENDSEC\n",
     );
@@ -2764,10 +3731,20 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         3.2,
         &format!("{tb_company} | {}", drw.config.title),
     );
+    let (active_sz, active_orient) = drw.config.active_sheet_size_and_orientation();
+    let dxf_sheet_lbl = active_sz.label_with_orientation(active_orient);
+    let dxf_sheet_page = format!(
+        "Blatt {} / {}",
+        drw.config.active_sheet_number(),
+        drw.config.sheet_count()
+    );
     let dxf_mat_line = if tb_standard.is_empty() {
-        format!("Werkstoff: {}", drw.material_name)
+        format!("Werkstoff: {} | {}", drw.material_name, dxf_sheet_page)
     } else {
-        format!("Werkstoff: {} | Norm: {}", drw.material_name, tb_standard)
+        format!(
+            "Werkstoff: {} | Norm: {} | {}",
+            drw.material_name, tb_standard, dxf_sheet_page
+        )
     };
     emit_text(
         &mut dxf,
@@ -2786,12 +3763,13 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         tb_y + 26.0,
         2.4,
         &format!(
-            "Nr: {} | {} | {:.1} g | {} | {}",
+            "Nr: {} | {} | {:.1} g | {} | {} | {}",
             drw.config.part_number,
             drw.scale_label,
             drw.mass_grams,
             drw.config.general_tolerance,
-            drw.config.surface_finish
+            drw.config.surface_finish,
+            dxf_sheet_lbl
         ),
     );
     if !tb_extras.is_empty() {
@@ -2967,6 +3945,48 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
             lbl_y,
             2.8,
             &format!("{} ({})", v.label, drw.scale_label),
+        );
+    }
+
+    // Magnified Detail Views (`DetailViewSpec`) in DXF
+    for dv in resolve_detail_views(drw) {
+        let _ = write!(
+            dxf,
+            "0\nCIRCLE\n8\nDETAIL\n6\nDASHED\n62\n1\n10\n{:.3}\n20\n{:.3}\n30\n0.0\n40\n{:.3}\n",
+            dv.src_cx,
+            sh - dv.src_cy,
+            dv.src_r
+        );
+        emit_text(
+            &mut dxf,
+            "DETAIL",
+            1,
+            dv.src_cx + dv.src_r * 0.78 + 1.2,
+            dv.src_cy - dv.src_r * 0.78 - 0.8,
+            3.0,
+            &dv.label,
+        );
+        let _ = write!(
+            dxf,
+            "0\nCIRCLE\n8\nDETAIL\n6\nDASHED\n62\n7\n10\n{:.3}\n20\n{:.3}\n30\n0.0\n40\n{:.3}\n",
+            dv.det_cx,
+            sh - dv.det_cy,
+            dv.det_r
+        );
+        for s in &dv.visible_segs {
+            emit_line(&mut dxf, "VISIBLE", 7, s[0], s[1], s[2], s[3]);
+        }
+        for s in &dv.hidden_segs {
+            emit_line(&mut dxf, "HIDDEN", 8, s[0], s[1], s[2], s[3]);
+        }
+        emit_text(
+            &mut dxf,
+            "DETAIL",
+            7,
+            dv.det_cx - 18.0,
+            dv.det_cy - dv.det_r - 2.4,
+            2.8,
+            &dv.title_text,
         );
     }
 
@@ -3149,6 +4169,71 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                     &item.item_no.to_string(),
                 );
             }
+        }
+    }
+
+    // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in DXF
+    if drw.config.show_hole_table && !drw.hole_table.is_empty() {
+        if let Some(tv) = hole_table_callout_view(drw) {
+            for (idx, h) in drw.hole_table.iter().enumerate() {
+                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+                emit_line(&mut dxf, "HOLE_TABLE", 5, hx, hy, lx, ly);
+                emit_text(&mut dxf, "HOLE_TABLE", 5, lx + 1.0, ly - 0.6, 2.4, &h.tag);
+            }
+        }
+        let bom_offset = if drw.config.bom_items.is_empty() {
+            0.0
+        } else {
+            4.6 * (drw.config.bom_items.len() as f64 + 1.0) + 3.0
+        };
+        let row_h = 4.4;
+        let ht_h = row_h * (drw.hole_table.len() as f64 + 2.0);
+        let ht_y = (tb_y - bom_offset - ht_h - 1.5).max(by + 10.0);
+        emit_rect(&mut dxf, "HOLE_TABLE", 7, tb_x, ht_y, tb_w, ht_h);
+        emit_text(
+            &mut dxf,
+            "HOLE_TABLE",
+            7,
+            tb_x + 2.0,
+            ht_y + 3.1,
+            2.3,
+            "BOHRUNGSTABELLE",
+        );
+        let hdr_y = ht_y + row_h;
+        emit_line(&mut dxf, "HOLE_TABLE", 7, tb_x, hdr_y, tb_x + tb_w, hdr_y);
+        emit_text(
+            &mut dxf,
+            "HOLE_TABLE",
+            7,
+            tb_x + 2.0,
+            hdr_y + 3.1,
+            2.1,
+            "Pos | X | Y | Ø / Gewinde | Tiefe",
+        );
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let ry = ht_y + row_h * ((idx + 2) as f64);
+            emit_line(&mut dxf, "HOLE_TABLE", 8, tb_x, ry, tb_x + tb_w, ry);
+            let row_txt = format!(
+                "{} | {:.1} | {:.1} | {} | {:.1}",
+                h.tag,
+                h.x_mm,
+                h.y_mm,
+                format_hole_dia_col(h),
+                h.depth_mm
+            );
+            emit_text(
+                &mut dxf,
+                "HOLE_TABLE",
+                7,
+                tb_x + 2.0,
+                ry + 3.1,
+                2.0,
+                &row_txt,
+            );
         }
     }
 
@@ -4151,5 +5236,317 @@ mod tests {
             dxf_ok.contains("FERTIGUNGSFREIGABE REV. A"),
             "approved DXF must emit FERTIGUNGSFREIGABE stamp"
         );
+    }
+
+    #[test]
+    fn v500_iso216_a4_to_a0_portrait_landscape_and_multi_sheet_title_block() {
+        let expected = [
+            (SheetSize::A4Landscape, (297.0, 210.0), (210.0, 297.0)),
+            (SheetSize::A3Landscape, (420.0, 297.0), (297.0, 420.0)),
+            (SheetSize::A2, (594.0, 420.0), (420.0, 594.0)),
+            (SheetSize::A1, (841.0, 594.0), (594.0, 841.0)),
+            (SheetSize::A0, (1189.0, 841.0), (841.0, 1189.0)),
+        ];
+        assert_eq!(SheetSize::ALL.len(), 5);
+        for (sz, land, port) in expected {
+            assert_eq!(sz.dims_mm(), land);
+            assert_eq!(
+                sz.dims_mm_with_orientation(SheetOrientation::Landscape),
+                land
+            );
+            assert_eq!(
+                sz.dims_mm_with_orientation(SheetOrientation::Portrait),
+                port
+            );
+        }
+
+        // Single-sheet Portrait check
+        let mut cfg = DrawingDocument {
+            sheet_size: SheetSize::A2,
+            orientation: SheetOrientation::Portrait,
+            ..DrawingDocument::default()
+        };
+        assert_eq!(cfg.active_sheet_dims(), (420.0, 594.0));
+        assert_eq!(cfg.sheet_count(), 1);
+
+        // Multi-sheet package: 2 sheets -> active dims from sheet 1 + "Blatt 1 / 2" in SVG, PDF & DXF
+        cfg.sheets = vec![
+            DrawingSheetSpec {
+                sheet_number: 1,
+                title: "Hauptansichten".into(),
+                size: SheetSize::A1,
+                orientation: SheetOrientation::Portrait,
+                scale: 1.0,
+            },
+            DrawingSheetSpec {
+                sheet_number: 2,
+                title: "Details & Bohrungstabelle".into(),
+                size: SheetSize::A3Landscape,
+                orientation: SheetOrientation::Landscape,
+                scale: 2.0,
+            },
+        ];
+        assert_eq!(cfg.sheet_count(), 2);
+        assert_eq!(cfg.active_sheet_dims(), (594.0, 841.0));
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        assert!((drw.sheet_width_mm - 594.0).abs() < 1e-6);
+        assert!((drw.sheet_height_mm - 841.0).abs() < 1e-6);
+        assert!(drw.svg.contains("Blatt 1 / 2"));
+        assert!(drw.svg.contains("ISO A1 Hoch"));
+
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("Blatt 1 / 2"));
+        assert!(pdf_str.contains("ISO A1 Hoch"));
+
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("Blatt 1 / 2"));
+        assert!(dxf.contains("ISO A1 Hoch"));
+
+        // Legacy v4 JSON without new fields deserializes cleanly via #[serde(default)]
+        let legacy_json = r#"{"title":"Legacy","part_number":"HB-1","sheet_size":"A4Landscape"}"#;
+        let parsed = DrawingDocument::from_json_str(legacy_json).expect("legacy json parse");
+        assert_eq!(parsed.orientation, SheetOrientation::Landscape);
+        assert_eq!(parsed.sheet_count(), 1);
+        assert!(!parsed.show_hole_table);
+    }
+
+    #[test]
+    fn v500_detail_view_renders_callout_and_magnified_clipped_edges_in_svg_pdf_dxf() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.detail_views.push(DetailViewSpec {
+            label: "A".into(),
+            source_view: "front".into(),
+            center_u_mm: 0.0,
+            center_v_mm: 9.0,
+            radius_mm: 20.0,
+            zoom_scale: 3.0,
+        });
+
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let resolved = resolve_detail_views(&drw);
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            !resolved[0].visible_segs.is_empty(),
+            "detail view must clip and magnify visible edges from source view"
+        );
+        assert_eq!(resolved[0].title_text, "EINZELHEIT A (M 3:1)");
+
+        // SVG parity
+        assert!(drw.svg.contains("EINZELHEIT A (M 3:1)"));
+        assert!(drw.svg.contains("stroke-dasharray=\"2.4,1.2\""));
+
+        // PDF parity (parentheses are escaped in PDF literal strings)
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("EINZELHEIT A \\(M 3:1\\)"));
+        assert!(pdf_str.contains("[4 2] 0 d"));
+
+        // DXF parity
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("0\nCIRCLE\n8\nDETAIL\n"));
+        assert!(dxf.contains("EINZELHEIT A (M 3:1)"));
+    }
+
+    #[test]
+    fn v500_auxiliary_view_projects_inclined_occt_hlr_in_svg_pdf_dxf() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.auxiliary_views.push(AuxiliaryViewSpec {
+            label: "B".into(),
+            direction: [1.0, 1.0, 1.0],
+        });
+
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let aux_view = drw
+            .views
+            .iter()
+            .find(|v| v.label == "HILFSANSICHT B")
+            .expect("expected HILFSANSICHT B auxiliary view");
+        assert!(
+            !aux_view.hlr.visible.is_empty(),
+            "OCCT HLR projection along [1,1,1] must produce visible edges"
+        );
+
+        assert!(drw.svg.contains("HILFSANSICHT B"));
+
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("HILFSANSICHT B"));
+
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("HILFSANSICHT B"));
+    }
+
+    #[test]
+    fn v500_hole_table_extracts_holes_and_threads_and_renders_bohrungstabelle_in_svg_pdf_dxf() {
+        // 80x20x60 plate on Top plane (Y in [0..20]) with two bores:
+        // - M8 threaded core bore (Ø6.8 mm, 15 mm blind depth) at (-20, 10)
+        // - Ø10.0 mm plain through bore (20 mm full depth) at (+20, -10)
+        let blk = BrepSolid::make_box([80.0, 20.0, 60.0], [-40.0, 0.0, -30.0]).expect("plate");
+        let bore_m8 = BrepSolid::extrude_circle(PlaneFrame::top(), [-20.0, 10.0], 3.4, 30.0, true)
+            .expect("M8 core bore");
+        let bore_plain =
+            BrepSolid::extrude_circle(PlaneFrame::top(), [20.0, -10.0], 5.0, 50.0, true)
+                .expect("Ø10 bore");
+        let solid = blk
+            .cut(&bore_m8)
+            .expect("cut M8")
+            .cut(&bore_plain)
+            .expect("cut plain");
+        let mp = solid.mass_properties();
+        let mesh = solid.tessellate(0.25, 0.25);
+
+        let doc = PartDocument::empty("HoleTablePlate");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        cfg.show_hole_table = true;
+
+        let drw = generate_drawing(&doc, &solid, &mesh, &mp, 450.0, &cfg);
+        assert!(
+            drw.hole_table.len() >= 2,
+            "expected at least 2 extracted holes, got: {:?}",
+            drw.hole_table
+        );
+        assert_eq!(drw.hole_table[0].tag, "A1");
+        assert_eq!(drw.hole_table[1].tag, "A2");
+        assert!(
+            drw.hole_table
+                .iter()
+                .any(|h| h.thread_label.as_deref() == Some("M8")),
+            "expected M8 thread label in hole table: {:?}",
+            drw.hole_table
+        );
+        assert!(
+            drw.hole_table
+                .iter()
+                .any(|h| (h.diameter_mm - 10.0).abs() < 0.2 && (h.depth_mm - 20.0).abs() < 0.5),
+            "expected Ø10x20 plain bore in hole table: {:?}",
+            drw.hole_table
+        );
+
+        // SVG parity
+        assert!(drw.svg.contains("BOHRUNGSTABELLE"));
+        assert!(drw.svg.contains("Pos | X | Y | Ø / Gewinde | Tiefe"));
+        assert!(drw.svg.contains(">A1<") || drw.svg.contains("A1 |"));
+        assert!(drw.svg.contains("A2 |"));
+
+        // PDF parity
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("BOHRUNGSTABELLE"));
+        assert!(pdf_str.contains("Pos | X | Y | D / Gewinde | Tiefe"));
+        assert!(pdf_str.contains("A1 |"));
+        assert!(pdf_str.contains("A2 |"));
+
+        // DXF parity
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("\n8\nHOLE_TABLE\n"));
+        assert!(dxf.contains("BOHRUNGSTABELLE"));
+        assert!(dxf.contains("Pos | X | Y | %%c / Gewinde | Tiefe"));
+        assert!(dxf.contains("A1 |"));
+        assert!(dxf.contains("A2 |"));
+    }
+
+    #[test]
+    fn v500_all_12_iso_gdt_symbols_format_and_render_across_svg_pdf_dxf() {
+        assert_eq!(GdtSymbol::ALL.len(), 12);
+        let mut seen_codes = std::collections::HashSet::new();
+        for sym in GdtSymbol::ALL {
+            let code = sym.ascii_code();
+            assert!(
+                code.is_ascii() && !code.is_empty(),
+                "ascii_code must be strictly non-empty ASCII: {sym:?} -> {code}"
+            );
+            assert!(
+                seen_codes.insert(code),
+                "duplicate ascii_code {code} for {sym:?}"
+            );
+            assert!(!sym.label_de().is_empty());
+            assert!(!sym.unicode_sym().is_empty());
+        }
+
+        // Verify the 6 newly added ISO 1101 symbols explicitly
+        assert_eq!(GdtSymbol::Straightness.label_de(), "Geradheit");
+        assert_eq!(GdtSymbol::Straightness.ascii_code(), "STR");
+        assert_eq!(GdtSymbol::Circularity.label_de(), "Rundheit");
+        assert_eq!(GdtSymbol::Circularity.ascii_code(), "CIRC");
+        assert_eq!(GdtSymbol::Cylindricity.label_de(), "Zylinderform");
+        assert_eq!(GdtSymbol::Cylindricity.ascii_code(), "CYL");
+        assert_eq!(GdtSymbol::Angularity.label_de(), "Neigung");
+        assert_eq!(GdtSymbol::Angularity.ascii_code(), "ANG");
+        assert_eq!(GdtSymbol::ProfileLine.label_de(), "Linienprofil");
+        assert_eq!(GdtSymbol::ProfileLine.ascii_code(), "PROFL");
+        assert_eq!(GdtSymbol::ProfileSurface.label_de(), "Flaechenprofil");
+        assert_eq!(GdtSymbol::ProfileSurface.ascii_code(), "PROFS");
+
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("flange solid");
+        let mut cfg = DrawingDocument::for_part(&doc);
+        for (i, sym) in GdtSymbol::ALL.iter().enumerate() {
+            cfg.gdt_callouts.push(GdtCallout {
+                symbol: *sym,
+                tolerance_mm: 0.01 * ((i + 1) as f64),
+                datum: "A".into(),
+                note: format!("ISO-{}", sym.ascii_code()),
+            });
+        }
+
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+        let pdf_bytes = export_drawing_pdf(&drw);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        let dxf = export_drawing_dxf(&drw);
+
+        for sym in GdtSymbol::ALL {
+            assert!(
+                drw.svg.contains(sym.unicode_sym()) && drw.svg.contains(sym.label_de()),
+                "SVG missing GD&T symbol {sym:?}"
+            );
+            assert!(
+                pdf_str.contains(&format!("[{} |", sym.ascii_code())),
+                "PDF missing GD&T ASCII code for {sym:?}"
+            );
+            assert!(
+                dxf.contains(&format!("[{} |", sym.ascii_code())),
+                "DXF missing GD&T ASCII code for {sym:?}"
+            );
+        }
     }
 }

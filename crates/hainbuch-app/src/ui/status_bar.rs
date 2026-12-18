@@ -10,7 +10,7 @@ use crate::document::DocumentController;
 use crate::ui::theme::{
     CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_STATUS_BG,
 };
-use crate::ui::ViewportTool;
+use crate::ui::{tr, PanelVisibility, UnitSystem, ViewportTool};
 use crate::viewport::{MeshBvh, PlaneTarget, SelectionEngine};
 use egui::{Frame, Margin, RichText, Stroke};
 use hainbuch_core::threads::{DetectedThread, ThreadDetectionSource};
@@ -78,19 +78,32 @@ pub fn format_detected_thread_banner(
     ))
 }
 
-/// Formats live 3D cursor world coordinates for the status bar.
-pub fn format_cursor_coords(cursor_world_pos: Option<[f32; 3]>) -> String {
+/// Formats live 3D cursor world coordinates for the status bar in the active unit system.
+pub fn format_cursor_coords_unit(cursor_world_pos: Option<[f32; 3]>, unit: UnitSystem) -> String {
+    let suffix = unit.length_suffix();
     if let Some([x, y, z]) = cursor_world_pos {
-        format!("X: {x:>6.1}  Y: {y:>6.1}  Z: {z:>6.1} mm")
+        let f = unit.factor_from_mm();
+        let (xv, yv, zv) = (x as f64 * f, y as f64 * f, z as f64 * f);
+        match unit {
+            UnitSystem::Mm => format!("X: {xv:>6.1}  Y: {yv:>6.1}  Z: {zv:>6.1} {suffix}"),
+            UnitSystem::Inch => format!("X: {xv:>6.3}  Y: {yv:>6.3}  Z: {zv:>6.3} {suffix}"),
+        }
     } else {
-        "X:    --  Y:    --  Z:    -- mm".to_string()
+        format!("X:    --  Y:    --  Z:    -- {suffix}")
     }
+}
+
+/// Formats live 3D cursor world coordinates for the status bar in millimeters.
+#[allow(dead_code)]
+pub fn format_cursor_coords(cursor_world_pos: Option<[f32; 3]>) -> String {
+    format_cursor_coords_unit(cursor_world_pos, UnitSystem::Mm)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar(
     ctx: &egui::Context,
     ctrl: &DocumentController,
+    panels: &mut PanelVisibility,
     pending_cmd: Option<&PendingFeatureCmd>,
     awaiting_sketch_plane: bool,
     worker_busy_label: Option<&str>,
@@ -175,14 +188,53 @@ pub fn draw_status_bar(
                 ui.label(RichText::new(status_toast).small().color(CAD_NAVY));
 
                 // Right-aligned Hainbuch CAD telemetry strip:
-                // Units (MMGS (mm)) | Live 3D Cursor XYZ | Mass/Vol | BVH | GPU | MCP
+                // Language (DE/EN) | Units (MMGS/IPS) | Live 3D Cursor XYZ | Mass/Vol | BVH | GPU | MCP
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Always-visible Units readout at far right (classic Hainbuch CAD position!)
-                    ui.label(RichText::new("MMGS (mm)").strong().small().color(CAD_NAVY));
+                    // Clickable DE / EN Language Pill
+                    let lang_btn = egui::Button::new(
+                        RichText::new(panels.ui_lang.code())
+                            .strong()
+                            .small()
+                            .color(CAD_BLUE),
+                    )
+                    .corner_radius(egui::CornerRadius::same(3));
+                    if ui
+                        .add(lang_btn)
+                        .on_hover_text(tr(
+                            panels.ui_lang,
+                            "Sprache umschalten: DE <-> EN",
+                            "Switch UI language: DE <-> EN",
+                        ))
+                        .clicked()
+                    {
+                        panels.ui_lang = panels.ui_lang.toggle();
+                    }
                     ui.separator();
 
-                    // Always-visible Live 3D Cursor World Coordinates
-                    let coord_txt = format_cursor_coords(cursor_world_pos);
+                    // Clickable Units Pill (MMGS (mm) <-> IPS (in))
+                    let unit_lbl = format!(
+                        "{} ({})",
+                        panels.unit_system.short_code(),
+                        panels.unit_system.length_suffix()
+                    );
+                    let unit_btn =
+                        egui::Button::new(RichText::new(unit_lbl).strong().small().color(CAD_NAVY))
+                            .corner_radius(egui::CornerRadius::same(3));
+                    if ui
+                        .add(unit_btn)
+                        .on_hover_text(tr(
+                            panels.ui_lang,
+                            "Einheitensystem umschalten: MMGS (mm) <-> IPS (in)",
+                            "Toggle unit system: MMGS (mm) <-> IPS (in)",
+                        ))
+                        .clicked()
+                    {
+                        panels.unit_system = panels.unit_system.toggle();
+                    }
+                    ui.separator();
+
+                    // Always-visible Live 3D Cursor World Coordinates in active unit system
+                    let coord_txt = format_cursor_coords_unit(cursor_world_pos, panels.unit_system);
                     ui.label(RichText::new(coord_txt).monospace().small().color(
                         if cursor_world_pos.is_some() {
                             CAD_BLUE
@@ -278,6 +330,13 @@ mod tests {
                 && empty.contains("Z:")
                 && empty.ends_with("mm")
         );
+        let inch = format_cursor_coords_unit(Some([25.4, -50.8, 0.0]), UnitSystem::Inch);
+        assert!(
+            inch.contains("1.000") && inch.contains("-2.000") && inch.ends_with("in"),
+            "unexpected inch coords: {inch}"
+        );
+        let empty_in = format_cursor_coords_unit(None, UnitSystem::Inch);
+        assert!(empty_in.ends_with("in"));
     }
 
     #[test]

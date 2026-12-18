@@ -1,4 +1,4 @@
-//! Stateful transactional CAD session providing 26 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 28 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};
@@ -9,8 +9,9 @@ use hainbuch_core::cam::{generate_cam_program, CamConfig, CamVerificationStatus,
 use hainbuch_core::design_table::{export_configurations_csv, import_configurations_csv};
 use hainbuch_core::drawing::{
     compute_drawing_fingerprint, compute_part_model_fingerprint, export_drawing_dxf,
-    export_drawing_pdf, generate_drawing, render_drawing_svg, DatumTag, DrawingDocument,
-    GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind, SheetSize,
+    export_drawing_pdf, generate_drawing, render_drawing_svg, AuxiliaryViewSpec, DatumTag,
+    DetailViewSpec, DrawingDocument, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
+    SheetOrientation, SheetSize,
 };
 use hainbuch_core::featureworks::recognize_brep_features;
 use hainbuch_core::fem::{
@@ -18,6 +19,11 @@ use hainbuch_core::fem::{
 };
 use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::project::ProjectPackage;
+use hainbuch_core::sheet_metal::{
+    compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, BendDirection,
+    EdgeFlangeSpec, FlangeEdge, SheetHoleSpec, SheetMetalParams, SheetMetalPart,
+};
+use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::{
     lookup_thread_spec, BasePlane, BooleanOp, DependencyGraph, EdgeSignature, FaceSignature,
     FeatureId, FeatureKind, KnurlPattern, MaterialKind, PartDocument, PlaneRef, ProjectedCurve2D,
@@ -340,7 +346,7 @@ impl AgentSession {
         self.workspace_root = root;
     }
 
-    /// Returns `true` if `name` is one of the 26 official Hainbuch CAD agent tools.
+    /// Returns `true` if `name` is one of the 28 official Hainbuch CAD agent tools.
     pub fn is_known_tool(name: &str) -> bool {
         matches!(
             name,
@@ -355,6 +361,8 @@ impl AgentSession {
                 | "cad_add_feature"
                 | "cad_edit_feature"
                 | "cad_direct_edit"
+                | "cad_sheet_metal"
+                | "cad_toolbox"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
                 | "cad_measure"
@@ -507,7 +515,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 26 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 28 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -521,6 +529,8 @@ impl AgentSession {
             "cad_add_feature" => self.tool_add_feature(args),
             "cad_edit_feature" => self.tool_edit_feature(args),
             "cad_direct_edit" => self.tool_direct_edit(args),
+            "cad_sheet_metal" => self.tool_sheet_metal(args),
+            "cad_toolbox" => self.tool_toolbox(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -2663,8 +2673,151 @@ impl AgentSession {
                     is_internal,
                 })
             }
+            "text_engrave" => {
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or("text_engrave requires 'text'")?
+                    .to_string();
+                let height_mm = args
+                    .get("height_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(8.0);
+                let depth_mm = args
+                    .get("depth_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let spacing_mm = args
+                    .get("spacing_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.5);
+                let emboss = args
+                    .get("emboss")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let plane_feature_id = args
+                    .get("plane_feature_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let face_id = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0);
+                let face_signature = face_id.and_then(|fid| {
+                    mesh.faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                });
+                let plane = if let Some(obj) = args.get("plane").and_then(|v| v.as_object()) {
+                    let base = parse_base_plane(
+                        obj.get("base").and_then(|v| v.as_str()).unwrap_or("top"),
+                    )
+                    .unwrap_or(BasePlane::Top);
+                    let offset = obj
+                        .get("offset_mm")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| args.get("offset_mm").and_then(|v| v.as_f64()))
+                        .unwrap_or(0.0);
+                    let angle = obj
+                        .get("angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| args.get("angle_deg").and_then(|v| v.as_f64()))
+                        .unwrap_or(0.0);
+                    PlaneRef::with_angle(base, offset, angle)
+                } else {
+                    let base = parse_base_plane(
+                        args.get("plane").and_then(|v| v.as_str()).unwrap_or("top"),
+                    )
+                    .unwrap_or(BasePlane::Top);
+                    let offset = args
+                        .get("offset_mm")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let angle = args
+                        .get("angle_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    PlaneRef::with_angle(base, offset, angle)
+                };
+                Ok(FeatureKind::TextEngrave {
+                    text,
+                    plane,
+                    plane_feature_id,
+                    face_id,
+                    face_signature,
+                    height_mm,
+                    depth_mm,
+                    spacing_mm,
+                    emboss,
+                })
+            }
+            "thicken_surface" => {
+                let raw_fid = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("thicken_surface requires positive integer 'face_id'")?;
+                let face_id = u32::try_from(raw_fid)
+                    .ok()
+                    .filter(|&id| id > 0)
+                    .ok_or("thicken_surface requires positive 1-based 'face_id'")?;
+                let face_signature = mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == face_id)
+                    .map(FaceSignature::from);
+                let thickness_mm = args
+                    .get("thickness_mm")
+                    .and_then(|v| v.as_f64())
+                    .ok_or("thicken_surface requires 'thickness_mm'")?;
+                let both_sides = args
+                    .get("both_sides")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(FeatureKind::ThickenSurface {
+                    face_id,
+                    face_signature,
+                    thickness_mm,
+                    both_sides,
+                })
+            }
+            "fill_patch" => {
+                let pts_arr = args
+                    .get("boundary_3d")
+                    .and_then(|v| v.as_array())
+                    .ok_or("fill_patch requires 'boundary_3d' array of [x, y, z] points")?;
+                if pts_arr.len() < 3 {
+                    return Err("fill_patch requires at least 3 points in 'boundary_3d'".into());
+                }
+                let mut boundary_3d = Vec::with_capacity(pts_arr.len());
+                for (i, pt) in pts_arr.iter().enumerate() {
+                    let coords = pt
+                        .as_array()
+                        .filter(|a| a.len() == 3)
+                        .ok_or_else(|| format!("boundary_3d[{i}] must be [x, y, z]"))?;
+                    let x = coords[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("boundary_3d[{i}][0] must be numeric"))?;
+                    let y = coords[1]
+                        .as_f64()
+                        .ok_or_else(|| format!("boundary_3d[{i}][1] must be numeric"))?;
+                    let z = coords[2]
+                        .as_f64()
+                        .ok_or_else(|| format!("boundary_3d[{i}][2] must be numeric"))?;
+                    boundary_3d.push([x, y, z]);
+                }
+                let thickness_mm = args
+                    .get("thickness_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.0);
+                Ok(FeatureKind::FillPatch {
+                    boundary_3d,
+                    thickness_mm,
+                })
+            }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch"
             )),
         }
     }
@@ -3052,16 +3205,37 @@ impl AgentSession {
             drw_cfg.revision = rev.to_string();
         }
         if let Some(sz) = args.get("sheet_size").and_then(|v| v.as_str()) {
-            drw_cfg.sheet_size = match sz.to_ascii_uppercase().as_str() {
-                "A3" | "A3LANDSCAPE" => SheetSize::A3Landscape,
-                _ => SheetSize::A4Landscape,
-            };
+            match parse_sheet_size(sz) {
+                Ok(parsed) => drw_cfg.sheet_size = parsed,
+                Err(e) => return ToolResult::err(e, json!({ "sheet_size": sz })),
+            }
+        }
+        if let Some(orient) = args.get("orientation").and_then(|v| v.as_str()) {
+            match parse_sheet_orientation(orient) {
+                Ok(parsed) => drw_cfg.orientation = parsed,
+                Err(e) => return ToolResult::err(e, json!({ "orientation": orient })),
+            }
         }
         if let Some(sec) = args.get("include_section_view").and_then(|v| v.as_bool()) {
             drw_cfg.include_section_view = sec;
         }
         if let Some(hid) = args.get("show_hidden_lines").and_then(|v| v.as_bool()) {
             drw_cfg.show_hidden_lines = hid;
+        }
+        if let Some(ht) = args.get("show_hole_table").and_then(|v| v.as_bool()) {
+            drw_cfg.show_hole_table = ht;
+        }
+        if let Some(dv_arr) = args.get("detail_views").and_then(|v| v.as_array()) {
+            match parse_detail_views(dv_arr) {
+                Ok(parsed) => drw_cfg.detail_views = parsed,
+                Err(e) => return ToolResult::err(e, json!({})),
+            }
+        }
+        if let Some(av_arr) = args.get("auxiliary_views").and_then(|v| v.as_array()) {
+            match parse_auxiliary_views(av_arr) {
+                Ok(parsed) => drw_cfg.auxiliary_views = parsed,
+                Err(e) => return ToolResult::err(e, json!({})),
+            }
         }
 
         let drw_out = generate_drawing(
@@ -3078,6 +3252,14 @@ impl AgentSession {
         let manual_dims_count = drw_cfg.manual_dimensions.len();
         let datum_tags_count = drw_cfg.datum_tags.len();
         let gdt_callouts_count = drw_cfg.gdt_callouts.len();
+        let sheet_size_code = drw_cfg.sheet_size.format_code();
+        let orientation_str = match drw_cfg.orientation {
+            SheetOrientation::Landscape => "landscape",
+            SheetOrientation::Portrait => "portrait",
+        };
+        let show_hole_table = drw_cfg.show_hole_table;
+        let detail_views_count = drw_cfg.detail_views.len();
+        let auxiliary_views_count = drw_cfg.auxiliary_views.len();
         self.last_drawing = Some(drw_cfg);
 
         if let Some(parent) = p.parent() {
@@ -3120,6 +3302,13 @@ impl AgentSession {
             "format": format,
             "output_path": p.to_string_lossy(),
             "bytes_written": bytes_written,
+            "sheet_size": sheet_size_code,
+            "orientation": orientation_str,
+            "show_hole_table": show_hole_table,
+            "hole_table_count": drw_out.hole_table.len(),
+            "hole_table": drw_out.hole_table,
+            "detail_views_count": detail_views_count,
+            "auxiliary_views_count": auxiliary_views_count,
             "view_count": drw_out.views.len(),
             "auto_dimensions_count": drw_out.dimensions.len(),
             "manual_dimensions_count": manual_dims_count,
@@ -4202,6 +4391,8 @@ impl AgentSession {
             drw.manual_dimensions.clear();
             drw.datum_tags.clear();
             drw.gdt_callouts.clear();
+            drw.detail_views.clear();
+            drw.auxiliary_views.clear();
         }
 
         if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
@@ -4220,10 +4411,39 @@ impl AgentSession {
             drw.general_tolerance = gt.to_string();
         }
         if let Some(sz) = args.get("sheet_size").and_then(|v| v.as_str()) {
-            drw.sheet_size = match sz.to_ascii_uppercase().as_str() {
-                "A3" | "A3LANDSCAPE" => SheetSize::A3Landscape,
-                _ => SheetSize::A4Landscape,
-            };
+            match parse_sheet_size(sz) {
+                Ok(parsed) => drw.sheet_size = parsed,
+                Err(e) => return ToolResult::err(e, json!({ "sheet_size": sz })),
+            }
+        }
+        if let Some(orient) = args.get("orientation").and_then(|v| v.as_str()) {
+            match parse_sheet_orientation(orient) {
+                Ok(parsed) => drw.orientation = parsed,
+                Err(e) => return ToolResult::err(e, json!({ "orientation": orient })),
+            }
+        }
+        if let Some(ht) = args.get("show_hole_table").and_then(|v| v.as_bool()) {
+            drw.show_hole_table = ht;
+        }
+        let mut added_details = 0usize;
+        if let Some(dv_arr) = args.get("detail_views").and_then(|v| v.as_array()) {
+            match parse_detail_views(dv_arr) {
+                Ok(parsed) => {
+                    added_details = parsed.len();
+                    drw.detail_views.extend(parsed);
+                }
+                Err(e) => return ToolResult::err(e, json!({})),
+            }
+        }
+        let mut added_aux = 0usize;
+        if let Some(av_arr) = args.get("auxiliary_views").and_then(|v| v.as_array()) {
+            match parse_auxiliary_views(av_arr) {
+                Ok(parsed) => {
+                    added_aux = parsed.len();
+                    drw.auxiliary_views.extend(parsed);
+                }
+                Err(e) => return ToolResult::err(e, json!({})),
+            }
         }
 
         let mut added_dims = 0usize;
@@ -4331,17 +4551,17 @@ impl AgentSession {
                     .get("symbol")
                     .and_then(|v| v.as_str())
                     .unwrap_or("flatness");
-                let symbol = match sym_str.to_ascii_lowercase().as_str() {
-                    "flatness" | "flat" => GdtSymbol::Flatness,
-                    "parallelism" | "par" => GdtSymbol::Parallelism,
-                    "perpendicularity" | "perp" => GdtSymbol::Perpendicularity,
-                    "concentricity" | "conc" => GdtSymbol::Concentricity,
-                    "runout" | "run" => GdtSymbol::Runout,
-                    "position" | "pos" => GdtSymbol::Position,
-                    other => {
+                let symbol = match parse_gdt_symbol(sym_str) {
+                    Ok(s) => s,
+                    Err(e) => {
                         return ToolResult::err(
-                            format!("gdt_callouts[{idx}]: unknown symbol '{other}'"),
-                            json!({ "valid": ["flatness", "parallelism", "perpendicularity", "concentricity", "runout", "position"] }),
+                            format!("gdt_callouts[{idx}]: {e}"),
+                            json!({ "valid": [
+                                "straightness", "flatness", "circularity", "cylindricity",
+                                "profile_line", "profile_surface", "parallelism",
+                                "perpendicularity", "angularity", "position",
+                                "concentricity", "runout"
+                            ] }),
                         );
                     }
                 };
@@ -4383,25 +4603,38 @@ impl AgentSession {
         let invalidation_reason = drw.approval_invalidation_reason(&model_fp);
         let is_approved = invalidation_reason.is_none();
 
+        let orientation_str = match drw.orientation {
+            SheetOrientation::Landscape => "landscape",
+            SheetOrientation::Portrait => "portrait",
+        };
         let payload = json!({
             "ok": true,
             "title": drw.title,
             "part_number": drw.part_number,
             "revision": drw.revision,
             "sheet_size": format!("{:?}", drw.sheet_size),
+            "sheet_size_code": drw.sheet_size.format_code(),
+            "orientation": orientation_str,
+            "show_hole_table": drw.show_hole_table,
             "surface_finish": drw.surface_finish,
             "general_tolerance": drw.general_tolerance,
             "added": {
                 "manual_dimensions": added_dims,
                 "datum_tags": added_datums,
                 "gdt_callouts": added_gdt,
+                "detail_views": added_details,
+                "auxiliary_views": added_aux,
             },
             "manual_dimensions_count": drw.manual_dimensions.len(),
             "datum_tags_count": drw.datum_tags.len(),
             "gdt_callouts_count": drw.gdt_callouts.len(),
+            "detail_views_count": drw.detail_views.len(),
+            "auxiliary_views_count": drw.auxiliary_views.len(),
             "manual_dimensions": drw.manual_dimensions,
             "datum_tags": drw.datum_tags,
             "gdt_callouts": drw.gdt_callouts,
+            "detail_views": drw.detail_views,
+            "auxiliary_views": drw.auxiliary_views,
             "model_fingerprint_sha256": model_fp,
             "drawing_fingerprint_sha256": drawing_fp,
             "is_approved": is_approved,
@@ -5322,11 +5555,581 @@ impl AgentSession {
             Err(err_res) => err_res,
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Tool 27: cad_sheet_metal
+    // -------------------------------------------------------------------------
+    fn tool_sheet_metal(&mut self, args: &Value) -> ToolResult {
+        let dry_run = args
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_rollback = args
+            .get("auto_rollback_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        // Validate optional export paths before mutating the document
+        let dxf_path = match args.get("dxf_out_path").and_then(|v| v.as_str()) {
+            Some(raw) if !raw.trim().is_empty() => match self.resolve_sandboxed_path(raw) {
+                Ok(p) => Some(p),
+                Err(e) => return ToolResult::err(e, json!({ "dxf_out_path": raw })),
+            },
+            _ => None,
+        };
+        let svg_path = match args.get("svg_out_path").and_then(|v| v.as_str()) {
+            Some(raw) if !raw.trim().is_empty() => match self.resolve_sandboxed_path(raw) {
+                Ok(p) => Some(p),
+                Err(e) => return ToolResult::err(e, json!({ "svg_out_path": raw })),
+            },
+            _ => None,
+        };
+
+        let mut part = if args
+            .get("sample_bracket")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            SheetMetalPart::sample_bracket()
+        } else {
+            SheetMetalPart {
+                name: args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Blechbauteil")
+                    .to_string(),
+                params: SheetMetalParams::default(),
+                base_width_mm: args
+                    .get("base_width_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(100.0),
+                base_depth_mm: args
+                    .get("base_depth_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(60.0),
+                flanges: Vec::new(),
+                holes: Vec::new(),
+            }
+        };
+
+        if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+            part.name = n.to_string();
+        }
+        if let Some(w) = args.get("base_width_mm").and_then(|v| v.as_f64()) {
+            part.base_width_mm = w;
+        }
+        if let Some(d) = args.get("base_depth_mm").and_then(|v| v.as_f64()) {
+            part.base_depth_mm = d;
+        }
+        if let Some(t) = args.get("thickness_mm").and_then(|v| v.as_f64()) {
+            part.params.thickness_mm = t;
+        }
+        if let Some(r) = args.get("bend_radius_mm").and_then(|v| v.as_f64()) {
+            part.params.bend_radius_mm = r;
+        }
+        if let Some(k) = args.get("k_factor").and_then(|v| v.as_f64()) {
+            part.params.k_factor = k;
+        }
+        if let Some(rw) = args.get("relief_width_mm").and_then(|v| v.as_f64()) {
+            part.params.relief_width_mm = rw;
+        }
+        if let Some(rd) = args.get("relief_depth_mm").and_then(|v| v.as_f64()) {
+            part.params.relief_depth_mm = rd;
+        }
+
+        if let Some(flanges_arr) = args.get("flanges").and_then(|v| v.as_array()) {
+            let mut parsed_flanges = Vec::with_capacity(flanges_arr.len());
+            for (idx, fl) in flanges_arr.iter().enumerate() {
+                let edge_str = fl.get("edge").and_then(|v| v.as_str()).unwrap_or("pos_x");
+                let edge = match parse_flange_edge(edge_str) {
+                    Ok(e) => e,
+                    Err(e) => return ToolResult::err(format!("flanges[{idx}]: {e}"), json!({})),
+                };
+                let Some(length_mm) = fl.get("length_mm").and_then(|v| v.as_f64()) else {
+                    return ToolResult::err(
+                        format!("flanges[{idx}] requires numeric 'length_mm'"),
+                        json!({}),
+                    );
+                };
+                let angle_deg = fl.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(90.0);
+                let dir_str = fl.get("direction").and_then(|v| v.as_str()).unwrap_or("up");
+                let direction = match parse_bend_direction(dir_str) {
+                    Ok(d) => d,
+                    Err(e) => return ToolResult::err(format!("flanges[{idx}]: {e}"), json!({})),
+                };
+                parsed_flanges.push(EdgeFlangeSpec {
+                    edge,
+                    length_mm,
+                    angle_deg,
+                    direction,
+                    bend_radius_mm: fl.get("bend_radius_mm").and_then(|v| v.as_f64()),
+                    relief_width_mm: fl.get("relief_width_mm").and_then(|v| v.as_f64()),
+                    relief_depth_mm: fl.get("relief_depth_mm").and_then(|v| v.as_f64()),
+                });
+            }
+            part.flanges = parsed_flanges;
+        }
+
+        if let Some(holes_arr) = args.get("holes").and_then(|v| v.as_array()) {
+            let mut parsed_holes = Vec::with_capacity(holes_arr.len());
+            for (idx, h) in holes_arr.iter().enumerate() {
+                let (Some(x_mm), Some(z_mm), Some(diameter_mm)) = (
+                    h.get("x_mm").and_then(|v| v.as_f64()),
+                    h.get("z_mm")
+                        .or_else(|| h.get("y_mm"))
+                        .and_then(|v| v.as_f64()),
+                    h.get("diameter_mm").and_then(|v| v.as_f64()),
+                ) else {
+                    return ToolResult::err(
+                        format!("holes[{idx}] requires numeric 'x_mm', 'z_mm', and 'diameter_mm'"),
+                        json!({}),
+                    );
+                };
+                parsed_holes.push(SheetHoleSpec {
+                    x_mm,
+                    z_mm,
+                    diameter_mm,
+                });
+            }
+            part.holes = parsed_holes;
+        }
+
+        let flat_pattern = match compute_flat_pattern(&part) {
+            Ok(fp) => fp,
+            Err(e) => return ToolResult::err(e, json!({ "name": part.name })),
+        };
+
+        let feat_name = part.name.clone();
+        let part_for_doc = part.clone();
+        match self.run_transactional(dry_run, auto_rollback, |doc| {
+            let fid = doc.add_sheet_metal(feat_name, part_for_doc);
+            Ok((Some(fid), json!({ "type": "sheet_metal" })))
+        }) {
+            Ok((fid, mut payload)) => {
+                let mut written_dxf: Option<String> = None;
+                let mut written_svg: Option<String> = None;
+                if !dry_run {
+                    if let Some(ref p) = dxf_path {
+                        if let Some(parent) = p.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        let dxf = export_flat_pattern_dxf(&flat_pattern);
+                        if let Err(e) = std::fs::write(p, dxf.as_bytes()) {
+                            return ToolResult::err(
+                                format!("Failed to write Laser-DXF: {e}"),
+                                json!({ "dxf_out_path": p.to_string_lossy() }),
+                            );
+                        }
+                        written_dxf = Some(p.to_string_lossy().into_owned());
+                    }
+                    if let Some(ref p) = svg_path {
+                        if let Some(parent) = p.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        let svg = export_flat_pattern_svg(&flat_pattern);
+                        if let Err(e) = std::fs::write(p, svg.as_bytes()) {
+                            return ToolResult::err(
+                                format!("Failed to write Flat-Pattern SVG: {e}"),
+                                json!({ "svg_out_path": p.to_string_lossy() }),
+                            );
+                        }
+                        written_svg = Some(p.to_string_lossy().into_owned());
+                    }
+                }
+                let volume_mm3 = payload["mass_properties"]["volume_mm3"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                payload["feature_id"] = json!(fid);
+                payload["name"] = json!(part.name);
+                payload["flat_width_mm"] = json!(flat_pattern.flat_width_mm);
+                payload["flat_height_mm"] = json!(flat_pattern.flat_height_mm);
+                payload["blank_area_mm2"] = json!(flat_pattern.blank_area_mm2);
+                payload["bend_lines"] = json!(flat_pattern.bend_lines);
+                payload["holes_count"] = json!(flat_pattern.holes.len());
+                payload["volume_mm3"] = json!(volume_mm3);
+                if let Some(p) = written_dxf {
+                    payload["dxf_out_path"] = json!(p);
+                }
+                if let Some(p) = written_svg {
+                    payload["svg_out_path"] = json!(p);
+                }
+                ToolResult::ok(payload)
+            }
+            Err(err_res) => err_res,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 28: cad_toolbox
+    // -------------------------------------------------------------------------
+    fn tool_toolbox(&mut self, args: &Value) -> ToolResult {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "list" => {
+                let catalog = list_toolbox_catalog();
+                ToolResult::ok(json!({
+                    "ok": true,
+                    "action": "list",
+                    "count": catalog.len(),
+                    "catalog": catalog,
+                }))
+            }
+            "create_part" | "add_to_assembly" => {
+                let spec = match parse_toolbox_spec(args) {
+                    Ok(s) => s,
+                    Err(e) => return ToolResult::err(e, json!({ "action": action })),
+                };
+                let mut part_doc = match generate_toolbox_part_document(&spec) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("Toolbox generation failed: {e}"),
+                            json!({ "action": action, "spec": spec }),
+                        );
+                    }
+                };
+                if let Some(custom_name) = args.get("name").and_then(|v| v.as_str()) {
+                    if !custom_name.trim().is_empty() {
+                        part_doc.name = custom_name.trim().to_string();
+                    }
+                }
+                if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
+                    if let Some(mat) = parse_material(mat_str) {
+                        part_doc.material = mat;
+                    } else {
+                        return ToolResult::err(
+                            format!("Unknown material '{mat_str}'"),
+                            json!({}),
+                        );
+                    }
+                }
+
+                if action == "create_part" {
+                    self.history.push(self.doc.clone());
+                    self.doc = part_doc;
+                    self.cache = RebuildCache::default();
+                    self.clear_auxiliary_session_caches();
+                    self.rebuild();
+                    let mut payload = self.state_summary_json();
+                    payload["ok"] = json!(true);
+                    payload["action"] = json!("create_part");
+                    payload["spec"] = json!(spec);
+                    payload["volume_mm3"] = json!(self.last_build.mass_props.volume_mm3);
+                    payload["mass_grams"] = json!(self.last_build.mass_grams);
+                    ToolResult::ok(payload)
+                } else {
+                    let translation_mm = parse_vec3_opt(args.get("translation_mm"))
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let rotation_deg = parse_vec3_opt(args.get("rotation_deg"))
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let fixed = args.get("fixed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let color = parse_vec3_opt(args.get("color"))
+                        .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+                        .unwrap_or([0.66, 0.70, 0.75]);
+                    let comp_name = args
+                        .get("component_name")
+                        .or_else(|| args.get("name"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| part_doc.name.clone());
+                    let part_number = args
+                        .get("part_number")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| part_doc.name.clone());
+
+                    let mut asm = self
+                        .last_assembly
+                        .clone()
+                        .unwrap_or_else(|| AssemblyDocument::empty("Normteile-Baugruppe"));
+                    let comp_id = asm.add_part_component(
+                        comp_name.clone(),
+                        part_number.clone(),
+                        part_doc,
+                        translation_mm,
+                        rotation_deg,
+                        fixed,
+                        color,
+                    );
+                    let build = asm.solve_and_build(self.deflection);
+                    let asm_name = asm.name.clone();
+                    let comp_count = asm.components.len();
+                    let payload = json!({
+                        "ok": true,
+                        "action": "add_to_assembly",
+                        "spec": spec,
+                        "assembly_name": asm_name,
+                        "component_id": comp_id,
+                        "component_name": comp_name,
+                        "part_number": part_number,
+                        "component_count": comp_count,
+                        "total_mass_grams": build.total_mass_grams,
+                        "bom": build.bom,
+                        "diagnostics": build.diagnostics,
+                    });
+                    self.last_assembly = Some(asm);
+                    self.last_assembly_build = Some(build);
+                    ToolResult::ok(payload)
+                }
+            }
+            other => ToolResult::err(
+                format!(
+                    "Unknown toolbox action '{other}' (expected list | create_part | add_to_assembly)"
+                ),
+                json!({ "action": other }),
+            ),
+        }
+    }
 }
 
 // =============================================================================
 // Parsing Helpers
 // =============================================================================
+
+fn parse_sheet_size(s: &str) -> Result<SheetSize, String> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "A4" | "A4LANDSCAPE" => Ok(SheetSize::A4Landscape),
+        "A3" | "A3LANDSCAPE" => Ok(SheetSize::A3Landscape),
+        "A2" | "A2LANDSCAPE" => Ok(SheetSize::A2),
+        "A1" | "A1LANDSCAPE" => Ok(SheetSize::A1),
+        "A0" | "A0LANDSCAPE" => Ok(SheetSize::A0),
+        other => Err(format!(
+            "Unknown sheet_size '{other}' (expected A4, A3, A2, A1, or A0)"
+        )),
+    }
+}
+
+fn parse_sheet_orientation(s: &str) -> Result<SheetOrientation, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "landscape" | "quer" | "querformat" => Ok(SheetOrientation::Landscape),
+        "portrait" | "hoch" | "hochformat" => Ok(SheetOrientation::Portrait),
+        other => Err(format!(
+            "Unknown orientation '{other}' (expected landscape or portrait)"
+        )),
+    }
+}
+
+fn parse_gdt_symbol(s: &str) -> Result<GdtSymbol, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "straightness" | "str" | "geradheit" => Ok(GdtSymbol::Straightness),
+        "flatness" | "flat" | "ebenheit" => Ok(GdtSymbol::Flatness),
+        "circularity" | "circ" | "roundness" | "rundheit" => Ok(GdtSymbol::Circularity),
+        "cylindricity" | "cyl" | "zylinderform" => Ok(GdtSymbol::Cylindricity),
+        "profile_line" | "profileline" | "profl" | "linienprofil" => Ok(GdtSymbol::ProfileLine),
+        "profile_surface" | "profilesurface" | "profs" | "flaechenprofil" => {
+            Ok(GdtSymbol::ProfileSurface)
+        }
+        "parallelism" | "par" | "parallelitaet" => Ok(GdtSymbol::Parallelism),
+        "perpendicularity" | "perp" | "rechtwinkligkeit" => Ok(GdtSymbol::Perpendicularity),
+        "angularity" | "ang" | "neigung" => Ok(GdtSymbol::Angularity),
+        "position" | "pos" => Ok(GdtSymbol::Position),
+        "concentricity" | "conc" | "konzentrizitaet" => Ok(GdtSymbol::Concentricity),
+        "runout" | "run" | "rundlauf" => Ok(GdtSymbol::Runout),
+        other => Err(format!("unknown GD&T symbol '{other}'")),
+    }
+}
+
+fn parse_detail_views(arr: &[Value]) -> Result<Vec<DetailViewSpec>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let default_label = char::from(b'A' + (idx % 26) as u8).to_string();
+        let label = item
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or(default_label);
+        let source_view = item
+            .get("source_view")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Front")
+            .to_string();
+        let center_u_mm = item
+            .get("center_u_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("detail_views[{idx}] requires numeric 'center_u_mm'"))?;
+        let center_v_mm = item
+            .get("center_v_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("detail_views[{idx}] requires numeric 'center_v_mm'"))?;
+        let radius_mm = item
+            .get("radius_mm")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("detail_views[{idx}] requires numeric 'radius_mm'"))?;
+        let zoom_scale = item
+            .get("zoom_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.0);
+        if !center_u_mm.is_finite()
+            || !center_v_mm.is_finite()
+            || !radius_mm.is_finite()
+            || radius_mm <= 0.0
+            || !zoom_scale.is_finite()
+            || zoom_scale <= 0.0
+        {
+            return Err(format!(
+                "detail_views[{idx}] has invalid numeric parameters"
+            ));
+        }
+        out.push(DetailViewSpec {
+            label,
+            source_view,
+            center_u_mm,
+            center_v_mm,
+            radius_mm,
+            zoom_scale,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_auxiliary_views(arr: &[Value]) -> Result<Vec<AuxiliaryViewSpec>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let default_label = char::from(b'A' + (idx % 26) as u8).to_string();
+        let label = item
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or(default_label);
+        let direction = parse_vec3_opt(item.get("direction")).ok_or_else(|| {
+            format!("auxiliary_views[{idx}] requires numeric 3-element 'direction' [x, y, z]")
+        })?;
+        let norm_sq =
+            direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
+        if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+            return Err(format!(
+                "auxiliary_views[{idx}]: direction must be a finite non-zero vector"
+            ));
+        }
+        out.push(AuxiliaryViewSpec { label, direction });
+    }
+    Ok(out)
+}
+
+fn parse_flange_edge(s: &str) -> Result<FlangeEdge, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pos_x" | "posx" | "+x" | "right" | "rechts" => Ok(FlangeEdge::PosX),
+        "neg_x" | "negx" | "-x" | "left" | "links" => Ok(FlangeEdge::NegX),
+        "pos_z" | "posz" | "+z" | "front" | "vorne" => Ok(FlangeEdge::PosZ),
+        "neg_z" | "negz" | "-z" | "back" | "hinten" => Ok(FlangeEdge::NegZ),
+        other => Err(format!(
+            "Unknown flange edge '{other}' (expected pos_x, neg_x, pos_z, or neg_z)"
+        )),
+    }
+}
+
+fn parse_bend_direction(s: &str) -> Result<BendDirection, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "up" | "+y" | "hoch" => Ok(BendDirection::Up),
+        "down" | "-y" | "runter" => Ok(BendDirection::Down),
+        other => Err(format!(
+            "Unknown bend direction '{other}' (expected up or down)"
+        )),
+    }
+}
+
+fn parse_metric_size(args: &Value, default_m: u32) -> Result<u32, String> {
+    let Some(val) = args.get("metric_size") else {
+        return Ok(default_m);
+    };
+    if let Some(n) = val.as_u64() {
+        return u32::try_from(n).map_err(|_| "metric_size out of range".to_string());
+    }
+    if let Some(s) = val.as_str() {
+        let stripped = s.trim().trim_start_matches(['M', 'm']).trim();
+        return stripped
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid metric_size '{s}' (expected e.g. 8 or 'M8')"));
+    }
+    Err("metric_size must be an integer or string like 'M8'".to_string())
+}
+
+fn parse_toolbox_spec(args: &Value) -> Result<ToolboxSpec, String> {
+    let family = args
+        .get("family")
+        .or_else(|| args.get("standard"))
+        .or_else(|| args.get("type"))
+        .and_then(|v| v.as_str())
+        .ok_or("cad_toolbox requires 'family' (din912|din933|din934|din125|din7|din625)")?
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "");
+
+    match family.as_str() {
+        "din912" | "iso4762" | "socketscrew" | "din912socketscrew" => {
+            let metric_size = parse_metric_size(args, 8)?;
+            let length_mm = args
+                .get("length_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(30.0);
+            Ok(ToolboxSpec::Din912SocketScrew {
+                metric_size,
+                length_mm,
+            })
+        }
+        "din933" | "iso4017" | "hexbolt" | "din933hexbolt" => {
+            let metric_size = parse_metric_size(args, 8)?;
+            let length_mm = args
+                .get("length_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(30.0);
+            Ok(ToolboxSpec::Din933HexBolt {
+                metric_size,
+                length_mm,
+            })
+        }
+        "din934" | "iso4032" | "hexnut" | "din934hexnut" => {
+            let metric_size = parse_metric_size(args, 8)?;
+            Ok(ToolboxSpec::Din934HexNut { metric_size })
+        }
+        "din125" | "iso7089" | "washer" | "din125washer" => {
+            let metric_size = parse_metric_size(args, 8)?;
+            Ok(ToolboxSpec::Din125Washer { metric_size })
+        }
+        "din7" | "iso2338" | "dowelpin" | "din7dowelpin" => {
+            let diameter_mm = args
+                .get("diameter_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(6.0);
+            let length_mm = args
+                .get("length_mm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(24.0);
+            Ok(ToolboxSpec::Din7DowelPin {
+                diameter_mm,
+                length_mm,
+            })
+        }
+        "din625" | "iso15" | "ballbearing" | "din625ballbearing" => {
+            let code = args
+                .get("code")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "6204".to_string());
+            Ok(ToolboxSpec::Din625BallBearing { code })
+        }
+        other => Err(format!(
+            "Unknown toolbox family '{other}' (expected din912, din933, din934, din125, din7, or din625)"
+        )),
+    }
+}
 
 fn parse_base_plane(s: &str) -> Option<BasePlane> {
     match s.trim().to_ascii_lowercase().as_str() {

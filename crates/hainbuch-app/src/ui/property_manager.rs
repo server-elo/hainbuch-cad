@@ -13,6 +13,9 @@ use crate::ui::theme::{
 };
 use crate::viewport::{SectionAxis, SectionViewManager, SelectionEngine};
 use egui::{Color32, Frame, Margin, RichText, Stroke};
+use hainbuch_core::sheet_metal::{
+    compute_flat_pattern, BendDirection, EdgeFlangeSpec, FlangeEdge, SheetHoleSpec,
+};
 use hainbuch_core::threads::{
     cylinder_face_axial_interval, match_external_nominal_diameter, match_internal_core_diameter,
     DIN82_PITCHES_MM, ISO_THREAD_SPECS,
@@ -42,6 +45,7 @@ pub enum PropertyAction {
         feature_id: FeatureId,
         target: SketchPlaneTarget,
     },
+    ExportSheetMetalDxf(FeatureId),
     Toast(String),
 }
 
@@ -189,6 +193,9 @@ pub fn draw_property_manager_contents(
             }
             FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
                 Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
+            }
+            FeatureKind::ThickenSurface { face_id, .. } if *face_id == 0 => {
+                Some("Bitte eine 3D-Flaeche zum Aufdicken im 3D-Viewport anklicken.")
             }
             _ => None,
         };
@@ -684,6 +691,22 @@ pub fn draw_property_manager_contents(
                         last_heal.as_ref(),
                     ) {
                         mutated = true;
+                    }
+                    if matches!(node.kind, FeatureKind::SheetMetal { .. }) {
+                        ui.add_space(4.0);
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::FlatPattern,
+                            "Abwicklung DXF exportieren...",
+                            false,
+                            true,
+                            true,
+                        )
+                        .on_hover_text("DIN 6935 Blechabwicklung als Laser-DXF exportieren")
+                        .clicked()
+                        {
+                            action = PropertyAction::ExportSheetMetalDxf(fid);
+                        }
                     }
                 }
 
@@ -2799,6 +2822,415 @@ fn draw_feature_kind_editor(
         }
         FeatureKind::Sketch3D { sketch } => {
             changed |= draw_sketch_3d_editor(ui, sketch);
+        }
+        FeatureKind::SheetMetal { part } => {
+            ui.label(
+                RichText::new("Blechparameter (DIN 6935):")
+                    .strong()
+                    .small()
+                    .color(CAD_NAVY),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Breite X:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut part.base_width_mm)
+                            .speed(1.0)
+                            .range(10.0..=5000.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.label("Tiefe Z:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut part.base_depth_mm)
+                            .speed(1.0)
+                            .range(10.0..=5000.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Dicke t:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut part.params.thickness_mm)
+                            .speed(0.1)
+                            .range(0.2..=30.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.label("Radius R:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut part.params.bend_radius_mm)
+                            .speed(0.1)
+                            .range(0.2..=50.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("K-Faktor:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut part.params.k_factor)
+                            .speed(0.01)
+                            .range(0.05..=0.95)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+            });
+
+            // Live DIN 6935 unfolded flat pattern summary
+            ui.add_space(4.0);
+            match compute_flat_pattern(part) {
+                Ok(fp) => {
+                    ui.colored_label(
+                        CAD_BLUE,
+                        RichText::new(format!(
+                            "Abwicklung: {:.1} x {:.1} mm ({:.1} cm², {} Bieg.)",
+                            fp.flat_width_mm,
+                            fp.flat_height_mm,
+                            fp.blank_area_mm2 / 100.0,
+                            fp.bend_lines.len()
+                        ))
+                        .small()
+                        .strong(),
+                    );
+                }
+                Err(err) => {
+                    ui.colored_label(HAINBUCH_RED, RichText::new(format!("[!] {err}")).small());
+                }
+            }
+
+            // Edge Flanges (Kantenlaschen)
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Kantenlaschen ({})", part.flanges.len()))
+                        .strong()
+                        .small(),
+                );
+                let unused_edge = FlangeEdge::ALL
+                    .into_iter()
+                    .find(|e| !part.flanges.iter().any(|f| f.edge == *e));
+                if let Some(edge) = unused_edge {
+                    if ui.small_button("+ Lasche").clicked() {
+                        part.flanges.push(EdgeFlangeSpec {
+                            edge,
+                            length_mm: 25.0,
+                            angle_deg: 90.0,
+                            direction: BendDirection::Up,
+                            bend_radius_mm: None,
+                            relief_width_mm: None,
+                            relief_depth_mm: None,
+                        });
+                        changed = true;
+                    }
+                }
+            });
+            let mut rm_flange: Option<usize> = None;
+            for (idx, fl) in part.flanges.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(fl.edge.label_de()).small().strong());
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut fl.length_mm)
+                                .prefix("L=")
+                                .speed(0.5)
+                                .range(5.0..=500.0)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut fl.angle_deg)
+                                .speed(1.0)
+                                .range(10.0..=170.0)
+                                .suffix("°"),
+                        )
+                        .changed();
+                    let dir_lbl = match fl.direction {
+                        BendDirection::Up => "Hoch",
+                        BendDirection::Down => "Runter",
+                    };
+                    if ui.small_button(dir_lbl).clicked() {
+                        fl.direction = match fl.direction {
+                            BendDirection::Up => BendDirection::Down,
+                            BendDirection::Down => BendDirection::Up,
+                        };
+                        changed = true;
+                    }
+                    if ui
+                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .clicked()
+                    {
+                        rm_flange = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = rm_flange {
+                part.flanges.remove(idx);
+                changed = true;
+            }
+
+            // Laser-Cut Base Holes (Bohrungen)
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Laser-Bohrungen ({})", part.holes.len()))
+                        .strong()
+                        .small(),
+                );
+                if ui.small_button("+ Bohrung").clicked() {
+                    part.holes.push(SheetHoleSpec {
+                        x_mm: 0.0,
+                        z_mm: 0.0,
+                        diameter_mm: 6.5,
+                    });
+                    changed = true;
+                }
+            });
+            let mut rm_hole: Option<usize> = None;
+            for (idx, h) in part.holes.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("#{}:", idx + 1));
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut h.x_mm).prefix("X ").speed(0.5))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut h.z_mm).prefix("Z ").speed(0.5))
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut h.diameter_mm)
+                                .prefix("D ")
+                                .speed(0.2)
+                                .range(1.0..=200.0),
+                        )
+                        .changed();
+                    if ui
+                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .clicked()
+                    {
+                        rm_hole = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = rm_hole {
+                part.holes.remove(idx);
+                changed = true;
+            }
+        }
+        FeatureKind::TextEngrave {
+            text,
+            plane,
+            plane_feature_id,
+            face_id,
+            face_signature,
+            height_mm,
+            depth_mm,
+            spacing_mm,
+            emboss,
+        } => {
+            ui.label(RichText::new("Gravurtext (ASCII):").strong().small());
+            if ui
+                .add(egui::TextEdit::singleline(text).hint_text("HAINBUCH"))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Modus:");
+                if ui.selectable_label(!*emboss, "Gravieren (-)").clicked() && *emboss {
+                    *emboss = false;
+                    changed = true;
+                }
+                if ui.selectable_label(*emboss, "Praegen (+)").clicked() && !*emboss {
+                    *emboss = true;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Hoehe:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(height_mm)
+                            .speed(0.5)
+                            .range(1.0..=500.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.label("Tiefe:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(depth_mm)
+                            .speed(0.1)
+                            .range(0.05..=50.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Zeichenabstand:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(spacing_mm)
+                            .speed(0.1)
+                            .range(0.0..=50.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.separator();
+            if let Some(fid) = *face_id {
+                ui.horizontal(|ui| {
+                    ui.colored_label(CAD_BLUE, format!("Ziel: Planflaeche #{fid}"));
+                    if ui.small_button("Ebene nutzen").clicked() {
+                        *face_id = None;
+                        *face_signature = None;
+                        changed = true;
+                    }
+                });
+            } else {
+                if let Some(&sf) = selected_faces.last() {
+                    if let Some(fm) = mesh.faces.iter().find(|f| f.id == sf && f.is_planar) {
+                        if ui
+                            .small_button(format!("Planflaeche #{sf} uebernehmen"))
+                            .clicked()
+                        {
+                            *face_id = Some(sf);
+                            *face_signature = Some(FaceSignature::from(fm));
+                            *plane_feature_id = None;
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= draw_plane_editor(ui, plane);
+            }
+        }
+        FeatureKind::ThickenSurface {
+            face_id,
+            face_signature,
+            thickness_mm,
+            both_sides,
+        } => {
+            if *face_id != 0 {
+                ui.colored_label(
+                    CAD_BLUE,
+                    RichText::new(format!("Ziel-Flaeche: #{face_id}")).strong(),
+                );
+            } else {
+                ui.colored_label(
+                    HAINBUCH_RED,
+                    RichText::new("Keine Flaeche gewaehlt (im 3D-Viewport anklicken)").small(),
+                );
+            }
+            if let Some(&sf) = selected_faces.last() {
+                if sf != *face_id
+                    && ui
+                        .small_button(format!("Gewaehlte Flaeche #{sf} uebernehmen"))
+                        .clicked()
+                {
+                    *face_id = sf;
+                    *face_signature = mesh
+                        .faces
+                        .iter()
+                        .find(|f| f.id == sf)
+                        .map(FaceSignature::from);
+                    changed = true;
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Wanddicke:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(thickness_mm)
+                            .speed(0.2)
+                            .range(0.1..=500.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(both_sides, "Beidseitig symmetrisch aufdicken")
+                .changed();
+        }
+        FeatureKind::FillPatch {
+            boundary_3d,
+            thickness_mm,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label("Patch-Dicke:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(thickness_mm)
+                            .speed(0.2)
+                            .range(0.1..=200.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.label(RichText::new("3D-Randkurven-Vorlage:").strong().small());
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Rechteck 50x30").clicked() {
+                    *boundary_3d = vec![
+                        [-25.0, 0.0, -15.0],
+                        [25.0, 0.0, -15.0],
+                        [25.0, 0.0, 15.0],
+                        [-25.0, 0.0, 15.0],
+                    ];
+                    changed = true;
+                }
+                if ui.small_button("Sattel (3D)").clicked() {
+                    *boundary_3d = vec![
+                        [-25.0, 0.0, -15.0],
+                        [25.0, 4.0, -15.0],
+                        [25.0, 0.0, 15.0],
+                        [-25.0, 4.0, 15.0],
+                    ];
+                    changed = true;
+                }
+                if ui.small_button("Dreieck").clicked() {
+                    *boundary_3d = vec![[-25.0, 0.0, -15.0], [25.0, 0.0, -15.0], [0.0, 0.0, 22.0]];
+                    changed = true;
+                }
+            });
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Randpunkte 3D ({}):", boundary_3d.len()))
+                    .strong()
+                    .small(),
+            );
+            let mut rm_pt: Option<usize> = None;
+            let can_rm = boundary_3d.len() > 3;
+            for (idx, pt) in boundary_3d.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("P{}:", idx + 1));
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
+                        .changed();
+                    if can_rm && ui.small_button("-").clicked() {
+                        rm_pt = Some(idx);
+                    }
+                });
+            }
+            if let Some(rm) = rm_pt {
+                boundary_3d.remove(rm);
+                changed = true;
+            }
+            if ui.small_button("+ Randpunkt").clicked() {
+                let last = boundary_3d.last().copied().unwrap_or([0.0, 0.0, 0.0]);
+                boundary_3d.push([last[0] + 15.0, last[1], last[2] + 15.0]);
+                changed = true;
+            }
         }
     }
     changed

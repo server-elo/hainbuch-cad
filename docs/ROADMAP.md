@@ -216,3 +216,43 @@ Umfassende Härtung und industrielle Aufrüstung über alle 6 Crates (Kernel, 2D
 - **Plattformübergreifende Release-Pipeline & Windows-Dateizuordnungen:**
   - Einheitliche Versionierung (`4.5.0`) über alle 6 Crates, dynamische Release-Notes aus `CHANGELOG.md`, automatisierte Builds für **Windows** (Setup `.exe` mit `.hcad`/`.hcasm`/`.hcdrw`/`.hcproj`-Dateizuordnungen & offiziellem VS-Redist-CRT + Portable `.zip`), **macOS** (portables `.dmg` mit gebündelten & ad-hoc-signierten OCCT-Dylibs & `HainbuchCAD.icns`), **Linux** (`.tar.gz` inkl. `.desktop`-Datei) und `SHA256SUMS.txt`.
   - CI-Härtung mit `Swatinem/rust-cache@v2` und dediziertem `cargo clippy --workspace --all-targets`-Lint-Job sowie Beispiel-Bauteile unter `examples/`.
+
+---
+
+## Releases 4.6.0 – 4.8.1 – Security-Härtung, Portable Distribution, Clean Startup & 92 Vektor-Icons *(Umgesetzt)*
+
+- **Release 4.6.0 – Web-/MCP-/Archiv-Sicherheit & CLI-Dateistart:**
+  - Strenge Loopback-`Host`-Prüfung, Slowloris-Schutz (15 s Deadline) und SVG-Sanitizer in `hainbuch-web`, optionales `--workspace-root`-Sandboxing & JSON-RPC-2.0-Protokollvalidierung in `hainbuch-mcp`, `.hcproj`-ZIP-Bomb-Schutz (128 MiB + DEFLATE) und Gmsh-Timeout in `hainbuch-core`.
+  - Direkter CLI-Dateistart (`HainbuchCAD <file>`), vollständige Lizenztexte (`LICENSE-LGPL-2.1`, `LICENSE-GPL-2.0`), `hainbuch-web`-Export-Parität (`OBJ`, `glTF`, `POST /api/import`), Null-Clippy-Status und NSIS-Härtung (`SetShellVarContext all`, explizite Uninstall-Dateiliste).
+- **Release 4.7.0 – Solver-/FEM-/CAM-Zuverlässigkeit & Portable Linux `DT_RUNPATH`:**
+  - Totale Winkelordnung in `extract_profiles`, gehärteter Tet4/Tet10/Hex8-FEM-Kernel, 3+2-Postprozessor-Prüfungen (Fanuc/Siemens/Heidenhain), exakte Swing-Twist-Zerlegung für `MateKind::GearRatio`, vereinheitlichtes Datei-Öffnen & Overlay-Cleanup in `hainbuch-app`, `patchelf`-gebündelte Linux-Distribution mit `$ORIGIN/../lib` (`ldd`-geprüft ohne `LD_LIBRARY_PATH`) sowie `otool -L`-Prüfung auf macOS.
+- **Release 4.8.0 – Sauberer Leeres-Teil-Start, Skizzenebene ändern & 92 Vektor-Icons:**
+  - Start direkt mit leerem Bauteil (`Neues_Bauteil`) und sichtbarer 3-Ebenen-Triade, interaktives Umhängen von Skizzenebenen (`Skizzenebene ändern...`), vollständige Skizzier-Werkzeuge im oberen `Skizze`-Ribbon sowie Umstellung der gesamten Desktop-UI auf **92** HiDPI-Vektor-CAD-Icons (`CadIcon`).
+- **Release 4.8.1 – Security-, OCCT-FFI-, CAM-3+2-, FEM-PCG- & Packaging-Bugfixes:**
+  - Verhinderung lokaler Dateizugriffe über `POST /api/doc` & `/api/assembly`, `<foreignObject>`-Normalisierung im Web-SVG-Sanitizer, strikte MCP-CLI-Flag-Prüfung, Exception-sichere `cxx`-FFI-Signaturen, nicht-destruktive Booleans, exakte Z-X-Z-/Z-Y-X-Euler-Zerlegung für 3+2-CAM, skalierungsinvariante FEM-PCG-Toleranzen, macOS-`.dmg`-Drag-to-Applications-Layout und `SetRegView 64` in `installer/hainbuch-cad.nsi`.
+
+---
+
+## Release 5.0.0 – Alle 5 Pro-CAD-Ausbaublöcke *(Umgesetzt)*
+
+Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktionsblöcken über alle 6 Workspace-Crates, Desktop-GUI (`101` HiDPI-Vektor-Icons) und KI-Agenten-Plattform (`28` MCP-Tools):
+
+- **Block 1 — Skizzierer 2.0 (2D-Ellipsen, B-Splines & 3D-Skizzen):**
+  - Analytische 2D-**Ellipsen** (`gp_Elips`) und offene/geschlossene 2D-**B-Splines** (`GeomAPI_Interpolate`) durchgängig in `hainbuch-sketch`, `hainbuch-kernel`, `hainbuch-core`, Desktop-Skizzierer und MCP (`cad_add_sketch` / `cad_edit_sketch`).
+  - Parametrische 3D-Skizzen **`Sketch3D`** (`Line3D`, `Spline3D`, `Helix3D`) sowie glatte $C^2$-3D-B-Spline-Sweeps (`sweep_pipe_bspline` / `sweep_polygon_bspline` über `spine_sketch_3d_id`).
+- **Block 2 — Blechkonstruktion (Sheet Metal nach DIN 6935):**
+  - Parametrische **DIN-6935**-Biegeverkürzungs-/-zugabe- und **K-Faktor**-Engine (`crates/hainbuch-core/src/sheet_metal.rs`) mit echten gebogenen 3D-B-Rep-Flanschen, Freischnitten und Laser-Bohrungen.
+  - Exakte 2D-**Abwicklung (`FlatPattern2D`)** inklusive mehrlagigem **Laser-DXF**-Export (`CUT_OUTER`, `CUT_HOLES`, `BEND_UP`, `BEND_DOWN`, `BEND_TEXT`) und SVG-Export, eigenem **`Blech`**-Ribbon-Tab sowie neuem MCP-Werkzeug **`cad_sheet_metal`**.
+- **Block 3 — Technische Zeichnungen 2.0 (ISO 216, Multi-Sheet, Einzelheits-/Hilfsansichten, Bohrungstabelle & 12 GD&T-Symbole):**
+  - Alle **ISO-216**-Blattformate (**`A4`–`A0`** × Quer-/Hochformat) und **Multi-Sheet**-Zeichnungen.
+  - **Einzelheitsansichten (`EINZELHEIT`)** mit Detailkreis & Zoom-Faktor, **Hilfsansichten (`HILFSANSICHT`)** über OpenCASCADE-HLR entlang beliebiger 3D-Richtungen sowie automatische **Bohrungstabellen (`BOHRUNGSTABELLE` `A1`, `A2`, ...)**.
+  - Vollständiger Satz aller **12 ISO-GPS-/GD&T-Symbole** (`straightness`, `flatness`, `circularity`, `cylindricity`, `profile_line`, `profile_surface`, `parallelism`, `perpendicularity`, `angularity`, `position`, `concentricity`, `runout`) konsistent in SVG, PDF, DXF, Desktop-Toleranz-Manager und MCP (`cad_drawing_annotate` / `cad_generate_drawing`).
+- **Block 4 — Baugruppen 2.0 & DIN/ISO-Normteil-Toolbox:**
+  - Komponenten-**Linear-**, **Kreis-** und **Spiegelmuster** mit automatischer rekursiver **Stücklisten-Aggregation (BOM)** und vollständiger OCCT-Kollisionsprüfung.
+  - **Flexible Unterbaugruppen (`flexible: bool`)**, deren interne Freiheitsgrade direkt im übergeordneten Baugruppen-Solver gelöst werden.
+  - Parametrische 3D-**DIN/ISO-Normteil-Toolbox (`crates/hainbuch-core/src/toolbox.rs`)** für **`DIN 912`**, **`DIN 933`**, **`DIN 934`**, **`DIN 125`**, **`DIN 7`** und **`DIN 625`** direkt im Desktop-Aufgabenbereich und über das neue MCP-Werkzeug **`cad_toolbox`**.
+- **Block 5 — 3D-Gravur, Flächen-Tools, Internationalisierung & 101 Vektor-Icons:**
+  - 3D-Vektor-**Textgravur & -Prägung** (`FeatureKind::TextEngrave`), **Flächen-Verdickung** (`FeatureKind::ThickenSurface`, optional symmetrisch `both_sides`) und **3D-Grenzflächen-Füllung** (`FeatureKind::FillPatch`).
+  - Live-Umschaltung des Einheitensystems (**MMGS (mm) / IPS (Inch)**), Live-Sprachumschaltung (**DE / EN**) in der Desktop-UI und **101** gestochen scharfe HiDPI-Vektor-CAD-Icons (`CadIcon`).
+- **KI-Agenten-Plattform 5.0 — 28 MCP-Tools (`hainbuch-agent`):**
+  - Ausbau auf **28 typisierte MCP-Werkzeuge** mit `cad_sheet_metal` und `cad_toolbox` sowie voller Schema-Unterstützung für Blöcke 1–5 (`ellipse`/`spline`, `sketch_3d`, `text_engrave`, `thicken_surface`, `fill_patch`, Zeichnungen 2.0).

@@ -8,7 +8,7 @@ use hainbuch_core::threads::{
 };
 use hainbuch_core::{
     BasePlane, BooleanOp, FaceSignature, FeatureId, FeatureKind, KnurlPattern, PartDocument,
-    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane, Sketch3D,
+    PlaneRef, RebuildCache, RefPlaneDef, ResolvedRefPlane, SheetMetalPart, Sketch3D,
 };
 use hainbuch_kernel::{BrepSolid, DeepHealReport, PlaneFrame, RenderMesh};
 use std::sync::Arc;
@@ -108,6 +108,10 @@ pub enum PendingFeatureType {
     RefPlane,
     RefAxis,
     RefPoint,
+    SheetMetal,
+    TextEngrave,
+    ThickenSurface,
+    FillPatch,
 }
 
 impl PendingFeatureType {
@@ -143,6 +147,10 @@ impl PendingFeatureType {
             PendingFeatureType::RefPlane => "REFERENZEBENE",
             PendingFeatureType::RefAxis => "REFERENZACHSE",
             PendingFeatureType::RefPoint => "REFERENZPUNKT",
+            PendingFeatureType::SheetMetal => "BASIS-BLECH (DIN 6935)",
+            PendingFeatureType::TextEngrave => "3D-TEXT-GRAVUR / PRAEGEN",
+            PendingFeatureType::ThickenSurface => "FLAECHE AUFDICKEN",
+            PendingFeatureType::FillPatch => "FLAECHE FUELLEN (3D-PATCH)",
         }
     }
 
@@ -181,6 +189,8 @@ impl PendingFeatureType {
                 | PendingFeatureType::DeleteFace
                 | PendingFeatureType::MoveFace
                 | PendingFeatureType::SplitFace
+                | PendingFeatureType::TextEngrave
+                | PendingFeatureType::ThickenSurface
         )
     }
 
@@ -673,6 +683,75 @@ impl PendingFeatureCmd {
                     position: [0.0, 20.0, 0.0],
                 },
             ),
+            PendingFeatureType::SheetMetal => (
+                "Blech-U-Winkel".into(),
+                FeatureKind::SheetMetal {
+                    part: SheetMetalPart::sample_bracket(),
+                },
+            ),
+            PendingFeatureType::TextEngrave => {
+                let mut face_id = None;
+                let mut face_signature = None;
+                if let Some(m) = mesh {
+                    if let Some(fm) = selected_faces
+                        .iter()
+                        .rev()
+                        .find_map(|&fid| m.faces.iter().find(|f| f.id == fid && f.is_planar))
+                    {
+                        face_id = Some(fm.id);
+                        face_signature = Some(FaceSignature::from(fm));
+                    }
+                }
+                (
+                    "3D-Gravur".into(),
+                    FeatureKind::TextEngrave {
+                        text: "HAINBUCH".into(),
+                        plane: PlaneRef::new(BasePlane::Top, 0.0),
+                        plane_feature_id: None,
+                        face_id,
+                        face_signature,
+                        height_mm: 8.0,
+                        depth_mm: 1.0,
+                        spacing_mm: 1.5,
+                        emboss: false,
+                    },
+                )
+            }
+            PendingFeatureType::ThickenSurface => {
+                let face_id = selected_faces.last().copied().unwrap_or(0);
+                let face_signature = mesh.and_then(|m| {
+                    m.faces
+                        .iter()
+                        .find(|f| f.id == face_id)
+                        .map(FaceSignature::from)
+                });
+                let name = if face_id != 0 {
+                    format!("Aufdicken Fl. #{face_id}")
+                } else {
+                    "Flaeche aufdicken".into()
+                };
+                (
+                    name,
+                    FeatureKind::ThickenSurface {
+                        face_id,
+                        face_signature,
+                        thickness_mm: 3.0,
+                        both_sides: false,
+                    },
+                )
+            }
+            PendingFeatureType::FillPatch => (
+                "Flaeche fuellen".into(),
+                FeatureKind::FillPatch {
+                    boundary_3d: vec![
+                        [-25.0, 0.0, -15.0],
+                        [25.0, 0.0, -15.0],
+                        [25.0, 0.0, 15.0],
+                        [-25.0, 0.0, 15.0],
+                    ],
+                    thickness_mm: 3.0,
+                },
+            ),
         };
 
         Self {
@@ -753,7 +832,9 @@ impl PendingFeatureCmd {
     }
 
     pub fn ghost_color(&self) -> [f32; 4] {
-        if self.cmd_type.is_subtractive() {
+        let subtractive = self.cmd_type.is_subtractive()
+            || matches!(self.kind, FeatureKind::TextEngrave { emboss: false, .. });
+        if subtractive {
             [0.92, 0.24, 0.22, 0.42]
         } else {
             [0.14, 0.72, 0.46, 0.42]
@@ -988,6 +1069,36 @@ impl PendingFeatureCmd {
                     }
                 }
             }
+            FeatureKind::TextEngrave {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if *face_id != Some(fid) {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid && f.is_planar) {
+                            *face_id = Some(fid);
+                            *face_signature = Some(FaceSignature::from(fm));
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
+            FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                if let Some(&fid) = faces.last() {
+                    if fid != *face_id {
+                        if let Some(fm) = mesh.faces.iter().find(|f| f.id == fid) {
+                            *face_id = fid;
+                            *face_signature = Some(FaceSignature::from(fm));
+                            self.preview_dirty = true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1154,6 +1265,52 @@ impl PendingFeatureCmd {
                 return false;
             }
         }
+        if let FeatureKind::ThickenSurface {
+            face_id,
+            thickness_mm,
+            ..
+        } = &self.kind
+        {
+            if *face_id == 0 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error =
+                    Some("Bitte eine 3D-Flaeche zum Aufdicken im Viewport auswaehlen.".into());
+                return false;
+            }
+            if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some("Wanddicke muss > 0,0001 mm sein.".into());
+                return false;
+            }
+        }
+        if let FeatureKind::SheetMetal { part } = &self.kind {
+            if let Err(err) = hainbuch_core::sheet_metal::validate_sheet_metal_part(part) {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some(err);
+                return false;
+            }
+        }
+        if let FeatureKind::FillPatch {
+            boundary_3d,
+            thickness_mm,
+        } = &self.kind
+        {
+            if boundary_3d.len() < 3 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some("Randkurve benoetigt mindestens 3 3D-Eckpunkte.".into());
+                return false;
+            }
+            if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                self.preview_mesh = None;
+                self.preview_plane_frame = None;
+                self.preview_error = Some("Patch-Dicke muss > 0,0001 mm sein.".into());
+                return false;
+            }
+        }
 
         self.preview_plane_frame = None;
         self.preview_heal_report = None;
@@ -1308,6 +1465,56 @@ impl PendingFeatureCmd {
             FeatureKind::Sketch3D { sketch } if sketch.sample_spine_polylines(12).is_empty() => {
                 Err("3D-Skizze erfordert mindestens eine gueltige 3D-Kurve (Helix, Spline oder Linienzug).".into())
             }
+            FeatureKind::SheetMetal { part } => {
+                hainbuch_core::sheet_metal::validate_sheet_metal_part(part)
+            }
+            FeatureKind::TextEngrave {
+                text,
+                height_mm,
+                depth_mm,
+                ..
+            } => {
+                if text.trim().is_empty() {
+                    return Err("3D-Gravur: Bitte einen Gravurtext eingeben.".into());
+                }
+                if !height_mm.is_finite() || !(1.0..=500.0).contains(height_mm) {
+                    return Err("3D-Gravur: Texthoehe muss zwischen 1,0 und 500,0 mm liegen.".into());
+                }
+                if !depth_mm.is_finite() || !(0.05..=50.0).contains(depth_mm) {
+                    return Err("3D-Gravur: Tiefe muss zwischen 0,05 und 50,0 mm liegen.".into());
+                }
+                Ok(())
+            }
+            FeatureKind::ThickenSurface {
+                face_id,
+                thickness_mm,
+                ..
+            } => {
+                if *face_id == 0 {
+                    return Err(
+                        "Flaeche aufdicken erfordert eine ausgewaehlte 3D-Flaeche im Viewport."
+                            .into(),
+                    );
+                }
+                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                    return Err("Flaeche aufdicken: Dicke muss > 0 mm sein.".into());
+                }
+                Ok(())
+            }
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            } => {
+                if boundary_3d.len() < 3 {
+                    return Err(
+                        "Flaeche fuellen erfordert mindestens 3 3D-Eckpunkte.".into(),
+                    );
+                }
+                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 {
+                    return Err("Flaeche fuellen: Dicke muss > 0 mm sein.".into());
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1387,6 +1594,79 @@ impl PendingFeatureCmd {
             }
             FeatureKind::DeepHeal => ctrl.doc.add_deep_heal(self.name),
             FeatureKind::Sketch3D { sketch } => ctrl.doc.add_sketch_3d(self.name, sketch),
+            FeatureKind::SheetMetal { part } => ctrl.doc.add_sheet_metal(self.name, part),
+            FeatureKind::TextEngrave {
+                text,
+                plane,
+                plane_feature_id,
+                face_id,
+                face_signature,
+                height_mm,
+                depth_mm,
+                spacing_mm,
+                emboss,
+            } => {
+                let id = ctrl.doc.add_text_engrave(
+                    self.name,
+                    text,
+                    plane,
+                    plane_feature_id,
+                    face_id,
+                    height_mm,
+                    depth_mm,
+                    spacing_mm,
+                    emboss,
+                    mesh_ref,
+                );
+                if let Some(sig) = face_signature {
+                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                        if let FeatureKind::TextEngrave {
+                            face_signature: ref mut s,
+                            ..
+                        } = node.kind
+                        {
+                            if s.is_none() {
+                                *s = Some(sig);
+                            }
+                        }
+                    }
+                }
+                id
+            }
+            FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                thickness_mm,
+                both_sides,
+            } => {
+                let id = ctrl.doc.add_thicken_surface(
+                    self.name,
+                    face_id,
+                    thickness_mm,
+                    both_sides,
+                    mesh_ref,
+                );
+                if let Some(sig) = face_signature {
+                    if let Some(node) = ctrl.doc.feature_mut(id) {
+                        if let FeatureKind::ThickenSurface {
+                            face_signature: ref mut s,
+                            ..
+                        } = node.kind
+                        {
+                            if s.is_none() {
+                                *s = Some(sig);
+                            }
+                        }
+                    }
+                }
+                id
+            }
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            } => ctrl
+                .doc
+                .add_fill_patch(self.name, boundary_3d, thickness_mm),
             other => ctrl.doc.push_feature(self.name, other),
         };
         ctrl.rebuild();
@@ -1771,5 +2051,149 @@ mod tests {
         );
         assert!(ctrl.mass_props.volume_mm3 > 100.0);
         assert!(ctrl.dag.parents_of(sweep_fid).contains(&helix_fid));
+    }
+
+    #[test]
+    fn pending_v5_sheet_metal_text_engrave_thicken_and_fill_patch_preview_and_commit() {
+        // 1. SheetMetal (DIN 6935 U-bracket)
+        let mut sm_ctrl = DocumentController::new(PartDocument::empty("V5SheetMetal"));
+        let mut sm_cmd = PendingFeatureCmd::start(PendingFeatureType::SheetMetal, None, &[], &[]);
+        sm_cmd.update_preview_if_needed(&sm_ctrl.doc, &sm_ctrl.resolved_planes, None, None);
+        assert!(
+            sm_cmd.preview_error.is_none(),
+            "SheetMetal preview error: {:?}",
+            sm_cmd.preview_error
+        );
+        assert!(sm_cmd.preview_mesh.is_some());
+        let sm_fid = sm_cmd.commit(&mut sm_ctrl).expect("commit SheetMetal");
+        assert!(matches!(
+            sm_ctrl.doc.feature(sm_fid).unwrap().kind,
+            FeatureKind::SheetMetal { .. }
+        ));
+        assert!(sm_ctrl.solid.is_some());
+        assert!(sm_ctrl.mass_props.volume_mm3 > 1000.0);
+
+        // 2. TextEngrave on a planar face of a solid box
+        let mut box_doc = PartDocument::empty("V5TextAndThicken");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(-30.0, -20.0, 30.0, 20.0, false);
+        let sk_id = box_doc.push_feature(
+            "BasisSkizze",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        box_doc.push_feature(
+            "BasisBlock",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 15.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut txt_ctrl = DocumentController::new(box_doc.clone());
+        let top_planar_face = txt_ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.8)
+            .expect("top planar face")
+            .id;
+
+        let mut txt_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::TextEngrave,
+            None,
+            &[],
+            &[top_planar_face],
+            Some(&txt_ctrl.mesh),
+        );
+        if let FeatureKind::TextEngrave {
+            ref mut text,
+            ref mut height_mm,
+            ref mut depth_mm,
+            ref mut emboss,
+            ..
+        } = txt_cmd.kind
+        {
+            *text = "HB".to_string();
+            *height_mm = 6.0;
+            *depth_mm = 0.8;
+            *emboss = true;
+        }
+        txt_cmd.update_preview_if_needed(
+            &txt_ctrl.doc,
+            &txt_ctrl.resolved_planes,
+            txt_ctrl.solid.as_ref(),
+            Some(&txt_ctrl.mesh),
+        );
+        assert!(
+            txt_cmd.preview_error.is_none(),
+            "TextEngrave preview error: {:?}",
+            txt_cmd.preview_error
+        );
+        assert!(txt_cmd.preview_mesh.is_some());
+        let txt_fid = txt_cmd.commit(&mut txt_ctrl).expect("commit TextEngrave");
+        assert!(matches!(
+            txt_ctrl.doc.feature(txt_fid).unwrap().kind,
+            FeatureKind::TextEngrave { .. }
+        ));
+        assert!(txt_ctrl.solid.is_some());
+
+        // 3. ThickenSurface on a selected planar face
+        let mut th_ctrl = DocumentController::new(box_doc);
+        let th_face = th_ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.8)
+            .expect("top planar face for thicken")
+            .id;
+        let mut th_cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::ThickenSurface,
+            None,
+            &[],
+            &[th_face],
+            Some(&th_ctrl.mesh),
+        );
+        th_cmd.update_preview_if_needed(
+            &th_ctrl.doc,
+            &th_ctrl.resolved_planes,
+            th_ctrl.solid.as_ref(),
+            Some(&th_ctrl.mesh),
+        );
+        assert!(
+            th_cmd.preview_error.is_none(),
+            "ThickenSurface preview error: {:?}",
+            th_cmd.preview_error
+        );
+        assert!(th_cmd.preview_mesh.is_some());
+        let th_fid = th_cmd.commit(&mut th_ctrl).expect("commit ThickenSurface");
+        assert!(matches!(
+            th_ctrl.doc.feature(th_fid).unwrap().kind,
+            FeatureKind::ThickenSurface { .. }
+        ));
+        assert!(th_ctrl.solid.is_some());
+        assert!(th_ctrl.mass_props.volume_mm3 > 100.0);
+
+        // 4. FillPatch on a 3D boundary loop
+        let mut fp_ctrl = DocumentController::new(PartDocument::empty("V5FillPatch"));
+        let mut fp_cmd = PendingFeatureCmd::start(PendingFeatureType::FillPatch, None, &[], &[]);
+        fp_cmd.update_preview_if_needed(&fp_ctrl.doc, &fp_ctrl.resolved_planes, None, None);
+        assert!(
+            fp_cmd.preview_error.is_none(),
+            "FillPatch preview error: {:?}",
+            fp_cmd.preview_error
+        );
+        assert!(fp_cmd.preview_mesh.is_some());
+        let fp_fid = fp_cmd.commit(&mut fp_ctrl).expect("commit FillPatch");
+        assert!(matches!(
+            fp_ctrl.doc.feature(fp_fid).unwrap().kind,
+            FeatureKind::FillPatch { .. }
+        ));
+        assert!(fp_ctrl.solid.is_some());
+        assert!(fp_ctrl.mass_props.volume_mm3 > 100.0);
     }
 }

@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "4.8.1"
+  !define PRODUCT_VERSION "5.0.0"
 !endif
 
 Name "Hainbuch CAD ${PRODUCT_VERSION}"

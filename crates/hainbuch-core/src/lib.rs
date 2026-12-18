@@ -11,7 +11,9 @@ pub mod library;
 pub mod live_sync;
 pub mod params;
 pub mod project;
+pub mod sheet_metal;
 pub mod threads;
+pub mod toolbox;
 
 pub use dag::DependencyGraph;
 pub use design_table::{
@@ -25,9 +27,14 @@ pub use library::{builtin_library, insert_library_item, DesignLibraryItem};
 pub use params::{
     eval_expression, resolve_parameters, GlobalParameter, ParamError, ParameterBinding,
 };
+pub use sheet_metal::{FlatPattern2D, SheetMetalParams, SheetMetalPart};
 pub use threads::{
     lookup_thread_spec, recognize_threads_from_mesh, DetectedKnurl, DetectedThread, IsoThreadSpec,
     KnurlPattern, ThreadDetectionSource, DIN82_PITCHES_MM, ISO_THREAD_SPECS,
+};
+pub use toolbox::{
+    generate_toolbox_part_document, generate_toolbox_solid, list_toolbox_catalog,
+    ToolboxCatalogEntry, ToolboxSpec,
 };
 
 use hainbuch_kernel::{
@@ -60,6 +67,10 @@ fn default_true() -> bool {
 
 fn default_countersink_angle() -> f64 {
     90.0
+}
+
+fn default_text_spacing() -> f64 {
+    1.5
 }
 
 fn default_std_plane_visibility() -> [bool; 6] {
@@ -906,6 +917,41 @@ pub enum FeatureKind {
     },
     /// Multi-stage B-Rep geometry healing (wireframe repair, small-face cleanup, domain unification).
     DeepHeal,
+    /// Parametric DIN 6935 sheet-metal part with 3D bent flanges and laser-cut holes.
+    SheetMetal {
+        part: crate::sheet_metal::SheetMetalPart,
+    },
+    /// 3D geometric stroke text engraving or embossing on a plane or planar B-Rep face.
+    TextEngrave {
+        text: String,
+        plane: PlaneRef,
+        #[serde(default)]
+        plane_feature_id: Option<FeatureId>,
+        #[serde(default)]
+        face_id: Option<u32>,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        height_mm: f64,
+        depth_mm: f64,
+        #[serde(default = "default_text_spacing")]
+        spacing_mm: f64,
+        #[serde(default)]
+        emboss: bool,
+    },
+    /// Surface modeling: thicken a selected planar or curved B-Rep face into a solid body.
+    ThickenSurface {
+        face_id: u32,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        thickness_mm: f64,
+        #[serde(default)]
+        both_sides: bool,
+    },
+    /// Surface modeling: fill a 3D boundary loop into a thickened surface patch solid.
+    FillPatch {
+        boundary_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    },
 }
 
 impl FeatureKind {
@@ -945,6 +991,10 @@ impl FeatureKind {
             FeatureKind::MoveFace { .. } => "Flaeche verschieben",
             FeatureKind::SplitFace { .. } => "Flaeche teilen",
             FeatureKind::DeepHeal => "Geometrie heilen",
+            FeatureKind::SheetMetal { .. } => "Blech",
+            FeatureKind::TextEngrave { .. } => "3D-Gravur",
+            FeatureKind::ThickenSurface { .. } => "Flaeche aufdicken",
+            FeatureKind::FillPatch { .. } => "Flaeche fuellen",
         }
     }
 }
@@ -1037,6 +1087,10 @@ impl FeatureNode {
             FeatureKind::MoveFace { .. } => "[MF]",
             FeatureKind::SplitFace { .. } => "[TL]",
             FeatureKind::DeepHeal => "[HL]",
+            FeatureKind::SheetMetal { .. } => "[BL]",
+            FeatureKind::TextEngrave { .. } => "[TX]",
+            FeatureKind::ThickenSurface { .. } => "[TH]",
+            FeatureKind::FillPatch { .. } => "[FP]",
         }
     }
 }
@@ -1470,6 +1524,9 @@ impl PartDocument {
                         }
                         | FeatureKind::SplitFace {
                             plane_feature_id, ..
+                        }
+                        | FeatureKind::TextEngrave {
+                            plane_feature_id, ..
                         } => *plane_feature_id == Some(pid),
                         FeatureKind::RefPlane {
                             definition:
@@ -1808,6 +1865,92 @@ impl PartDocument {
 
     pub fn add_sketch_3d(&mut self, name: impl Into<String>, sketch: Sketch3D) -> FeatureId {
         self.push_feature(name, FeatureKind::Sketch3D { sketch })
+    }
+
+    pub fn add_sheet_metal(
+        &mut self,
+        name: impl Into<String>,
+        part: crate::sheet_metal::SheetMetalPart,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::SheetMetal { part })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_engrave(
+        &mut self,
+        name: impl Into<String>,
+        text: impl Into<String>,
+        plane: PlaneRef,
+        plane_feature_id: Option<FeatureId>,
+        face_id: Option<u32>,
+        height_mm: f64,
+        depth_mm: f64,
+        spacing_mm: f64,
+        emboss: bool,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = face_id.and_then(|fid| {
+            mesh.and_then(|m| {
+                m.faces
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .map(FaceSignature::from)
+            })
+        });
+        self.push_feature(
+            name,
+            FeatureKind::TextEngrave {
+                text: text.into(),
+                plane,
+                plane_feature_id,
+                face_id,
+                face_signature,
+                height_mm,
+                depth_mm,
+                spacing_mm,
+                emboss,
+            },
+        )
+    }
+
+    pub fn add_thicken_surface(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        thickness_mm: f64,
+        both_sides: bool,
+        mesh: Option<&RenderMesh>,
+    ) -> FeatureId {
+        let face_signature = mesh.and_then(|m| {
+            m.faces
+                .iter()
+                .find(|f| f.id == face_id)
+                .map(FaceSignature::from)
+        });
+        self.push_feature(
+            name,
+            FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                thickness_mm,
+                both_sides,
+            },
+        )
+    }
+
+    pub fn add_fill_patch(
+        &mut self,
+        name: impl Into<String>,
+        boundary_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            },
+        )
     }
 
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
@@ -2443,6 +2586,18 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::MoveFace { offset_mm, .. }, "offset_mm") => *offset_mm = val,
         (FeatureKind::SplitFace { plane, .. }, "offset_mm") => plane.offset_mm = val,
         (FeatureKind::SplitFace { plane, .. }, "angle_deg") => plane.angle_deg = val,
+        (FeatureKind::TextEngrave { height_mm, .. }, "height_mm") => *height_mm = val,
+        (FeatureKind::TextEngrave { depth_mm, .. }, "depth_mm") => *depth_mm = val,
+        (FeatureKind::TextEngrave { spacing_mm, .. }, "spacing_mm") => *spacing_mm = val,
+        (FeatureKind::TextEngrave { plane, .. }, "offset_mm") => plane.offset_mm = val,
+        (FeatureKind::TextEngrave { plane, .. }, "angle_deg") => plane.angle_deg = val,
+        (FeatureKind::ThickenSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::SheetMetal { part }, "base_width_mm") => part.base_width_mm = val,
+        (FeatureKind::SheetMetal { part }, "base_depth_mm") => part.base_depth_mm = val,
+        (FeatureKind::SheetMetal { part }, "thickness_mm") => part.params.thickness_mm = val,
+        (FeatureKind::SheetMetal { part }, "bend_radius_mm") => part.params.bend_radius_mm = val,
+        (FeatureKind::SheetMetal { part }, "k_factor") => part.params.k_factor = val,
         (
             FeatureKind::CircularHolePattern {
                 bolt_circle_dia_mm, ..
@@ -5442,6 +5597,267 @@ impl EvalState {
                     }
                 }
             }
+            FeatureKind::SheetMetal { part } => match crate::sheet_metal::build_bent_3d_solid(part)
+            {
+                Ok(sheet_solid) => {
+                    let next_solid = match self.take_solid() {
+                        None => Some(sheet_solid),
+                        Some(prev) => match prev.fuse(&sheet_solid) {
+                            Ok(fused) => Some(fused),
+                            Err(e) => {
+                                self.diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                Some(prev)
+                            }
+                        },
+                    };
+                    self.set_solid(next_solid);
+                }
+                Err(msg) => {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    ));
+                }
+            },
+            FeatureKind::TextEngrave {
+                text,
+                plane,
+                plane_feature_id,
+                face_id,
+                face_signature,
+                height_mm,
+                depth_mm,
+                spacing_mm,
+                emboss,
+            } => {
+                if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper fuer 3D-Gravur vorhanden",
+                    ));
+                    return;
+                }
+                if text.trim().is_empty() || text.len() > 64 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Gravurtext darf nicht leer sein und maximal 64 Bytes lang sein",
+                    ));
+                    return;
+                }
+                if !height_mm.is_finite() || !(1.0..=500.0).contains(height_mm) {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Texthoehe muss endlich zwischen 1,0 mm und 500,0 mm liegen",
+                    ));
+                    return;
+                }
+                if !depth_mm.is_finite() || !(0.05..=50.0).contains(depth_mm) {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Gravurtiefe muss endlich zwischen 0,05 mm und 50,0 mm liegen",
+                    ));
+                    return;
+                }
+                if !spacing_mm.is_finite() || !(0.0..=500.0).contains(spacing_mm) {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Zeichenabstand muss endlich zwischen 0,0 mm und 500,0 mm liegen",
+                    ));
+                    return;
+                }
+
+                let frame = if face_signature.is_some() || face_id.is_some_and(|id| id > 0) {
+                    let target_id = if let Some(sig) = face_signature {
+                        let res = {
+                            let mesh = self.get_or_build_resolve_mesh().unwrap();
+                            resolve_faces(mesh, &[face_id.unwrap_or(0)], std::slice::from_ref(sig))
+                        };
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flaechenreferenz fuer 3D-Gravur mehrdeutig – bitte neu auswaehlen",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaeche fuer 3D-Gravur nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        for (idx, diff) in res.uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!("Flaechenreferenz #{idx} unsicher (Abweichung {diff:.1})"),
+                            ));
+                        }
+                        res.ids[0]
+                    } else {
+                        face_id.unwrap()
+                    };
+                    let Some(face_frame) = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .planar_face_frame(target_id)
+                    else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            "Referenzierte Flaeche fuer 3D-Gravur ist nicht planar oder ungueltig",
+                        ));
+                        return;
+                    };
+                    face_frame
+                } else if let Some(pid) = plane_feature_id {
+                    if self.failed_ref_planes.contains(pid) {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Bezugsebene #{pid} ist fehlerhaft"),
+                        ));
+                        return;
+                    } else if let Some(&rf) = self.ref_planes.get(pid) {
+                        rf
+                    } else {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::MissingReference,
+                            format!("Referenzierte Bezugsebene #{pid} nicht gefunden"),
+                        ));
+                        return;
+                    }
+                } else {
+                    if !plane.is_valid() {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            "Gravurebene enthaelt ungueltigen Versatz oder Winkel",
+                        ));
+                        return;
+                    }
+                    plane.to_frame()
+                };
+
+                let res = self.current_solid.as_ref().unwrap().engrave_text_on_frame(
+                    &frame,
+                    text,
+                    *height_mm,
+                    *depth_mm,
+                    *spacing_mm,
+                    *emboss,
+                );
+                match res {
+                    Ok(updated) => self.set_solid(Some(updated)),
+                    Err(e) => self
+                        .diagnostics
+                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                }
+            }
+            FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                thickness_mm,
+                both_sides,
+            } => {
+                if !thickness_mm.is_finite() || *thickness_mm <= 1e-4 || *thickness_mm > 1e6 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Wanddicke zum Aufdicken muss endlich und > 0,0001 mm sein",
+                    ));
+                } else if face_signature.is_none() && *face_id == 0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "Flaeche aufdicken erfordert eine gueltige Flaechenreferenz",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Kein Grundkoerper vorhanden",
+                    ));
+                } else {
+                    let target_id = if let Some(sig) = face_signature {
+                        let res = {
+                            let mesh = self.get_or_build_resolve_mesh().unwrap();
+                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
+                        };
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flaechenreferenz mehrdeutig – bitte neu auswaehlen",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaeche nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        for (idx, diff) in res.uncertain {
+                            self.diagnostics.push(FeatureDiagnostic::warning(
+                                feat.id,
+                                DiagCode::ReferenceUncertain,
+                                format!("Flaechenreferenz #{idx} unsicher (Abweichung {diff:.1})"),
+                            ));
+                        }
+                        res.ids[0]
+                    } else {
+                        *face_id
+                    };
+
+                    let res = self.current_solid.as_ref().unwrap().thicken_face(
+                        target_id,
+                        *thickness_mm,
+                        *both_sides,
+                    );
+                    match res {
+                        Ok(thickened) => self.set_solid(Some(thickened)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
+            FeatureKind::FillPatch {
+                boundary_3d,
+                thickness_mm,
+            } => match BrepSolid::fill_boundary_patch(boundary_3d, *thickness_mm) {
+                Ok(patch) => {
+                    let next_solid = match self.take_solid() {
+                        None => Some(patch),
+                        Some(prev) => match prev.fuse(&patch) {
+                            Ok(fused) => Some(fused),
+                            Err(e) => {
+                                self.diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                Some(prev)
+                            }
+                        },
+                    };
+                    self.set_solid(next_solid);
+                }
+                Err(e) => self
+                    .diagnostics
+                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+            },
         }
     }
 
@@ -10273,5 +10689,239 @@ mod tests {
         assert!(dag_sp.parents_of(sp_id).contains(&sk_prof_id));
         assert!(dag_sp.parents_of(sp_id).contains(&rail_id));
         assert!(DependencyGraph::can_delete(&doc_sp.features, rail_id).is_err());
+    }
+
+    #[test]
+    fn v500_wave_a_sheet_metal_text_engrave_thicken_and_fill_patch_rebuild_and_roundtrip() {
+        // 1. SheetMetal parametric feature + .hcad JSON roundtrip
+        let mut sm_doc = PartDocument::empty("V500_Blechteil");
+        let sm_part = crate::sheet_metal::SheetMetalPart::sample_bracket();
+        let sm_id = sm_doc.add_sheet_metal("Blech-U-Winkel", sm_part);
+        assert_eq!(sm_doc.feature(sm_id).unwrap().kind.kind_label(), "Blech");
+        assert_eq!(sm_doc.feature(sm_id).unwrap().icon(), "[BL]");
+        let sm_out = sm_doc.rebuild(0.35);
+        assert!(
+            !sm_out.has_errors(),
+            "SheetMetal rebuild errors: {:?}",
+            sm_out.diagnostics
+        );
+        let sm_vol = sm_out.mass_props.volume_mm3;
+        assert!(
+            sm_vol > 10_000.0,
+            "expected SheetMetal volume > 10000, got {sm_vol}"
+        );
+        let sm_json = serde_json::to_string(&sm_doc).expect("serialize SheetMetal .hcad");
+        let sm_rt: PartDocument =
+            serde_json::from_str(&sm_json).expect("deserialize SheetMetal .hcad");
+        let sm_rt_out = sm_rt.rebuild(0.35);
+        assert!(!sm_rt_out.has_errors());
+        assert!((sm_rt_out.mass_props.volume_mm3 - sm_vol).abs() < 1e-2);
+
+        // 2. TextEngrave ("HAINBUCH-5") emboss & engrave + DAG plane_feature_id + NoBaseBody check
+        let mut no_base = PartDocument::empty("V500_TextNoBase");
+        no_base.add_text_engrave(
+            "GravurOhneKoerper",
+            "HAINBUCH-5",
+            PlaneRef::new(BasePlane::Top, 0.0),
+            None,
+            None,
+            8.0,
+            1.0,
+            1.2,
+            false,
+            None,
+        );
+        let no_base_out = no_base.rebuild(0.35);
+        assert!(
+            no_base_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::NoBaseBody),
+            "TextEngrave without base body must emit NoBaseBody"
+        );
+
+        let mut tx_doc = PartDocument::empty("V500_TextEngrave");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 120.0, 40.0, false);
+        let sk_id = tx_doc.push_feature(
+            "SkizzeBasis",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        tx_doc.push_feature(
+            "Basisplatte",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 12.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let base_out = tx_doc.rebuild(0.35);
+        assert!(!base_out.has_errors());
+        let base_vol = base_out.mass_props.volume_mm3;
+
+        let ref_plane_id = tx_doc.push_feature(
+            "Gravurebene",
+            FeatureKind::RefPlane {
+                plane: PlaneRef::new(BasePlane::Top, 12.0),
+                visible: true,
+                definition: Some(RefPlaneDef::OffsetAngle {
+                    parent_plane_id: None,
+                    base: BasePlane::Top,
+                    offset_mm: 12.0,
+                    angle_deg: 0.0,
+                    angle_v_deg: 0.0,
+                }),
+            },
+        );
+
+        // Emboss "HAINBUCH-5" on top ref plane
+        let mut emboss_doc = tx_doc.clone();
+        let emboss_id = emboss_doc.add_text_engrave(
+            "Praegung1",
+            "HAINBUCH-5",
+            PlaneRef::new(BasePlane::Top, 12.0),
+            Some(ref_plane_id),
+            None,
+            8.0,
+            1.5,
+            1.2,
+            true,
+            None,
+        );
+        assert_eq!(
+            emboss_doc.feature(emboss_id).unwrap().kind.kind_label(),
+            "3D-Gravur"
+        );
+        assert_eq!(emboss_doc.feature(emboss_id).unwrap().icon(), "[TX]");
+        // DAG must track plane_feature_id dependency
+        let tx_dag = emboss_doc.dependency_graph();
+        assert!(tx_dag.parents_of(emboss_id).contains(&ref_plane_id));
+        assert!(DependencyGraph::can_delete(&emboss_doc.features, ref_plane_id).is_err());
+        assert!(
+            DependencyGraph::suppression_cascade(&emboss_doc.features, ref_plane_id)
+                .contains(&emboss_id)
+        );
+
+        let emboss_out = emboss_doc.rebuild(0.35);
+        assert!(
+            !emboss_out.has_errors(),
+            "TextEngrave emboss errors: {:?}",
+            emboss_out.diagnostics
+        );
+        assert!(
+            emboss_out.mass_props.volume_mm3 > base_vol + 10.0,
+            "emboss must increase volume: base={base_vol}, got={}",
+            emboss_out.mass_props.volume_mm3
+        );
+        let emboss_json = serde_json::to_string(&emboss_doc).expect("serialize TextEngrave .hcad");
+        let emboss_rt: PartDocument =
+            serde_json::from_str(&emboss_json).expect("deserialize TextEngrave .hcad");
+        let emboss_rt_out = emboss_rt.rebuild(0.35);
+        assert!(!emboss_rt_out.has_errors());
+        assert!(
+            (emboss_rt_out.mass_props.volume_mm3 - emboss_out.mass_props.volume_mm3).abs() < 1.0
+        );
+
+        // Engrave (cut) "HAINBUCH-5" using planar top face signature
+        let top_face = base_out
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Plane && f.normal[1] > 0.9)
+            .expect("top planar face");
+        let mut engrave_doc = tx_doc.clone();
+        engrave_doc.add_text_engrave(
+            "Gravur1",
+            "HAINBUCH-5",
+            PlaneRef::new(BasePlane::Top, 12.0),
+            None,
+            Some(top_face.id),
+            8.0,
+            1.5,
+            1.2,
+            false,
+            Some(&base_out.mesh),
+        );
+        let engrave_out = engrave_doc.rebuild(0.35);
+        assert!(
+            !engrave_out.has_errors(),
+            "TextEngrave cut errors: {:?}",
+            engrave_out.diagnostics
+        );
+        assert!(
+            engrave_out.mass_props.volume_mm3 < base_vol - 10.0,
+            "engrave must decrease volume: base={base_vol}, got={}",
+            engrave_out.mass_props.volume_mm3
+        );
+
+        // 3. ThickenSurface + .hcad JSON roundtrip
+        let mut thick_doc = tx_doc.clone();
+        let thick_id = thick_doc.add_thicken_surface(
+            "Aufdicken1",
+            top_face.id,
+            4.0,
+            false,
+            Some(&base_out.mesh),
+        );
+        assert_eq!(
+            thick_doc.feature(thick_id).unwrap().kind.kind_label(),
+            "Flaeche aufdicken"
+        );
+        assert_eq!(thick_doc.feature(thick_id).unwrap().icon(), "[TH]");
+        let thick_out = thick_doc.rebuild(0.35);
+        assert!(
+            !thick_out.has_errors(),
+            "ThickenSurface errors: {:?}",
+            thick_out.diagnostics
+        );
+        // 120 * 40 * 4 = 19_200 mm^3
+        assert!(
+            (thick_out.mass_props.volume_mm3 - 19_200.0).abs() < 50.0,
+            "expected ~19200 mm^3, got {}",
+            thick_out.mass_props.volume_mm3
+        );
+        let thick_json = serde_json::to_string(&thick_doc).expect("serialize ThickenSurface .hcad");
+        let thick_rt: PartDocument =
+            serde_json::from_str(&thick_json).expect("deserialize ThickenSurface .hcad");
+        assert!(!thick_rt.rebuild(0.35).has_errors());
+
+        // 4. FillPatch + .hcad JSON roundtrip
+        let mut fill_doc = PartDocument::empty("V500_FillPatch");
+        let fill_id = fill_doc.add_fill_patch(
+            "FlaecheFuellen1",
+            vec![
+                [0.0, 0.0, 0.0],
+                [50.0, 0.0, 0.0],
+                [50.0, 0.0, 30.0],
+                [0.0, 0.0, 30.0],
+            ],
+            3.0,
+        );
+        assert_eq!(
+            fill_doc.feature(fill_id).unwrap().kind.kind_label(),
+            "Flaeche fuellen"
+        );
+        assert_eq!(fill_doc.feature(fill_id).unwrap().icon(), "[FP]");
+        let fill_out = fill_doc.rebuild(0.35);
+        assert!(
+            !fill_out.has_errors(),
+            "FillPatch errors: {:?}",
+            fill_out.diagnostics
+        );
+        // 50 * 30 * 3 = 4_500 mm^3
+        assert!(
+            (fill_out.mass_props.volume_mm3 - 4_500.0).abs() < 50.0,
+            "expected ~4500 mm^3, got {}",
+            fill_out.mass_props.volume_mm3
+        );
+        let fill_json = serde_json::to_string(&fill_doc).expect("serialize FillPatch .hcad");
+        let fill_rt: PartDocument =
+            serde_json::from_str(&fill_json).expect("deserialize FillPatch .hcad");
+        assert!(!fill_rt.rebuild(0.35).has_errors());
     }
 }

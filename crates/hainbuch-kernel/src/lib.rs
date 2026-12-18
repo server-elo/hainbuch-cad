@@ -411,6 +411,18 @@ mod ffi {
             thickness: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn thicken_face_shape(
+            shape: &ShapeHandle,
+            face_id: u32,
+            thickness_mm: f64,
+            both_sides: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_fill_boundary_patch(
+            flat_xyz: &[f64],
+            thickness_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         #[allow(clippy::too_many_arguments)]
         fn make_loft_circles(
             ox: f64,
@@ -1523,6 +1535,107 @@ impl BrepSolid {
         })
     }
 
+    /// Surface modeling: extracts the selected 1-based face and thickens it into an independent
+    /// watertight solid plate or curved shell by `thickness_mm` (optionally symmetric on both sides).
+    pub fn thicken_face(
+        &self,
+        face_id: u32,
+        thickness_mm: f64,
+        both_sides: bool,
+    ) -> Result<BrepSolid, KernelError> {
+        if !thickness_mm.is_finite() || thickness_mm <= 1e-4 || thickness_mm > 1e6 {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "ThickenFace thickness_mm must be finite and > 1e-4".to_string(),
+            });
+        }
+        Ok(Self {
+            inner: ffi::thicken_face_shape(&self.inner, face_id, thickness_mm, both_sides)?,
+        })
+    }
+
+    /// Surface modeling: builds a solid patch filling a closed 3D boundary loop (`>= 3` finite
+    /// non-collinear points) and extrudes/thickens it by `thickness_mm` (`0.05..=500.0`).
+    /// Coplanar loops use an analytical planar face; warped 3D loops use OCCT Coons/plate filling.
+    pub fn fill_boundary_patch(
+        boundary_3d: &[[f64; 3]],
+        thickness_mm: f64,
+    ) -> Result<BrepSolid, KernelError> {
+        if boundary_3d.len() < 3 {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "FillBoundaryPatch requires at least 3 3D boundary points".to_string(),
+            });
+        }
+        if !thickness_mm.is_finite() || !(0.05..=500.0).contains(&thickness_mm) {
+            return Err(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: "FillBoundaryPatch thickness_mm must be finite and in 0.05..=500.0"
+                    .to_string(),
+            });
+        }
+        let mut flat_xyz = Vec::with_capacity(boundary_3d.len() * 3);
+        for p in boundary_3d {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return Err(KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message: "FillBoundaryPatch boundary coordinates must be finite".to_string(),
+                });
+            }
+            flat_xyz.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_fill_boundary_patch(&flat_xyz, thickness_mm)?,
+        })
+    }
+
+    /// Builds standalone extruded 3D text glyph solids on `frame` along `+frame.normal` by `depth_mm`.
+    pub fn make_text_solids_on_frame(
+        frame: &PlaneFrame,
+        text: &str,
+        height_mm: f64,
+        depth_mm: f64,
+        spacing_mm: f64,
+    ) -> Result<Vec<BrepSolid>, KernelError> {
+        make_text_solids_on_frame(frame, text, height_mm, depth_mm, spacing_mm)
+    }
+
+    /// Engraves (`emboss == false`) or embosses (`emboss == true`) 3D geometric stroke text on
+    /// `frame` onto `self`. Embossed text extends outward `+depth_mm` with `-0.05 mm` overlap into
+    /// the base solid and is fused via `fuse_many`; engraved text extends inward `-depth_mm` with
+    /// `+0.05 mm` clearance outside the base solid and is cut via `cut_many`.
+    pub fn engrave_text_on_frame(
+        &self,
+        frame: &PlaneFrame,
+        text: &str,
+        height_mm: f64,
+        depth_mm: f64,
+        spacing_mm: f64,
+        emboss: bool,
+    ) -> Result<BrepSolid, KernelError> {
+        let norm_frame =
+            validate_and_normalize_text_inputs(frame, text, height_mm, depth_mm, spacing_mm)?;
+        let overlap = 0.05;
+        let (shifted_frame, extrude_depth) = if emboss {
+            (norm_frame.offset(-overlap), depth_mm + overlap)
+        } else {
+            (norm_frame.offset(-depth_mm), depth_mm + overlap)
+        };
+        let solids = build_text_solids_on_normalized_frame(
+            &shifted_frame,
+            text,
+            height_mm,
+            extrude_depth,
+            spacing_mm,
+        )?;
+        let refs: Vec<&BrepSolid> = solids.iter().collect();
+        if emboss {
+            self.fuse_many(&refs)
+        } else {
+            self.cut_many(&refs)
+        }
+    }
+
     pub fn loft_circles(
         plane: PlaneFrame,
         heights: &[f64],
@@ -2510,6 +2623,605 @@ pub struct HlrView2D {
     pub min_y: f64,
     pub max_x: f64,
     pub max_y: f64,
+}
+
+type StrokeSeg = ([f64; 2], [f64; 2]);
+
+fn validate_and_normalize_text_inputs(
+    frame: &PlaneFrame,
+    text: &str,
+    height_mm: f64,
+    depth_mm: f64,
+    spacing_mm: f64,
+) -> Result<PlaneFrame, KernelError> {
+    if text.trim().is_empty() || text.len() > 64 {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "Text must be non-empty (trimmed) and at most 64 bytes".to_string(),
+        });
+    }
+    if !height_mm.is_finite() || !(1.0..=500.0).contains(&height_mm) {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "Text height_mm must be finite and in 1.0..=500.0".to_string(),
+        });
+    }
+    if !depth_mm.is_finite() || !(0.05..=50.0).contains(&depth_mm) {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "Text depth_mm must be finite and in 0.05..=50.0".to_string(),
+        });
+    }
+    if !spacing_mm.is_finite() || !(0.0..=500.0).contains(&spacing_mm) {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "Text spacing_mm must be finite and in 0.0..=500.0".to_string(),
+        });
+    }
+    let all_finite = frame.origin.iter().all(|v| v.is_finite())
+        && frame.u_axis.iter().all(|v| v.is_finite())
+        && frame.v_axis.iter().all(|v| v.is_finite())
+        && frame.normal.iter().all(|v| v.is_finite());
+    if !all_finite {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "PlaneFrame must contain only finite coordinates".to_string(),
+        });
+    }
+    let u = DVec3::from_array(frame.u_axis);
+    let v = DVec3::from_array(frame.v_axis);
+    let n = DVec3::from_array(frame.normal);
+    if u.length() < 1e-9 || v.length() < 1e-9 || n.length() < 1e-9 {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "PlaneFrame axes must be non-zero".to_string(),
+        });
+    }
+    Ok(PlaneFrame {
+        origin: frame.origin,
+        u_axis: u.normalize().to_array(),
+        v_axis: v.normalize().to_array(),
+        normal: n.normalize().to_array(),
+    })
+}
+
+fn normalize_engraving_chars(text: &str) -> Result<Vec<char>, KernelError> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'ä' | 'Ä' => {
+                out.push('A');
+                out.push('E');
+            }
+            'ö' | 'Ö' => {
+                out.push('O');
+                out.push('E');
+            }
+            'ü' | 'Ü' => {
+                out.push('U');
+                out.push('E');
+            }
+            'ß' => {
+                out.push('S');
+                out.push('S');
+            }
+            'ø' | 'Ø' => out.push('Ø'),
+            'a'..='z' => out.push(ch.to_ascii_uppercase()),
+            'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '/' | '+' | ':' | ' ' => out.push(ch),
+            c if c.is_whitespace() => out.push(' '),
+            other => {
+                return Err(KernelError {
+                    code: KernelErrorCode::InvalidInput,
+                    message: format!("Unsupported engraving character '{other}'"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn glyph_strokes(ch: char) -> (f64, &'static [StrokeSeg]) {
+    match ch {
+        'A' => (
+            0.60,
+            &[
+                ([0.00, 0.00], [0.30, 1.00]),
+                ([0.30, 1.00], [0.60, 0.00]),
+                ([0.11, 0.35], [0.49, 0.35]),
+            ],
+        ),
+        'B' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.42, 1.00]),
+                ([0.42, 1.00], [0.55, 0.88]),
+                ([0.55, 0.88], [0.55, 0.64]),
+                ([0.55, 0.64], [0.42, 0.52]),
+                ([0.00, 0.52], [0.42, 0.52]),
+                ([0.42, 0.52], [0.58, 0.38]),
+                ([0.58, 0.38], [0.58, 0.14]),
+                ([0.58, 0.14], [0.42, 0.00]),
+                ([0.00, 0.00], [0.42, 0.00]),
+            ],
+        ),
+        'C' => (
+            0.58,
+            &[
+                ([0.58, 0.82], [0.42, 1.00]),
+                ([0.42, 1.00], [0.16, 1.00]),
+                ([0.16, 1.00], [0.00, 0.82]),
+                ([0.00, 0.82], [0.00, 0.18]),
+                ([0.00, 0.18], [0.16, 0.00]),
+                ([0.16, 0.00], [0.42, 0.00]),
+                ([0.42, 0.00], [0.58, 0.18]),
+            ],
+        ),
+        'D' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.38, 1.00]),
+                ([0.38, 1.00], [0.58, 0.78]),
+                ([0.58, 0.78], [0.58, 0.22]),
+                ([0.58, 0.22], [0.38, 0.00]),
+                ([0.38, 0.00], [0.00, 0.00]),
+            ],
+        ),
+        'E' => (
+            0.54,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.54, 1.00]),
+                ([0.00, 0.52], [0.44, 0.52]),
+                ([0.00, 0.00], [0.54, 0.00]),
+            ],
+        ),
+        'F' => (
+            0.52,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.52, 1.00]),
+                ([0.00, 0.52], [0.42, 0.52]),
+            ],
+        ),
+        'G' => (
+            0.60,
+            &[
+                ([0.58, 0.82], [0.42, 1.00]),
+                ([0.42, 1.00], [0.16, 1.00]),
+                ([0.16, 1.00], [0.00, 0.82]),
+                ([0.00, 0.82], [0.00, 0.18]),
+                ([0.00, 0.18], [0.16, 0.00]),
+                ([0.16, 0.00], [0.44, 0.00]),
+                ([0.44, 0.00], [0.60, 0.18]),
+                ([0.60, 0.18], [0.60, 0.46]),
+                ([0.34, 0.46], [0.60, 0.46]),
+            ],
+        ),
+        'H' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.58, 0.00], [0.58, 1.00]),
+                ([0.00, 0.50], [0.58, 0.50]),
+            ],
+        ),
+        'I' => (
+            0.24,
+            &[
+                ([0.12, 0.00], [0.12, 1.00]),
+                ([0.00, 1.00], [0.24, 1.00]),
+                ([0.00, 0.00], [0.24, 0.00]),
+            ],
+        ),
+        'J' => (
+            0.52,
+            &[
+                ([0.14, 1.00], [0.52, 1.00]),
+                ([0.42, 1.00], [0.42, 0.20]),
+                ([0.42, 0.20], [0.28, 0.00]),
+                ([0.28, 0.00], [0.12, 0.00]),
+                ([0.12, 0.00], [0.00, 0.16]),
+            ],
+        ),
+        'K' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.58, 1.00], [0.00, 0.44]),
+                ([0.18, 0.61], [0.58, 0.00]),
+            ],
+        ),
+        'L' => (
+            0.52,
+            &[([0.00, 1.00], [0.00, 0.00]), ([0.00, 0.00], [0.52, 0.00])],
+        ),
+        'M' => (
+            0.68,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.34, 0.36]),
+                ([0.34, 0.36], [0.68, 1.00]),
+                ([0.68, 1.00], [0.68, 0.00]),
+            ],
+        ),
+        'N' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.58, 0.00]),
+                ([0.58, 0.00], [0.58, 1.00]),
+            ],
+        ),
+        'O' => (
+            0.60,
+            &[
+                ([0.16, 1.00], [0.44, 1.00]),
+                ([0.44, 1.00], [0.60, 0.80]),
+                ([0.60, 0.80], [0.60, 0.20]),
+                ([0.60, 0.20], [0.44, 0.00]),
+                ([0.44, 0.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.00, 0.20]),
+                ([0.00, 0.20], [0.00, 0.80]),
+                ([0.00, 0.80], [0.16, 1.00]),
+            ],
+        ),
+        'P' => (
+            0.56,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.40, 1.00]),
+                ([0.40, 1.00], [0.56, 0.86]),
+                ([0.56, 0.86], [0.56, 0.62]),
+                ([0.56, 0.62], [0.40, 0.48]),
+                ([0.40, 0.48], [0.00, 0.48]),
+            ],
+        ),
+        'Q' => (
+            0.62,
+            &[
+                ([0.16, 1.00], [0.44, 1.00]),
+                ([0.44, 1.00], [0.60, 0.80]),
+                ([0.60, 0.80], [0.60, 0.20]),
+                ([0.60, 0.20], [0.44, 0.00]),
+                ([0.44, 0.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.00, 0.20]),
+                ([0.00, 0.20], [0.00, 0.80]),
+                ([0.00, 0.80], [0.16, 1.00]),
+                ([0.36, 0.26], [0.62, 0.00]),
+            ],
+        ),
+        'R' => (
+            0.58,
+            &[
+                ([0.00, 0.00], [0.00, 1.00]),
+                ([0.00, 1.00], [0.40, 1.00]),
+                ([0.40, 1.00], [0.56, 0.86]),
+                ([0.56, 0.86], [0.56, 0.62]),
+                ([0.56, 0.62], [0.40, 0.48]),
+                ([0.40, 0.48], [0.00, 0.48]),
+                ([0.32, 0.48], [0.58, 0.00]),
+            ],
+        ),
+        'S' => (
+            0.56,
+            &[
+                ([0.54, 0.86], [0.40, 1.00]),
+                ([0.40, 1.00], [0.16, 1.00]),
+                ([0.16, 1.00], [0.02, 0.86]),
+                ([0.02, 0.86], [0.02, 0.66]),
+                ([0.02, 0.66], [0.16, 0.54]),
+                ([0.16, 0.54], [0.42, 0.46]),
+                ([0.42, 0.46], [0.56, 0.34]),
+                ([0.56, 0.34], [0.56, 0.14]),
+                ([0.56, 0.14], [0.40, 0.00]),
+                ([0.40, 0.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.00, 0.14]),
+            ],
+        ),
+        'T' => (
+            0.58,
+            &[([0.00, 1.00], [0.58, 1.00]), ([0.29, 1.00], [0.29, 0.00])],
+        ),
+        'U' => (
+            0.58,
+            &[
+                ([0.00, 1.00], [0.00, 0.20]),
+                ([0.00, 0.20], [0.16, 0.00]),
+                ([0.16, 0.00], [0.42, 0.00]),
+                ([0.42, 0.00], [0.58, 0.20]),
+                ([0.58, 0.20], [0.58, 1.00]),
+            ],
+        ),
+        'V' => (
+            0.60,
+            &[([0.00, 1.00], [0.30, 0.00]), ([0.30, 0.00], [0.60, 1.00])],
+        ),
+        'W' => (
+            0.72,
+            &[
+                ([0.00, 1.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.36, 0.62]),
+                ([0.36, 0.62], [0.56, 0.00]),
+                ([0.56, 0.00], [0.72, 1.00]),
+            ],
+        ),
+        'X' => (
+            0.58,
+            &[([0.00, 1.00], [0.58, 0.00]), ([0.00, 0.00], [0.58, 1.00])],
+        ),
+        'Y' => (
+            0.58,
+            &[
+                ([0.00, 1.00], [0.29, 0.50]),
+                ([0.58, 1.00], [0.29, 0.50]),
+                ([0.29, 0.50], [0.29, 0.00]),
+            ],
+        ),
+        'Z' => (
+            0.56,
+            &[
+                ([0.00, 1.00], [0.56, 1.00]),
+                ([0.56, 1.00], [0.00, 0.00]),
+                ([0.00, 0.00], [0.56, 0.00]),
+            ],
+        ),
+        '0' => (
+            0.58,
+            &[
+                ([0.16, 1.00], [0.42, 1.00]),
+                ([0.42, 1.00], [0.58, 0.80]),
+                ([0.58, 0.80], [0.58, 0.20]),
+                ([0.58, 0.20], [0.42, 0.00]),
+                ([0.42, 0.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.00, 0.20]),
+                ([0.00, 0.20], [0.00, 0.80]),
+                ([0.00, 0.80], [0.16, 1.00]),
+                ([0.10, 0.20], [0.48, 0.80]),
+            ],
+        ),
+        '1' => (
+            0.36,
+            &[
+                ([0.04, 0.78], [0.22, 1.00]),
+                ([0.22, 1.00], [0.22, 0.00]),
+                ([0.00, 0.00], [0.36, 0.00]),
+            ],
+        ),
+        '2' => (
+            0.56,
+            &[
+                ([0.02, 0.80], [0.16, 1.00]),
+                ([0.16, 1.00], [0.42, 1.00]),
+                ([0.42, 1.00], [0.56, 0.82]),
+                ([0.56, 0.82], [0.56, 0.64]),
+                ([0.56, 0.64], [0.00, 0.00]),
+                ([0.00, 0.00], [0.56, 0.00]),
+            ],
+        ),
+        '3' => (
+            0.56,
+            &[
+                ([0.04, 0.84], [0.18, 1.00]),
+                ([0.18, 1.00], [0.42, 1.00]),
+                ([0.42, 1.00], [0.56, 0.84]),
+                ([0.56, 0.84], [0.56, 0.66]),
+                ([0.56, 0.66], [0.38, 0.52]),
+                ([0.20, 0.52], [0.38, 0.52]),
+                ([0.38, 0.52], [0.56, 0.36]),
+                ([0.56, 0.36], [0.56, 0.16]),
+                ([0.56, 0.16], [0.42, 0.00]),
+                ([0.42, 0.00], [0.16, 0.00]),
+                ([0.16, 0.00], [0.00, 0.16]),
+            ],
+        ),
+        '4' => (
+            0.58,
+            &[
+                ([0.44, 0.00], [0.44, 1.00]),
+                ([0.44, 1.00], [0.00, 0.32]),
+                ([0.00, 0.32], [0.58, 0.32]),
+            ],
+        ),
+        '5' => (
+            0.56,
+            &[
+                ([0.54, 1.00], [0.04, 1.00]),
+                ([0.04, 1.00], [0.04, 0.56]),
+                ([0.04, 0.56], [0.40, 0.56]),
+                ([0.40, 0.56], [0.56, 0.40]),
+                ([0.56, 0.40], [0.56, 0.16]),
+                ([0.56, 0.16], [0.40, 0.00]),
+                ([0.40, 0.00], [0.14, 0.00]),
+                ([0.14, 0.00], [0.00, 0.14]),
+            ],
+        ),
+        '6' => (
+            0.56,
+            &[
+                ([0.52, 0.86], [0.38, 1.00]),
+                ([0.38, 1.00], [0.16, 1.00]),
+                ([0.16, 1.00], [0.00, 0.80]),
+                ([0.00, 0.80], [0.00, 0.18]),
+                ([0.00, 0.18], [0.16, 0.00]),
+                ([0.16, 0.00], [0.42, 0.00]),
+                ([0.42, 0.00], [0.56, 0.18]),
+                ([0.56, 0.18], [0.56, 0.40]),
+                ([0.56, 0.40], [0.42, 0.54]),
+                ([0.42, 0.54], [0.00, 0.54]),
+            ],
+        ),
+        '7' => (
+            0.56,
+            &[([0.00, 1.00], [0.56, 1.00]), ([0.56, 1.00], [0.18, 0.00])],
+        ),
+        '8' => (
+            0.56,
+            &[
+                ([0.16, 1.00], [0.40, 1.00]),
+                ([0.40, 1.00], [0.54, 0.86]),
+                ([0.54, 0.86], [0.54, 0.66]),
+                ([0.54, 0.66], [0.40, 0.52]),
+                ([0.40, 0.52], [0.16, 0.52]),
+                ([0.16, 0.52], [0.02, 0.66]),
+                ([0.02, 0.66], [0.02, 0.86]),
+                ([0.02, 0.86], [0.16, 1.00]),
+                ([0.16, 0.52], [0.00, 0.36]),
+                ([0.00, 0.36], [0.00, 0.16]),
+                ([0.00, 0.16], [0.16, 0.00]),
+                ([0.16, 0.00], [0.40, 0.00]),
+                ([0.40, 0.00], [0.56, 0.16]),
+                ([0.56, 0.16], [0.56, 0.36]),
+                ([0.56, 0.36], [0.40, 0.52]),
+            ],
+        ),
+        '9' => (
+            0.56,
+            &[
+                ([0.04, 0.14], [0.18, 0.00]),
+                ([0.18, 0.00], [0.40, 0.00]),
+                ([0.40, 0.00], [0.56, 0.20]),
+                ([0.56, 0.20], [0.56, 0.82]),
+                ([0.56, 0.82], [0.40, 1.00]),
+                ([0.40, 1.00], [0.14, 1.00]),
+                ([0.14, 1.00], [0.00, 0.82]),
+                ([0.00, 0.82], [0.00, 0.60]),
+                ([0.00, 0.60], [0.14, 0.46]),
+                ([0.14, 0.46], [0.56, 0.46]),
+            ],
+        ),
+        '-' => (0.44, &[([0.00, 0.50], [0.44, 0.50])]),
+        '_' => (0.56, &[([0.00, 0.00], [0.56, 0.00])]),
+        '.' => (0.16, &[([0.08, 0.06], [0.08, 0.06])]),
+        '/' => (0.48, &[([0.00, 0.00], [0.48, 1.00])]),
+        '+' => (
+            0.50,
+            &[([0.00, 0.50], [0.50, 0.50]), ([0.25, 0.22], [0.25, 0.78])],
+        ),
+        ':' => (
+            0.16,
+            &[([0.08, 0.24], [0.08, 0.24]), ([0.08, 0.72], [0.08, 0.72])],
+        ),
+        'Ø' => (
+            0.64,
+            &[
+                ([0.18, 0.90], [0.46, 0.90]),
+                ([0.46, 0.90], [0.60, 0.72]),
+                ([0.60, 0.72], [0.60, 0.28]),
+                ([0.60, 0.28], [0.46, 0.10]),
+                ([0.46, 0.10], [0.18, 0.10]),
+                ([0.18, 0.10], [0.04, 0.28]),
+                ([0.04, 0.28], [0.04, 0.72]),
+                ([0.04, 0.72], [0.18, 0.90]),
+                ([0.02, 0.00], [0.62, 1.00]),
+            ],
+        ),
+        _ => (0.42, &[]),
+    }
+}
+
+fn stroke_capsule_polygon(p0: [f64; 2], p1: [f64; 2], half_w: f64) -> Vec<[f64; 2]> {
+    let dx_raw = p1[0] - p0[0];
+    let dy_raw = p1[1] - p0[1];
+    let len = dx_raw.hypot(dy_raw);
+    if len < 1e-6 {
+        let r = half_w * 1.15;
+        let mut pts = Vec::with_capacity(8);
+        for k in 0..8 {
+            let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
+            pts.push([p0[0] + r * ang.cos(), p0[1] + r * ang.sin()]);
+        }
+        return pts;
+    }
+    let dx = dx_raw / len;
+    let dy = dy_raw / len;
+    let px = -dy;
+    let py = dx;
+    let r = half_w;
+    let c = r * 0.866_025_403_784_438_6;
+    let s = r * 0.5;
+    vec![
+        [p0[0] - px * r, p0[1] - py * r],
+        [p1[0] - px * r, p1[1] - py * r],
+        [p1[0] + dx * c - px * s, p1[1] + dy * c - py * s],
+        [p1[0] + dx * c + px * s, p1[1] + dy * c + py * s],
+        [p1[0] + px * r, p1[1] + py * r],
+        [p0[0] + px * r, p0[1] + py * r],
+        [p0[0] - dx * c + px * s, p0[1] - dy * c + py * s],
+        [p0[0] - dx * c - px * s, p0[1] - dy * c - py * s],
+    ]
+}
+
+fn build_text_solids_on_normalized_frame(
+    frame: &PlaneFrame,
+    text: &str,
+    height_mm: f64,
+    extrude_depth_mm: f64,
+    spacing_mm: f64,
+) -> Result<Vec<BrepSolid>, KernelError> {
+    let chars = normalize_engraving_chars(text)?;
+    let stroke_width = (height_mm * 0.14).max(0.2);
+    let half_w = 0.5 * stroke_width;
+    let inner_h = (height_mm - stroke_width).max(height_mm * 0.5);
+    let clear_gap = if spacing_mm > 0.0 {
+        spacing_mm
+    } else {
+        (height_mm * 0.18).max(stroke_width)
+    };
+
+    let mut total_width = 0.0;
+    for (idx, &ch) in chars.iter().enumerate() {
+        let (gw_norm, _) = glyph_strokes(ch);
+        total_width += gw_norm * inner_h + stroke_width;
+        if idx + 1 < chars.len() {
+            total_width += clear_gap;
+        }
+    }
+
+    let x_origin = -0.5 * total_width;
+    let y_origin = -0.5 * height_mm + half_w;
+    let mut cursor_x = x_origin;
+    let mut solids = Vec::new();
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        let (gw_norm, strokes) = glyph_strokes(ch);
+        let glyph_x0 = cursor_x + half_w;
+        for &(a, b) in strokes {
+            let p0 = [glyph_x0 + a[0] * inner_h, y_origin + a[1] * inner_h];
+            let p1 = [glyph_x0 + b[0] * inner_h, y_origin + b[1] * inner_h];
+            let poly = stroke_capsule_polygon(p0, p1, half_w);
+            let solid = BrepSolid::extrude_polygon(*frame, &poly, extrude_depth_mm, false)?;
+            solids.push(solid);
+        }
+        cursor_x += gw_norm * inner_h + stroke_width;
+        if idx + 1 < chars.len() {
+            cursor_x += clear_gap;
+        }
+    }
+
+    if solids.is_empty() {
+        return Err(KernelError {
+            code: KernelErrorCode::InvalidInput,
+            message: "Text produced no renderable stroke geometry".to_string(),
+        });
+    }
+    Ok(solids)
+}
+
+/// Pure-Rust geometric stroke-to-capsule 3D text solid generator on `frame`.
+/// Supports uppercase `A–Z`, digits `0–9`, `-`, `_`, `.`, `/`, `+`, `:`, `Ø`, space (` `),
+/// lowercase `a–z` (uppercased), and German umlauts (`äöüß` -> `AE`/`OE`/`UE`/`SS`).
+pub fn make_text_solids_on_frame(
+    frame: &PlaneFrame,
+    text: &str,
+    height_mm: f64,
+    depth_mm: f64,
+    spacing_mm: f64,
+) -> Result<Vec<BrepSolid>, KernelError> {
+    let norm_frame =
+        validate_and_normalize_text_inputs(frame, text, height_mm, depth_mm, spacing_mm)?;
+    build_text_solids_on_normalized_frame(&norm_frame, text, height_mm, depth_mm, spacing_mm)
 }
 
 #[cfg(test)]
@@ -5332,5 +6044,300 @@ mod tests {
             .expect("2-pt polygon fallback");
         assert!(straight_poly.validate_geometry_report().is_valid);
         assert!((straight_poly.mass_properties().volume_mm3 - 4.0 * 3.0 * 25.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn engrave_and_emboss_text_on_box_changes_volume_accurately() {
+        let base = BrepSolid::make_box([120.0, 20.0, 40.0], [-60.0, -10.0, -20.0])
+            .expect("base box for text");
+        let base_mp = base.mass_properties();
+        assert!((base_mp.volume_mm3 - 96_000.0).abs() < 1.0);
+
+        // Pick top (+Y) planar face frame
+        let mesh = base.tessellate(0.5, 0.5);
+        let top_face = mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top planar face");
+        let frame = base
+            .planar_face_frame(top_face.id)
+            .expect("top planar face frame");
+
+        let embossed = base
+            .engrave_text_on_frame(&frame, "HAINBUCH-5", 8.0, 1.5, 1.2, true)
+            .expect("emboss HAINBUCH-5");
+        assert!(embossed.validate_geometry_report().is_valid);
+        let emboss_mp = embossed.mass_properties();
+        assert_eq!(emboss_mp.num_solids, 1);
+        let added_vol = emboss_mp.volume_mm3 - base_mp.volume_mm3;
+        assert!(
+            added_vol > 10.0,
+            "emboss must add positive text volume, got delta={added_vol}"
+        );
+        assert!(
+            (emboss_mp.bbox_max[1] - 11.5).abs() < 0.05,
+            "emboss top Y should be 11.5, got {}",
+            emboss_mp.bbox_max[1]
+        );
+
+        let engraved = base
+            .engrave_text_on_frame(&frame, "HAINBUCH-5", 8.0, 1.5, 1.2, false)
+            .expect("engrave HAINBUCH-5");
+        assert!(engraved.validate_geometry_report().is_valid);
+        let engrave_mp = engraved.mass_properties();
+        assert_eq!(engrave_mp.num_solids, 1);
+        let removed_vol = base_mp.volume_mm3 - engrave_mp.volume_mm3;
+        assert!(
+            removed_vol > 10.0,
+            "engrave must remove positive text volume, got delta={removed_vol}"
+        );
+        assert!(
+            (engrave_mp.bbox_max[1] - 10.0).abs() < 0.05,
+            "engrave top Y must stay at 10.0, got {}",
+            engrave_mp.bbox_max[1]
+        );
+
+        let vol_diff_ratio = (added_vol - removed_vol).abs() / added_vol.max(removed_vol);
+        assert!(
+            vol_diff_ratio < 0.02,
+            "emboss added ({added_vol}) and engrave removed ({removed_vol}) volumes should match closely"
+        );
+
+        // Verify standalone text solid generator covers full alphabet, digits, umlauts, and symbols
+        for sample in [
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "0123456789",
+            "äöüß ÄÖÜ øØ -_./+:",
+        ] {
+            let sample_solids = make_text_solids_on_frame(&frame, sample, 6.0, 1.0, 0.8)
+                .unwrap_or_else(|e| panic!("standalone text solids failed for '{sample}': {e}"));
+            assert!(!sample_solids.is_empty());
+            for s in &sample_solids {
+                assert!(s.validate_geometry_report().is_valid);
+            }
+        }
+
+        // Validation guards
+        assert_eq!(
+            base.engrave_text_on_frame(&frame, "   ", 8.0, 1.0, 0.5, true)
+                .err()
+                .expect("blank text")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        let long_text = "A".repeat(65);
+        assert_eq!(
+            base.engrave_text_on_frame(&frame, &long_text, 8.0, 1.0, 0.5, true)
+                .err()
+                .expect("overlong text")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            base.engrave_text_on_frame(&frame, "OK", 0.5, 1.0, 0.5, true)
+                .err()
+                .expect("height < 1.0")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            base.engrave_text_on_frame(&frame, "OK", 8.0, 0.01, 0.5, true)
+                .err()
+                .expect("depth < 0.05")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn thicken_face_creates_independent_watertight_plate_and_curved_shell() {
+        // 1) Planar face thickening (one-sided and symmetric both-sides)
+        let bx = BrepSolid::make_box([60.0, 20.0, 40.0], [0.0, 0.0, 0.0]).expect("box");
+        let bx_mesh = bx.tessellate(0.5, 0.5);
+        let top_face = bx_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.9)
+            .expect("top face");
+
+        let plate = bx
+            .thicken_face(top_face.id, 4.0, false)
+            .expect("planar one-sided thicken");
+        assert!(plate.validate_geometry_report().is_valid);
+        let plate_mp = plate.mass_properties();
+        assert_eq!(plate_mp.num_solids, 1);
+        assert!(
+            (plate_mp.volume_mm3 - 60.0 * 40.0 * 4.0).abs() < 1.0,
+            "expected plate volume 9600, got {}",
+            plate_mp.volume_mm3
+        );
+        assert!((plate_mp.bbox_min[1] - 20.0).abs() < 1e-2);
+        assert!((plate_mp.bbox_max[1] - 24.0).abs() < 1e-2);
+
+        let sym_plate = bx
+            .thicken_face(top_face.id, 4.0, true)
+            .expect("planar symmetric thicken");
+        assert!(sym_plate.validate_geometry_report().is_valid);
+        let sym_mp = sym_plate.mass_properties();
+        assert_eq!(sym_mp.num_solids, 1);
+        assert!((sym_mp.volume_mm3 - 60.0 * 40.0 * 4.0).abs() < 1.0);
+        assert!((sym_mp.bbox_min[1] - 18.0).abs() < 1e-2);
+        assert!((sym_mp.bbox_max[1] - 22.0).abs() < 1e-2);
+
+        // 2) Curved cylindrical face thickening (one-sided and symmetric both-sides)
+        let cyl = BrepSolid::make_cylinder(20.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder");
+        let cyl_mesh = cyl.tessellate(0.5, 0.3);
+        let lat_face = cyl_mesh
+            .faces
+            .iter()
+            .find(|f| f.is_cylindrical)
+            .expect("cylindrical lateral face");
+
+        let shell_out = cyl
+            .thicken_face(lat_face.id, 3.0, false)
+            .expect("curved one-sided thicken");
+        assert!(shell_out.validate_geometry_report().is_valid);
+        let out_mp = shell_out.mass_properties();
+        assert_eq!(out_mp.num_solids, 1);
+        let expected_out_vol = std::f64::consts::PI * (23.0_f64.powi(2) - 20.0_f64.powi(2)) * 40.0;
+        let out_rel_err = (out_mp.volume_mm3 - expected_out_vol).abs() / expected_out_vol;
+        assert!(
+            out_rel_err < 0.02,
+            "curved shell volume mismatch: expected={expected_out_vol}, got={}, rel_err={out_rel_err}",
+            out_mp.volume_mm3
+        );
+
+        let shell_sym = cyl
+            .thicken_face(lat_face.id, 3.0, true)
+            .expect("curved symmetric thicken");
+        assert!(shell_sym.validate_geometry_report().is_valid);
+        let sym_cyl_mp = shell_sym.mass_properties();
+        assert_eq!(sym_cyl_mp.num_solids, 1);
+        let expected_sym_vol = std::f64::consts::PI * (21.5_f64.powi(2) - 18.5_f64.powi(2)) * 40.0;
+        let sym_rel_err = (sym_cyl_mp.volume_mm3 - expected_sym_vol).abs() / expected_sym_vol;
+        assert!(
+            sym_rel_err < 0.02,
+            "curved symmetric shell volume mismatch: expected={expected_sym_vol}, got={}, rel_err={sym_rel_err}",
+            sym_cyl_mp.volume_mm3
+        );
+
+        // 3) Conical curved face thickening
+        let cone = BrepSolid::loft_circles(PlaneFrame::top(), &[0.0, 30.0], &[20.0, 10.0], true)
+            .expect("frustum cone");
+        let cone_mesh = cone.tessellate(0.5, 0.3);
+        let cone_face = cone_mesh
+            .faces
+            .iter()
+            .find(|f| !f.is_planar)
+            .expect("conical lateral face");
+        let cone_shell = cone
+            .thicken_face(cone_face.id, 2.0, false)
+            .expect("conical curved face thicken");
+        assert!(cone_shell.validate_geometry_report().is_valid);
+        assert_eq!(cone_shell.mass_properties().num_solids, 1);
+
+        // 4) Invalid face ID and thickness guards
+        assert_eq!(
+            bx.thicken_face(0, 2.0, false)
+                .err()
+                .expect("face_id 0")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            bx.thicken_face(999, 2.0, false)
+                .err()
+                .expect("face_id OOB")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            bx.thicken_face(top_face.id, -1.0, false)
+                .err()
+                .expect("negative thickness")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn fill_boundary_patch_builds_planar_and_warped_3d_solid_patches() {
+        // 1) Coplanar 3D boundary loop -> exact analytical planar patch extruded by thickness
+        let planar_loop = [
+            [0.0, 5.0, 0.0],
+            [40.0, 5.0, 0.0],
+            [40.0, 5.0, 30.0],
+            [0.0, 5.0, 30.0],
+        ];
+        let planar_patch =
+            BrepSolid::fill_boundary_patch(&planar_loop, 3.0).expect("planar fill patch");
+        assert!(planar_patch.validate_geometry_report().is_valid);
+        let planar_mp = planar_patch.mass_properties();
+        assert_eq!(planar_mp.num_solids, 1);
+        assert!(
+            (planar_mp.volume_mm3 - 40.0 * 30.0 * 3.0).abs() < 1.0,
+            "expected planar patch volume 3600, got {}",
+            planar_mp.volume_mm3
+        );
+
+        // 2) Warped non-planar 3D saddle loop -> Coons/plate filling surface thickened into solid
+        let warped_loop = [
+            [0.0, 0.0, 0.0],
+            [40.0, 6.0, 0.0],
+            [40.0, 0.0, 30.0],
+            [0.0, 6.0, 30.0],
+        ];
+        let warped_patch =
+            BrepSolid::fill_boundary_patch(&warped_loop, 2.5).expect("warped 3D fill patch");
+        assert!(warped_patch.validate_geometry_report().is_valid);
+        let warped_mp = warped_patch.mass_properties();
+        assert_eq!(warped_mp.num_solids, 1);
+        let approx_vol = 40.0 * 30.0 * 2.5;
+        let rel_err = (warped_mp.volume_mm3 - approx_vol).abs() / approx_vol;
+        assert!(
+            rel_err < 0.12,
+            "warped 3D patch volume mismatch: approx={approx_vol}, got={}, rel_err={rel_err}",
+            warped_mp.volume_mm3
+        );
+        let warped_mesh = warped_patch.tessellate(0.5, 0.3);
+        assert!(
+            warped_mesh.faces.iter().any(|f| !f.is_planar),
+            "warped 3D fill patch must contain non-planar freeform surface faces"
+        );
+
+        // 3) Input validation checks
+        assert_eq!(
+            BrepSolid::fill_boundary_patch(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], 2.0)
+                .err()
+                .expect("< 3 points")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            BrepSolid::fill_boundary_patch(
+                &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                2.0
+            )
+            .err()
+            .expect("collinear points")
+            .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            BrepSolid::fill_boundary_patch(&planar_loop, 0.01)
+                .err()
+                .expect("thickness < 0.05")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            BrepSolid::fill_boundary_patch(&planar_loop, 600.0)
+                .err()
+                .expect("thickness > 500")
+                .code,
+            KernelErrorCode::InvalidInput
+        );
     }
 }

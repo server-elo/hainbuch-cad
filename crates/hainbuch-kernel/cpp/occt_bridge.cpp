@@ -33,6 +33,8 @@
 #include <BRepLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepOffsetAPI_DraftAngle.hxx>
+#include <BRepOffsetAPI_MakeFilling.hxx>
+#include <BRepOffsetAPI_MakeOffsetShape.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
 #include <BRepOffsetAPI_MakePipeShell.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
@@ -1845,6 +1847,394 @@ std::unique_ptr<ShapeHandle> apply_shell(
         return finalize_solid(mk.Shape(), "Shell");
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Shell error: ") + occt_err_msg(ex));
+    }
+}
+
+static TopoDS_Shape promote_shell_to_solid_if_needed(const TopoDS_Shape& in) {
+    if (in.IsNull() || has_any_solid(in)) {
+        return in;
+    }
+    TopExp_Explorer sexp(in, TopAbs_SHELL);
+    if (sexp.More()) {
+        TopoDS_Shell shell = TopoDS::Shell(sexp.Current());
+        BRepBuilderAPI_MakeSolid mk_solid(shell);
+        if (mk_solid.IsDone() && !mk_solid.Solid().IsNull()) {
+            return mk_solid.Solid();
+        }
+    }
+    return in;
+}
+
+static std::unique_ptr<ShapeHandle> thicken_curved_face_one_side(
+    const TopoDS_Face& target_face,
+    double offset_mm) {
+    std::string last_err;
+
+    // Primary path: MakeThickSolidByJoin (BRepOffset_Skin, GeomAbs_Arc)
+    try {
+        TopTools_ListOfShape empty_closing;
+        BRepOffsetAPI_MakeThickSolid mk;
+        mk.MakeThickSolidByJoin(
+            target_face,
+            empty_closing,
+            offset_mm,
+            1e-3,
+            BRepOffset_Skin,
+            Standard_False,
+            Standard_False,
+            GeomAbs_Arc);
+        if (mk.IsDone() && !mk.Shape().IsNull()) {
+            TopoDS_Shape res = promote_shell_to_solid_if_needed(mk.Shape());
+            return finalize_solid(res, "ThickenFaceCurvedJoin");
+        }
+    } catch (const Standard_Failure& ex) {
+        last_err = occt_err_msg(ex);
+    } catch (const std::runtime_error& ex) {
+        last_err = ex.what();
+    }
+
+    // Fallback path: MakeThickSolidBySimple (handles single faces / seams cleanly)
+    try {
+        BRepOffsetAPI_MakeThickSolid mk_simple;
+        mk_simple.MakeThickSolidBySimple(target_face, offset_mm);
+        if (mk_simple.IsDone() && !mk_simple.Shape().IsNull()) {
+            TopoDS_Shape res = promote_shell_to_solid_if_needed(mk_simple.Shape());
+            return finalize_solid(res, "ThickenFaceCurvedSimple");
+        }
+    } catch (const Standard_Failure& ex) {
+        if (last_err.empty()) {
+            last_err = occt_err_msg(ex);
+        }
+    } catch (const std::runtime_error& ex) {
+        if (last_err.empty()) {
+            last_err = ex.what();
+        }
+    }
+
+    throw std::runtime_error(
+        "E_OPERATION_FAILED|ThickenFace curved surface thickening failed" +
+        (last_err.empty() ? std::string("") : std::string(": ") + last_err));
+}
+
+static bool offset_single_face_shape(
+    const TopoDS_Face& target_face,
+    double offset_mm,
+    TopoDS_Face& out_face) {
+    try {
+        BRepOffsetAPI_MakeOffsetShape mk;
+        mk.PerformByJoin(
+            target_face,
+            offset_mm,
+            1e-3,
+            BRepOffset_Skin,
+            Standard_False,
+            Standard_False,
+            GeomAbs_Arc);
+        if (mk.IsDone() && !mk.Shape().IsNull()) {
+            if (mk.Shape().ShapeType() == TopAbs_FACE) {
+                out_face = TopoDS::Face(mk.Shape());
+                return true;
+            }
+            TopExp_Explorer exp(mk.Shape(), TopAbs_FACE);
+            if (exp.More()) {
+                out_face = TopoDS::Face(exp.Current());
+                return true;
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+
+    try {
+        BRepOffsetAPI_MakeOffsetShape mk_simple;
+        mk_simple.PerformBySimple(target_face, offset_mm);
+        if (mk_simple.IsDone() && !mk_simple.Shape().IsNull()) {
+            if (mk_simple.Shape().ShapeType() == TopAbs_FACE) {
+                out_face = TopoDS::Face(mk_simple.Shape());
+                return true;
+            }
+            TopExp_Explorer exp(mk_simple.Shape(), TopAbs_FACE);
+            if (exp.More()) {
+                out_face = TopoDS::Face(exp.Current());
+                return true;
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+
+    return false;
+}
+
+std::unique_ptr<ShapeHandle> thicken_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double thickness_mm,
+    bool both_sides) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|ThickenFace: Quellgeometrie ist leer");
+    }
+    if (!is_valid_pos(thickness_mm, 1e-4)) {
+        throw std::runtime_error("E_INVALID_INPUT|ThickenFace thickness_mm must be finite and > 1e-4");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (!valid_map_id(face_id, face_map)) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|ThickenFace: face_id " + std::to_string(face_id) +
+                " out of bounds (1..=" + std::to_string(safe_map_extent(face_map)) + ")");
+        }
+        const TopoDS_Face& orig_face = TopoDS::Face(face_map(static_cast<int>(face_id)));
+        BRepBuilderAPI_Copy fcopy(orig_face, Standard_True);
+        TopoDS_Face base_face = (fcopy.IsDone() && !fcopy.Shape().IsNull())
+            ? TopoDS::Face(fcopy.Shape())
+            : orig_face;
+
+        BRepAdaptor_Surface surf(base_face, Standard_True);
+        if (surf.GetType() == GeomAbs_Plane) {
+            gp_Dir n = surf.Plane().Axis().Direction();
+            if (base_face.Orientation() == TopAbs_REVERSED) {
+                n.Reverse();
+            }
+            gp_Vec nvec(n);
+            TopoDS_Shape start_face = base_face;
+            if (both_sides) {
+                gp_Trsf shift;
+                shift.SetTranslation(nvec * (-0.5 * thickness_mm));
+                BRepBuilderAPI_Transform xf(base_face, shift, Standard_True);
+                if (!xf.IsDone() || xf.Shape().IsNull()) {
+                    throw std::runtime_error("E_OPERATION_FAILED|ThickenFace planar symmetric shift failed");
+                }
+                start_face = xf.Shape();
+            }
+            BRepPrimAPI_MakePrism prism(start_face, nvec * thickness_mm, Standard_True);
+            prism.Build();
+            if (!prism.IsDone() || prism.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|ThickenFace planar MakePrism failed");
+            }
+            return finalize_solid(prism.Shape(), "ThickenFacePlanar");
+        }
+
+        // Curved / cylindrical / conical / spherical / freeform face
+        if (!both_sides) {
+            return thicken_curved_face_one_side(base_face, thickness_mm);
+        }
+
+        // Symmetric curved thickening: shift face by -thickness/2 then thicken by +thickness.
+        TopoDS_Face shifted_face;
+        if (offset_single_face_shape(base_face, -0.5 * thickness_mm, shifted_face)) {
+            try {
+                return thicken_curved_face_one_side(shifted_face, thickness_mm);
+            } catch (const std::runtime_error&) {
+            }
+        }
+        // Fallback: thicken both half-sides independently and fuse.
+        auto pos_half = thicken_curved_face_one_side(base_face, 0.5 * thickness_mm);
+        auto neg_half = thicken_curved_face_one_side(base_face, -0.5 * thickness_mm);
+        return run_boolean_with_healing<BRepAlgoAPI_Fuse>(
+            pos_half->shape, neg_half->shape, "ThickenFaceCurvedBothSides");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT ThickenFace error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
+    rust::Slice<const double> flat_xyz,
+    double thickness_mm) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (flat_xyz.size() < 9 || (flat_xyz.size() % 3) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|FillBoundaryPatch requires at least 3 3D boundary points");
+    }
+    if (!std::isfinite(thickness_mm) || thickness_mm < 0.05 || thickness_mm > 500.0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|FillBoundaryPatch thickness_mm must be finite and in [0.05, 500.0]");
+    }
+    try {
+        const size_t raw_n = flat_xyz.size() / 3;
+        std::vector<gp_Pnt> pts;
+        pts.reserve(raw_n);
+        for (size_t i = 0; i < raw_n; ++i) {
+            double x = flat_xyz[3 * i];
+            double y = flat_xyz[3 * i + 1];
+            double z = flat_xyz[3 * i + 2];
+            if (!is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z)) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|FillBoundaryPatch contains non-finite or out-of-range coordinates");
+            }
+            gp_Pnt p(x, y, z);
+            if (pts.empty() || pts.back().Distance(p) > 1e-5) {
+                pts.push_back(p);
+            }
+        }
+        while (pts.size() > 1 && pts.front().Distance(pts.back()) <= 1e-5) {
+            pts.pop_back();
+        }
+        if (pts.size() < 3) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|FillBoundaryPatch requires at least 3 distinct 3D boundary points");
+        }
+
+        // Compute Newell normal and verify non-collinearity
+        double nx = 0.0, ny = 0.0, nz = 0.0;
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        double min_x = pts[0].X(), max_x = pts[0].X();
+        double min_y = pts[0].Y(), max_y = pts[0].Y();
+        double min_z = pts[0].Z(), max_z = pts[0].Z();
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const gp_Pnt& a = pts[i];
+            const gp_Pnt& b = pts[(i + 1) % pts.size()];
+            nx += (a.Y() - b.Y()) * (a.Z() + b.Z());
+            ny += (a.Z() - b.Z()) * (a.X() + b.X());
+            nz += (a.X() - b.X()) * (a.Y() + b.Y());
+            cx += a.X();
+            cy += a.Y();
+            cz += a.Z();
+            min_x = std::min(min_x, a.X());
+            max_x = std::max(max_x, a.X());
+            min_y = std::min(min_y, a.Y());
+            max_y = std::max(max_y, a.Y());
+            min_z = std::min(min_z, a.Z());
+            max_z = std::max(max_z, a.Z());
+        }
+        gp_Pnt centroid(
+            cx / static_cast<double>(pts.size()),
+            cy / static_cast<double>(pts.size()),
+            cz / static_cast<double>(pts.size()));
+        double diag = std::sqrt(
+            (max_x - min_x) * (max_x - min_x) +
+            (max_y - min_y) * (max_y - min_y) +
+            (max_z - min_z) * (max_z - min_z));
+
+        double max_cross = 0.0;
+        gp_Vec fallback_normal(0.0, 0.0, 0.0);
+        for (size_t i = 1; i + 1 < pts.size(); ++i) {
+            gp_Vec v1(pts[0], pts[i]);
+            gp_Vec v2(pts[0], pts[i + 1]);
+            gp_Vec cr = v1.Crossed(v2);
+            double mag = cr.Magnitude();
+            if (mag > max_cross) {
+                max_cross = mag;
+                fallback_normal = cr;
+            }
+        }
+        if (max_cross < 1e-6) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|FillBoundaryPatch: boundary points are collinear or degenerate");
+        }
+
+        gp_Vec newell(nx, ny, nz);
+        gp_Vec ref_normal = (newell.Magnitude() >= 1e-6) ? newell : fallback_normal;
+        ref_normal.Normalize();
+
+        double max_plane_dev = 0.0;
+        for (const auto& p : pts) {
+            double dev = std::abs(gp_Vec(centroid, p).Dot(ref_normal));
+            if (dev > max_plane_dev) {
+                max_plane_dev = dev;
+            }
+        }
+        const bool is_coplanar = (max_plane_dev <= std::max(1e-4, diag * 1e-5));
+
+        if (is_coplanar) {
+            BRepBuilderAPI_MakePolygon poly;
+            for (const auto& p : pts) {
+                poly.Add(p);
+            }
+            poly.Close();
+            if (!poly.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: OCCT MakePolygon failed");
+            }
+            BRepBuilderAPI_MakeFace mk_face(poly.Wire(), Standard_True);
+            if (!mk_face.IsDone() || mk_face.Face().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: OCCT MakeFace failed");
+            }
+            TopoDS_Face face = mk_face.Face();
+            gp_Vec extrude_dir = ref_normal;
+            BRepAdaptor_Surface surf(face, Standard_True);
+            if (surf.GetType() == GeomAbs_Plane) {
+                gp_Dir fn = surf.Plane().Axis().Direction();
+                if (face.Orientation() == TopAbs_REVERSED) {
+                    fn.Reverse();
+                }
+                extrude_dir = gp_Vec(fn);
+            }
+            BRepPrimAPI_MakePrism prism(face, extrude_dir * thickness_mm, Standard_True);
+            prism.Build();
+            if (!prism.IsDone() || prism.Shape().IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: planar MakePrism failed");
+            }
+            return finalize_solid(prism.Shape(), "FillBoundaryPatchPlanar");
+        }
+
+        // Non-planar 3D boundary: Coons/plate filling surface via BRepOffsetAPI_MakeFilling
+        BRepOffsetAPI_MakeFilling filler(
+            3, 15, 2, Standard_False, 1e-4, 1e-3, 0.01, 0.1, 8, 9);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const gp_Pnt& a = pts[i];
+            const gp_Pnt& b = pts[(i + 1) % pts.size()];
+            BRepBuilderAPI_MakeEdge mk_edge(a, b);
+            if (!mk_edge.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: OCCT MakeEdge failed");
+            }
+            filler.Add(mk_edge.Edge(), GeomAbs_C0, Standard_True);
+        }
+        filler.Build();
+        if (!filler.IsDone() || filler.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: OCCT MakeFilling failed");
+        }
+        TopoDS_Shape filled_shape = filler.Shape();
+        TopoDS_Face patch_face;
+        if (filled_shape.ShapeType() == TopAbs_FACE) {
+            patch_face = TopoDS::Face(filled_shape);
+        } else {
+            TopExp_Explorer fexp(filled_shape, TopAbs_FACE);
+            if (!fexp.More()) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|FillBoundaryPatch: MakeFilling produced no face");
+            }
+            patch_face = TopoDS::Face(fexp.Current());
+        }
+
+        // Compute mean surface normal on a 5x5 interior UV grid
+        BRepAdaptor_Surface surf(patch_face, Standard_True);
+        double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+        BRepTools::UVBounds(patch_face, umin, umax, vmin, vmax);
+        gp_Vec sum_n(0.0, 0.0, 0.0);
+        if (std::isfinite(umin) && std::isfinite(umax) &&
+            std::isfinite(vmin) && std::isfinite(vmax) &&
+            (umax - umin) > 1e-9 && (vmax - vmin) > 1e-9) {
+            constexpr int GRID = 5;
+            for (int iu = 1; iu <= GRID; ++iu) {
+                double u = umin + (umax - umin) * (static_cast<double>(iu) / (GRID + 1));
+                for (int iv = 1; iv <= GRID; ++iv) {
+                    double v = vmin + (vmax - vmin) * (static_cast<double>(iv) / (GRID + 1));
+                    gp_Pnt p;
+                    gp_Vec du, dv;
+                    surf.D1(u, v, p, du, dv);
+                    gp_Vec n_uv = du.Crossed(dv);
+                    if (patch_face.Orientation() == TopAbs_REVERSED) {
+                        n_uv.Reverse();
+                    }
+                    double m = n_uv.Magnitude();
+                    if (std::isfinite(m) && m > 1e-12) {
+                        sum_n += n_uv * (1.0 / m);
+                    }
+                }
+            }
+        }
+        gp_Vec mean_normal = (sum_n.Magnitude() > 1e-6) ? sum_n : ref_normal;
+        mean_normal.Normalize();
+
+        BRepPrimAPI_MakePrism prism(patch_face, mean_normal * thickness_mm, Standard_True);
+        prism.Build();
+        if (!prism.IsDone() || prism.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|FillBoundaryPatch: 3D MakePrism failed");
+        }
+        return finalize_solid(prism.Shape(), "FillBoundaryPatch3D");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT FillBoundaryPatch error: ") + occt_err_msg(ex));
     }
 }
 

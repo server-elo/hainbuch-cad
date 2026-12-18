@@ -168,6 +168,16 @@ std::unique_ptr<ShapeHandle> apply_shell(
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness);
 
+std::unique_ptr<ShapeHandle> thicken_face_shape(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double thickness_mm,
+    bool both_sides);
+
+std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
+    rust::Slice<const double> flat_xyz,
+    double thickness_mm);
+
 std::unique_ptr<ShapeHandle> make_loft_circles(
     double ox, double oy, double oz,
     double ux, double uy, double uz,

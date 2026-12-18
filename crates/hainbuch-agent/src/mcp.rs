@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 26 full-lifecycle typed CAD/DFM/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 28 full-lifecycle typed CAD/Blech/Normteile/DFM/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -188,10 +188,18 @@ impl McpServer {
                 .and_then(|v| v.as_str())
                 .map(|p| p.to_ascii_lowercase().ends_with(".hcasm"))
                 .unwrap_or(false);
-        if tool_name == "cad_assembly_run" || opened_hcasm {
+        let toolbox_assembly_add = tool_name == "cad_toolbox"
+            && arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|a| a.eq_ignore_ascii_case("add_to_assembly"))
+                .unwrap_or(false);
+        if tool_name == "cad_assembly_run" || opened_hcasm || toolbox_assembly_add {
             if let Some(ref asm) = self.session.last_assembly {
                 let event_label = if opened_hcasm {
                     "cad_open:hcasm".to_string()
+                } else if toolbox_assembly_add {
+                    "cad_toolbox:add_to_assembly".to_string()
                 } else if let Some(mode) = arguments.get("mode").and_then(|v| v.as_str()) {
                     format!("cad_assembly_run:{mode}")
                 } else {
@@ -216,6 +224,12 @@ impl McpServer {
             }
             return;
         }
+        let toolbox_create_part = tool_name == "cad_toolbox"
+            && arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|a| a.eq_ignore_ascii_case("create_part"))
+                .unwrap_or(false);
         let mutates_doc = matches!(
             tool_name,
             "cad_new_part"
@@ -226,17 +240,19 @@ impl McpServer {
                 | "cad_add_feature"
                 | "cad_edit_feature"
                 | "cad_direct_edit"
+                | "cad_sheet_metal"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
-        ) || (tool_name == "cad_design_table"
-            && matches!(
-                arguments.get("action").and_then(|v| v.as_str()),
-                Some("import_csv" | "activate")
-            ));
+        ) || toolbox_create_part
+            || (tool_name == "cad_design_table"
+                && matches!(
+                    arguments.get("action").and_then(|v| v.as_str()),
+                    Some("import_csv" | "activate")
+                ));
         if !mutates_doc {
             return;
         }
-        let fit_camera = matches!(tool_name, "cad_new_part" | "cad_open");
+        let fit_camera = matches!(tool_name, "cad_new_part" | "cad_open") || toolbox_create_part;
         let event_label = if let Some(kind) = arguments.get("type").and_then(|v| v.as_str()) {
             format!("{tool_name}:{kind}")
         } else if let Some(action) = arguments.get("action").and_then(|v| v.as_str()) {
@@ -539,7 +555,14 @@ fn add_feature_schema_properties() -> Value {
         "thread_designation": { "type": "string", "description": "Optional ISO thread designation for hole_wizard (e.g. 'M8')" },
         "countersink_dia_mm": { "type": "number", "description": "Optional conical countersink diameter for hole_wizard" },
         "countersink_angle_deg": { "type": "number", "default": 90.0 },
-        "modeled_thread_3d": { "type": "boolean", "default": false }
+        "modeled_thread_3d": { "type": "boolean", "default": false },
+        "text": { "type": "string", "description": "Engraving/embossing text string for type='text_engrave' (A-Z, 0-9, -, _, ., /, +, :, Ø)" },
+        "height_mm": { "type": "number", "description": "Text glyph height in mm for type='text_engrave'" },
+        "spacing_mm": { "type": "number", "description": "Character spacing in mm for type='text_engrave'" },
+        "emboss": { "type": "boolean", "default": false, "description": "true = raised 3D emboss, false = cut 3D engrave" },
+        "plane_feature_id": { "type": "integer", "description": "Optional RefPlane feature ID for type='text_engrave'" },
+        "both_sides": { "type": "boolean", "default": false, "description": "Symmetric thickening on both sides for type='thicken_surface'" },
+        "boundary_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Closed 3D boundary loop points [[x,y,z], ...] for type='fill_patch'" }
     });
     if let Value::Object(m) = core_props {
         props.extend(m);
@@ -550,7 +573,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 26 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 28 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -688,7 +711,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -849,7 +872,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_drawing_annotate",
-            "description": "Add manual manufacturing dimensions, ISO datum tags, or GD&T feature-control callouts to the active DrawingDocument and inspect SHA-256 fingerprint & approval status before exporting SVG/PDF/DXF.",
+            "description": "Configure ISO 216 sheet format (A4..A0, landscape/portrait), automatic hole table, detail views, auxiliary views, manual manufacturing dimensions, ISO datum tags, and all 12 ISO-GPS GD&T feature-control callouts on the active DrawingDocument and inspect SHA-256 fingerprint & approval status before exporting SVG/PDF/DXF.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -859,7 +882,35 @@ pub fn tool_definitions() -> Value {
                     "revision": { "type": "string" },
                     "surface_finish": { "type": "string" },
                     "general_tolerance": { "type": "string" },
-                    "sheet_size": { "type": "string", "enum": ["A4", "A3"] },
+                    "sheet_size": { "type": "string", "enum": ["A4", "A3", "A2", "A1", "A0"] },
+                    "orientation": { "type": "string", "enum": ["landscape", "portrait"] },
+                    "show_hole_table": { "type": "boolean" },
+                    "detail_views": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["center_u_mm", "center_v_mm", "radius_mm"],
+                            "properties": {
+                                "label": { "type": "string" },
+                                "source_view": { "type": "string", "default": "Front" },
+                                "center_u_mm": { "type": "number" },
+                                "center_v_mm": { "type": "number" },
+                                "radius_mm": { "type": "number" },
+                                "zoom_scale": { "type": "number", "default": 2.0 }
+                            }
+                        }
+                    },
+                    "auxiliary_views": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["direction"],
+                            "properties": {
+                                "label": { "type": "string" },
+                                "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    },
                     "manual_dimensions": {
                         "type": "array",
                         "items": {
@@ -896,7 +947,15 @@ pub fn tool_definitions() -> Value {
                             "type": "object",
                             "required": ["symbol", "tolerance_mm"],
                             "properties": {
-                                "symbol": { "type": "string", "enum": ["flatness", "parallelism", "perpendicularity", "concentricity", "runout", "position"] },
+                                "symbol": {
+                                    "type": "string",
+                                    "enum": [
+                                        "straightness", "flatness", "circularity", "cylindricity",
+                                        "profile_line", "profile_surface", "parallelism",
+                                        "perpendicularity", "angularity", "position",
+                                        "concentricity", "runout"
+                                    ]
+                                },
                                 "tolerance_mm": { "type": "number" },
                                 "datum": { "type": "string" },
                                 "note": { "type": "string" }
@@ -908,7 +967,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_generate_drawing",
-            "description": "Generate a 2D HLR engineering drawing (front, top, right, iso, optional OCCT section view) and export to SVG, PDF, or DXF.",
+            "description": "Generate a 2D HLR engineering drawing (ISO A4..A0 landscape/portrait, front/top/right/iso, optional OCCT section view, detail views, auxiliary views, automatic DIN hole table) and export to SVG, PDF, or DXF.",
             "inputSchema": {
                 "type": "object",
                 "required": ["output_path"],
@@ -918,9 +977,37 @@ pub fn tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "part_number": { "type": "string" },
                     "revision": { "type": "string" },
-                    "sheet_size": { "type": "string", "enum": ["A4", "A3"], "default": "A4" },
+                    "sheet_size": { "type": "string", "enum": ["A4", "A3", "A2", "A1", "A0"], "default": "A4" },
+                    "orientation": { "type": "string", "enum": ["landscape", "portrait"], "default": "landscape" },
                     "include_section_view": { "type": "boolean", "default": true },
-                    "show_hidden_lines": { "type": "boolean", "default": true }
+                    "show_hidden_lines": { "type": "boolean", "default": true },
+                    "show_hole_table": { "type": "boolean", "default": false },
+                    "detail_views": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["center_u_mm", "center_v_mm", "radius_mm"],
+                            "properties": {
+                                "label": { "type": "string" },
+                                "source_view": { "type": "string", "default": "Front" },
+                                "center_u_mm": { "type": "number" },
+                                "center_v_mm": { "type": "number" },
+                                "radius_mm": { "type": "number" },
+                                "zoom_scale": { "type": "number", "default": 2.0 }
+                            }
+                        }
+                    },
+                    "auxiliary_views": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["direction"],
+                            "properties": {
+                                "label": { "type": "string" },
+                                "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    }
                 }
             }
         }),
@@ -1041,6 +1128,78 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "cad_sheet_metal",
+            "description": "Create or add a parametric DIN 6935 sheet-metal part (Blechbauteil) with true 3D bent flanges and laser-cut holes, compute its exact 2D FlatPattern2D unfolding (bend allowance/deduction, bend lines, blank area), and optionally export industrial Laser-DXF (CUT_OUTER, CUT_HOLES, BEND_UP, BEND_DOWN, BEND_TEXT) and SVG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "default": "Blechbauteil" },
+                    "sample_bracket": { "type": "boolean", "default": false, "description": "Initialize from 100x60x2 mm steel U-bracket sample before applying overrides" },
+                    "base_width_mm": { "type": "number", "default": 100.0 },
+                    "base_depth_mm": { "type": "number", "default": 60.0 },
+                    "thickness_mm": { "type": "number", "default": 2.0 },
+                    "bend_radius_mm": { "type": "number", "default": 2.0 },
+                    "k_factor": { "type": "number", "default": 0.44, "minimum": 0.05, "maximum": 0.95 },
+                    "relief_width_mm": { "type": "number", "default": 2.0 },
+                    "relief_depth_mm": { "type": "number", "default": 2.0 },
+                    "flanges": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["edge", "length_mm"],
+                            "properties": {
+                                "edge": { "type": "string", "enum": ["pos_x", "neg_x", "pos_z", "neg_z"] },
+                                "length_mm": { "type": "number" },
+                                "angle_deg": { "type": "number", "default": 90.0 },
+                                "direction": { "type": "string", "enum": ["up", "down"], "default": "up" },
+                                "bend_radius_mm": { "type": "number" },
+                                "relief_width_mm": { "type": "number" },
+                                "relief_depth_mm": { "type": "number" }
+                            }
+                        }
+                    },
+                    "holes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["x_mm", "z_mm", "diameter_mm"],
+                            "properties": {
+                                "x_mm": { "type": "number" },
+                                "z_mm": { "type": "number" },
+                                "diameter_mm": { "type": "number" }
+                            }
+                        }
+                    },
+                    "dxf_out_path": { "type": "string", "description": "Optional sandbox-checked output path for Laser-DXF flat pattern" },
+                    "svg_out_path": { "type": "string", "description": "Optional sandbox-checked output path for SVG flat pattern" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "auto_rollback_on_error": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_toolbox",
+            "description": "Parametric DIN/ISO Standard Parts Toolbox (Normteile): list the catalog or generate editable 3D parts / assembly components for DIN 912 (socket screw), DIN 933 (hex bolt), DIN 934 (hex nut), DIN 125 (washer), DIN 7 (dowel pin), and DIN 625 (deep groove ball bearing).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create_part", "add_to_assembly"] },
+                    "family": { "type": "string", "enum": ["din912", "din933", "din934", "din125", "din7", "din625"] },
+                    "metric_size": { "description": "Metric nominal size for DIN 912/933/934/125 (3..24 or 'M8')" },
+                    "length_mm": { "type": "number", "description": "Length in mm for DIN 912, DIN 933, or DIN 7" },
+                    "diameter_mm": { "type": "number", "description": "Pin diameter in mm for DIN 7" },
+                    "code": { "type": "string", "description": "Bearing code for DIN 625 (608..6210)" },
+                    "name": { "type": "string", "description": "Optional custom part or component name" },
+                    "part_number": { "type": "string", "description": "Optional BOM part number for add_to_assembly" },
+                    "material": { "type": "string" },
+                    "translation_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "fixed": { "type": "boolean", "default": false }
+                }
+            }
+        }),
     ])
 }
 
@@ -1071,7 +1230,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 28);
 
         // 2. Create new empty part
         let r = srv
@@ -1295,7 +1454,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 26 unique tools in tools/list
+        // 1. Verify all 28 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -1305,10 +1464,10 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 28);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 26, "all 26 tool names must be unique");
+        assert_eq!(names.len(), 28, "all 28 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -2373,7 +2532,7 @@ mod tests {
     fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
         let mut srv = McpServer::default();
 
-        // 0. Confirm tools/list exposes all 26 tools including the v4.2+ tools
+        // 0. Confirm tools/list exposes all 28 tools including the v5.0 tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2383,7 +2542,7 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 28);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
@@ -2687,7 +2846,7 @@ DN140_Big,140,24,Aluminum6061
     fn mcp_v44_direct_edit_move_split_delete_and_deep_heal() {
         let mut srv = McpServer::default();
 
-        // Verify 26 MCP tools including cad_direct_edit
+        // Verify 28 MCP tools including cad_direct_edit
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2697,7 +2856,7 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 28);
         assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
 
         // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
@@ -3310,5 +3469,221 @@ DN140_Big,140,24,Aluminum6061
             spring_vol > 400.0 && spring_vol < 1_000.0,
             "unexpected helical spring volume: {spring_vol}"
         );
+    }
+
+    #[test]
+    fn mcp_e2e_v500_wave_a_sheet_metal_toolbox_text_engrave_and_28_tools() {
+        let mut srv = McpServer::default();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hainbuch_mcp_v500_wave_a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        srv.session.set_workspace_root(Some(tmp_dir.clone()));
+
+        // 1. Verify exactly 28 unique MCP tools including cad_sheet_metal and cad_toolbox
+        let list = srv
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("tools/list");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 28);
+        let names: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 28);
+        assert!(names.contains("cad_sheet_metal"));
+        assert!(names.contains("cad_toolbox"));
+
+        // 2. cad_sheet_metal with 2 flanges, 2 holes, and Laser-DXF export inside workspace sandbox
+        let dxf_path = tmp_dir.join("bracket_flat.dxf");
+        let (r_sm, p_sm) = call_json(
+            &mut srv,
+            2,
+            "cad_sheet_metal",
+            json!({
+                "name": "Hainbuch-Blechwinkel",
+                "base_width_mm": 100.0,
+                "base_depth_mm": 60.0,
+                "thickness_mm": 2.0,
+                "bend_radius_mm": 2.0,
+                "k_factor": 0.44,
+                "flanges": [
+                    { "edge": "pos_x", "length_mm": 30.0, "angle_deg": 90.0, "direction": "up" },
+                    { "edge": "neg_x", "length_mm": 30.0, "angle_deg": 90.0, "direction": "up" }
+                ],
+                "holes": [
+                    { "x_mm": -25.0, "z_mm": 0.0, "diameter_mm": 6.5 },
+                    { "x_mm": 25.0, "z_mm": 0.0, "diameter_mm": 6.5 }
+                ],
+                "dxf_out_path": "bracket_flat.dxf"
+            }),
+        );
+        assert_eq!(
+            r_sm["result"]["isError"], false,
+            "cad_sheet_metal failed: {p_sm}"
+        );
+        assert!(p_sm["feature_id"].as_u64().is_some());
+        assert!(p_sm["flat_width_mm"].as_f64().unwrap() > 140.0);
+        assert!((p_sm["flat_height_mm"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+        assert!(p_sm["blank_area_mm2"].as_f64().unwrap() > 8_000.0);
+        assert_eq!(p_sm["bend_lines"].as_array().unwrap().len(), 2);
+        assert!(p_sm["volume_mm3"].as_f64().unwrap() > 15_000.0);
+        assert!(dxf_path.exists(), "Laser-DXF must be written to disk");
+        let dxf_txt = std::fs::read_to_string(&dxf_path).unwrap();
+        assert!(dxf_txt.contains("CUT_OUTER"));
+        assert!(dxf_txt.contains("CUT_HOLES"));
+        assert!(dxf_txt.contains("BEND_UP"));
+
+        // 3. cad_toolbox: list catalog + create DIN 912 M8x25 + add DIN 625 6204 to assembly
+        let (r_tb_list, p_tb_list) =
+            call_json(&mut srv, 3, "cad_toolbox", json!({ "action": "list" }));
+        assert_eq!(r_tb_list["result"]["isError"], false);
+        assert_eq!(p_tb_list["count"].as_u64(), Some(6));
+
+        let (r_tb_part, p_tb_part) = call_json(
+            &mut srv,
+            4,
+            "cad_toolbox",
+            json!({
+                "action": "create_part",
+                "family": "din912",
+                "metric_size": 8,
+                "length_mm": 25.0
+            }),
+        );
+        assert_eq!(
+            r_tb_part["result"]["isError"], false,
+            "cad_toolbox create_part DIN 912 M8x25 failed: {p_tb_part}"
+        );
+        let screw_vol = p_tb_part["volume_mm3"].as_f64().unwrap();
+        assert!(
+            screw_vol > 1_800.0 && screw_vol < 2_500.0,
+            "unexpected DIN 912 M8x25 volume: {screw_vol}"
+        );
+
+        let (r_tb_asm, p_tb_asm) = call_json(
+            &mut srv,
+            5,
+            "cad_toolbox",
+            json!({
+                "action": "add_to_assembly",
+                "family": "din625",
+                "code": "6204",
+                "translation_mm": [30.0, 0.0, 0.0]
+            }),
+        );
+        assert_eq!(
+            r_tb_asm["result"]["isError"], false,
+            "cad_toolbox add_to_assembly failed: {p_tb_asm}"
+        );
+        assert_eq!(p_tb_asm["component_count"].as_u64(), Some(1));
+
+        // 4. text_engrave + Drawing 2.0 (A2 portrait + hole table + 12 GD&T symbols + detail & aux views)
+        let (r_np, _) = call_json(
+            &mut srv,
+            6,
+            "cad_new_part",
+            json!({ "name": "GravurPlatte", "template": "empty" }),
+        );
+        assert_eq!(r_np["result"]["isError"], false);
+        let (_, p_sk) = call_json(
+            &mut srv,
+            7,
+            "cad_add_sketch",
+            json!({
+                "plane": "top",
+                "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 110.0, "height": 40.0 }]
+            }),
+        );
+        let sk_id = p_sk["feature_id"].as_u64().unwrap();
+        let (r_ext, p_ext) = call_json(
+            &mut srv,
+            8,
+            "cad_add_feature",
+            json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 10.0 }),
+        );
+        assert_eq!(r_ext["result"]["isError"], false);
+        let base_vol = p_ext["mass_properties"]["volume_mm3"].as_f64().unwrap();
+
+        let (r_tx, p_tx) = call_json(
+            &mut srv,
+            9,
+            "cad_add_feature",
+            json!({
+                "type": "text_engrave",
+                "name": "Typenschild",
+                "text": "HAINBUCH-5",
+                "plane": "top",
+                "offset_mm": 10.0,
+                "height_mm": 8.0,
+                "depth_mm": 1.2,
+                "spacing_mm": 1.2,
+                "emboss": true
+            }),
+        );
+        assert_eq!(
+            r_tx["result"]["isError"], false,
+            "text_engrave failed: {p_tx}"
+        );
+        let emb_vol = p_tx["mass_properties"]["volume_mm3"].as_f64().unwrap();
+        assert!(
+            emb_vol > base_vol + 5.0,
+            "text_engrave emboss must increase volume: base={base_vol}, emb={emb_vol}"
+        );
+
+        let (r_ann, p_ann) = call_json(
+            &mut srv,
+            10,
+            "cad_drawing_annotate",
+            json!({
+                "sheet_size": "A2",
+                "orientation": "portrait",
+                "show_hole_table": true,
+                "detail_views": [
+                    { "label": "A", "source_view": "Front", "center_u_mm": 0.0, "center_v_mm": 5.0, "radius_mm": 12.0, "zoom_scale": 2.5 }
+                ],
+                "auxiliary_views": [
+                    { "label": "B", "direction": [1.0, 1.0, 0.0] }
+                ],
+                "gdt_callouts": [
+                    { "symbol": "straightness", "tolerance_mm": 0.02, "datum": "A" },
+                    { "symbol": "cylindricity", "tolerance_mm": 0.015 },
+                    { "symbol": "profile_surface", "tolerance_mm": 0.05, "datum": "A" }
+                ]
+            }),
+        );
+        assert_eq!(
+            r_ann["result"]["isError"], false,
+            "cad_drawing_annotate failed: {p_ann}"
+        );
+        assert_eq!(p_ann["sheet_size_code"], "A2");
+        assert_eq!(p_ann["orientation"], "portrait");
+        assert_eq!(p_ann["show_hole_table"], true);
+        assert_eq!(p_ann["gdt_callouts_count"].as_u64(), Some(3));
+
+        let (r_drw, p_drw) = call_json(
+            &mut srv,
+            11,
+            "cad_generate_drawing",
+            json!({
+                "format": "svg",
+                "output_path": "v5_drawing_a2.svg",
+                "sheet_size": "A2",
+                "orientation": "portrait",
+                "show_hole_table": true
+            }),
+        );
+        assert_eq!(
+            r_drw["result"]["isError"], false,
+            "cad_generate_drawing failed: {p_drw}"
+        );
+        assert_eq!(p_drw["sheet_size"], "A2");
+        assert_eq!(p_drw["orientation"], "portrait");
+        assert!(tmp_dir.join("v5_drawing_a2.svg").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
