@@ -1,7 +1,8 @@
 //! Thin Desktop Application Coordinator for Hainbuch CAD 3.0.
 //! Delegates cleanly to modular subsystems: `document`, `viewport`, `commands`, `ui`, and `workspaces`.
 
-use crate::commands::{PendingFeatureCmd, PendingFeatureType};
+use crate::commands::sketch_cmd::toggle_construction_for_entities;
+use crate::commands::{PendingFeatureCmd, PendingFeatureType, SketchTool};
 use crate::document::{
     autosave, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
 };
@@ -10,7 +11,7 @@ use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, Feat
 use crate::ui::manager_tabs::{
     draw_left_manager_panel, ConfigManagerAction, ConfigManagerState, DimXpertAction, DimXpertState,
 };
-use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction};
+use crate::ui::property_manager::{draw_property_manager_panel, PropertyAction, SketchPlaneTarget};
 use crate::ui::ribbon::{draw_command_ribbon, RibbonAction};
 use crate::ui::status_bar::draw_status_bar;
 use crate::ui::task_pane::{draw_task_pane, TaskPaneAction, TaskPaneState};
@@ -53,6 +54,8 @@ pub struct HainbuchCadApp {
     hover_plane: Option<PlaneTarget>,
     selected_plane: Option<PlaneTarget>,
     awaiting_sketch_plane: bool,
+    editing_sketch_plane_for: Option<FeatureId>,
+    pending_sketch_tool: Option<SketchTool>,
     banner_hover_plane: Option<PlaneTarget>,
     plane_cycle_idx: usize,
     new_view_name: String,
@@ -156,6 +159,23 @@ impl Drop for HainbuchCadApp {
 }
 
 impl HainbuchCadApp {
+    /// Creates the default clean empty part document for startup (3 visible standard planes: Vorne/Oben/Rechts).
+    fn default_startup_document() -> PartDocument {
+        let mut doc = PartDocument::empty("Neues_Bauteil");
+        doc.standard_plane_visibility = [true, false, true, false, true, false];
+        doc
+    }
+
+    /// Frames the 3D camera cleanly on the active solid or on the empty 3-plane triad.
+    fn frame_camera_for_doc(camera: &mut OrbitCamera, ctrl: &DocumentController) {
+        if ctrl.solid.is_none() {
+            camera.set_standard_view(StandardView::Isometric);
+            camera.fit_bbox([-75.0, -75.0, -75.0], [75.0, 75.0, 75.0]);
+        } else {
+            camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::new_with_file(cc, None)
@@ -181,6 +201,10 @@ impl HainbuchCadApp {
         apply_hainbuch_theme(&cc.egui_ctx);
 
         let sync_path = hainbuch_core::live_sync::live_sync_path();
+        let default_toast = format!(
+            "Hainbuch CAD {} bereit - Waehle eine Ebene (Vorne / Oben / Rechts) oder starte eine Skizze",
+            env!("CARGO_PKG_VERSION")
+        );
         let (initial_doc, initial_assembly, initial_seq, initial_toast, initial_from_mcp) =
             if let Some(env) = hainbuch_core::live_sync::read_from(&sync_path) {
                 let age_ms =
@@ -207,25 +231,19 @@ impl HainbuchCadApp {
                     (env.doc, env.assembly, env.seq, toast, true)
                 } else {
                     (
-                        PartDocument::sample_hainbuch_flange(),
+                        Self::default_startup_document(),
                         None,
                         env.seq,
-                        format!(
-                            "Hainbuch CAD {} bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)",
-                            env!("CARGO_PKG_VERSION")
-                        ),
+                        default_toast,
                         false,
                     )
                 }
             } else {
                 (
-                    PartDocument::sample_hainbuch_flange(),
+                    Self::default_startup_document(),
                     None,
                     0,
-                    format!(
-                        "Hainbuch CAD {} bereit (6 Referenzebenen + Spannflansch DN110 geladen | MCP Live)",
-                        env!("CARGO_PKG_VERSION")
-                    ),
+                    default_toast,
                     false,
                 )
             };
@@ -233,7 +251,7 @@ impl HainbuchCadApp {
         let ctrl = DocumentController::new(initial_doc);
         let bvh = MeshBvh::build(&ctrl.mesh, ctrl.mesh_revision);
         let mut camera = OrbitCamera::default();
-        camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+        Self::frame_camera_for_doc(&mut camera, &ctrl);
         let last_published_mesh_rev = ctrl.mesh_revision;
         let mut workspaces = EngineeringWorkspaces::default();
         let (initial_ribbon_tab, initial_center_mode) = if let Some(asm) = initial_assembly {
@@ -263,6 +281,8 @@ impl HainbuchCadApp {
             hover_plane: None,
             selected_plane: None,
             awaiting_sketch_plane: false,
+            editing_sketch_plane_for: None,
+            pending_sketch_tool: None,
             banner_hover_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
@@ -317,7 +337,7 @@ impl HainbuchCadApp {
         let ctrl = DocumentController::new(doc);
         let bvh = MeshBvh::build(&ctrl.mesh, ctrl.mesh_revision);
         let mut camera = OrbitCamera::default();
-        camera.fit_bbox(ctrl.mass_props.bbox_min, ctrl.mass_props.bbox_max);
+        Self::frame_camera_for_doc(&mut camera, &ctrl);
         let last_published_mesh_rev = ctrl.mesh_revision;
         let workspaces = EngineeringWorkspaces::default();
         let last_published_asm_rev = workspaces.assembly.revision;
@@ -336,6 +356,8 @@ impl HainbuchCadApp {
             hover_plane: None,
             selected_plane: None,
             awaiting_sketch_plane: false,
+            editing_sketch_plane_for: None,
+            pending_sketch_tool: None,
             banner_hover_plane: None,
             plane_cycle_idx: 0,
             new_view_name: String::new(),
@@ -405,6 +427,8 @@ impl HainbuchCadApp {
         self.pending_cmd = None;
         self.measure_picks.clear();
         self.awaiting_sketch_plane = false;
+        self.editing_sketch_plane_for = None;
+        self.pending_sketch_tool = None;
         self.banner_hover_plane = None;
         self.active_sketch_id = None;
         self.active_sketch_is_new = false;
@@ -480,6 +504,7 @@ impl HainbuchCadApp {
 
     fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
         self.awaiting_sketch_plane = false;
+        self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
@@ -501,13 +526,13 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces
-            .sketch
-            .set_tool(crate::commands::SketchTool::Line);
+        let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
+        self.workspaces.sketch.set_tool(armed_tool);
         self.ctrl.rebuild();
         self.status_toast = format!(
-            "Neue Skizze{n} auf {} geoeffnet (bestehende Skizzen bleiben unveraendert)",
-            plane.label()
+            "Neue Skizze{n} auf {} geoeffnet (Werkzeug: {})",
+            plane.label(),
+            armed_tool.label_de()
         );
     }
 
@@ -530,6 +555,7 @@ impl HainbuchCadApp {
             return;
         };
         self.awaiting_sketch_plane = false;
+        self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
         self.camera.align_normal_to_frame(&rp_frame);
         self.ctrl.commit_transaction();
@@ -551,12 +577,12 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces
-            .sketch
-            .set_tool(crate::commands::SketchTool::Line);
+        let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
+        self.workspaces.sketch.set_tool(armed_tool);
         self.ctrl.rebuild();
         self.status_toast = format!(
-            "Neue parametrische Skizze{n} an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden"
+            "Neue parametrische Skizze{n} an Ref-Ebene '{rp_name}' (#{ref_plane_id}) gebunden (Werkzeug: {})",
+            armed_tool.label_de()
         );
     }
 
@@ -826,6 +852,7 @@ impl HainbuchCadApp {
             self.camera.align_normal_to_frame(&frame);
         }
         self.awaiting_sketch_plane = false;
+        self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
@@ -846,11 +873,164 @@ impl HainbuchCadApp {
         self.active_sketch_is_new = true;
         self.center_mode = CenterMode::Sketch2D;
         self.ribbon_tab = RibbonTab::Sketch;
-        self.workspaces
-            .sketch
-            .set_tool(crate::commands::SketchTool::Line);
+        let armed_tool = self.pending_sketch_tool.take().unwrap_or(SketchTool::Line);
+        self.workspaces.sketch.set_tool(armed_tool);
         self.ctrl.rebuild();
-        self.status_toast = format!("Neue Skizze auf planarer Flaeche #{fid_num} erstellt");
+        self.status_toast = format!(
+            "Neue Skizze auf planarer Flaeche #{fid_num} erstellt (Werkzeug: {})",
+            armed_tool.label_de()
+        );
+    }
+
+    fn start_edit_sketch_plane(&mut self, fid: FeatureId) {
+        let is_sketch = self
+            .ctrl
+            .doc
+            .feature(fid)
+            .map(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+            })
+            .unwrap_or(false);
+        if !is_sketch {
+            self.status_toast =
+                "Skizzenebene aendern: Bitte zuerst eine Skizze im Modellbaum auswaehlen".into();
+            return;
+        }
+        if self.active_sketch_id.is_some() {
+            self.ctrl.commit_transaction();
+            self.active_sketch_id = None;
+            self.active_sketch_is_new = false;
+        }
+        self.pending_cmd = None;
+        self.awaiting_sketch_plane = false;
+        self.pending_sketch_tool = None;
+        self.banner_hover_plane = None;
+        self.editing_sketch_plane_for = Some(fid);
+        self.tree_state.selected_feature = Some(fid);
+        self.center_mode = CenterMode::Viewport3D;
+        self.show_planes = true;
+        self.status_toast = format!(
+            "Skizzenebene aendern fuer Skizze #{fid}: Klicke Ebene (Vorne/Oben/Rechts/Hinten/Unten/Links), Ref-Ebene oder 3D-Planflaeche"
+        );
+    }
+
+    /// Re-hosts an existing `Sketch` or `SketchOnFace` feature onto a new standard plane,
+    /// reference plane feature, or planar 3D face while preserving all sketch entities,
+    /// constraints, and construction lines, pushing exactly 1 Undo snapshot and rebuilding.
+    pub(crate) fn change_sketch_plane(
+        &mut self,
+        fid: FeatureId,
+        target: SketchPlaneTarget,
+    ) -> bool {
+        self.ctrl.commit_transaction();
+        let Some(sketch_idx) = self.ctrl.doc.features.iter().position(|f| {
+            f.id == fid
+                && matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                )
+        }) else {
+            self.status_toast = format!("Skizze #{fid} nicht gefunden");
+            return false;
+        };
+
+        // Validate target before capturing undo snapshot or mutating document
+        let (target_label, target_frame, face_sig_opt): (
+            String,
+            Option<hainbuch_kernel::PlaneFrame>,
+            Option<FaceSignature>,
+        ) = match target {
+            SketchPlaneTarget::Base(bp) => (bp.label().to_string(), Some(bp.frame()), None),
+            SketchPlaneTarget::RefPlane(ref_fid) => {
+                let ref_idx = self.ctrl.doc.features.iter().position(|f| {
+                    f.id == ref_fid
+                        && !f.suppressed
+                        && matches!(f.kind, FeatureKind::RefPlane { .. })
+                });
+                let Some(ridx) = ref_idx else {
+                    self.status_toast =
+                        format!("Referenzebene #{ref_fid} nicht verfuegbar oder unterdrueckt");
+                    return false;
+                };
+                if ridx >= sketch_idx {
+                    self.status_toast = format!(
+                        "Ref-Ebene #{ref_fid} liegt nach Skizze #{fid} im Modellbaum (DAG-Zyklus verhindert)"
+                    );
+                    return false;
+                }
+                let frame = self
+                    .ctrl
+                    .resolved_planes
+                    .iter()
+                    .find(|p| p.feature_id == Some(ref_fid))
+                    .map(|p| p.frame);
+                (
+                    self.plane_display_name(PlaneTarget::Feature(ref_fid)),
+                    frame,
+                    None,
+                )
+            }
+            SketchPlaneTarget::PlanarFace(face_id) => {
+                let Some(fmeta) = self
+                    .ctrl
+                    .mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == face_id && f.is_planar)
+                else {
+                    self.status_toast = format!(
+                        "Flaeche #{face_id} ist nicht planar oder nicht vorhanden - Skizzenebene unveraendert"
+                    );
+                    return false;
+                };
+                let sig = FaceSignature::from(fmeta);
+                let frame = self.plane_frame_for_face(face_id);
+                (format!("3D-Planflaeche #{face_id}"), frame, Some(sig))
+            }
+        };
+
+        let pre_snapshot = self.ctrl.doc.clone();
+        let existing_sketch = match &mut self.ctrl.doc.features[sketch_idx].kind {
+            FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                std::mem::take(sketch)
+            }
+            _ => return false,
+        };
+
+        self.ctrl.doc.features[sketch_idx].kind = match target {
+            SketchPlaneTarget::Base(bp) => FeatureKind::Sketch {
+                plane: PlaneRef::new(bp, 0.0),
+                plane_feature_id: None,
+                sketch: existing_sketch,
+            },
+            SketchPlaneTarget::RefPlane(ref_fid) => FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: Some(ref_fid),
+                sketch: existing_sketch,
+            },
+            SketchPlaneTarget::PlanarFace(face_id) => FeatureKind::SketchOnFace {
+                face_id,
+                face_signature: face_sig_opt.unwrap_or_default(),
+                fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
+                sketch: existing_sketch,
+            },
+        };
+
+        self.ctrl
+            .push_undo_snapshot_labeled(pre_snapshot, format!("Skizzenebene aendern (#{fid})"));
+        self.ctrl.rebuild();
+        self.editing_sketch_plane_for = None;
+        self.banner_hover_plane = None;
+        self.selected_plane = None;
+        self.tree_state.selected_feature = Some(fid);
+        if let Some(frame) = target_frame {
+            self.camera.transition_to_frame(&frame);
+        }
+        self.status_toast = format!("Skizzenebene geaendert -> {target_label}");
+        true
     }
 
     fn create_sketch_on_selected_face(&mut self) {
@@ -1271,7 +1451,13 @@ impl HainbuchCadApp {
                 self.align_camera_to_plane(pt);
             }
             FeatureTreeAction::SelectPlane(pt) => {
-                if self.awaiting_sketch_plane {
+                if let Some(edit_fid) = self.editing_sketch_plane_for {
+                    let target = match pt {
+                        PlaneTarget::Standard(bp) => SketchPlaneTarget::Base(bp),
+                        PlaneTarget::Feature(rf) => SketchPlaneTarget::RefPlane(rf),
+                    };
+                    self.change_sketch_plane(edit_fid, target);
+                } else if self.awaiting_sketch_plane {
                     match pt {
                         PlaneTarget::Standard(bp) => self.create_new_sketch_on_plane(bp),
                         PlaneTarget::Feature(fid) => self.create_new_sketch_on_ref_plane(fid),
@@ -1282,6 +1468,9 @@ impl HainbuchCadApp {
             }
             FeatureTreeAction::OpenSketchEditor(fid) => {
                 self.open_existing_sketch_for_edit(fid);
+            }
+            FeatureTreeAction::EditSketchPlane(fid) => {
+                self.start_edit_sketch_plane(fid);
             }
             FeatureTreeAction::SelectBody => {
                 self.selection.clear();
@@ -1319,6 +1508,12 @@ impl HainbuchCadApp {
             PropertyAction::OpenSketchEditor(fid) => {
                 self.open_existing_sketch_for_edit(fid);
             }
+            PropertyAction::StartEditSketchPlane(fid) => {
+                self.start_edit_sketch_plane(fid);
+            }
+            PropertyAction::ChangeSketchPlane { feature_id, target } => {
+                self.change_sketch_plane(feature_id, target);
+            }
             PropertyAction::Toast(msg) => self.status_toast = msg,
         }
     }
@@ -1330,10 +1525,84 @@ impl HainbuchCadApp {
             RibbonAction::NewSketchSmart => self.start_smart_sketch(),
             RibbonAction::CancelSketchPlaneSelection => {
                 self.awaiting_sketch_plane = false;
+                self.editing_sketch_plane_for = None;
+                self.pending_sketch_tool = None;
                 self.banner_hover_plane = None;
                 self.status_toast = "Skizzen-Ebenenauswahl abgebrochen".into();
             }
             RibbonAction::NewSketchOnPlane(p) => self.create_new_sketch_on_plane(p),
+            RibbonAction::EditSelectedSketchPlane => {
+                let target_sk = self.active_sketch_id.or_else(|| {
+                    self.tree_state.selected_feature.filter(|fid| {
+                        self.ctrl
+                            .doc
+                            .feature(*fid)
+                            .map(|f| {
+                                matches!(
+                                    f.kind,
+                                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                });
+                if let Some(fid) = target_sk {
+                    self.start_edit_sketch_plane(fid);
+                } else {
+                    self.status_toast = "Bitte zuerst eine Skizze im Modellbaum auswaehlen".into();
+                }
+            }
+            RibbonAction::SelectSketchTool(tool) => {
+                if self.active_sketch_id.is_some() && self.center_mode == CenterMode::Sketch2D {
+                    self.workspaces.sketch.set_tool(tool);
+                    self.status_toast = format!("Skizzenwerkzeug: {}", tool.label_de());
+                } else {
+                    self.pending_sketch_tool = Some(tool);
+                    self.start_smart_sketch();
+                    if self.awaiting_sketch_plane {
+                        self.status_toast = format!(
+                            "Waehle eine Ebene im 3D-Viewport fuer Skizze mit Werkzeug '{}'",
+                            tool.label_de()
+                        );
+                    }
+                }
+            }
+            RibbonAction::ToggleSketchConstruction => {
+                if let Some(sid) = self.active_sketch_id {
+                    let ids = self.workspaces.sketch.selected_entities.clone();
+                    if ids.is_empty() {
+                        self.status_toast =
+                            "Bitte zuerst ein oder mehrere Skizzenelemente auswaehlen".into();
+                    } else {
+                        let toggled = self
+                            .ctrl
+                            .doc
+                            .feature_mut(sid)
+                            .map(|f| match &mut f.kind {
+                                FeatureKind::Sketch { sketch, .. }
+                                | FeatureKind::SketchOnFace { sketch, .. } => {
+                                    toggle_construction_for_entities(sketch, &ids)
+                                }
+                                _ => 0,
+                            })
+                            .unwrap_or(0);
+                        if toggled > 0 {
+                            if self.ctrl.in_transaction() {
+                                self.ctrl.mark_tx_modified_and_rebuild();
+                            } else {
+                                self.ctrl.dirty = true;
+                                self.ctrl.rebuild();
+                            }
+                            self.status_toast = format!(
+                                "{toggled} Element(e) zwischen Hilfslinie und Linie umgeschaltet"
+                            );
+                        } else {
+                            self.status_toast =
+                                "Keine umschaltbaren Skizzenelemente gewaehlt".into();
+                        }
+                    }
+                }
+            }
             RibbonAction::FinishActiveSketch => {
                 self.finish_active_sketch();
             }
@@ -1384,12 +1653,15 @@ impl HainbuchCadApp {
                 self.selected_plane = None;
                 self.appearance_override_rgb = None;
                 self.show_planes = true;
+                self.show_plane_labels = true;
                 self.ribbon_tab = RibbonTab::Sketch;
                 self.center_mode = CenterMode::Viewport3D;
                 self.ctrl
-                    .replace_document(PartDocument::empty("Neues_Teil"), None, None, true);
+                    .replace_document(Self::default_startup_document(), None, None, true);
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                 self.status_toast =
-                    "Neues Teil bereit - Ebene anklicken und '+ Neue Skizze' starten".into();
+                    "Neues Bauteil bereit - Waehle eine Ebene (Vorne / Oben / Rechts) oder starte eine Skizze"
+                        .into();
             }
             RibbonAction::LoadSampleFlange => {
                 self.clear_analysis_overlays();
@@ -1639,8 +1911,7 @@ impl HainbuchCadApp {
             }
             RibbonAction::FitView => {
                 self.center_mode = CenterMode::Viewport3D;
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
             }
             RibbonAction::ToggleProjection => {
                 self.camera.projection = self.camera.projection.toggle();
@@ -1858,12 +2129,14 @@ impl HainbuchCadApp {
                 let shift = ui.input(|i| i.modifiers.shift);
                 let alt_mod = ui.input(|i| i.modifiers.alt);
                 let ctrl_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                let wants_marquee = !self.awaiting_sketch_plane
+                let picking_plane_mode =
+                    self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some();
+                let wants_marquee = !picking_plane_mode
                     && self.tool == ViewportTool::Select
                     && (self.marquee_mode_active || alt_mod);
 
                 let mut triggered_gesture: Option<GestureCommand> = None;
-                if self.panels.mouse_gestures_enabled && !self.awaiting_sketch_plane {
+                if self.panels.mouse_gestures_enabled && !picking_plane_mode {
                     if response.drag_started_by(egui::PointerButton::Secondary) {
                         self.right_drag_accum = 0.0;
                         if let Some(pos) = response.interact_pointer_pos() {
@@ -2003,7 +2276,7 @@ impl HainbuchCadApp {
                 let effective_planes = effective_viewport_planes(
                     &self.ctrl.resolved_planes,
                     self.show_planes,
-                    self.awaiting_sketch_plane,
+                    picking_plane_mode,
                     preview_hover_plane,
                 );
 
@@ -2019,7 +2292,7 @@ impl HainbuchCadApp {
                         self.cursor_world_pos =
                             Some(self.cursor_ray_world_fallback(u, v, aspect_hover));
 
-                        if self.awaiting_sketch_plane {
+                        if picking_plane_mode {
                             let (hover_res, plane_hit_cnt) = pick_sketch_plane_target(
                                 &display_mesh,
                                 &self.bvh,
@@ -2215,7 +2488,7 @@ impl HainbuchCadApp {
                 } else {
                     self.cursor_world_pos = None;
                     self.hover_plane = None;
-                    if self.awaiting_sketch_plane {
+                    if picking_plane_mode {
                         self.selection.hover_face = 0;
                         self.selection.hover_edge = 0;
                     }
@@ -2255,7 +2528,7 @@ impl HainbuchCadApp {
                 let mut ctx_start_edge_cmd: Option<(u32, PendingFeatureType)> = None;
                 let mut ctx_pivot_sel = false;
 
-                if !self.awaiting_sketch_plane
+                if !picking_plane_mode
                     && self.right_drag_accum < 6.0
                     && !self.mouse_gesture.should_draw()
                 {
@@ -2548,7 +2821,7 @@ impl HainbuchCadApp {
                     plane_items.push(PlaneRenderItem {
                         frame: rp.frame,
                         color: rp.color,
-                        selected: !self.awaiting_sketch_plane
+                        selected: !picking_plane_mode
                             && tgt.is_some()
                             && tgt == self.selected_plane,
                         hovered: tgt.is_some() && tgt == active_hover_plane,
@@ -2792,7 +3065,7 @@ impl HainbuchCadApp {
                     }
                 } else if self.section.enabled
                     && self.section.plane1.enabled
-                    && !self.awaiting_sketch_plane
+                    && !picking_plane_mode
                 {
                     let n = self.section.plane1.axis.normal(self.section.plane1.flip);
                     let mc = Vec3::new(
@@ -2874,7 +3147,7 @@ impl HainbuchCadApp {
                             _ => {}
                         }
                     }
-                } else if !self.awaiting_sketch_plane && self.tool == ViewportTool::Select {
+                } else if !picking_plane_mode && self.tool == ViewportTool::Select {
                     // Direct-3D 3-Axis XYZ Triad Gizmo for RefPoint creation/editing or selected Solid Body
                     let triad_target: Option<(u8, Option<FeatureId>, TriadGizmoSpec)> =
                         if let Some(ref cmd) = self.pending_cmd {
@@ -3010,11 +3283,11 @@ impl HainbuchCadApp {
                 // Draw non-overlapping smart 2D plane labels (outermost corner away from model + anti-collision layout)
                 let show_labels_now = !effective_planes.is_empty()
                     && ((self.show_planes && self.show_plane_labels)
-                        || self.awaiting_sketch_plane
+                        || picking_plane_mode
                         || preview_hover_plane.is_some());
                 if show_labels_now {
                     let s64 = plane_half_size as f64;
-                    let top_inset = if self.awaiting_sketch_plane {
+                    let top_inset = if picking_plane_mode {
                         108.0
                     } else if self.selected_plane.is_some() && self.pending_cmd.is_none() {
                         84.0
@@ -3076,7 +3349,7 @@ impl HainbuchCadApp {
 
                         if let Some(anchor) = best_anchor {
                             let tgt = plane_target_of(rp);
-                            let is_sel = !self.awaiting_sketch_plane
+                            let is_sel = !picking_plane_mode
                                 && tgt.is_some()
                                 && tgt == self.selected_plane;
                             let is_hov = tgt.is_some() && tgt == active_hover_plane;
@@ -3152,8 +3425,8 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Crisp near-cursor hover badge during Hainbuch CAD awaiting_sketch_plane mode
-                if self.awaiting_sketch_plane {
+                // Crisp near-cursor hover badge during interactive 3D plane-picking modes
+                if picking_plane_mode {
                     if let Some((cursor_pos, hover_item)) = sketch_cursor_hover {
                         let (badge_text, border_col, fill_col, text_col) = match hover_item {
                             SketchPlaneHover::Plane(pt) => (
@@ -3247,8 +3520,7 @@ impl HainbuchCadApp {
                 match draw_heads_up_toolbar(ctx, rect, &heads_up_state) {
                     HeadsUpAction::None => {}
                     HeadsUpAction::ZoomToFit => {
-                        self.camera
-                            .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                        Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
                     }
                     HeadsUpAction::PreviousView => {
                         if self.camera.pop_previous_view() {
@@ -3369,11 +3641,45 @@ impl HainbuchCadApp {
                 // Hainbuch CAD Radial Mouse Gesture Wheel overlay (foreground when active)
                 draw_mouse_gesture_wheel(ui, &self.mouse_gesture);
 
-                // Floating top-center HUD Banner during Hainbuch CAD awaiting_sketch_plane mode
+                // Floating top-center HUD Banner during awaiting_sketch_plane OR editing_sketch_plane_for mode
                 let mut banner_cancel = false;
                 let mut new_banner_hover: Option<PlaneTarget> = None;
-                if self.awaiting_sketch_plane {
-                    let banner_max_w = (rect.width() - 28.0).clamp(260.0, 680.0);
+                if picking_plane_mode {
+                    let edit_fid_opt = self.editing_sketch_plane_for;
+                    let banner_title = if let Some(edit_fid) = edit_fid_opt {
+                        format!(
+                            "Skizzenebene aendern fuer Skizze #{edit_fid}: Klicke Ebene (Vorne/Oben/Rechts/Hinten/Unten/Links), Ref-Ebene oder 3D-Planflaeche"
+                        )
+                    } else if let Some(pending_tool) = self.pending_sketch_tool {
+                        format!(
+                            "Ebene oder Planflaeche fuer Skizze mit '{}' anklicken (Vorne / Oben / Rechts oder 3D-Flaeche) - [Esc] Abbrechen",
+                            pending_tool.label_de()
+                        )
+                    } else {
+                        "Ebene oder Planflaeche fuer neue Skizze anklicken (Vorne / Oben / Rechts oder 3D-Flaeche) - [Esc] Abbrechen"
+                            .to_string()
+                    };
+                    let banner_ref_planes: Vec<(FeatureId, String)> = if let Some(edit_fid) =
+                        edit_fid_opt
+                    {
+                        self.ctrl
+                            .doc
+                            .features
+                            .iter()
+                            .take_while(|f| f.id != edit_fid)
+                            .filter(|f| !f.suppressed && matches!(f.kind, FeatureKind::RefPlane { .. }))
+                            .map(|f| (f.id, f.name.clone()))
+                            .collect()
+                    } else {
+                        self.ctrl
+                            .doc
+                            .features
+                            .iter()
+                            .filter(|f| !f.suppressed && matches!(f.kind, FeatureKind::RefPlane { .. }))
+                            .map(|f| (f.id, f.name.clone()))
+                            .collect()
+                    };
+                    let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
                     egui::Area::new(egui::Id::new("sketch_plane_select_banner_v3"))
                         .anchor(
                             egui::Align2::CENTER_TOP,
@@ -3387,16 +3693,21 @@ impl HainbuchCadApp {
                             ui.set_max_width(banner_max_w);
                             egui::Frame::popup(ui.style())
                                 .fill(Color32::from_rgba_unmultiplied(255, 250, 242, 246))
-                                .stroke(Stroke::new(1.5_f32, HAINBUCH_RED))
+                                .stroke(Stroke::new(
+                                    1.5_f32,
+                                    if edit_fid_opt.is_some() {
+                                        CAD_BLUE
+                                    } else {
+                                        HAINBUCH_RED
+                                    },
+                                ))
                                 .show(ui, |ui| {
                                     ui.vertical_centered(|ui| {
                                         ui.label(
-                                            egui::RichText::new(
-                                                "Ebene oder Planflaeche fuer neue Skizze anklicken (Vorne / Oben / Rechts oder 3D-Flaeche) - [Esc] Abbrechen",
-                                            )
-                                            .strong()
-                                            .size(11.8)
-                                            .color(CAD_NAVY),
+                                            egui::RichText::new(banner_title)
+                                                .strong()
+                                                .size(11.8)
+                                                .color(CAD_NAVY),
                                         );
                                         ui.add_space(3.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -3426,6 +3737,21 @@ impl HainbuchCadApp {
                                                         Some(PlaneTarget::Standard(bp));
                                                 }
                                             }
+                                            for (rfid, rname) in &banner_ref_planes {
+                                                let btn = ui.small_button(
+                                                    egui::RichText::new(rname)
+                                                        .strong()
+                                                        .color(CAD_AMBER),
+                                                );
+                                                if btn.hovered() {
+                                                    new_banner_hover =
+                                                        Some(PlaneTarget::Feature(*rfid));
+                                                }
+                                                if btn.clicked() {
+                                                    sketch_pick_plane =
+                                                        Some(PlaneTarget::Feature(*rfid));
+                                                }
+                                            }
                                             ui.separator();
                                             if ui
                                                 .small_button(
@@ -3451,7 +3777,7 @@ impl HainbuchCadApp {
                 let mut mini_normal: Option<PlaneTarget> = None;
                 let mut mini_offset: Option<PlaneTarget> = None;
                 let mut mini_toggle_vis: Option<PlaneTarget> = None;
-                if !self.awaiting_sketch_plane && self.pending_cmd.is_none() {
+                if !picking_plane_mode && self.pending_cmd.is_none() {
                     if let Some(sel_pt) = self.selected_plane {
                         let pname = self.plane_display_name(sel_pt);
                         let is_vis = self.is_plane_persistently_visible(sel_pt);
@@ -3532,11 +3858,28 @@ impl HainbuchCadApp {
                     }
                 }
 
-                // Execute deferred sketch-plane / mini-toolbar actions cleanly
+                // Execute deferred sketch-plane / edit-sketch-plane / mini-toolbar actions cleanly
                 if banner_cancel {
+                    let was_edit = self.editing_sketch_plane_for.is_some();
                     self.awaiting_sketch_plane = false;
+                    self.editing_sketch_plane_for = None;
+                    self.pending_sketch_tool = None;
                     self.banner_hover_plane = None;
-                    self.status_toast = "Skizzen-Ebenenauswahl abgebrochen".into();
+                    self.status_toast = if was_edit {
+                        "Skizzenebene aendern abgebrochen".into()
+                    } else {
+                        "Skizzen-Ebenenauswahl abgebrochen".into()
+                    };
+                } else if let Some(edit_fid) = self.editing_sketch_plane_for {
+                    if let Some(pt) = sketch_pick_plane {
+                        let target = match pt {
+                            PlaneTarget::Standard(bp) => SketchPlaneTarget::Base(bp),
+                            PlaneTarget::Feature(rf) => SketchPlaneTarget::RefPlane(rf),
+                        };
+                        self.change_sketch_plane(edit_fid, target);
+                    } else if let Some(fid) = sketch_pick_face {
+                        self.change_sketch_plane(edit_fid, SketchPlaneTarget::PlanarFace(fid));
+                    }
                 } else if let Some(pt) = sketch_pick_plane.or(mini_sketch) {
                     match pt {
                         PlaneTarget::Standard(bp) => self.create_new_sketch_on_plane(bp),
@@ -3776,8 +4119,7 @@ impl HainbuchCadApp {
                 self.section.enabled = !self.section.enabled;
             }
             if i.key_pressed(egui::Key::F) && self.center_mode == CenterMode::Viewport3D {
-                self.camera
-                    .fit_bbox(self.ctrl.mass_props.bbox_min, self.ctrl.mass_props.bbox_max);
+                Self::frame_camera_for_doc(&mut self.camera, &self.ctrl);
             }
             if i.key_pressed(egui::Key::O) && self.center_mode == CenterMode::Viewport3D {
                 self.camera.projection = self.camera.projection.toggle();
@@ -3855,8 +4197,13 @@ impl HainbuchCadApp {
             self.focus_pivot_on_selection(&mesh_arc);
         }
         if do_esc {
-            if self.awaiting_sketch_plane {
+            if self.editing_sketch_plane_for.is_some() {
+                self.editing_sketch_plane_for = None;
+                self.banner_hover_plane = None;
+                self.status_toast = "Skizzenebene aendern abgebrochen".into();
+            } else if self.awaiting_sketch_plane {
                 self.awaiting_sketch_plane = false;
+                self.pending_sketch_tool = None;
                 self.banner_hover_plane = None;
                 self.status_toast = "Skizzen-Ebenenauswahl abgebrochen".into();
             } else if self.pending_cmd.is_some() {
@@ -4055,6 +4402,9 @@ impl eframe::App for HainbuchCadApp {
             &mut self.show_plane_labels,
             &mut self.show_grid,
             self.active_sketch_id,
+            self.workspaces.sketch.tool,
+            self.pending_sketch_tool,
+            self.tree_state.selected_feature,
             self.awaiting_sketch_plane,
             self.selected_plane,
             self.tool,
@@ -4064,6 +4414,7 @@ impl eframe::App for HainbuchCadApp {
         self.handle_ribbon_action(ctx, rib_act);
         if self.center_mode != CenterMode::Viewport3D {
             self.awaiting_sketch_plane = false;
+            self.editing_sketch_plane_for = None;
             self.banner_hover_plane = None;
             self.cursor_world_pos = None;
         }
@@ -4074,7 +4425,7 @@ impl eframe::App for HainbuchCadApp {
             ctx,
             &self.ctrl,
             self.pending_cmd.as_ref(),
-            self.awaiting_sketch_plane,
+            self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some(),
             self.worker.active_label(),
             self.tool,
             &self.selection,
@@ -4921,5 +5272,163 @@ mod tests {
             .contains("Nicht unterstuetztes Dateiformat"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clean_empty_startup_has_zero_features_and_three_visible_planes() {
+        let doc = HainbuchCadApp::default_startup_document();
+        assert_eq!(doc.name, "Neues_Bauteil");
+        assert!(doc.features.is_empty(), "startup document must be empty");
+        assert_eq!(
+            doc.standard_plane_visibility,
+            [true, false, true, false, true, false],
+            "Vorne, Oben, Rechts must be visible by default"
+        );
+
+        let app = HainbuchCadApp::new_headless_for_test(doc);
+        assert!(app.ctrl.solid.is_none());
+        assert!(app.show_planes);
+        assert!(app.show_plane_labels);
+        assert_eq!(app.center_mode, CenterMode::Viewport3D);
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Right));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Back));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Bottom));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Left));
+        // Camera must be framed cleanly on the empty 3-plane triad around origin
+        assert!(app.camera.target.length() < 1e-3);
+        assert!(app.camera.distance > 100.0 && app.camera.distance < 1000.0);
+    }
+
+    #[test]
+    fn change_sketch_plane_moves_sketch_preserves_entities_pushes_one_undo_and_rebuilds_extrusion()
+    {
+        let mut doc = PartDocument::empty("Rehost_Test");
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(60.0, 0.0, false);
+        let p2 = sk.add_point(60.0, 40.0, false);
+        let p3 = sk.add_point(0.0, 40.0, false);
+        sk.add_line(p0, p1, false);
+        sk.add_line(p1, p2, false);
+        sk.add_line(p2, p3, false);
+        sk.add_line(p3, p0, false);
+        // Add a construction centerline + distance constraint to verify full preservation
+        let c0 = sk.add_point(0.0, 20.0, false);
+        let c1 = sk.add_point(60.0, 20.0, false);
+        sk.add_line(c0, c1, true);
+        sk.add_constraint(hainbuch_sketch::SketchConstraint::Distance {
+            id: 0,
+            a: p0,
+            b: p1,
+            value: 60.0,
+        });
+        let orig_entities = sk.entities.len();
+        let orig_constraints = sk.constraints.len();
+
+        let sk_id = doc.push_feature(
+            "Skizze1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Austragen1",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        assert!(app.ctrl.solid.is_some());
+        let front_span_y = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        let front_span_z = app.ctrl.mass_props.bbox_max[2] - app.ctrl.mass_props.bbox_min[2];
+        assert!(
+            (front_span_y - 40.0).abs() < 1.0 && (front_span_z - 20.0).abs() < 1.0,
+            "Front plane extrusion should span Y=40, Z=20; got Y={front_span_y}, Z={front_span_z}"
+        );
+        let undo_before = app.ctrl.undo_labels.len();
+
+        // Move sketch from BasePlane::Front -> BasePlane::Top
+        app.editing_sketch_plane_for = Some(sk_id);
+        assert!(app.change_sketch_plane(sk_id, SketchPlaneTarget::Base(BasePlane::Top)));
+        assert_eq!(app.editing_sketch_plane_for, None);
+        assert_eq!(
+            app.ctrl.undo_labels.len(),
+            undo_before + 1,
+            "change_sketch_plane must push exactly 1 Undo step"
+        );
+
+        // Verify sketch entities, constraints, and construction line are 100% preserved
+        let feat = app.ctrl.doc.feature(sk_id).expect("sketch still exists");
+        match &feat.kind {
+            FeatureKind::Sketch {
+                plane,
+                plane_feature_id,
+                sketch,
+            } => {
+                assert_eq!(plane.base, BasePlane::Top);
+                assert_eq!(*plane_feature_id, None);
+                assert_eq!(sketch.entities.len(), orig_entities);
+                assert_eq!(sketch.constraints.len(), orig_constraints);
+                assert!(
+                    sketch.entities.iter().any(|e| e.is_construction()),
+                    "construction centerline must be preserved"
+                );
+            }
+            other => panic!("expected FeatureKind::Sketch, got {other:?}"),
+        }
+
+        // Extruded 3D solid must now extrude along +Y (20 mm) and span Z=40 mm
+        assert!(app.ctrl.solid.is_some());
+        let top_span_y = app.ctrl.mass_props.bbox_max[1] - app.ctrl.mass_props.bbox_min[1];
+        let top_span_z = app.ctrl.mass_props.bbox_max[2] - app.ctrl.mass_props.bbox_min[2];
+        assert!(
+            (top_span_y - 20.0).abs() < 1.0 && (top_span_z - 40.0).abs() < 1.0,
+            "Top plane extrusion should span Y=20, Z=40; got Y={top_span_y}, Z={top_span_z}"
+        );
+
+        // Invalid planar face ID must be rejected cleanly without adding an Undo step
+        assert!(!app.change_sketch_plane(sk_id, SketchPlaneTarget::PlanarFace(999_999)));
+        assert_eq!(app.ctrl.undo_labels.len(), undo_before + 1);
+
+        // Single Undo step restores the exact original Front-plane orientation
+        assert!(app.ctrl.undo_step());
+        let restored_span_z = app.ctrl.mass_props.bbox_max[2] - app.ctrl.mass_props.bbox_min[2];
+        assert!((restored_span_z - 20.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn selecting_sketch_tool_before_sketch_arms_pending_tool_until_plane_selected() {
+        let mut app =
+            HainbuchCadApp::new_headless_for_test(HainbuchCadApp::default_startup_document());
+        let ctx = egui::Context::default();
+        assert!(app.active_sketch_id.is_none());
+        assert_eq!(app.pending_sketch_tool, None);
+
+        // User clicks Hilfslinie (Centerline) in the top Skizze ribbon before opening a sketch
+        app.handle_ribbon_action(&ctx, RibbonAction::SelectSketchTool(SketchTool::Centerline));
+        assert!(
+            app.awaiting_sketch_plane,
+            "should enter interactive 3D plane selection mode"
+        );
+        assert_eq!(app.pending_sketch_tool, Some(SketchTool::Centerline));
+        assert!(app.active_sketch_id.is_none());
+
+        // User picks the Front plane -> opens sketch with Centerline armed and clears pending_sketch_tool
+        app.handle_tree_action(FeatureTreeAction::SelectPlane(PlaneTarget::Standard(
+            BasePlane::Front,
+        )));
+        assert!(!app.awaiting_sketch_plane);
+        assert_eq!(app.pending_sketch_tool, None);
+        assert!(app.active_sketch_id.is_some());
+        assert_eq!(app.center_mode, CenterMode::Sketch2D);
+        assert_eq!(app.workspaces.sketch.tool, SketchTool::Centerline);
     }
 }

@@ -3,10 +3,11 @@
 //! - CommandManager tabs: Features | Skizze | Auswerten | Ansicht | Baugruppe | Zeichnung | Engineering
 //! - Neutral-gray/white Hainbuch CAD desktop aesthetic with HAINBUCH-Red accents and 1px borders.
 
-use crate::commands::PendingFeatureType;
+use crate::commands::{PendingFeatureType, SketchTool};
 use crate::document::DocumentController;
+use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
-    CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_MENUBAR_BG, SW_RIBBON_BG,
+    CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_MENUBAR_BG, SW_RIBBON_BG,
     SW_TAB_ACTIVE_BG,
 };
 use crate::ui::{CenterMode, PanelVisibility, RibbonTab, ViewportTool};
@@ -134,26 +135,21 @@ impl RibbonContext {
     }
 }
 
-/// Renders a CommandManager button with optional CAD-Blue context highlight and disabled tooltip.
+/// Renders a CommandManager vector-icon button with optional CAD-Blue context highlight and disabled tooltip.
 fn draw_context_cmd_button(
     ui: &mut egui::Ui,
+    icon: CadIcon,
     label: &str,
     enabled: bool,
     highlighted: bool,
     disabled_tip: &str,
     highlight_tip: Option<&str>,
 ) -> egui::Response {
-    let btn = if enabled && highlighted {
-        egui::Button::new(RichText::new(label).strong().color(CAD_BLUE))
-            .fill(Color32::from_rgb(232, 240, 254))
-            .stroke(Stroke::new(1.2_f32, CAD_BLUE))
-            .corner_radius(CornerRadius::same(3))
-    } else {
-        egui::Button::new(label)
-    };
-    let mut resp = ui.add_enabled(enabled, btn);
+    let mut resp = draw_icon_button(ui, icon, label, false, highlighted, enabled);
     if !enabled {
-        resp = resp.on_disabled_hover_text(disabled_tip);
+        if !disabled_tip.is_empty() {
+            resp = resp.on_hover_text(disabled_tip);
+        }
     } else if highlighted {
         if let Some(tip) = highlight_tip {
             resp = resp.on_hover_text(tip);
@@ -170,6 +166,9 @@ pub enum RibbonAction {
     NewSketchOnPlane(BasePlane),
     NewSketchOnSelectedRefPlane,
     NewSketchOnFace,
+    EditSelectedSketchPlane,
+    SelectSketchTool(SketchTool),
+    ToggleSketchConstruction,
     FinishActiveSketch,
     FinishSketchAndFeature(PendingFeatureType),
     CancelActiveSketch,
@@ -226,6 +225,9 @@ pub fn draw_command_ribbon(
     show_plane_labels: &mut bool,
     show_grid: &mut bool,
     active_sketch_id: Option<FeatureId>,
+    active_sketch_tool: SketchTool,
+    pending_sketch_tool: Option<SketchTool>,
+    selected_feature: Option<FeatureId>,
     awaiting_sketch_plane: bool,
     selected_plane: Option<PlaneTarget>,
     tool: ViewportTool,
@@ -233,6 +235,19 @@ pub fn draw_command_ribbon(
     section: &mut SectionViewManager,
 ) -> RibbonAction {
     let mut action = RibbonAction::None;
+    let selected_sketch_id = active_sketch_id.or_else(|| {
+        selected_feature.filter(|fid| {
+            ctrl.doc
+                .feature(*fid)
+                .map(|f| {
+                    matches!(
+                        f.kind,
+                        FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
+                    )
+                })
+                .unwrap_or(false)
+        })
+    });
     let ctx_info = RibbonContext::from_document_state(
         ctrl,
         *center_mode,
@@ -252,7 +267,7 @@ pub fn draw_command_ribbon(
         .inner_margin(Margin::symmetric(8, 2));
 
     egui::TopBottomPanel::top("sw_menu_bar_v4")
-        .exact_height(26.0)
+        .exact_height(29.0)
         .frame(menubar_frame)
         .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -736,29 +751,37 @@ pub fn draw_command_ribbon(
                     }
                 });
 
-                // Right-aligned Quick Access Toolbar (Hainbuch CAD standard: Rebuild / Redo / Undo + Part Title)
+                // Right-aligned Quick Access Toolbar (Hainbuch CAD standard: Neu aufbauen / Wiederholen / Rueckgaengig + Part Title)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Rebuild")
+                    if draw_icon_button(ui, CadIcon::Rebuild, "Neu aufbauen", false, false, true)
                         .on_hover_text("Bauteil neu aufbauen (Ctrl+B)")
                         .clicked()
                     {
                         action = RibbonAction::Rebuild;
                     }
-                    if ui
-                        .add_enabled(ctrl.undo.can_redo(), egui::Button::new("Redo").small())
-                        .on_hover_text("Wiederholen (Ctrl+Y)")
-                        .clicked()
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::Redo,
+                        "Wiederholen",
+                        false,
+                        false,
+                        ctrl.undo.can_redo(),
+                    )
+                    .on_hover_text("Wiederholen (Ctrl+Y)")
+                    .clicked()
                     {
                         action = RibbonAction::Redo;
                     }
-                    if ui
-                        .add_enabled(
-                            ctrl.undo.can_undo() || ctrl.in_transaction(),
-                            egui::Button::new("Undo").small(),
-                        )
-                        .on_hover_text("Rueckgaengig (Ctrl+Z)")
-                        .clicked()
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::Undo,
+                        "Rueckgaengig",
+                        false,
+                        false,
+                        ctrl.undo.can_undo() || ctrl.in_transaction(),
+                    )
+                    .on_hover_text("Rueckgaengig (Ctrl+Z)")
+                    .clicked()
                     {
                         action = RibbonAction::Undo;
                     }
@@ -806,7 +829,7 @@ pub fn draw_command_ribbon(
         .inner_margin(Margin::symmetric(8, 4));
 
     egui::TopBottomPanel::top("command_manager_v4")
-        .exact_height(66.0)
+        .exact_height(72.0)
         .frame(ribbon_frame)
         .show(ctx, |ui| {
             // Tab strip row
@@ -930,6 +953,7 @@ pub fn draw_command_ribbon(
                         let hl_extrude = !ctx_info.has_solid && ctx_info.can_extrude();
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::ExtrudeBoss,
                             "Austragen",
                             true,
                             hl_extrude,
@@ -943,6 +967,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::ExtrudeCut,
                             "Schnitt",
                             ctx_info.has_solid,
                             false,
@@ -956,6 +981,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::RevolveBoss,
                             "Rotation",
                             true,
                             hl_extrude,
@@ -969,6 +995,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::RevolveCut,
                             "Rot.-Schnitt",
                             ctx_info.has_solid,
                             false,
@@ -986,6 +1013,7 @@ pub fn draw_command_ribbon(
                         ui.label(RichText::new("Detail:").small().color(CAD_MUTED));
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::HoleWizard,
                             "Bohrung",
                             ctx_info.has_solid,
                             ctx_info.highlight_sketch_on_face(),
@@ -999,6 +1027,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::Thread,
                             "Gewinde",
                             ctx_info.has_solid,
                             ctx_info.highlight_thread_knurl(),
@@ -1012,6 +1041,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::Fillet,
                             "Verrundung",
                             ctx_info.can_fillet_chamfer(),
                             ctx_info.highlight_fillet_chamfer(),
@@ -1025,6 +1055,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::Chamfer,
                             "Fase",
                             ctx_info.can_fillet_chamfer(),
                             ctx_info.highlight_fillet_chamfer(),
@@ -1038,6 +1069,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::Shell,
                             "Wandung",
                             ctx_info.has_solid,
                             false,
@@ -1051,6 +1083,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::ExtrudeBoss,
                             "Rippe",
                             ctx_info.has_solid,
                             false,
@@ -1066,13 +1099,14 @@ pub fn draw_command_ribbon(
 
                         // Group 3: Loft / Sweep / Pattern / Mirror
                         ui.label(RichText::new("Form:").small().color(CAD_MUTED));
-                        for (lbl, cmd, needs_solid) in [
-                            ("Loft", PendingFeatureType::LoftConic, false),
-                            ("Sweep", PendingFeatureType::SweepProfile, false),
-                            ("Spiegeln", PendingFeatureType::MirrorBody, true),
+                        for (icon, lbl, cmd, needs_solid) in [
+                            (CadIcon::Loft, "Loft", PendingFeatureType::LoftConic, false),
+                            (CadIcon::Sweep, "Sweep", PendingFeatureType::SweepProfile, false),
+                            (CadIcon::Mirror, "Spiegeln", PendingFeatureType::MirrorBody, true),
                         ] {
                             if draw_context_cmd_button(
                                 ui,
+                                icon,
                                 lbl,
                                 !needs_solid || ctx_info.has_solid,
                                 false,
@@ -1085,6 +1119,7 @@ pub fn draw_command_ribbon(
                                 action = RibbonAction::StartFeatureCmd(cmd);
                             }
                         }
+                        draw_inline_icon(ui, CadIcon::CircularPattern, 14.0, None);
                         ui.menu_button("Muster", |ui| {
                             if ui
                                 .add_enabled(
@@ -1131,10 +1166,11 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 4: Direct Editing & Deep Heal (context-sensitive on face selection!)
-                        ui.label(RichText::new("Direktbearbeitung:").small().color(CAD_MUTED));
+                        ui.label(RichText::new("Direkt:").small().color(CAD_MUTED));
                         let hl_direct = ctx_info.highlight_direct_edit();
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::MoveFace,
                             "Flaeche verschieben",
                             ctx_info.has_solid,
                             hl_direct,
@@ -1148,6 +1184,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::DeleteFace,
                             "Flaeche loeschen",
                             ctx_info.has_solid,
                             hl_direct,
@@ -1161,6 +1198,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::SplitFace,
                             "Flaeche teilen",
                             ctx_info.has_solid,
                             hl_direct,
@@ -1174,6 +1212,7 @@ pub fn draw_command_ribbon(
                         }
                         if draw_context_cmd_button(
                             ui,
+                            CadIcon::DeepHeal,
                             "Geometrie heilen",
                             ctx_info.has_solid,
                             false,
@@ -1188,6 +1227,7 @@ pub fn draw_command_ribbon(
                         ui.separator();
 
                         // Group 5: Reference Geometry & More
+                        draw_inline_icon(ui, CadIcon::RefPlane, 14.0, None);
                         ui.menu_button("Referenz", |ui| {
                             if ui.button("Ref-Ebene").clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -1253,45 +1293,90 @@ pub fn draw_command_ribbon(
                                 }
                             }
                         });
-                        if ui
-                            .button(RichText::new("Norm-Bibliothek").color(CAD_BLUE))
-                            .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Library,
+                            "Norm-Bibliothek",
+                            false,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Design Library: DIN/ISO Norm-Bausteine einfuegen")
+                        .clicked()
                         {
                             action = RibbonAction::ToggleLibraryModal;
                         }
                     }
 
                     RibbonTab::Sketch => {
-                        if active_sketch_id.is_some() && *center_mode == CenterMode::Sketch2D {
-                            if ui
-                                .button(
-                                    RichText::new("[OK] Skizze beenden").strong().color(CAD_GREEN),
-                                )
-                                .clicked()
+                        let in_active_sketch =
+                            active_sketch_id.is_some() && *center_mode == CenterMode::Sketch2D;
+                        // Group 1: Sketch Lifecycle & Plane Controls
+                        if in_active_sketch {
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::FinishSketch,
+                                "Skizze beenden",
+                                false,
+                                true,
+                                true,
+                            )
+                            .on_hover_text("Aktive Skizze uebernehmen und schliessen")
+                            .clicked()
                             {
                                 action = RibbonAction::FinishActiveSketch;
                             }
-                            if ui
-                                .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
-                                .clicked()
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::CancelSketch,
+                                "Abbrechen",
+                                false,
+                                false,
+                                true,
+                            )
+                            .on_hover_text("Skizzenbearbeitung abbrechen")
+                            .clicked()
                             {
                                 action = RibbonAction::CancelActiveSketch;
                             }
-                            ui.separator();
-                            if ui
-                                .button(
-                                    RichText::new("Beenden & Austragen").strong().color(CAD_BLUE),
-                                )
-                                .clicked()
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::EditPlane,
+                                "Ebene aendern",
+                                false,
+                                false,
+                                true,
+                            )
+                            .on_hover_text("Skizzenebene im 3D-Viewport neu zuweisen")
+                            .clicked()
+                            {
+                                action = RibbonAction::EditSelectedSketchPlane;
+                            }
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::ExtrudeBoss,
+                                "Austragen",
+                                false,
+                                true,
+                                true,
+                            )
+                            .on_hover_text("Skizze beenden und sofort als 3D-Koerper austragen")
+                            .clicked()
                             {
                                 action = RibbonAction::FinishSketchAndFeature(
                                     PendingFeatureType::ExtrudeBoss,
                                 );
                             }
-                            if ui
-                                .button(RichText::new("Beenden & Schnitt").color(CAD_BLUE))
-                                .clicked()
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::ExtrudeCut,
+                                "Schnitt",
+                                false,
+                                false,
+                                ctx_info.has_solid,
+                            )
+                            .on_hover_text("Skizze beenden und 3D-Schnitt erstellen")
+                            .clicked()
                             {
                                 action = RibbonAction::FinishSketchAndFeature(
                                     PendingFeatureType::ExtrudeCut,
@@ -1309,57 +1394,68 @@ pub fn draw_command_ribbon(
                                 }
                             };
                             if awaiting_sketch_plane {
-                                if ui
-                                    .button(
-                                        RichText::new("+ Neue Skizze (Ebene waehlen...)")
-                                            .strong()
-                                            .color(CAD_BLUE),
-                                    )
-                                    .on_hover_text(
-                                        "Klicke eine Ebene oder Planflaeche im 3D-Viewport",
-                                    )
-                                    .clicked()
+                                if draw_icon_button(
+                                    ui,
+                                    CadIcon::NewSketch,
+                                    "Ebene waehlen...",
+                                    true,
+                                    false,
+                                    true,
+                                )
+                                .on_hover_text(
+                                    "Klicke eine Ebene oder Planflaeche im 3D-Viewport",
+                                )
+                                .clicked()
                                 {
                                     action = RibbonAction::CancelSketchPlaneSelection;
                                 }
-                                if ui
-                                    .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
-                                    .clicked()
+                                if draw_icon_button(
+                                    ui,
+                                    CadIcon::CancelSketch,
+                                    "Abbrechen",
+                                    false,
+                                    false,
+                                    true,
+                                )
+                                .clicked()
                                 {
                                     action = RibbonAction::CancelSketchPlaneSelection;
                                 }
-                            } else if selected_plane.is_some() || selected_planar_face.is_some() {
-                                let target_txt = if let Some(pt) = selected_plane {
+                            } else {
+                                let new_sk_hl =
+                                    selected_plane.is_some() || selected_planar_face.is_some();
+                                let new_sk_lbl = if let Some(pt) = selected_plane {
                                     match pt {
-                                        PlaneTarget::Standard(bp) => bp.short_label().to_string(),
-                                        PlaneTarget::Feature(fid) => format!("Ref #{fid}"),
+                                        PlaneTarget::Standard(bp) => {
+                                            format!("Neue Skizze ({})", bp.short_label())
+                                        }
+                                        PlaneTarget::Feature(fid) => {
+                                            format!("Neue Skizze (Ref #{fid})")
+                                        }
                                     }
+                                } else if let Some(pf) = selected_planar_face {
+                                    format!("Neue Skizze (Fl. #{pf})")
                                 } else {
-                                    format!("Planflaeche #{}", selected_planar_face.unwrap_or(0))
+                                    "Neue Skizze".to_string()
                                 };
-                                if ui
-                                    .button(
-                                        RichText::new(format!("+ Neue Skizze ({target_txt})"))
-                                            .strong()
-                                            .color(HAINBUCH_RED),
-                                    )
-                                    .clicked()
-                                {
-                                    action = RibbonAction::NewSketchSmart;
-                                }
-                            } else if ui
-                                .button(
-                                    RichText::new("+ Neue Skizze").strong().color(HAINBUCH_RED),
+                                if draw_icon_button(
+                                    ui,
+                                    CadIcon::NewSketch,
+                                    &new_sk_lbl,
+                                    false,
+                                    new_sk_hl,
+                                    true,
                                 )
                                 .on_hover_text(
                                     "Startet die interaktive 3D-Ebenenauswahl (Vorne / Oben / Rechts, Ref-Ebene oder Planflaeche)",
                                 )
                                 .clicked()
-                            {
-                                action = RibbonAction::NewSketchSmart;
+                                {
+                                    action = RibbonAction::NewSketchSmart;
+                                }
                             }
 
-                            ui.separator();
+                            draw_inline_icon(ui, CadIcon::RefPlane, 14.0, None);
                             ui.menu_button("Ebene waehlen", |ui| {
                                 for plane in BasePlane::ALL_SIX {
                                     if ui.button(plane.label()).clicked() {
@@ -1377,43 +1473,153 @@ pub fn draw_command_ribbon(
                                     ui.close_menu();
                                 }
                             });
-                            if ui.button("Ref-Ebene").clicked() {
-                                action = RibbonAction::StartFeatureCmd(PendingFeatureType::RefPlane);
-                            }
-                            ui.separator();
-                            let hint = if awaiting_sketch_plane {
-                                "Ebene oder Planflaeche im 3D oder FeatureManager anklicken - [Esc] Abbrechen"
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::EditPlane,
+                                "Ebene aendern",
+                                false,
+                                false,
+                                selected_sketch_id.is_some(),
+                            )
+                            .on_hover_text(if selected_sketch_id.is_some() {
+                                "Skizzenebene der gewaehlten Skizze im 3D-Viewport aendern"
                             } else {
-                                "'+ Neue Skizze' oeffnet die 3D-Ebenenauswahl (oder zuerst Ebene/Planflaeche anklicken)"
-                            };
-                            ui.label(RichText::new(hint).small().color(CAD_MUTED));
+                                "Waehle zuerst eine Skizze im Modellbaum"
+                            })
+                            .clicked()
+                            {
+                                action = RibbonAction::EditSelectedSketchPlane;
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Group 2 (Zeichnen - ALWAYS visible in Skizze tab!)
+                        ui.label(RichText::new("Zeichnen:").small().color(CAD_MUTED));
+                        for st in [
+                            SketchTool::Line,
+                            SketchTool::Centerline,
+                            SketchTool::Rectangle2Pt,
+                            SketchTool::CircleCenterRadius,
+                            SketchTool::Arc3Pt,
+                            SketchTool::Slot,
+                            SketchTool::Polygon,
+                            SketchTool::Point,
+                        ] {
+                            let is_active = in_active_sketch && active_sketch_tool == st;
+                            let is_armed = !in_active_sketch && pending_sketch_tool == Some(st);
+                            if draw_icon_button(
+                                ui,
+                                cad_icon_for_sketch_tool(st),
+                                st.label_de(),
+                                is_active,
+                                is_armed,
+                                true,
+                            )
+                            .on_hover_text(st.tooltip_de())
+                            .clicked()
+                            {
+                                action = RibbonAction::SelectSketchTool(st);
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Group 3 (Bearbeiten)
+                        ui.label(RichText::new("Bearbeiten:").small().color(CAD_MUTED));
+                        for st in [SketchTool::SmartDimension, SketchTool::PowerTrim] {
+                            let is_active = in_active_sketch && active_sketch_tool == st;
+                            let is_armed = !in_active_sketch && pending_sketch_tool == Some(st);
+                            if draw_icon_button(
+                                ui,
+                                cad_icon_for_sketch_tool(st),
+                                st.label_de(),
+                                is_active,
+                                is_armed,
+                                true,
+                            )
+                            .on_hover_text(st.tooltip_de())
+                            .clicked()
+                            {
+                                action = RibbonAction::SelectSketchTool(st);
+                            }
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::ToggleConstruction,
+                            "Hilfslinie <-> Linie",
+                            false,
+                            false,
+                            in_active_sketch,
+                        )
+                        .on_hover_text(if in_active_sketch {
+                            "Gewaehlte Elemente zwischen Konstruktions- und Profilgeometrie umschalten"
+                        } else {
+                            "Verfuegbar in geoeffneter 2D-Skizze"
+                        })
+                        .clicked()
+                        {
+                            action = RibbonAction::ToggleSketchConstruction;
                         }
                     }
 
                     RibbonTab::Evaluate => {
                         ui.label(RichText::new("Pruefen:").small().color(CAD_MUTED));
                         let measuring = tool == ViewportTool::Measure;
-                        if ui.selectable_label(measuring, "Messen").clicked() {
+                        if draw_icon_button(ui, CadIcon::Measure, "Messen", measuring, false, true)
+                            .on_hover_text("Abstand, Durchmesser und Flaeche messen (MMGS)")
+                            .clicked()
+                        {
                             action = RibbonAction::ToggleMeasure;
                         }
-                        if ui.button("Masseneigenschaften").clicked() {
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::MassProps,
+                            "Masseneigenschaften",
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             action = RibbonAction::ToggleMassModal;
                         }
-                        if ui
-                            .button("Leistungsbewertung")
-                            .on_hover_text("Feature-Rebuild-Profiler mit Zeiten & Cache-Status")
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Profiler,
+                            "Leistungsbewertung",
+                            false,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Feature-Rebuild-Profiler mit Zeiten & Cache-Status")
+                        .clicked()
                         {
                             action = RibbonAction::ToggleProfilerModal;
                         }
-                        if ui
-                            .button(RichText::new("Feature-Erkennung").strong().color(CAD_BLUE))
-                            .on_hover_text("B-Rep Geometriepruefung & automatische Feature-Erkennung")
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::GeometryAudit,
+                            "Feature-Erkennung",
+                            false,
+                            true,
+                            true,
+                        )
+                        .on_hover_text("B-Rep Geometriepruefung & automatische Feature-Erkennung")
+                        .clicked()
                         {
                             action = RibbonAction::ToggleFeatureWorksModal;
                         }
-                        if ui.selectable_label(section.enabled, "Schnittansicht").clicked() {
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::SectionView,
+                            "Schnittansicht",
+                            section.enabled,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             section.enabled = !section.enabled;
                         }
                         ui.separator();
@@ -1458,58 +1664,124 @@ pub fn draw_command_ribbon(
                             ("Links", StandardView::Left),
                             ("Iso", StandardView::Isometric),
                         ] {
-                            if ui.small_button(lbl).clicked() {
+                            if draw_icon_button(
+                                ui,
+                                CadIcon::ViewOrientation,
+                                lbl,
+                                false,
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
                                 action = RibbonAction::SetStandardView(v);
                             }
                         }
-                        if ui.small_button("Fit (F)").clicked() {
+                        if draw_icon_button(ui, CadIcon::FitView, "Fit (F)", false, false, true)
+                            .clicked()
+                        {
                             action = RibbonAction::FitView;
                         }
                         ui.separator();
-                        if ui
-                            .small_button(camera.projection.short_label())
-                            .on_hover_text("Perspektive / Orthografisch (Taste O)")
-                            .clicked()
+                        let is_ortho = camera.projection == ProjectionMode::Orthographic;
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Projection,
+                            camera.projection.short_label(),
+                            is_ortho,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Perspektive / Orthografisch (Taste O)")
+                        .clicked()
                         {
                             action = RibbonAction::ToggleProjection;
                         }
                         ui.separator();
-                        for (mode, lbl) in [
-                            (DisplayMode::ShadedWithEdges, "Schattiert+K"),
-                            (DisplayMode::Wireframe, "Draht"),
-                            (DisplayMode::Transparent, "Transp."),
+                        for (icon, mode, lbl) in [
+                            (CadIcon::DisplayShaded, DisplayMode::ShadedWithEdges, "Schattiert+K"),
+                            (CadIcon::DisplayWireframe, DisplayMode::Wireframe, "Draht"),
+                            (CadIcon::Visibility, DisplayMode::Transparent, "Transp."),
                         ] {
-                            if ui.selectable_label(*display_mode == mode, lbl).clicked() {
+                            if draw_icon_button(ui, icon, lbl, *display_mode == mode, false, true)
+                                .clicked()
+                            {
                                 action = RibbonAction::SetDisplayMode(mode);
                             }
                         }
                         ui.separator();
-                        ui.toggle_value(&mut section.enabled, "Schnitt");
-                        ui.toggle_value(show_planes, "Ebenen");
-                        ui.toggle_value(show_grid, "Raster");
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::SectionView,
+                            "Schnitt",
+                            section.enabled,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            section.enabled = !section.enabled;
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::RefPlane,
+                            "Ebenen",
+                            *show_planes,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            *show_planes = !*show_planes;
+                        }
+                        if draw_icon_button(ui, CadIcon::Origin, "Raster", *show_grid, false, true)
+                            .clicked()
+                        {
+                            *show_grid = !*show_grid;
+                        }
                     }
 
                     RibbonTab::Assembly => {
+                        draw_inline_icon(ui, CadIcon::Assembly, 15.0, None);
                         ui.label(
                             RichText::new("Baugruppe: Komponenten, 6-DOF Mates, Explosion, Kollision, BOM")
                                 .small()
                                 .color(CAD_NAVY),
                         );
                         ui.separator();
-                        if ui.button("Zurueck zum 3D-Viewport").clicked() {
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::PartRoot,
+                            "Zurueck zum 3D-Viewport",
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             *center_mode = CenterMode::Viewport3D;
                             *ribbon_tab = RibbonTab::Features;
                         }
                     }
 
                     RibbonTab::Drawing => {
+                        draw_inline_icon(ui, CadIcon::Drawing, 15.0, None);
                         ui.label(
                             RichText::new("Zeichnung: 2D-Ableitung (HLR, Schnitt A-A, ISO-Masse, SVG/PDF/DXF)")
                                 .small()
                                 .color(CAD_NAVY),
                         );
                         ui.separator();
-                        if ui.button("Zurueck zum 3D-Viewport").clicked() {
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::PartRoot,
+                            "Zurueck zum 3D-Viewport",
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             *center_mode = CenterMode::Viewport3D;
                             *ribbon_tab = RibbonTab::Features;
                         }
@@ -1517,30 +1789,53 @@ pub fn draw_command_ribbon(
 
                     RibbonTab::Engineering => {
                         ui.label(RichText::new("Module:").small().color(CAD_MUTED));
-                        if ui
-                            .selectable_label(
-                                *center_mode == CenterMode::Parameters,
-                                "Globale Parameter & Gleichungen",
-                            )
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Parameters,
+                            "Globale Parameter & Gleichungen",
+                            *center_mode == CenterMode::Parameters,
+                            false,
+                            true,
+                        )
+                        .clicked()
                         {
                             *center_mode = CenterMode::Parameters;
                         }
-                        if ui
-                            .selectable_label(*center_mode == CenterMode::Fem, "Simulation (FEM)")
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Fem,
+                            "Simulation (FEM)",
+                            *center_mode == CenterMode::Fem,
+                            false,
+                            true,
+                        )
+                        .clicked()
                         {
                             *center_mode = CenterMode::Fem;
                         }
-                        if ui
-                            .selectable_label(*center_mode == CenterMode::Cam, "Fertigung (CAM / G-Code)")
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Cam,
+                            "Fertigung (CAM / G-Code)",
+                            *center_mode == CenterMode::Cam,
+                            false,
+                            true,
+                        )
+                        .clicked()
                         {
                             *center_mode = CenterMode::Cam;
                         }
                         ui.separator();
                         if *center_mode != CenterMode::Viewport3D
-                            && ui.button("Zurueck zum 3D-Viewport").clicked()
+                            && draw_icon_button(
+                                ui,
+                                CadIcon::PartRoot,
+                                "Zurueck zum 3D-Viewport",
+                                false,
+                                false,
+                                true,
+                            )
+                            .clicked()
                         {
                             *center_mode = CenterMode::Viewport3D;
                             *ribbon_tab = RibbonTab::Features;

@@ -5,7 +5,9 @@
 //! - Power Trim, Extend, Split, Fillet, Chamfer, Offset, Mirror, Smart Dimension & Click Constraints
 //! - Hainbuch CAD Color Coding: Black=Fully Defined, Blue=Under-Defined, Red=Over/Conflict, Dashed=Construction
 
+use crate::commands::sketch_cmd::toggle_construction_for_entities;
 use crate::commands::{SketchEditorState, SketchTool, SnapKind};
+use crate::ui::icons::{cad_icon_for_sketch_tool, draw_icon_button, CadIcon};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::{FeatureId, FeatureKind, PartDocument, ResolvedRefPlane};
@@ -181,14 +183,33 @@ pub fn ui_sketch_canvas(
             SketchTool::CircleCenterRadius,
             SketchTool::Arc3Pt,
             SketchTool::Slot,
+            SketchTool::Polygon,
+            SketchTool::Point,
             SketchTool::SmartDimension,
             SketchTool::PowerTrim,
             SketchTool::Extend,
             SketchTool::Split,
         ] {
-            if ui.selectable_label(state.tool == t, t.label_de()).clicked() {
+            if draw_icon_button(
+                ui,
+                cad_icon_for_sketch_tool(t),
+                t.label_de(),
+                state.tool == t,
+                false,
+                true,
+            )
+            .on_hover_text(t.tooltip_de())
+            .clicked()
+            {
                 state.set_tool(t);
             }
+        }
+        if state.tool == SketchTool::Polygon {
+            ui.add(
+                egui::DragValue::new(&mut state.poly_sides)
+                    .prefix("Ecken: ")
+                    .range(3..=24),
+            );
         }
         ui.separator();
         ui.checkbox(&mut state.grid_snap_enabled, "Rasterfang");
@@ -316,66 +337,111 @@ pub fn ui_sketch_canvas(
             });
             changed = true;
         }
-        if ui
-            .add_enabled(!sel.is_empty(), egui::Button::new("Konstruktion").small())
-            .clicked()
-        {
-            for &eid in &sel {
-                if sk.toggle_construction(eid).is_some() {
-                    changed = true;
-                }
-            }
-        }
         ui.separator();
-        if ui
-            .add_enabled(sel.len() >= 2, egui::Button::new("Ecke verrunden").small())
-            .clicked()
-            && sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some()
+        let any_sel_const = sel.iter().any(|&eid| {
+            sk.entities
+                .iter()
+                .any(|e| e.id() == eid && e.is_construction())
+        });
+        if draw_icon_button(
+            ui,
+            CadIcon::ToggleConstruction,
+            "Hilfslinie <-> Linie",
+            any_sel_const,
+            !sel.is_empty(),
+            !sel.is_empty(),
+        )
+        .on_hover_text(
+            "Gewaehlte Elemente zwischen Hilfslinie (Konstruktionsgeometrie) und Profilgeometrie umschalten",
+        )
+        .clicked()
+            && toggle_construction_for_entities(sk, &sel) > 0
         {
-            changed = true;
-        }
-        if ui
-            .add_enabled(sel.len() >= 2, egui::Button::new("Ecke fasen").small())
-            .clicked()
-            && sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some()
-        {
-            changed = true;
-        }
-        if ui.small_button("Auto-Relationen").clicked() && sk.infer_relations(1.0, 3.0) > 0 {
-            changed = true;
-        }
-        if ui.small_button("Spiegeln Y").clicked() && sk.mirror_all(true) > 0 {
-            changed = true;
-        }
-        if ui.small_button("Offset +2mm").clicked() && sk.offset_all(state.offset_mm) > 0 {
-            changed = true;
-        }
-        if ui.small_button("+ Sechskant").clicked() {
-            sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
             changed = true;
         }
         if let Some(s) = solid {
             let can_convert = !selected_edges.is_empty() || convert_face_id.is_some();
-            if ui
-                .add_enabled(
-                    can_convert,
-                    egui::Button::new(
-                        RichText::new("3D-Kanten uebernehmen")
-                            .strong()
-                            .color(CAD_BLUE),
-                    )
-                    .small(),
-                )
-                .on_hover_text(
-                    "Projiziert 3D-Flaechenkontur oder gewaehlte 3D-Kanten exakt in die aktive Skizze (Convert Entities)",
-                )
-                .clicked()
+            if draw_icon_button(
+                ui,
+                CadIcon::ConvertEntities,
+                "Elemente uebernehmen",
+                false,
+                can_convert,
+                can_convert,
+            )
+            .on_hover_text(
+                "Projiziert 3D-Flaechenkontur oder gewaehlte 3D-Kanten exakt in die aktive Skizze (Convert Entities)",
+            )
+            .clicked()
                 && convert_entities_into_sketch(sk, s, convert_frame, convert_face_id, selected_edges)
                     > 0
             {
                 sk.solve();
                 changed = true;
             }
+        }
+        if draw_icon_button(ui, CadIcon::SketchMirror, "Spiegeln", false, false, true)
+            .on_hover_text("Skizzengeometrie an der Y-Achse spiegeln")
+            .clicked()
+            && sk.mirror_all(true) > 0
+        {
+            changed = true;
+        }
+        if draw_icon_button(ui, CadIcon::Offset, "Versatz", false, false, true)
+            .on_hover_text("Parallelen Versatz (+2 mm) fuer Profil erzeugen")
+            .clicked()
+            && sk.offset_all(state.offset_mm) > 0
+        {
+            changed = true;
+        }
+        if draw_icon_button(
+            ui,
+            CadIcon::SketchFillet,
+            "Verrunden",
+            false,
+            false,
+            sel.len() >= 2,
+        )
+        .on_hover_text("Ecke zwischen 2 gewaehlten Linien verrunden")
+        .clicked()
+            && sk.fillet_corner(sel[0], sel[1], state.fillet_r_mm).is_some()
+        {
+            changed = true;
+        }
+        if draw_icon_button(
+            ui,
+            CadIcon::SketchChamfer,
+            "Fase",
+            false,
+            false,
+            sel.len() >= 2,
+        )
+        .on_hover_text("Ecke zwischen 2 gewaehlten Linien fasen")
+        .clicked()
+            && sk.chamfer_corner(sel[0], sel[1], state.chamfer_d_mm).is_some()
+        {
+            changed = true;
+        }
+        if draw_icon_button(
+            ui,
+            CadIcon::AutoConstrain,
+            "Auto-Relationen",
+            false,
+            false,
+            true,
+        )
+        .on_hover_text("Geometrische Relationen (H/V/Koinzident) automatisch erkennen")
+        .clicked()
+            && sk.infer_relations(1.0, 3.0) > 0
+        {
+            changed = true;
+        }
+        if draw_icon_button(ui, CadIcon::Polygon, "+ Sechskant", false, false, true)
+            .on_hover_text("Regelmaessiges Polygon im Ursprung einfuegen")
+            .clicked()
+        {
+            sk.add_polygon(0.0, 0.0, state.poly_radius_mm, state.poly_sides, false);
+            changed = true;
         }
         if ui
             .add_enabled(!sel.is_empty(), egui::Button::new("Entfernen").small())
@@ -694,7 +760,8 @@ pub fn ui_sketch_canvas(
         } else if is_hov {
             Color32::from_rgb(238, 128, 16)
         } else if ent.is_construction() {
-            Color32::from_rgb(130, 142, 160)
+            // Crisp CAD-Blue/Slate tint so Hilfslinien stand out cleanly from solid profile lines
+            Color32::from_rgb(76, 118, 168)
         } else {
             match live_rep
                 .entity_status
@@ -712,23 +779,47 @@ pub fn ui_sketch_canvas(
         let stroke_w: f32 = if is_sel || is_hov {
             2.6
         } else if ent.is_construction() {
-            1.2
+            1.5
         } else {
             2.0
         };
         let stroke = Stroke::new(stroke_w, ent_col);
 
         match *ent {
-            SketchEntity::Point { x, y, fixed, .. } => {
+            SketchEntity::Point {
+                x,
+                y,
+                fixed,
+                construction,
+                ..
+            } => {
                 let p = to_scr(x, y);
                 let pt_col = if is_sel {
                     CAD_GREEN
+                } else if construction {
+                    Color32::from_rgb(76, 118, 168)
                 } else if fixed {
                     Color32::from_rgb(16, 22, 32)
                 } else {
                     HAINBUCH_RED
                 };
-                painter.circle_filled(p, if is_hov || is_sel { 4.2 } else { 3.0 }, pt_col);
+                if construction {
+                    painter.circle_stroke(
+                        p,
+                        if is_hov || is_sel { 4.5 } else { 3.5 },
+                        Stroke::new(1.3_f32, pt_col),
+                    );
+                    painter.line_segment(
+                        [p - Vec2::new(5.0, 0.0), p + Vec2::new(5.0, 0.0)],
+                        Stroke::new(1.0_f32, pt_col),
+                    );
+                    painter.line_segment(
+                        [p - Vec2::new(0.0, 5.0), p + Vec2::new(0.0, 5.0)],
+                        Stroke::new(1.0_f32, pt_col),
+                    );
+                } else {
+                    painter.circle_filled(p, if is_hov || is_sel { 4.2 } else { 3.0 }, pt_col);
+                }
                 if fixed {
                     painter.rect_stroke(
                         Rect::from_center_size(p, Vec2::splat(8.0)),
@@ -748,15 +839,30 @@ pub fn ui_sketch_canvas(
                     let pa = to_scr(a[0], a[1]);
                     let pb = to_scr(b[0], b[1]);
                     if construction {
-                        draw_dashed_line(&painter, pa, pb, stroke, 7.0, 4.0);
+                        draw_dash_dot_line(&painter, pa, pb, stroke, 12.0, 4.0, 2.5);
                     } else {
                         painter.line_segment([pa, pb], stroke);
                     }
                 }
             }
-            SketchEntity::Circle { center, radius, .. } => {
+            SketchEntity::Circle {
+                center,
+                radius,
+                construction,
+                ..
+            } => {
                 if let Some(c) = sk.point_coords(center) {
-                    painter.circle_stroke(to_scr(c[0], c[1]), radius as f32 * z, stroke);
+                    if construction {
+                        let segs = 48usize;
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let ang = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                            pts.push(to_scr(c[0] + radius * ang.cos(), c[1] + radius * ang.sin()));
+                        }
+                        draw_dash_dot_polyline(&painter, &pts, stroke, 10.0, 4.0, 2.5);
+                    } else {
+                        painter.circle_stroke(to_scr(c[0], c[1]), radius as f32 * z, stroke);
+                    }
                 }
             }
             SketchEntity::Rectangle {
@@ -764,16 +870,28 @@ pub fn ui_sketch_canvas(
                 cy,
                 width,
                 height,
+                construction,
                 ..
             } => {
                 let p0 = to_scr(cx - width * 0.5, cy + height * 0.5);
                 let p1 = to_scr(cx + width * 0.5, cy - height * 0.5);
-                painter.rect_stroke(
-                    Rect::from_min_max(p0, p1),
-                    0.0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
+                if construction {
+                    let r = Rect::from_min_max(p0, p1);
+                    let tl = r.left_top();
+                    let tr = r.right_top();
+                    let br = r.right_bottom();
+                    let bl = r.left_bottom();
+                    for [a, b] in [[tl, tr], [tr, br], [br, bl], [bl, tl]] {
+                        draw_dash_dot_line(&painter, a, b, stroke, 10.0, 4.0, 2.5);
+                    }
+                } else {
+                    painter.rect_stroke(
+                        Rect::from_min_max(p0, p1),
+                        0.0,
+                        stroke,
+                        egui::StrokeKind::Middle,
+                    );
+                }
             }
             SketchEntity::Slot {
                 x1,
@@ -781,20 +899,46 @@ pub fn ui_sketch_canvas(
                 x2,
                 y2,
                 width,
+                construction,
                 ..
             } => {
                 let r = (width * 0.5) as f32 * z;
                 let pa = to_scr(x1, y1);
                 let pb = to_scr(x2, y2);
-                draw_dashed_line(&painter, pa, pb, Stroke::new(1.0_f32, CAD_MUTED), 5.0, 3.0);
-                painter.circle_stroke(pa, r, stroke);
-                painter.circle_stroke(pb, r, stroke);
+                draw_dash_dot_line(
+                    &painter,
+                    pa,
+                    pb,
+                    Stroke::new(1.1_f32, Color32::from_rgb(76, 118, 168)),
+                    10.0,
+                    4.0,
+                    2.5,
+                );
+                if construction {
+                    for center_mm in [[x1, y1], [x2, y2]] {
+                        let rad_mm = width * 0.5;
+                        let segs = 28usize;
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let ang = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                            pts.push(to_scr(
+                                center_mm[0] + rad_mm * ang.cos(),
+                                center_mm[1] + rad_mm * ang.sin(),
+                            ));
+                        }
+                        draw_dash_dot_polyline(&painter, &pts, stroke, 8.0, 3.5, 2.0);
+                    }
+                } else {
+                    painter.circle_stroke(pa, r, stroke);
+                    painter.circle_stroke(pb, r, stroke);
+                }
             }
             SketchEntity::Arc {
                 center,
                 start,
                 end,
                 ccw,
+                construction,
                 ..
             } => {
                 if let (Some(c), Some(a), Some(b)) = (
@@ -821,7 +965,11 @@ pub fn ui_sketch_canvas(
                         let ang = a0 + (a1 - a0) * t;
                         pts.push(to_scr(c[0] + r * ang.cos(), c[1] + r * ang.sin()));
                     }
-                    painter.add(egui::Shape::line(pts, stroke));
+                    if construction {
+                        draw_dash_dot_polyline(&painter, &pts, stroke, 10.0, 4.0, 2.5);
+                    } else {
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
                 }
             }
         }
@@ -1053,7 +1201,7 @@ pub fn ui_sketch_canvas(
                 if let Some(&(p0, _)) = state.draft_pts.last() {
                     let a = to_scr(p0[0], p0[1]);
                     if state.tool == SketchTool::Centerline {
-                        draw_dashed_line(&painter, a, sp, preview_stroke, 6.0, 4.0);
+                        draw_dash_dot_line(&painter, a, sp, preview_stroke, 12.0, 4.0, 2.5);
                     } else {
                         painter.line_segment([a, sp], preview_stroke);
                     }
@@ -1117,6 +1265,41 @@ pub fn ui_sketch_canvas(
                     painter.circle_stroke(a, 5.0 * z, preview_stroke);
                     painter.circle_stroke(sp, 5.0 * z, preview_stroke);
                 }
+            }
+            SketchTool::Polygon => {
+                if let Some(&(c0, _)) = state.draft_pts.first() {
+                    let dx = sn.x - c0[0];
+                    let dy = sn.y - c0[1];
+                    let rad = dx.hypot(dy);
+                    let sides = state.poly_sides.clamp(3, 24);
+                    let base_angle = dy.atan2(dx);
+                    let mut pts = Vec::with_capacity(sides);
+                    for i in 0..sides {
+                        let ang = base_angle + (i as f64) * std::f64::consts::TAU / (sides as f64);
+                        pts.push(to_scr(c0[0] + rad * ang.cos(), c0[1] + rad * ang.sin()));
+                    }
+                    painter.add(egui::Shape::closed_line(pts, preview_stroke));
+                    painter
+                        .line_segment([to_scr(c0[0], c0[1]), sp], Stroke::new(1.0_f32, CAD_MUTED));
+                    painter.text(
+                        sp + Vec2::new(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("R={rad:.1} mm ({sides}-Eck)"),
+                        FontId::proportional(11.0),
+                        HAINBUCH_RED,
+                    );
+                }
+            }
+            SketchTool::Point => {
+                painter.circle_filled(sp, 3.5_f32, HAINBUCH_RED);
+                painter.line_segment(
+                    [sp - Vec2::new(6.0, 0.0), sp + Vec2::new(6.0, 0.0)],
+                    preview_stroke,
+                );
+                painter.line_segment(
+                    [sp - Vec2::new(0.0, 6.0), sp + Vec2::new(0.0, 6.0)],
+                    preview_stroke,
+                );
             }
             _ => {}
         }
@@ -1219,9 +1402,93 @@ fn draw_dashed_line(
     }
 }
 
+/// Renders a crisp DIN ISO 128 centerline dash-dot pattern (long dash, gap, short dot, gap)
+/// for Hilfslinien / construction geometry.
+fn draw_dash_dot_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+    dot: f32,
+) {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = d / len;
+    let dash = dash.max(2.0);
+    let gap = gap.max(1.5);
+    let dot = dot.max(1.5);
+    let mut t = 0.0_f32;
+    while t < len {
+        let t_dash_end = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_dash_end], stroke);
+        t = t_dash_end + gap;
+        if t >= len {
+            break;
+        }
+        let t_dot_end = (t + dot).min(len);
+        painter.line_segment([a + dir * t, a + dir * t_dot_end], stroke);
+        t = t_dot_end + gap;
+    }
+}
+
+/// Renders an open or closed polyline with a continuous dash-dot centerline pattern.
+fn draw_dash_dot_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+    dot: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let dash = dash.max(2.0);
+    let gap = gap.max(1.5);
+    let dot = dot.max(1.5);
+    let cycle = dash + gap + dot + gap;
+    let mut phase = 0.0_f32;
+
+    for seg in pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let d = b - a;
+        let seg_len = d.length();
+        if seg_len < 1e-3 {
+            continue;
+        }
+        let dir = d / seg_len;
+        let mut cursor = 0.0_f32;
+        while cursor < seg_len {
+            let p_mod = phase % cycle;
+            let (is_ink, rem_in_part) = if p_mod < dash {
+                (true, dash - p_mod)
+            } else if p_mod < dash + gap {
+                (false, dash + gap - p_mod)
+            } else if p_mod < dash + gap + dot {
+                (true, dash + gap + dot - p_mod)
+            } else {
+                (false, cycle - p_mod)
+            };
+            let step = rem_in_part.min(seg_len - cursor).max(1e-3);
+            if is_ink {
+                painter.line_segment([a + dir * cursor, a + dir * (cursor + step)], stroke);
+            }
+            cursor += step;
+            phase += step;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hainbuch_core::{BasePlane, PlaneRef};
 
     #[test]
     fn convert_entities_projects_box_top_face_into_closed_sketch_loop() {
@@ -1243,5 +1510,46 @@ mod tests {
             1,
             "converted 3D face boundary must immediately form 1 closed loop"
         );
+    }
+
+    #[test]
+    fn headless_sketch_canvas_renders_icon_toolbar_and_dash_dot_hilfslinie() {
+        let mut doc = PartDocument::empty("SketchTest");
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(40.0, 0.0, false);
+        let _const_line = sk.add_line(p0, p1, true);
+        let _const_circle = sk.add_circle(10.0, 10.0, 8.0, true);
+        let _solid_rect = sk.add_rectangle(-10.0, -10.0, 14.0, 10.0, false);
+        let fid = doc.push_feature(
+            "Skizze 1",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+
+        let mut state = SketchEditorState {
+            tool: SketchTool::Polygon,
+            ..Default::default()
+        };
+        let mesh = RenderMesh::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui_sketch_canvas(
+                    &mut state,
+                    ui,
+                    &mut doc,
+                    Some(fid),
+                    None,
+                    &[],
+                    &mesh,
+                    &[],
+                    &[],
+                );
+            });
+        });
     }
 }

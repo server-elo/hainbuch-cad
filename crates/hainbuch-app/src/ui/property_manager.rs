@@ -7,6 +7,7 @@
 
 use crate::commands::PendingFeatureCmd;
 use crate::document::DocumentController;
+use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
 };
@@ -23,11 +24,24 @@ use hainbuch_core::{
 use hainbuch_kernel::{DeepHealReport, PlaneFrame, RenderMesh, SurfaceKind};
 use hainbuch_sketch::SketchEntity;
 
+/// Target plane or planar 3D face when re-hosting an existing sketch via "Skizzenebene aendern".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchPlaneTarget {
+    Base(BasePlane),
+    RefPlane(FeatureId),
+    PlanarFace(u32),
+}
+
 pub enum PropertyAction {
     None,
     CommitPendingFeature,
     CancelPendingFeature,
     OpenSketchEditor(FeatureId),
+    StartEditSketchPlane(FeatureId),
+    ChangeSketchPlane {
+        feature_id: FeatureId,
+        target: SketchPlaneTarget,
+    },
     Toast(String),
 }
 
@@ -61,8 +75,19 @@ pub fn draw_property_manager_panel(
                         *panel_visible = true;
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("P").strong().small().color(HAINBUCH_RED));
-                    ui.label(RichText::new("M").strong().small().color(CAD_NAVY));
+                    if draw_icon_chip(
+                        ui,
+                        CadIcon::Properties,
+                        22.0,
+                        false,
+                        false,
+                        true,
+                        "PropertyManager einblenden",
+                    )
+                    .clicked()
+                    {
+                        *panel_visible = true;
+                    }
                 });
             });
         return action;
@@ -82,6 +107,7 @@ pub fn draw_property_manager_panel(
         .show(ctx, |ui| {
             if pending_cmd.is_none() {
                 ui.horizontal(|ui| {
+                    draw_inline_icon(ui, CadIcon::Properties, 15.0, None);
                     ui.label(
                         RichText::new("PropertyManager")
                             .size(14.0)
@@ -167,24 +193,27 @@ pub fn draw_property_manager_contents(
             _ => None,
         };
         let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
-            "[OK] Geometrie heilen"
+            "OK (Heilen)"
         } else {
-            "[OK] Uebernehmen"
+            "OK"
         };
 
-        ui.horizontal(|ui| {
-            let ok_btn = ui.add_enabled(
+        ui.horizontal_wrapped(|ui| {
+            let ok_btn = draw_icon_button(
+                ui,
+                CadIcon::FinishSketch,
+                ok_label,
+                false,
                 missing_face_tip.is_none(),
-                egui::Button::new(RichText::new(ok_label).strong().color(CAD_GREEN)),
+                missing_face_tip.is_none(),
             );
             if ok_btn.clicked() {
                 action = PropertyAction::CommitPendingFeature;
             }
             if let Some(tip) = missing_face_tip {
-                ok_btn.on_disabled_hover_text(tip);
+                ok_btn.on_hover_text(tip);
             }
-            if ui
-                .button(RichText::new("Abbrechen").color(HAINBUCH_RED))
+            if draw_icon_button(ui, CadIcon::CancelSketch, "Abbrechen", false, false, true)
                 .clicked()
             {
                 action = PropertyAction::CancelPendingFeature;
@@ -332,9 +361,15 @@ pub fn draw_property_manager_contents(
                             .color(CAD_AMBER),
                     );
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(RichText::new("[OK] Uebernehmen").strong().color(CAD_GREEN))
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::FinishSketch,
+                            "Uebernehmen",
+                            false,
+                            true,
+                            true,
+                        )
+                        .clicked()
                         {
                             if let Some(lbl) = ctrl.commit_transaction() {
                                 action = PropertyAction::Toast(format!(
@@ -342,9 +377,15 @@ pub fn draw_property_manager_contents(
                                 ));
                             }
                         }
-                        if ui
-                            .button(RichText::new("Verwerfen").color(HAINBUCH_RED))
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::CancelSketch,
+                            "Verwerfen",
+                            false,
+                            false,
+                            true,
+                        )
+                        .clicked()
                         {
                             ctrl.rollback_transaction();
                             action = PropertyAction::Toast("Aenderung verworfen".into());
@@ -359,28 +400,175 @@ pub fn draw_property_manager_contents(
             .feature(fid)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| format!("Feature #{fid}"));
-        let is_sketch = ctrl
-            .doc
-            .feature(fid)
-            .map(|f| {
-                matches!(
-                    f.kind,
-                    FeatureKind::Sketch { .. } | FeatureKind::SketchOnFace { .. }
-                )
-            })
-            .unwrap_or(false);
+        struct SketchPlaneReadout {
+            label: String,
+            active_base: Option<BasePlane>,
+            active_ref_id: Option<FeatureId>,
+            active_face_id: Option<u32>,
+        }
+        let sketch_plane_info = ctrl.doc.feature(fid).and_then(|f| match &f.kind {
+            FeatureKind::Sketch {
+                plane,
+                plane_feature_id,
+                ..
+            } => {
+                if let Some(pid) = *plane_feature_id {
+                    let rname = ref_planes
+                        .iter()
+                        .find(|(id, _)| *id == pid)
+                        .map(|(_, n)| n.as_str())
+                        .unwrap_or("Ref-Ebene");
+                    Some(SketchPlaneReadout {
+                        label: format!("Ref-Ebene #{pid} ({rname})"),
+                        active_base: None,
+                        active_ref_id: Some(pid),
+                        active_face_id: None,
+                    })
+                } else {
+                    Some(SketchPlaneReadout {
+                        label: format!("{} (Offset {:.1} mm)", plane.base.label(), plane.offset_mm),
+                        active_base: Some(plane.base),
+                        active_ref_id: None,
+                        active_face_id: None,
+                    })
+                }
+            }
+            FeatureKind::SketchOnFace { face_id, .. } => Some(SketchPlaneReadout {
+                label: format!("3D-Planflaeche #{face_id}"),
+                active_base: None,
+                active_ref_id: None,
+                active_face_id: Some(*face_id),
+            }),
+            _ => None,
+        });
 
-        if is_sketch {
-            if ui
-                .button(
-                    RichText::new("Im 2D-Skizzierer bearbeiten")
-                        .strong()
-                        .color(CAD_BLUE),
-                )
-                .clicked()
+        if let Some(SketchPlaneReadout {
+            label: plane_readout,
+            active_base,
+            active_ref_id,
+            active_face_id,
+        }) = sketch_plane_info
+        {
+            if draw_icon_button(
+                ui,
+                CadIcon::NewSketch,
+                "Im 2D-Skizzierer bearbeiten",
+                false,
+                true,
+                true,
+            )
+            .clicked()
             {
                 action = PropertyAction::OpenSketchEditor(fid);
             }
+            ui.add_space(4.0);
+
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(246, 249, 254))
+                .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_inline_icon(ui, CadIcon::EditPlane, 14.0, None);
+                        ui.label(RichText::new("Skizzenebene").strong().color(CAD_NAVY));
+                    });
+                    ui.label(
+                        RichText::new(format!("Aktuell: {plane_readout}"))
+                            .small()
+                            .color(CAD_BLUE),
+                    );
+                    ui.add_space(2.0);
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::EditPlane,
+                        "3D-Ebene waehlen",
+                        false,
+                        true,
+                        true,
+                    )
+                    .on_hover_text(
+                        "Interaktive 3D-Auswahl fuer neue Skizzenebene (Standardebene, Ref-Ebene oder Planflaeche)",
+                    )
+                    .clicked()
+                    {
+                        action = PropertyAction::StartEditSketchPlane(fid);
+                    }
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                        for bp in BasePlane::ALL_SIX {
+                            let is_cur = active_base == Some(bp);
+                            if ui
+                                .selectable_label(is_cur, RichText::new(bp.short_label()).small())
+                                .on_hover_text(format!("Skizzenebene auf {} aendern", bp.label()))
+                                .clicked()
+                                && !is_cur
+                            {
+                                action = PropertyAction::ChangeSketchPlane {
+                                    feature_id: fid,
+                                    target: SketchPlaneTarget::Base(bp),
+                                };
+                            }
+                        }
+                    });
+                    if !ref_planes.is_empty() {
+                        ui.add_space(2.0);
+                        let ref_label = active_ref_id
+                            .and_then(|pid| {
+                                ref_planes
+                                    .iter()
+                                    .find(|(id, _)| *id == pid)
+                                    .map(|(id, n)| format!("#{id} {n}"))
+                            })
+                            .unwrap_or_else(|| "Ref-Ebene waehlen...".to_string());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Ref:").small().color(CAD_MUTED));
+                            egui::ComboBox::from_id_salt(("sk_rehost_ref_cb", fid))
+                                .selected_text(ref_label)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for (pid, pname) in &ref_planes {
+                                        let is_cur = active_ref_id == Some(*pid);
+                                        if ui
+                                            .selectable_label(is_cur, format!("#{pid} {pname}"))
+                                            .clicked()
+                                            && !is_cur
+                                        {
+                                            action = PropertyAction::ChangeSketchPlane {
+                                                feature_id: fid,
+                                                target: SketchPlaneTarget::RefPlane(*pid),
+                                            };
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    let sel_pf = selection.primary_face();
+                    if sel_pf != 0
+                        && active_face_id != Some(sel_pf)
+                        && ctrl
+                            .mesh
+                            .faces
+                            .iter()
+                            .any(|f| f.id == sel_pf && f.is_planar)
+                    {
+                        ui.add_space(2.0);
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::RefPlane,
+                            &format!("Auf Planflaeche #{sel_pf}"),
+                            false,
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            action = PropertyAction::ChangeSketchPlane {
+                                feature_id: fid,
+                                target: SketchPlaneTarget::PlanarFace(sel_pf),
+                            };
+                        }
+                    }
+                });
             ui.add_space(4.0);
         }
 

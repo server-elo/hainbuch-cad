@@ -11,6 +11,7 @@ use crate::document::DocumentController;
 use crate::ui::feature_manager::{
     draw_feature_manager_contents, FeatureManagerState, FeatureTreeAction,
 };
+use crate::ui::icons::{draw_icon_chip, draw_inline_icon, paint_cad_icon, CadIcon};
 use crate::ui::property_manager::{draw_property_manager_contents, PropertyAction};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
@@ -228,6 +229,16 @@ pub fn left_tab_rail_code(tab: LeftManagerTab) -> &'static str {
     }
 }
 
+/// Maps each Left Manager tab to its crisp vector `CadIcon`.
+pub fn left_tab_icon(tab: LeftManagerTab) -> CadIcon {
+    match tab {
+        LeftManagerTab::FeatureManager => CadIcon::PartRoot,
+        LeftManagerTab::PropertyManager => CadIcon::Properties,
+        LeftManagerTab::ConfigurationManager => CadIcon::Config,
+        LeftManagerTab::DimXpertManager => CadIcon::Tolerance,
+    }
+}
+
 /// Resolves the active left tab, automatically prioritizing `PropertyManager` while a
 /// pending feature creation command is active.
 pub fn effective_left_tab(requested: LeftManagerTab, pending_cmd_active: bool) -> LeftManagerTab {
@@ -305,20 +316,17 @@ pub fn draw_left_manager_panel(
                         LeftManagerTab::DimXpertManager,
                     ] {
                         let is_active = panels.active_left_tab == tab;
-                        let col = if is_active { HAINBUCH_RED } else { CAD_NAVY };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(left_tab_rail_code(tab))
-                                        .strong()
-                                        .small()
-                                        .color(col),
-                                )
-                                .min_size(egui::vec2(22.0, 22.0)),
-                            )
-                            .on_hover_text(format!("{} oeffnen", left_tab_label(tab)))
-                            .clicked()
-                        {
+                        let show_badge = tab == LeftManagerTab::PropertyManager && has_tx_badge;
+                        let resp = draw_icon_chip(
+                            ui,
+                            left_tab_icon(tab),
+                            22.0,
+                            is_active,
+                            show_badge,
+                            true,
+                            &format!("{} oeffnen", left_tab_label(tab)),
+                        );
+                        if resp.clicked() {
                             panels.select_left_tab(tab);
                         }
                         ui.add_space(2.0);
@@ -340,7 +348,7 @@ pub fn draw_left_manager_panel(
         .max_width(440.0)
         .frame(panel_frame)
         .show(ctx, |ui| {
-            // 4-tab Hainbuch CAD top strip + collapse `<<` button
+            // 4-tab Hainbuch CAD top strip with vector icons + collapse `<<` button
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for tab in [
@@ -356,30 +364,62 @@ pub fn draw_left_manager_panel(
                     } else {
                         left_tab_label(tab).to_string()
                     };
-                    let txt = if is_active {
-                        RichText::new(lbl_str)
-                            .strong()
-                            .size(11.0)
-                            .color(HAINBUCH_RED)
+                    let text_col = if is_active {
+                        HAINBUCH_RED
                     } else if show_badge {
-                        RichText::new(lbl_str).strong().size(11.0).color(CAD_AMBER)
+                        CAD_AMBER
                     } else {
-                        RichText::new(lbl_str).size(11.0).color(CAD_NAVY)
+                        CAD_NAVY
                     };
-
-                    let btn = egui::Button::new(txt)
-                        .fill(if is_active {
+                    let icon_sz = 12.0_f32;
+                    let galley = ui.painter().layout_no_wrap(
+                        lbl_str,
+                        egui::FontId::proportional(10.5),
+                        text_col,
+                    );
+                    let tab_w = 4.0 + icon_sz + 3.0 + galley.size().x + 4.0;
+                    let tab_h = 22.0_f32;
+                    let (tab_rect, mut resp) =
+                        ui.allocate_exact_size(egui::vec2(tab_w, tab_h), egui::Sense::click());
+                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ui.is_rect_visible(tab_rect) {
+                        let fill = if is_active {
                             SW_TAB_ACTIVE_BG
+                        } else if resp.hovered() {
+                            Color32::from_rgb(236, 241, 249)
                         } else {
                             Color32::TRANSPARENT
-                        })
-                        .stroke(if is_active {
+                        };
+                        let stroke = if is_active {
                             Stroke::new(1.0_f32, SW_BORDER)
+                        } else if resp.hovered() {
+                            Stroke::new(0.8_f32, Color32::from_rgb(200, 212, 228))
                         } else {
                             Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(3));
-                    let resp = ui.add(btn).on_hover_text(match tab {
+                        };
+                        ui.painter()
+                            .rect_filled(tab_rect, CornerRadius::same(3), fill);
+                        ui.painter().rect_stroke(
+                            tab_rect,
+                            CornerRadius::same(3),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_rect = egui::Rect::from_min_size(
+                            egui::pos2(tab_rect.min.x + 4.0, tab_rect.center().y - icon_sz * 0.5),
+                            egui::vec2(icon_sz, icon_sz),
+                        );
+                        paint_cad_icon(ui.painter(), icon_rect, left_tab_icon(tab), None);
+                        ui.painter().galley(
+                            egui::pos2(
+                                icon_rect.max.x + 3.0,
+                                tab_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            text_col,
+                        );
+                    }
+                    let resp = resp.on_hover_text(match tab {
                         LeftManagerTab::FeatureManager => "FeatureManager-Konstruktionsbaum",
                         LeftManagerTab::PropertyManager => {
                             if has_pending {
@@ -476,6 +516,7 @@ pub fn draw_configuration_manager_contents(
     let mut action = ConfigManagerAction::None;
 
     ui.horizontal(|ui| {
+        draw_inline_icon(ui, CadIcon::Config, 15.0, None);
         ui.label(
             RichText::new("ConfigurationManager")
                 .size(13.5)
@@ -786,6 +827,7 @@ pub fn draw_dimxpert_manager_contents(
     };
 
     ui.horizontal(|ui| {
+        draw_inline_icon(ui, CadIcon::Tolerance, 15.0, None);
         ui.label(
             RichText::new("Hainbuch CAD Toleranz-Manager")
                 .size(13.5)

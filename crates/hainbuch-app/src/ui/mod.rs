@@ -1,5 +1,6 @@
 pub mod dialogs;
 pub mod feature_manager;
+pub mod icons;
 pub mod manager_tabs;
 pub mod property_manager;
 pub mod ribbon;

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v4.8.0] - 2026-12-18
+
+### Added
+- **Clean Empty Part Startup (`hainbuch-app`):**
+  - Hainbuch CAD now opens directly to a clean empty part (`Neues_Bauteil`) with the 3 standard planes (`Vorne`, `Oben`, `Rechts`) clearly visible and framed in isometric view on the 3-plane triad, instead of auto-loading the sample flange. The sample flange remains 1-click accessible via `Datei -> Neu aus Vorlage: HAINBUCH Spannflansch`.
+- **Interactive 3D Plane Selection & "Skizzenebene aendern" (Edit Sketch Plane) (`hainbuch-app`):**
+  - Added full interactive sketch-plane re-hosting (`Skizzenebene aendern...`) from the FeatureManager right-click context menu, PropertyManager **"Skizzenebene"** inspector card (6 standard planes, Ref-Planes, selected planar 3D face, and `[3D-Ebene waehlen]`), and the top `Skizze` CommandManager ribbon.
+  - Selecting a new standard plane, user `RefPlane`, or planar 3D face preserves all 2D sketch entities, constraints, and construction lines, pushes exactly 1 atomic Undo snapshot, and rebuilds all downstream 3D features in the new orientation.
+- **Full Sketch Tools Directly in Top `Skizze` CommandManager Ribbon (`hainbuch-app`):**
+  - Exposed `Linie`, `Hilfslinie`, `Rechteck`, `Kreis`, `Bogen`, `Langloch`, `Polygon`, `Punkt`, `Bemassung`, `Trimmen`, and `Hilfslinie <-> Linie` directly in the top `Skizze` ribbon with smart plane-first arming (`pending_sketch_tool`) when clicked before opening a sketch.
+- **92 Bespoke Vector CAD Icons Across the Entire UI (`hainbuch-app`):**
+  - Upgraded the CommandManager ribbon (all 7 tabs + Quick Access), FeatureManager tree (root, solid body, reference geometry, origin, threads, folders, and all 33 feature types), unified Left 4-Tab Manager (strip + collapsed rail), Right-Edge Task Pane (rail, headers, file explorer), Heads-Up View Toolbar, and PropertyManager to HiDPI `egui::Painter` vector iconography (`CadIcon`) with zero Unicode dingbats or emojis.
+
+### Changed
+- **Windows Installer (`installer/hainbuch-cad.nsi`):**
+  - Updated default NSIS `PRODUCT_VERSION` to `4.8.0`.
+
+---
+
 ## [v4.7.0] - 2026-12-18
 
 ### Security

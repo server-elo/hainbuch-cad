@@ -5,10 +5,11 @@
 
 #![allow(dead_code)]
 
-use crate::ui::theme::{CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER};
+use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
+use crate::ui::theme::{CAD_NAVY, SW_BORDER};
 use crate::viewport::camera::{ProjectionMode, StandardView};
 use crate::viewport::renderer::DisplayMode;
-use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 /// Snapshot of viewport flags rendered by the Heads-Up View Toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,25 +103,6 @@ pub const HEADS_UP_LABELS: &[&str] = &[
     "Ortho",
 ];
 
-fn compact_btn(label: &str, active: bool, accent: Color32) -> Button<'_> {
-    let text_col = if active { accent } else { CAD_NAVY };
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-    };
-    let stroke = if active {
-        Stroke::new(1.1_f32, accent)
-    } else {
-        Stroke::new(0.8_f32, Color32::from_rgb(206, 212, 222))
-    };
-    Button::new(RichText::new(label).size(11.0).strong().color(text_col))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(4))
-        .min_size(egui::vec2(0.0, 22.0))
-}
-
 /// Renders the floating Hainbuch CAD Heads-Up View Toolbar anchored at top-center
 /// of `viewport_rect` and returns any triggered `HeadsUpAction`.
 pub fn draw_heads_up_toolbar(
@@ -142,7 +124,7 @@ pub fn draw_heads_up_toolbar(
         .constrain_to(viewport_rect)
         .show(ctx, |ui| {
             let frame = Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 228))
+                .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 232))
                 .stroke(Stroke::new(1.0_f32, SW_BORDER))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(6, 3))
@@ -155,39 +137,40 @@ pub fn draw_heads_up_toolbar(
 
             frame.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.5);
+                ui.spacing_mut().button_padding = egui::vec2(5.0, 2.5);
 
                 ui.horizontal(|ui| {
                     // Fit
-                    if ui
-                        .add(compact_btn("Fit", false, CAD_BLUE))
-                        .on_hover_text("In Fenster zoomen [F]")
-                        .clicked()
+                    if draw_icon_chip(
+                        ui,
+                        CadIcon::FitView,
+                        23.0,
+                        false,
+                        false,
+                        true,
+                        "In Fenster zoomen [F]",
+                    )
+                    .clicked()
                     {
                         action = HeadsUpAction::ZoomToFit;
                     }
 
                     // Previous View
-                    let back_text_col = if state.can_go_back {
-                        CAD_NAVY
+                    let back_tip = if state.can_go_back {
+                        "Vorherige Ansicht [Alt+Links]"
                     } else {
-                        CAD_MUTED
+                        "Vorherige Ansicht [Alt+Links] (keine Historie)"
                     };
-                    let back_btn = Button::new(
-                        RichText::new("Zurueck")
-                            .size(11.0)
-                            .strong()
-                            .color(back_text_col),
+                    if draw_icon_chip(
+                        ui,
+                        CadIcon::PrevView,
+                        23.0,
+                        false,
+                        false,
+                        state.can_go_back,
+                        back_tip,
                     )
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 210))
-                    .stroke(Stroke::new(0.8_f32, Color32::from_rgb(206, 212, 222)))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(egui::vec2(0.0, 22.0));
-                    if ui
-                        .add_enabled(state.can_go_back, back_btn)
-                        .on_hover_text("Vorherige Ansicht [Alt+Links]")
-                        .on_disabled_hover_text("Vorherige Ansicht [Alt+Links] (keine Historie)")
-                        .clicked()
+                    .clicked()
                     {
                         action = HeadsUpAction::PreviousView;
                     }
@@ -195,18 +178,23 @@ pub fn draw_heads_up_toolbar(
                     ui.separator();
 
                     // Section View
-                    if ui
-                        .add(compact_btn("Schnitt", state.section_active, HAINBUCH_RED))
-                        .on_hover_text("Schnittansicht [X]")
-                        .clicked()
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::SectionView,
+                        "Schnitt",
+                        state.section_active,
+                        false,
+                        true,
+                    )
+                    .on_hover_text("Schnittansicht [X]")
+                    .clicked()
                     {
                         action = HeadsUpAction::ToggleSection;
                     }
 
                     // Normal-To
                     let normal_active = state.has_normal_target || state.in_sketch_mode;
-                    if ui
-                        .add(compact_btn("Normal", normal_active, CAD_BLUE))
+                    if draw_icon_button(ui, CadIcon::NormalTo, "Normal", false, normal_active, true)
                         .on_hover_text("Normal auf ausgewaehlte Ebene/Flaeche")
                         .clicked()
                     {
@@ -216,6 +204,7 @@ pub fn draw_heads_up_toolbar(
                     ui.separator();
 
                     // Standard Views dropdown
+                    draw_inline_icon(ui, CadIcon::ViewOrientation, 14.0, None);
                     ui.menu_button(
                         RichText::new("Ansicht v")
                             .size(11.0)
@@ -235,6 +224,11 @@ pub fn draw_heads_up_toolbar(
                     .on_hover_text("Standardansichten auswaehlen");
 
                     // Display Style dropdown
+                    let style_icon = match state.display_mode {
+                        DisplayMode::Wireframe => CadIcon::DisplayWireframe,
+                        _ => CadIcon::DisplayShaded,
+                    };
+                    draw_inline_icon(ui, style_icon, 14.0, None);
                     ui.menu_button(
                         RichText::new("Stil v").size(11.0).strong().color(CAD_NAVY),
                         |ui| {
@@ -252,6 +246,7 @@ pub fn draw_heads_up_toolbar(
                     .on_hover_text("Darstellungsstil aendern");
 
                     // Visibility toggles dropdown
+                    draw_inline_icon(ui, CadIcon::Visibility, 14.0, None);
                     ui.menu_button(
                         RichText::new("Sichtbar v")
                             .size(11.0)
@@ -289,14 +284,16 @@ pub fn draw_heads_up_toolbar(
 
                     // Perspective / Orthographic toggle
                     let is_ortho = state.projection == ProjectionMode::Orthographic;
-                    if ui
-                        .add(compact_btn(
-                            state.projection.short_label(),
-                            is_ortho,
-                            CAD_BLUE,
-                        ))
-                        .on_hover_text("Projektion umschalten: Perspektive / Orthografisch")
-                        .clicked()
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::Projection,
+                        state.projection.short_label(),
+                        is_ortho,
+                        false,
+                        true,
+                    )
+                    .on_hover_text("Projektion umschalten: Perspektive / Orthografisch")
+                    .clicked()
                     {
                         action = HeadsUpAction::ToggleProjection;
                     }

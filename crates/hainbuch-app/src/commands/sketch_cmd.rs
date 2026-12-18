@@ -1,6 +1,7 @@
 //! Interactive Mouse-Driven 2D Sketch Tool State Machine & Intelligent Snap Engine.
-//! Supports Line (chain), Centerline, 2-Click Rectangle, Center+Radius Circle, 3-Point Arc,
-//! Slot, Smart Dimension, Power Trim, Extend, Split, Drag-Solve, and automatic H/V inference.
+//! Supports Line (chain), Centerline (Hilfslinie), 2-Click Rectangle, Center+Radius Circle,
+//! 3-Point Arc, Slot, Regular Polygon, Point, Smart Dimension, Power Trim, Extend, Split,
+//! Drag-Solve, and automatic H/V inference.
 
 use hainbuch_sketch::{EntityId, Sketch2D, SketchConstraint, SketchEntity};
 
@@ -13,6 +14,8 @@ pub enum SketchTool {
     CircleCenterRadius,
     Arc3Pt,
     Slot,
+    Polygon,
+    Point,
     SmartDimension,
     PowerTrim,
     Extend,
@@ -22,17 +25,41 @@ pub enum SketchTool {
 impl SketchTool {
     pub fn label_de(self) -> &'static str {
         match self {
-            SketchTool::SelectDrag => "Auswahl/Ziehen",
+            SketchTool::SelectDrag => "Auswahl",
             SketchTool::Line => "Linie",
-            SketchTool::Centerline => "Mittellinie",
-            SketchTool::Rectangle2Pt => "Rechteck (2P)",
-            SketchTool::CircleCenterRadius => "Kreis (M+R)",
-            SketchTool::Arc3Pt => "Bogen (3P)",
+            SketchTool::Centerline => "Hilfslinie",
+            SketchTool::Rectangle2Pt => "Rechteck",
+            SketchTool::CircleCenterRadius => "Kreis",
+            SketchTool::Arc3Pt => "Bogen",
             SketchTool::Slot => "Langloch",
-            SketchTool::SmartDimension => "Intell. Bemassung",
+            SketchTool::Polygon => "Polygon",
+            SketchTool::Point => "Punkt",
+            SketchTool::SmartDimension => "Bemassung",
             SketchTool::PowerTrim => "Trimmen",
             SketchTool::Extend => "Verlaengern",
             SketchTool::Split => "Teilen",
+        }
+    }
+
+    pub fn tooltip_de(self) -> &'static str {
+        match self {
+            SketchTool::SelectDrag => "Auswahl & Ziehen (Elemente markieren oder verschieben)",
+            SketchTool::Line => "Linienzug zeichnen (2 Klicks pro Segment, Esc beendet Kette)",
+            SketchTool::Centerline => "Hilfslinie / Mittellinie (Konstruktionsgeometrie)",
+            SketchTool::Rectangle2Pt => "Rechteck ueber 2 Eckpunkte mit H/V-Relationen",
+            SketchTool::CircleCenterRadius => "Kreis ueber Mittelpunkt und Radius",
+            SketchTool::Arc3Pt => "Kreisbogen ueber Start-, End- und Bogenpunkt (3 Klicks)",
+            SketchTool::Slot => "Langloch ueber 2 Mittelpunkte",
+            SketchTool::Polygon => {
+                "Regelmaessiges Polygon (1. Klick Zentrum, 2. Klick Radius & Winkel)"
+            }
+            SketchTool::Point => "Einzelnen Skizzenpunkt setzen (1 Klick)",
+            SketchTool::SmartDimension => {
+                "Intelligente Bemassung (Linienlaenge, Kreisdurchmesser, Punktabstand)"
+            }
+            SketchTool::PowerTrim => "Segment am naechsten Schnittpunkt trimmen",
+            SketchTool::Extend => "Linie bis zur naechsten Begrenzung verlaengern",
+            SketchTool::Split => "Linie an Klickposition in zwei Segmente teilen",
         }
     }
 }
@@ -509,6 +536,47 @@ impl SketchEditorState {
                     false
                 }
             }
+            SketchTool::Polygon => {
+                if let Some(&(c_xy, _)) = self.draft_pts.first() {
+                    let dx = snap.x - c_xy[0];
+                    let dy = snap.y - c_xy[1];
+                    let r = dx.hypot(dy);
+                    if r > 0.25 {
+                        let sides = self.poly_sides.clamp(3, 24);
+                        let base_angle = dy.atan2(dx);
+                        let mut pts = Vec::with_capacity(sides);
+                        for i in 0..sides {
+                            let a =
+                                base_angle + (i as f64) * std::f64::consts::TAU / (sides as f64);
+                            pts.push(sk.add_point(
+                                c_xy[0] + r * a.cos(),
+                                c_xy[1] + r * a.sin(),
+                                false,
+                            ));
+                        }
+                        let mut lines = Vec::with_capacity(sides);
+                        for i in 0..sides {
+                            lines.push(sk.add_line(pts[i], pts[(i + 1) % sides], false));
+                        }
+                        self.selected_entities = lines;
+                        self.draft_pts.clear();
+                        sk.solve();
+                        return true;
+                    }
+                    self.draft_pts.clear();
+                    false
+                } else {
+                    self.draft_pts = vec![([snap.x, snap.y], snap.point_id)];
+                    false
+                }
+            }
+            SketchTool::Point => {
+                let pid = sk.add_point(snap.x, snap.y, snap.kind == SnapKind::Origin);
+                self.selected_entities = vec![pid];
+                self.draft_pts.clear();
+                sk.solve();
+                true
+            }
             SketchTool::SmartDimension => {
                 if let Some(eid) = self.hit_test_entity(sk, raw_x, raw_y, hit_tol_mm * 1.25) {
                     if let Some(ent) = sk.entities.iter().find(|e| e.id() == eid).cloned() {
@@ -611,6 +679,27 @@ impl SketchEditorState {
     }
 }
 
+/// Flips `construction: bool` on any selected Line/Circle/Arc/Rectangle/Slot/Point in `sk`
+/// so users can convert any sketch geometry to or from a Hilfslinie with 1 click.
+/// Returns the number of entities whose construction flag was toggled.
+pub fn toggle_construction_for_entities(sk: &mut Sketch2D, ids: &[EntityId]) -> usize {
+    let mut toggled = 0usize;
+    let mut seen = Vec::with_capacity(ids.len());
+    for &eid in ids {
+        if seen.contains(&eid) {
+            continue;
+        }
+        seen.push(eid);
+        if sk.toggle_construction(eid).is_some() {
+            toggled += 1;
+        }
+    }
+    if toggled > 0 {
+        sk.solve();
+    }
+    toggled
+}
+
 fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
@@ -654,5 +743,128 @@ mod tests {
         let rep = sk.solve();
         assert_eq!(rep.status, SolveStatus::FullyDefined);
         assert_eq!(rep.degrees_of_freedom, 0);
+    }
+
+    #[test]
+    fn sketch_tool_point_adds_point_on_single_click() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState::default();
+        ed.set_tool(SketchTool::Point);
+        assert_eq!(SketchTool::Point.label_de(), "Punkt");
+
+        assert!(ed.handle_click(&mut sk, 12.0, -8.0, 1.5, false));
+        assert_eq!(ed.selected_entities.len(), 1);
+        let pid = ed.selected_entities[0];
+        let coords = sk.point_coords(pid).expect("point created");
+        assert!((coords[0] - 12.0).abs() < 1e-6);
+        assert!((coords[1] + 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sketch_tool_polygon_creates_oriented_closed_ngon() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState {
+            poly_sides: 6,
+            ..Default::default()
+        };
+        ed.set_tool(SketchTool::Polygon);
+        assert_eq!(SketchTool::Polygon.label_de(), "Polygon");
+
+        // 1st click sets center
+        assert!(!ed.handle_click(&mut sk, 10.0, 20.0, 1.5, false));
+        // 2nd click sets radius=20mm and angle=90 deg
+        assert!(ed.handle_click(&mut sk, 10.0, 40.0, 1.5, false));
+
+        assert_eq!(ed.selected_entities.len(), 6);
+        assert_eq!(
+            sk.extract_profiles().len(),
+            1,
+            "regular hexagon must form 1 closed loop"
+        );
+        // Verify first vertex lies at (10, 40) matching the 2nd click orientation
+        let has_top_vertex = sk.entities.iter().any(|e| match *e {
+            SketchEntity::Point { x, y, .. } => (x - 10.0).abs() < 1e-4 && (y - 40.0).abs() < 1e-4,
+            _ => false,
+        });
+        assert!(
+            has_top_vertex,
+            "polygon should respect 2nd click orientation"
+        );
+    }
+
+    #[test]
+    fn sketch_tool_centerline_creates_construction_hilfslinie() {
+        let mut sk = Sketch2D::new();
+        let mut ed = SketchEditorState::default();
+        ed.set_tool(SketchTool::Centerline);
+        assert_eq!(SketchTool::Centerline.label_de(), "Hilfslinie");
+        assert!(SketchTool::Centerline
+            .tooltip_de()
+            .contains("Hilfslinie / Mittellinie"));
+
+        assert!(!ed.handle_click(&mut sk, 0.0, 0.0, 1.5, false));
+        assert!(ed.handle_click(&mut sk, 50.0, 0.0, 1.5, false));
+        let line_id = ed.selected_entities[0];
+        let ent = sk
+            .entities
+            .iter()
+            .find(|e| e.id() == line_id)
+            .expect("centerline entity");
+        assert!(
+            matches!(
+                ent,
+                SketchEntity::Line {
+                    construction: true,
+                    ..
+                }
+            ),
+            "Centerline must create a construction line"
+        );
+        assert!(ent.is_construction());
+    }
+
+    #[test]
+    fn toggle_construction_for_entities_flips_all_supported_kinds() {
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_point(0.0, 0.0, true);
+        let p1 = sk.add_point(30.0, 0.0, false);
+        let line = sk.add_line(p0, p1, false);
+        let circle = sk.add_circle(10.0, 10.0, 8.0, false);
+        let rect = sk.add_rectangle(20.0, 20.0, 12.0, 8.0, false);
+        let slot = sk.add_slot(0.0, 15.0, 20.0, 15.0, 6.0, false);
+        let arc = sk
+            .add_arc_3pt(0.0, 0.0, 5.0, 5.0, 10.0, 0.0, false)
+            .expect("arc");
+
+        let ids = [p0, line, circle, rect, slot, arc, line, 999_999];
+        let count = toggle_construction_for_entities(&mut sk, &ids);
+        assert_eq!(
+            count, 6,
+            "should toggle 6 distinct valid entities once each"
+        );
+
+        for &eid in &[p0, line, circle, rect, slot, arc] {
+            let ent = sk.entities.iter().find(|e| e.id() == eid).unwrap();
+            assert!(
+                ent.is_construction(),
+                "entity {eid} should now be construction"
+            );
+        }
+
+        // Toggle back to solid profile geometry
+        let back = toggle_construction_for_entities(&mut sk, &[line, circle]);
+        assert_eq!(back, 2);
+        assert!(!sk
+            .entities
+            .iter()
+            .find(|e| e.id() == line)
+            .unwrap()
+            .is_construction());
+        assert!(!sk
+            .entities
+            .iter()
+            .find(|e| e.id() == circle)
+            .unwrap()
+            .is_construction());
     }
 }

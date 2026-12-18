@@ -7,9 +7,10 @@
 
 #![allow(dead_code)]
 
+use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
-    SW_SURFACE_WHITE, SW_TAB_ACTIVE_BG,
+    SW_SURFACE_WHITE,
 };
 use crate::ui::{PanelVisibility, TaskPaneTab};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
@@ -237,6 +238,15 @@ pub fn task_tab_title_de(tab: TaskPaneTab) -> &'static str {
     }
 }
 
+/// Maps each Task Pane tab to its crisp vector `CadIcon`.
+pub fn task_tab_icon(tab: TaskPaneTab) -> CadIcon {
+    match tab {
+        TaskPaneTab::DesignLibrary => CadIcon::Library,
+        TaskPaneTab::FileExplorer => CadIcon::FileExplorer,
+        TaskPaneTab::Appearances => CadIcon::Appearances,
+    }
+}
+
 /// Renders the permanent 28px right-edge Hainbuch CAD Task Pane icon rail and, when expanded,
 /// the docked 265px Task Pane drawer.
 pub fn draw_task_pane(
@@ -273,24 +283,8 @@ pub fn draw_task_pane(
                     ),
                 ] {
                     let is_active = panels.show_task_pane && panels.active_task_tab == tab;
-                    let txt = RichText::new(task_tab_rail_label(tab))
-                        .size(10.0)
-                        .strong()
-                        .color(if is_active { HAINBUCH_RED } else { CAD_NAVY });
-                    let btn = egui::Button::new(txt)
-                        .min_size(Vec2::new(22.0, 28.0))
-                        .fill(if is_active {
-                            SW_TAB_ACTIVE_BG
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if is_active {
-                            Stroke::new(1.0_f32, SW_BORDER)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(3));
-                    let resp = ui.add(btn).on_hover_text(tip);
+                    let resp =
+                        draw_icon_chip(ui, task_tab_icon(tab), 22.0, is_active, false, true, tip);
                     if is_active {
                         let r = resp.rect;
                         ui.painter().line_segment(
@@ -326,8 +320,9 @@ pub fn draw_task_pane(
         .max_width(380.0)
         .frame(drawer_frame)
         .show(ctx, |ui| {
-            // Drawer title bar + close button
+            // Drawer title bar with vector icon + close button
             ui.horizontal(|ui| {
+                draw_inline_icon(ui, task_tab_icon(panels.active_task_tab), 15.0, None);
                 ui.label(
                     RichText::new(task_tab_title_de(panels.active_task_tab))
                         .size(13.5)
@@ -511,34 +506,30 @@ fn draw_file_explorer_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskP
             }
             for entry in &state.dir_entries {
                 if entry.is_dir {
-                    let resp = ui
-                        .selectable_label(
-                            false,
-                            RichText::new(format!("[Ordner] {}", entry.name))
-                                .small()
-                                .strong()
-                                .color(CAD_NAVY),
-                        )
-                        .on_hover_text(format!("Ordner oeffnen: {}", entry.path.display()));
-                    if resp.clicked() {
-                        nav_target = Some(entry.path.clone());
-                    }
+                    ui.horizontal(|ui| {
+                        draw_inline_icon(ui, CadIcon::Folder, 13.0, None);
+                        let resp = ui
+                            .selectable_label(
+                                false,
+                                RichText::new(&entry.name).small().strong().color(CAD_NAVY),
+                            )
+                            .on_hover_text(format!("Ordner oeffnen: {}", entry.path.display()));
+                        if resp.clicked() {
+                            nav_target = Some(entry.path.clone());
+                        }
+                    });
                 } else {
                     let is_step_like = matches!(
                         entry.extension.as_str(),
                         "step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl"
                     );
-                    let badge = match entry.extension.as_str() {
-                        "hcproj" => "[PROJ]",
-                        "step" | "stp" => "[STEP]",
-                        "iges" | "igs" => "[IGES]",
-                        "brep" | "brp" => "[BREP]",
-                        "stl" => "[STL]",
-                        _ => "[CAD]",
+                    let file_icon = if is_step_like {
+                        CadIcon::Import
+                    } else {
+                        CadIcon::Open
                     };
-                    let col = if is_step_like { CAD_BLUE } else { HAINBUCH_RED };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(badge).small().strong().color(col));
+                        draw_inline_icon(ui, file_icon, 13.0, None);
                         let resp = ui
                             .selectable_label(
                                 false,
