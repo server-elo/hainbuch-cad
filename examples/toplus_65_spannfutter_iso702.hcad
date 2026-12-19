@@ -1,0 +1,1283 @@
+{
+  "schema_version": 2,
+  "name": "Hainbuch_TOPlus_65_Spannfutter_ISO702",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Spindelflansch_D160",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 80.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Spindelflansch_D160x22",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 1,
+          "depth_mm": 22.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Skizze_Zentrierbund_D115",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 57.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Zentrierbund_ISO702_D115x10",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 3,
+          "depth_mm": 10.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "name": "Skizze_Futtergehaeuse_D118",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 22.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 59.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "name": "Futtergehaeuse_Mitte_D118x28",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 5,
+          "depth_mm": 28.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "name": "Skizze_Spannkopf_D98",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 50.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 49.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "name": "Spannkopf_Dom_D98x36",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 7,
+          "depth_mm": 36.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 9,
+      "name": "Skizze_Typenschild_Konsole",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 48.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Rectangle": {
+                  "id": 1,
+                  "cx": 0.0,
+                  "cy": 36.0,
+                  "width": 44.0,
+                  "height": 16.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 2,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "Typenschild_Planflaeche",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeBoss": {
+          "sketch_id": 9,
+          "depth_mm": 13.0,
+          "symmetric": false,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "name": "Skizze_Zugrohr_D52",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 86.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 26.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 12,
+      "name": "Zugrohr_Durchgangsbohrung_D52",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 11,
+          "depth_mm": 100.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "Skizze_TOPlus_Sechskant_SW65",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 86.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 37.5,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 18.750000000000004,
+                  "y": 32.47595264191645,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -18.749999999999993,
+                  "y": 32.47595264191645,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": -37.5,
+                  "y": 4.592425496802574e-15,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -18.750000000000018,
+                  "y": -32.475952641916436,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 18.750000000000004,
+                  "y": -32.47595264191645,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 7,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 8,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 9,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 10,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 11,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 6,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "TOPlus_Sechskant_Aufnahme_SW65",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 13,
+          "depth_mm": 32.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "Skizze_Zugrohr_Passsitz_D72",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": 10.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 36.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "Zugrohr_Passsitz_Hinten_D72",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 15,
+          "depth_mm": 22.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "Lochkreis_6x_M10_Flansch",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 138.0,
+          "hole_dia_mm": 11.0,
+          "count": 6,
+          "start_angle_deg": 0.0,
+          "depth_mm": 20.0,
+          "through_all": true
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "Skizze_Senkungen_6x_DIN912_M10",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 22.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 69.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 34.5,
+                  "y": 59.75575,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": -34.5,
+                  "y": 59.75575,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -69.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -34.5,
+                  "y": -59.75575,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 34.5,
+                  "y": -59.75575,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 9.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "Senkungen_6x_DIN912_D18x9",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 18,
+          "depth_mm": 9.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 20,
+      "name": "Skizze_Erleichterungsnuten_6x",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 22.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Slot": {
+                  "id": 1,
+                  "x1": 63.44,
+                  "y1": 30.24,
+                  "x2": 57.94,
+                  "y2": 39.76,
+                  "width": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Slot": {
+                  "id": 2,
+                  "x1": 5.5,
+                  "y1": 70.0,
+                  "x2": -5.5,
+                  "y2": 70.0,
+                  "width": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Slot": {
+                  "id": 3,
+                  "x1": -57.94,
+                  "y1": 39.76,
+                  "x2": -63.44,
+                  "y2": 30.24,
+                  "width": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Slot": {
+                  "id": 4,
+                  "x1": -63.44,
+                  "y1": -30.24,
+                  "x2": -57.94,
+                  "y2": -39.76,
+                  "width": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Slot": {
+                  "id": 5,
+                  "x1": -5.5,
+                  "y1": -70.0,
+                  "x2": 5.5,
+                  "y2": -70.0,
+                  "width": 8.5,
+                  "construction": false
+                }
+              },
+              {
+                "Slot": {
+                  "id": 6,
+                  "x1": 57.94,
+                  "y1": -39.76,
+                  "x2": 63.44,
+                  "y2": -30.24,
+                  "width": 8.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 7,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "Erleichterungstaschen_6x_Flansch",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 20,
+          "depth_mm": 7.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 22,
+      "name": "Skizze_Radialbohrung_X_D10",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 72.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 5.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 23,
+      "name": "Radialbohrungen_Spannkopf_X_2xD10",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 22,
+          "depth_mm": 110.0,
+          "through_all": false,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 24,
+      "name": "Skizze_Radialbohrung_Z_D10",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 0.0,
+                  "y": 72.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 5.0,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 3,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 25,
+      "name": "Radialbohrungen_Spannkopf_Z_2xD10",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 24,
+          "depth_mm": 110.0,
+          "through_all": false,
+          "symmetric": true,
+          "reverse": false
+        }
+      }
+    },
+    {
+      "id": 26,
+      "name": "Verrundung_Spannkopf_Uebergang_R3_5",
+      "suppressed": false,
+      "kind": {
+        "Fillet": {
+          "edge_ids": [
+            47
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                -49.0,
+                50.0,
+                -6.0007693e-15
+              ],
+              "length_mm": 307.87608005179976,
+              "is_circular": true,
+              "radius_mm": 49.0,
+              "curve_type": "Circle",
+              "tangent": [
+                -1.2246469e-16,
+                -0.0,
+                1.0
+              ],
+              "bbox_min": [
+                -49.0,
+                50.0,
+                -49.0
+              ],
+              "bbox_max": [
+                49.0,
+                50.0,
+                49.0
+              ],
+              "adjacent_normals": [
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  -1.0,
+                  -0.0
+                ]
+              ],
+              "adjacent_surface_types": [
+                "Plane",
+                "Cylinder"
+              ]
+            }
+          ],
+          "radius_mm": 3.5
+        }
+      }
+    },
+    {
+      "id": 27,
+      "name": "Fase_Spindelflansch_Aussen_1_5x45",
+      "suppressed": false,
+      "kind": {
+        "Chamfer": {
+          "edge_ids": [
+            16,
+            49
+          ],
+          "edge_signatures": [
+            {
+              "midpoint": [
+                48.851387,
+                75.23389,
+                -3.8133965
+              ],
+              "length_mm": 7.859117039836812,
+              "is_circular": false,
+              "radius_mm": 0.0,
+              "curve_type": "BSpline",
+              "tangent": [
+                0.050423957,
+                0.7617091,
+                0.6459541
+              ],
+              "bbox_min": [
+                48.744232,
+                72.0,
+                -5.0
+              ],
+              "bbox_max": [
+                49.0,
+                77.0,
+                1e-7
+              ],
+              "adjacent_normals": [
+                [
+                  0.0,
+                  -1.0,
+                  -0.0
+                ],
+                [
+                  -1.0,
+                  -0.0,
+                  -0.0
+                ]
+              ],
+              "adjacent_surface_types": [
+                "Cylinder",
+                "Cylinder"
+              ]
+            },
+            {
+              "midpoint": [
+                65.56605,
+                22.0,
+                26.56
+              ],
+              "length_mm": 13.351768777756632,
+              "is_circular": true,
+              "radius_mm": 4.250000000000001,
+              "curve_type": "Circle",
+              "tangent": [
+                0.8658826,
+                0.0,
+                0.5002473
+              ],
+              "bbox_min": [
+                59.76,
+                22.0,
+                25.99
+              ],
+              "bbox_max": [
+                67.69,
+                22.0,
+                32.36605
+              ],
+              "adjacent_normals": [
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  -0.0,
+                  1.0,
+                  -0.0
+                ]
+              ],
+              "adjacent_surface_types": [
+                "Plane",
+                "Cylinder"
+              ]
+            }
+          ],
+          "distance_mm": 1.5
+        }
+      }
+    },
+    {
+      "id": 28,
+      "name": "Gravur_3D_HB65_Typenschild",
+      "suppressed": false,
+      "kind": {
+        "TextEngrave": {
+          "text": "HB-65",
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "plane_feature_id": null,
+          "face_id": 57,
+          "face_signature": {
+            "centroid": [
+              3.469447e-16,
+              36.0,
+              61.0
+            ],
+            "normal": [
+              0.0,
+              0.0,
+              1.0
+            ],
+            "is_planar": true,
+            "is_cylindrical": false,
+            "radius_mm": 0.0,
+            "surface_type": "Plane",
+            "bbox_min": [
+              -22.0,
+              28.0,
+              61.0
+            ],
+            "bbox_max": [
+              22.0,
+              44.0,
+              61.0
+            ],
+            "area_mm2": 704.0,
+            "is_internal": false,
+            "adjacency_hash": 8865047970689870489
+          },
+          "height_mm": 7.0,
+          "depth_mm": 1.0,
+          "spacing_mm": 1.4,
+          "emboss": false
+        }
+      }
+    },
+    {
+      "id": 29,
+      "name": "DIN3771_ORing_Dichtnut_D115",
+      "suppressed": false,
+      "kind": {
+        "Groove": {
+          "face_id": 221,
+          "face_signature": {
+            "centroid": [
+              -7.1054274e-15,
+              -5.0,
+              -1.3708841e-15
+            ],
+            "normal": [
+              -0.0,
+              1.0,
+              -0.0
+            ],
+            "is_planar": false,
+            "is_cylindrical": true,
+            "radius_mm": 57.5,
+            "surface_type": "Cylinder",
+            "bbox_min": [
+              -57.5,
+              -10.0,
+              -57.5
+            ],
+            "bbox_max": [
+              57.5,
+              1e-7,
+              57.5
+            ],
+            "area_mm2": 3612.8315516282623,
+            "is_internal": false,
+            "adjacency_hash": 3977217338583807134
+          },
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "offset_mm": 3.25,
+          "width_mm": 3.5,
+          "depth_mm": 2.0,
+          "is_internal": false
+        }
+      }
+    },
+    {
+      "id": 30,
+      "name": "Innengewinde_Zugrohr_M54x2_3D",
+      "suppressed": false,
+      "kind": {
+        "Thread": {
+          "face_id": 25,
+          "face_signature": {
+            "centroid": [
+              -7.1054274e-15,
+              33.0,
+              -5.124106e-16
+            ],
+            "normal": [
+              -0.0,
+              1.0,
+              0.0
+            ],
+            "is_planar": false,
+            "is_cylindrical": true,
+            "radius_mm": 26.0,
+            "surface_type": "Cylinder",
+            "bbox_min": [
+              -26.0,
+              12.0,
+              -26.0
+            ],
+            "bbox_max": [
+              26.0,
+              54.0,
+              26.0
+            ],
+            "area_mm2": 6861.238355440108,
+            "is_internal": true,
+            "adjacency_hash": 11787905497188451212
+          },
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 0.0,
+          "designation": "M54x2",
+          "nominal_dia_mm": 54.0,
+          "pitch_mm": 2.0,
+          "length_mm": 18.0,
+          "through_all": false,
+          "is_internal": true,
+          "left_hand": false,
+          "modeled_3d": true,
+          "add_chamfer_lead": false
+        }
+      }
+    },
+    {
+      "id": 31,
+      "name": "DIN82_RAA_Griffraendelung_Flansch_3D",
+      "suppressed": false,
+      "kind": {
+        "Knurl": {
+          "face_id": 30,
+          "face_signature": {
+            "centroid": [
+              2.842171e-14,
+              11.0,
+              1.8540725e-15
+            ],
+            "normal": [
+              0.0,
+              -1.0,
+              -0.0
+            ],
+            "is_planar": false,
+            "is_cylindrical": true,
+            "radius_mm": 80.0,
+            "surface_type": "Cylinder",
+            "bbox_min": [
+              -80.0,
+              -1e-7,
+              -80.0
+            ],
+            "bbox_max": [
+              80.0,
+              22.0,
+              80.0
+            ],
+            "area_mm2": 11058.406140636072,
+            "is_internal": false,
+            "adjacency_hash": 17502192635234193895
+          },
+          "plane": {
+            "base": "Top",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "pattern": "StraightRAA",
+          "pitch_mm": 5.0,
+          "length_mm": 10.0,
+          "offset_mm": 4.5,
+          "depth_mm": 0.8,
+          "modeled_3d": true
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "tnp_edge_refs": {
+    "26": [
+      {
+        "face_a": {
+          "feature_id": 6,
+          "role": "Imported",
+          "local_index": 3,
+          "split_index": 0
+        },
+        "face_b": {
+          "feature_id": 8,
+          "role": "Imported",
+          "local_index": 1,
+          "split_index": 0
+        },
+        "intersection_index": 0
+      }
+    ],
+    "27": [
+      {
+        "face_a": {
+          "feature_id": 8,
+          "role": "Imported",
+          "local_index": 1,
+          "split_index": 0
+        },
+        "face_b": {
+          "feature_id": 23,
+          "role": "Imported",
+          "local_index": 1,
+          "split_index": 1
+        },
+        "intersection_index": 2
+      },
+      {
+        "face_a": {
+          "feature_id": 2,
+          "role": "Imported",
+          "local_index": 3,
+          "split_index": 0
+        },
+        "face_b": {
+          "feature_id": 21,
+          "role": "Side",
+          "local_index": 1,
+          "split_index": 0
+        },
+        "intersection_index": 5
+      }
+    ]
+  },
+  "next_id": 32
+}

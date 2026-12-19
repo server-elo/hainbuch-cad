@@ -6,6 +6,7 @@ This directory contains ready-to-open parametric `.hcad` part documents (`schema
 
 | File | Material | Description |
 | --- | --- | --- |
+| [`toplus_65_spannfutter_iso702.hcad`](toplus_65_spannfutter_iso702.hcad) | `42CrMo4` (Alloy Steel, 7.85 g/cm³) | 31-feature precision CNC spindle clamping chuck (`Ø160 × 96 mm`, `6.242 kg`, `517` B-Rep faces) with `SW65` hexagonal clamping pocket, 3D helical `M54x2` internal thread, 3D DIN 82 `RAA` grip knurling, DIN 3771 O-ring groove, 6× DIN 912 M10 counterbores, 6× lightening pockets, 4× radial ports, and 3D `HB-65` engraving. |
 | [`spannflansch_dn110.hcad`](spannflansch_dn110.hcad) | `42CrMo4` (Alloy Steel, 7.85 g/cm³) | Parametric clamping flange DN110 featuring base flange, stepped hub, central bore, bolt-circle mounting holes (`M12x1.5` core bores), and parametric sketches. |
 | [`haltewinkel_m8.hcad`](haltewinkel_m8.hcad) | `6061` (Aluminum 6061-T6, 2.70 g/cm³) | 80 × 55 × 50 mm L-shaped mounting bracket (`235.3 g`) with a 12 mm base plate, 55 mm vertical flange, two 90°-countersunk Ø8.4 mm clearance holes, and an M8 threaded cross-hole. |
 

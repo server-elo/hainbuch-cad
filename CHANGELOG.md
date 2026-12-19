@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v11.0.2] - 2026-12-20
+
+### Neu in v11.0.2 — Authentifizierter Smartphone-/Remote-Web-Modus (`HAINBUCH_REMOTE_TOKEN`), Direktes Bauteil-Vorladen (`HAINBUCH_INITIAL_DOC`) & 31-Feature TOPlus-65-Referenzbauteil
+- **Authentifizierter Smartphone- & Remote-Tunnel-Modus fuer `hainbuch-web` (`crates/hainbuch-web/src/main.rs`)**: Opt-in Token-Authentifizierung (`HAINBUCH_REMOTE_TOKEN` mit zeitkonstantem Token-Abgleich, `HttpOnly; SameSite=Lax`-Session-Cookie und strenger Same-Origin-CSRF-Pruefung) fuer sicheren mobilen 3D-CAD-Zugriff ueber HTTPS-Tunnel (Cloudflare Tunnel / Tailscale) auf Windows, macOS und Linux.
+- **Direktes Start-Dokument in `hainbuch-web` (`HAINBUCH_INITIAL_DOC`)**: Laedt jedes beliebige `.hcad`-Bauteil direkt beim Start des Web-Servers in den OpenCASCADE-3D-Web-Viewport.
+- **Neues 31-Feature Referenzbauteil (`examples/toplus_65_spannfutter_iso702.hcad`)**: Voll parametrisches `Hainbuch_TOPlus_65_Spannfutter_ISO702` (`42CrMo4`, `517` B-Rep-Flaechen, `6,242 kg`, 6-kantige `SW65`-Spannaufnahme, echtes 3D-Helix-Innengewinde `M54x2`, 3D-DIN-82-Griffraendelung `RAA`, DIN-3771-O-Ring-Dichtnut, `6x` DIN-912-M10-Senkungen, `6x` Erleichterungstaschen und 3D-Gravur `HB-65`).
+
 ## [v11.0.1] - 2026-12-19
 
 ### Neu in v11.0.1 — 61+ Stabilitaets- & Qualitaets-Fixes, Neues TOPlus-Spannkopf-App-Icon, Interaktive 2-Schritt-Bohrungsplatzierung, Echte 2D-PCurve-`G1`-Patches, Exaktes Linie+Bogen-Rohr-Routing, LDR-Kinematik-Paritaet, Async-Git-PDM-3D-Diff, Volle IPS-Einheiten & CI-Signing
