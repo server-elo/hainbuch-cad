@@ -2354,12 +2354,12 @@ impl BrepSolid {
             min_idx = min_idx,
             max_idx = max_idx,
             vert_count = vert_count,
-            pmin0 = pmin[0],
-            pmin1 = pmin[1],
-            pmin2 = pmin[2],
-            pmax0 = pmax[0],
-            pmax1 = pmax[1],
-            pmax2 = pmax[2],
+            pmin0 = f64::from(pmin[0]),
+            pmin1 = f64::from(pmin[1]),
+            pmin2 = f64::from(pmin[2]),
+            pmax0 = f64::from(pmax[0]),
+            pmax1 = f64::from(pmax[1]),
+            pmax2 = f64::from(pmax[2]),
         );
 
         std::fs::write(path, json).map_err(|e| KernelError {
@@ -5422,34 +5422,34 @@ mod tests {
             .lines()
             .find(|l| l.contains("\"bufferView\": 1"))
             .expect("POSITION accessor");
-        let parse_vec3 = |line: &str, key: &str| -> [f32; 3] {
+        let parse_vec3_f64 = |line: &str, key: &str| -> [f64; 3] {
             let s = line.find(key).expect(key) + key.len();
             let lb = line[s..].find('[').expect("[") + s + 1;
             let rb = line[lb..].find(']').expect("]") + lb;
-            let parts: Vec<f32> = line[lb..rb]
+            let parts: Vec<f64> = line[lb..rb]
                 .split(',')
-                .map(|p| p.trim().parse::<f32>().expect("f32"))
+                .map(|p| p.trim().parse::<f64>().expect("f64"))
                 .collect();
             assert_eq!(parts.len(), 3);
             [parts[0], parts[1], parts[2]]
         };
-        let json_min = parse_vec3(acc1_line, "\"min\":");
-        let json_max = parse_vec3(acc1_line, "\"max\":");
+        let json_min = parse_vec3_f64(acc1_line, "\"min\":");
+        let json_max = parse_vec3_f64(acc1_line, "\"max\":");
 
         for k in 0..3 {
             assert_eq!(
                 json_min[k].to_bits(),
-                buf_min[k].to_bits(),
-                "POSITION min[{k}] mismatch: json={} vs buf={}",
+                f64::from(buf_min[k]).to_bits(),
+                "POSITION min[{k}] f64 mismatch (Khronos validator): json={} vs buf_f64={}",
                 json_min[k],
-                buf_min[k]
+                f64::from(buf_min[k])
             );
             assert_eq!(
                 json_max[k].to_bits(),
-                buf_max[k].to_bits(),
-                "POSITION max[{k}] mismatch: json={} vs buf={}",
+                f64::from(buf_max[k]).to_bits(),
+                "POSITION max[{k}] f64 mismatch (Khronos validator): json={} vs buf_f64={}",
                 json_max[k],
-                buf_max[k]
+                f64::from(buf_max[k])
             );
         }
     }

@@ -161,6 +161,9 @@ impl DependencyGraph {
                 FeatureKind::LoftConic { .. }
                 | FeatureKind::ImportedStep { .. }
                 | FeatureKind::SheetMetal { .. }
+                | FeatureKind::SheetBaseFlange { .. }
+                | FeatureKind::SheetEdgeFlange { .. }
+                | FeatureKind::SheetUnfold { .. }
                 | FeatureKind::FillPatch { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
@@ -247,6 +250,7 @@ impl DependencyGraph {
             | FeatureKind::Rib { .. }
             | FeatureKind::ImportedStep { .. }
             | FeatureKind::SheetMetal { .. }
+            | FeatureKind::SheetBaseFlange { .. }
             | FeatureKind::FillPatch { .. } => true,
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,

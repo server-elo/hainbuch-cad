@@ -4537,6 +4537,10 @@ impl HainbuchCadApp {
 
 impl eframe::App for HainbuchCadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Synchronize active unit system (MMGS / IPS Inch) & language (DE / EN) for all panels & DragValues
+        crate::ui::i18n::set_active_unit_system(self.panels.unit_system);
+        crate::ui::i18n::set_active_language(self.panels.ui_lang);
+
         // Intercept window close when there are unsaved changes (crash-safe confirmation)
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.ctrl.dirty && !self.allow_close_without_save {

@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{CAD_NAVY, SW_BORDER};
 use crate::viewport::camera::{ProjectionMode, StandardView};
@@ -148,7 +149,7 @@ pub fn draw_heads_up_toolbar(
                         false,
                         false,
                         true,
-                        "In Fenster zoomen [F]",
+                        t("In Fenster zoomen [F]", "Zoom to Fit [F]"),
                     )
                     .clicked()
                     {
@@ -157,9 +158,12 @@ pub fn draw_heads_up_toolbar(
 
                     // Previous View
                     let back_tip = if state.can_go_back {
-                        "Vorherige Ansicht [Alt+Links]"
+                        t("Vorherige Ansicht [Alt+Links]", "Previous View [Alt+Left]")
                     } else {
-                        "Vorherige Ansicht [Alt+Links] (keine Historie)"
+                        t(
+                            "Vorherige Ansicht [Alt+Links] (keine Historie)",
+                            "Previous View [Alt+Left] (no history)",
+                        )
                     };
                     if draw_icon_chip(
                         ui,
@@ -181,12 +185,12 @@ pub fn draw_heads_up_toolbar(
                     if draw_icon_button(
                         ui,
                         CadIcon::SectionView,
-                        "Schnitt",
+                        t("Schnitt", "Section"),
                         state.section_active,
                         false,
                         true,
                     )
-                    .on_hover_text("Schnittansicht [X]")
+                    .on_hover_text(t("Schnittansicht [X]", "Section View [X]"))
                     .clicked()
                     {
                         action = HeadsUpAction::ToggleSection;
@@ -194,9 +198,19 @@ pub fn draw_heads_up_toolbar(
 
                     // Normal-To
                     let normal_active = state.has_normal_target || state.in_sketch_mode;
-                    if draw_icon_button(ui, CadIcon::NormalTo, "Normal", false, normal_active, true)
-                        .on_hover_text("Normal auf ausgewaehlte Ebene/Flaeche")
-                        .clicked()
+                    if draw_icon_button(
+                        ui,
+                        CadIcon::NormalTo,
+                        t("Normal", "Normal To"),
+                        false,
+                        normal_active,
+                        true,
+                    )
+                    .on_hover_text(t(
+                        "Normal auf ausgewaehlte Ebene/Flaeche",
+                        "Align normal to selected plane/face",
+                    ))
+                    .clicked()
                     {
                         action = HeadsUpAction::AlignNormalToTarget;
                     }
@@ -206,7 +220,7 @@ pub fn draw_heads_up_toolbar(
                     // Standard Views dropdown
                     draw_inline_icon(ui, CadIcon::ViewOrientation, 14.0, None);
                     ui.menu_button(
-                        RichText::new("Ansicht v")
+                        RichText::new(t("Ansicht v", "View v"))
                             .size(11.0)
                             .strong()
                             .color(CAD_NAVY),
@@ -221,7 +235,7 @@ pub fn draw_heads_up_toolbar(
                         },
                     )
                     .response
-                    .on_hover_text("Standardansichten auswaehlen");
+                    .on_hover_text(t("Standardansichten auswaehlen", "Select standard view"));
 
                     // Display Style dropdown
                     let style_icon = match state.display_mode {

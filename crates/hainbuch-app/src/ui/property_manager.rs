@@ -7,6 +7,7 @@
 
 use crate::commands::{PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
+use crate::ui::i18n::{drag_length_mm, t};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
@@ -173,9 +174,12 @@ pub fn draw_property_manager_contents(
                 .color(HAINBUCH_RED),
         );
         ui.label(
-            RichText::new("Parameter einstellen und mit OK in den Feature-Baum uebernehmen.")
-                .small()
-                .color(CAD_MUTED),
+            RichText::new(t(
+                "Parameter einstellen und mit OK in den Feature-Baum uebernehmen.",
+                "Adjust parameters and press OK to commit to the feature tree.",
+            ))
+            .small()
+            .color(CAD_MUTED),
         );
         ui.add_space(4.0);
 
@@ -220,12 +224,22 @@ pub fn draw_property_manager_contents(
             if let Some(tip) = missing_face_tip {
                 ok_btn.on_hover_text(tip);
             }
-            if draw_icon_button(ui, CadIcon::CancelSketch, "Abbrechen", false, false, true)
-                .clicked()
+            if draw_icon_button(
+                ui,
+                CadIcon::CancelSketch,
+                t("Abbrechen", "Cancel"),
+                false,
+                false,
+                true,
+            )
+            .clicked()
             {
                 action = PropertyAction::CancelPendingFeature;
             }
-            if ui.checkbox(&mut cmd.preview_enabled, "Vorschau").changed() {
+            if ui
+                .checkbox(&mut cmd.preview_enabled, t("Vorschau", "Preview"))
+                .changed()
+            {
                 cmd.preview_dirty = true;
             }
         });
@@ -1108,20 +1122,18 @@ fn draw_feature_kind_editor(
         } => {
             changed |= draw_sketch_selector(ui, "boss_sk_cb", sketch_id, sketches);
             ui.horizontal(|ui| {
-                ui.label("Tiefe:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(depth_mm)
-                            .speed(0.5)
-                            .range(0.5..=1000.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Tiefe:", "Depth:"));
+                changed |= drag_length_mm(ui, depth_mm, 0.5, 0.5..=1000.0).changed();
             });
             changed |= ui
-                .checkbox(symmetric, "Mittelebene (Symmetrisch)")
+                .checkbox(
+                    symmetric,
+                    t("Mittelebene (Symmetrisch)", "Mid-Plane (Symmetric)"),
+                )
                 .changed();
-            changed |= ui.checkbox(reverse, "Richtung umkehren").changed();
+            changed |= ui
+                .checkbox(reverse, t("Richtung umkehren", "Reverse Direction"))
+                .changed();
         }
         FeatureKind::ExtrudeCut {
             sketch_id,
@@ -1131,22 +1143,21 @@ fn draw_feature_kind_editor(
             reverse,
         } => {
             changed |= draw_sketch_selector(ui, "cut_sk_cb", sketch_id, sketches);
-            changed |= ui.checkbox(through_all, "Durch Alles").changed();
+            changed |= ui
+                .checkbox(through_all, t("Durch Alles", "Through All"))
+                .changed();
             if !*through_all {
                 ui.horizontal(|ui| {
-                    ui.label("Tiefe:");
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(depth_mm)
-                                .speed(0.5)
-                                .range(0.5..=1000.0)
-                                .suffix(" mm"),
-                        )
-                        .changed();
+                    ui.label(t("Tiefe:", "Depth:"));
+                    changed |= drag_length_mm(ui, depth_mm, 0.5, 0.5..=1000.0).changed();
                 });
-                changed |= ui.checkbox(symmetric, "Mittelebene").changed();
+                changed |= ui
+                    .checkbox(symmetric, t("Mittelebene", "Mid-Plane"))
+                    .changed();
             }
-            changed |= ui.checkbox(reverse, "Richtung umkehren").changed();
+            changed |= ui
+                .checkbox(reverse, t("Richtung umkehren", "Reverse Direction"))
+                .changed();
         }
         FeatureKind::RevolveBoss {
             sketch_id,
@@ -1303,43 +1314,23 @@ fn draw_feature_kind_editor(
                     .changed();
             }
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(x_mm)
-                            .prefix("X ")
-                            .suffix(" mm")
-                            .speed(0.5),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(y_mm)
-                            .prefix("Y ")
-                            .suffix(" mm")
-                            .speed(0.5),
-                    )
-                    .changed();
+                ui.label("X:");
+                changed |= drag_length_mm(ui, x_mm, 0.5, -2000.0..=2000.0).changed();
+                ui.label("Y:");
+                changed |= drag_length_mm(ui, y_mm, 0.5, -2000.0..=2000.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Ø Durchmesser:", "Ø Diameter:"));
+                changed |= drag_length_mm(ui, diameter_mm, 0.2, 1.0..=200.0).changed();
             });
             changed |= ui
-                .add(
-                    egui::DragValue::new(diameter_mm)
-                        .prefix("Ø ")
-                        .suffix(" mm")
-                        .speed(0.2)
-                        .range(1.0..=200.0),
-                )
+                .checkbox(through_all, t("Durchgangsbohrung", "Through Hole"))
                 .changed();
-            changed |= ui.checkbox(through_all, "Durchgangsbohrung").changed();
             if !*through_all {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(depth_mm)
-                            .prefix("Tiefe ")
-                            .suffix(" mm")
-                            .speed(0.5)
-                            .range(1.0..=500.0),
-                    )
-                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label(t("Tiefe:", "Depth:"));
+                    changed |= drag_length_mm(ui, depth_mm, 0.5, 1.0..=500.0).changed();
+                });
             }
             ui.horizontal(|ui| {
                 changed |= ui
@@ -1389,27 +1380,21 @@ fn draw_feature_kind_editor(
             through_all,
         } => {
             changed |= draw_plane_editor(ui, plane);
-            changed |= ui
-                .add(
-                    egui::DragValue::new(bolt_circle_dia_mm)
-                        .prefix("Teilkreis Ø ")
-                        .suffix(" mm")
-                        .speed(0.5)
-                        .range(5.0..=1000.0),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(hole_dia_mm)
-                        .prefix("Bohrung Ø ")
-                        .suffix(" mm")
-                        .speed(0.2)
-                        .range(1.0..=100.0),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("Teilkreis Ø:", "Bolt Circle Ø:"));
+                changed |= drag_length_mm(ui, bolt_circle_dia_mm, 0.5, 5.0..=1000.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Bohrung Ø:", "Hole Ø:"));
+                changed |= drag_length_mm(ui, hole_dia_mm, 0.2, 1.0..=100.0).changed();
+            });
             ui.horizontal(|ui| {
                 changed |= ui
-                    .add(egui::DragValue::new(count).prefix("Anzahl ").range(1..=48))
+                    .add(
+                        egui::DragValue::new(count)
+                            .prefix(t("Anzahl ", "Count "))
+                            .range(1..=48),
+                    )
                     .changed();
                 changed |= ui
                     .add(
@@ -1420,17 +1405,14 @@ fn draw_feature_kind_editor(
                     )
                     .changed();
             });
-            changed |= ui.checkbox(through_all, "Durch Alles").changed();
+            changed |= ui
+                .checkbox(through_all, t("Durch Alles", "Through All"))
+                .changed();
             if !*through_all {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(depth_mm)
-                            .prefix("Tiefe ")
-                            .suffix(" mm")
-                            .speed(0.5)
-                            .range(1.0..=500.0),
-                    )
-                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label(t("Tiefe:", "Depth:"));
+                    changed |= drag_length_mm(ui, depth_mm, 0.5, 1.0..=500.0).changed();
+                });
             }
         }
         FeatureKind::Fillet {
@@ -1438,15 +1420,10 @@ fn draw_feature_kind_editor(
             radius_mm,
             ..
         } => {
-            changed |= ui
-                .add(
-                    egui::DragValue::new(radius_mm)
-                        .prefix("Radius R ")
-                        .suffix(" mm")
-                        .speed(0.1)
-                        .range(0.1..=25.0),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("Radius R:", "Radius R:"));
+                changed |= drag_length_mm(ui, radius_mm, 0.1, 0.1..=25.0).changed();
+            });
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
         FeatureKind::Chamfer {
@@ -1454,15 +1431,10 @@ fn draw_feature_kind_editor(
             distance_mm,
             ..
         } => {
-            changed |= ui
-                .add(
-                    egui::DragValue::new(distance_mm)
-                        .prefix("Abstand (45°) ")
-                        .suffix(" mm")
-                        .speed(0.1)
-                        .range(0.1..=25.0),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("Abstand (45°):", "Distance (45°):"));
+                changed |= drag_length_mm(ui, distance_mm, 0.1, 0.1..=25.0).changed();
+            });
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
         FeatureKind::AsymmetricChamfer {
@@ -1471,24 +1443,14 @@ fn draw_feature_kind_editor(
             dist2_mm,
             ..
         } => {
-            changed |= ui
-                .add(
-                    egui::DragValue::new(dist1_mm)
-                        .prefix("Abstand 1: ")
-                        .suffix(" mm")
-                        .range(0.1..=50.0)
-                        .speed(0.2),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(dist2_mm)
-                        .prefix("Abstand 2: ")
-                        .suffix(" mm")
-                        .range(0.1..=50.0)
-                        .speed(0.2),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("Abstand 1:", "Distance 1:"));
+                changed |= drag_length_mm(ui, dist1_mm, 0.2, 0.1..=50.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Abstand 2:", "Distance 2:"));
+                changed |= drag_length_mm(ui, dist2_mm, 0.2, 0.1..=50.0).changed();
+            });
             changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
         }
         FeatureKind::Shell {
@@ -1496,15 +1458,10 @@ fn draw_feature_kind_editor(
             thickness_mm,
             ..
         } => {
-            changed |= ui
-                .add(
-                    egui::DragValue::new(thickness_mm)
-                        .prefix("Wandstaerke ")
-                        .suffix(" mm")
-                        .speed(0.2)
-                        .range(0.5..=25.0),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label(t("Wandstaerke:", "Wall Thickness:"));
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.5..=25.0).changed();
+            });
             if remove_face_ids.is_empty() {
                 ui.colored_label(
                     HAINBUCH_RED,
@@ -3162,15 +3119,8 @@ fn draw_feature_kind_editor(
             thickness_mm,
         } => {
             ui.horizontal(|ui| {
-                ui.label("Patch-Dicke:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(thickness_mm)
-                            .speed(0.2)
-                            .range(0.1..=200.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Patch-Dicke:", "Patch Thickness:"));
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=200.0).changed();
             });
             ui.label(RichText::new("3D-Randkurven-Vorlage:").strong().small());
             ui.horizontal_wrapped(|ui| {
@@ -3231,6 +3181,67 @@ fn draw_feature_kind_editor(
                 boundary_3d.push([last[0] + 15.0, last[1], last[2] + 15.0]);
                 changed = true;
             }
+        }
+        FeatureKind::SheetBaseFlange {
+            base_width_mm,
+            base_depth_mm,
+            params,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Breite X:", "Width X:"));
+                changed |= drag_length_mm(ui, base_width_mm, 1.0, 10.0..=2000.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Tiefe Z:", "Depth Z:"));
+                changed |= drag_length_mm(ui, base_depth_mm, 1.0, 10.0..=2000.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Blechdicke t:", "Thickness t:"));
+                changed |= drag_length_mm(ui, &mut params.thickness_mm, 0.1, 0.3..=25.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Biegeradius R:", "Bend Radius R:"));
+                changed |=
+                    drag_length_mm(ui, &mut params.bend_radius_mm, 0.1, 0.2..=50.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("K-Faktor:", "K-Factor:"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut params.k_factor)
+                            .speed(0.01)
+                            .range(0.05..=0.95),
+                    )
+                    .changed();
+            });
+        }
+        FeatureKind::SheetEdgeFlange { flange } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Laschenlaenge:", "Flange Length:"));
+                changed |= drag_length_mm(ui, &mut flange.length_mm, 0.5, 4.0..=500.0).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Biegewinkel:", "Bend Angle:"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut flange.angle_deg)
+                            .speed(1.0)
+                            .range(10.0..=170.0)
+                            .suffix("°"),
+                    )
+                    .changed();
+            });
+        }
+        FeatureKind::SheetUnfold { unfolded } => {
+            changed |= ui
+                .checkbox(
+                    unfolded,
+                    t(
+                        "Abgewickelt (2D-Platine nach DIN 6935)",
+                        "Unfolded (DIN 6935 Flat Blank)",
+                    ),
+                )
+                .changed();
         }
     }
     changed

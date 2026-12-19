@@ -1,0 +1,141 @@
+//! Parametric Surfacing Workbench (`surfacing.rs`):
+//! - Boundary Fill Patch (`BRepOffsetAPI_MakeFilling`)
+//! - Surface Knit / Sew & Thicken (`knit_surface_patches`)
+//! - Surface Plane Trim (`trim_surface_by_plane`)
+//! - Ruled / Smooth Lofted Surface Sheet (`loft_surface_sheet`)
+//!
+//! Modularized cleanly out of `hainbuch-core/src/lib.rs` to keep the parametric kernel maintainable.
+
+use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame};
+use serde::{Deserialize, Serialize};
+
+/// Continuity specification for lofted / boundary surface operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfaceContinuity {
+    /// Positional continuity ($C^0$ / $G^0$).
+    G0Position,
+    /// Tangent continuity ($G^1$).
+    G1Tangent,
+    /// Curvature continuity ($G^2$).
+    G2Curvature,
+}
+
+/// Knits/fuses multiple thickened surface patches into a single manifold solid body
+/// and optionally heals sliver faces via OpenCASCADE `ShapeFix` + `UnifySameDomain`.
+pub fn knit_surface_patches(patches: &[&BrepSolid]) -> Result<BrepSolid, KernelError> {
+    if patches.is_empty() {
+        return Err(KernelError {
+            code: hainbuch_kernel::KernelErrorCode::NullShape,
+            message: "Surface Knit erfordert mindestens ein Flaechen-Patch".into(),
+        });
+    }
+    if patches.len() == 1 {
+        return patches[0].deep_copy();
+    }
+    let fused = patches[0].fuse_many(&patches[1..])?;
+    if let Ok(unified) = fused.unify_same_domain() {
+        if unified.validate_geometry_report().is_valid {
+            return Ok(unified);
+        }
+    }
+    Ok(fused)
+}
+
+/// Trims a surface body / shell solid against a half-space plane (`keep_positive` selects which side
+/// of `plane` to retain along `plane.normal`).
+pub fn trim_surface_by_plane(
+    surface_solid: &BrepSolid,
+    plane: PlaneFrame,
+    keep_positive: bool,
+) -> Result<BrepSolid, KernelError> {
+    let n = if keep_positive {
+        [-plane.normal[0], -plane.normal[1], -plane.normal[2]]
+    } else {
+        plane.normal
+    };
+    let offset = plane.origin[0] * n[0] + plane.origin[1] * n[1] + plane.origin[2] * n[2];
+    surface_solid.section_half_space(n, offset)
+}
+
+/// Builds a thin-walled lofted surface sheet between circular cross-sections along `plane.normal`,
+/// hollowed to wall thickness `wall_thickness_mm` (for shrouds, ducts, and aerodynamic fairings).
+pub fn loft_surface_sheet(
+    plane: PlaneFrame,
+    heights: &[f64],
+    outer_radii: &[f64],
+    wall_thickness_mm: f64,
+    ruled: bool,
+) -> Result<BrepSolid, KernelError> {
+    if wall_thickness_mm <= 0.05 || !wall_thickness_mm.is_finite() {
+        return Err(KernelError {
+            code: hainbuch_kernel::KernelErrorCode::InvalidInput,
+            message: "Wandstaerke fuer Loft-Flaeche muss > 0,05 mm sein".into(),
+        });
+    }
+    let outer = BrepSolid::loft_circles(plane, heights, outer_radii, ruled)?;
+    let inner_radii: Vec<f64> = outer_radii
+        .iter()
+        .map(|&r| (r - wall_thickness_mm).max(0.2))
+        .collect();
+    let h_min = heights.first().copied().unwrap_or(0.0);
+    let h_max = heights.last().copied().unwrap_or(10.0);
+    let mut inner_heights = heights.to_vec();
+    if let Some(first) = inner_heights.first_mut() {
+        *first = h_min - 1.0;
+    }
+    if let Some(last) = inner_heights.last_mut() {
+        *last = h_max + 1.0;
+    }
+    let inner = BrepSolid::loft_circles(plane, &inner_heights, &inner_radii, ruled)?;
+    outer.cut(&inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surfacing_knit_trim_and_loft_sheet_produce_valid_brep_solids() {
+        // 1. Two overlapping boundary fill patches knitted into 1 solid
+        let p1 = BrepSolid::fill_boundary_patch(
+            &[
+                [-20.0, 0.0, -15.0],
+                [5.0, 0.0, -15.0],
+                [5.0, 0.0, 15.0],
+                [-20.0, 0.0, 15.0],
+            ],
+            2.0,
+        )
+        .expect("patch 1");
+        let p2 = BrepSolid::fill_boundary_patch(
+            &[
+                [0.0, 0.0, -15.0],
+                [25.0, 0.0, -15.0],
+                [25.0, 0.0, 15.0],
+                [0.0, 0.0, 15.0],
+            ],
+            2.0,
+        )
+        .expect("patch 2");
+        let knitted = knit_surface_patches(&[&p1, &p2]).expect("knit patches");
+        assert!(knitted.validate_geometry_report().is_valid);
+        assert!(knitted.mass_properties().volume_mm3 > 2000.0);
+
+        // 2. Trim knitted surface at X = 0 keeping negative side
+        let trimmed = trim_surface_by_plane(&knitted, PlaneFrame::right(), false).expect("trim");
+        assert!(trimmed.validate_geometry_report().is_valid);
+        assert!(trimmed.mass_properties().bbox_max[0] <= 0.2);
+
+        // 3. Thin-walled aerodynamic shroud via loft_surface_sheet
+        let shroud = loft_surface_sheet(
+            PlaneFrame::top(),
+            &[0.0, 20.0, 40.0],
+            &[30.0, 24.0, 18.0],
+            2.0,
+            false,
+        )
+        .expect("loft sheet");
+        assert!(shroud.validate_geometry_report().is_valid);
+        assert!(shroud.mass_properties().volume_mm3 > 1000.0);
+    }
+}

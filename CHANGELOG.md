@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v5.2.0] - 2026-12-19
+
+### Added
+- **End-to-End `BRepTools_History` Topological Naming in `PartDocument::rebuild()`:**
+  - Wired live OCCT `TnpRegistry` propagation directly inside `EvalState` (and incremental `RebuildCache` snapshots) for every feature step, exposed on `RebuildOutput::tnp_registry`.
+  - Added `PartDocument::tnp_face_refs` / `tnp_edge_refs` (`bind_tnp_faces`, `bind_tnp_edges`) resolved **first** before geometric signature fallback across `Fillet`, `Chamfer`, `AsymmetricChamfer`, `Shell`, `SketchOnFace`, `DeleteFace`, `MoveFace`, and `SplitFace`.
+  - Added dedicated **Naming Edit-Sequence Regression Suite** (`crates/hainbuch-core/tests/tnp_edit_sequences.rs`) proving TNP survival across 3.5× resizes, upstream slot face-splits, feature suppress/unsuppress, and incremental cache rebuilds.
+- **Trust & Standards Polish (glTF, i18n, Bidirectional IPS Inch):**
+  - Fixed **glTF 2.0** `POSITION` accessor `min`/`max` serialization to exact IEEE-754 `f64::from(f32)` with bit-for-bit `f64` Khronos-validator regression test (`crates/hainbuch-kernel/src/lib.rs`).
+  - Implemented **bidirectional `MMGS <-> IPS (Inch)` numeric input & display** (`drag_length_mm` in `crates/hainbuch-app/src/ui/i18n.rs`, wired across `PropertyManager` feature editors so typing Inch values stores exact canonical millimeters).
+  - Expanded live **DE / EN** localization (`t(de, en)`) across `PropertyManager`, `FeatureManager`, `ManagerTabs`, `HeadsUp` toolbar, and `TaskPane`.
+- **Verification Infrastructure (Golden-Image, Property Tests & Performance Gates):**
+  - **Zero-GPU Headless Golden-Image Visual Regression** (`crates/hainbuch-agent/tests/golden_render.rs`): deterministic SHA-256 PNG rendering & geometry-change sensitivity checks on reference parts.
+  - **150+ Randomized 2D Constraint Solver Property Tests** (`crates/hainbuch-sketch/tests/property_solver.rs`) verifying convergence & exact DOF across random rectangles, ellipses (`EllipseRadii`), and concentric circles.
+  - **Randomized STEP Round-Trip Fuzzing & Performance Benchmark Gates** (`crates/hainbuch-core/tests/property_step_and_perf.rs`) verifying `< 0.5%` STEP volume fidelity and rebuild/48-bolt-cache latency gates.
+- **Tree-Native Sheet Metal Workflow & Modular Surfacing Workbench:**
+  - Individual suppressible/editable FeatureManager Sheet Metal features: **`SheetBaseFlange`**, **`SheetEdgeFlange`**, and live **`SheetUnfold`** (Unfold/Refold directly in the feature tree!).
+  - Modular **Surfacing Workbench** (`crates/hainbuch-core/src/surfacing.rs`): `knit_surface_patches`, `trim_surface_by_plane`, and `loft_surface_sheet`.
+
+---
+
 ## [v5.1.0] - 2026-12-19
 
 ### Added

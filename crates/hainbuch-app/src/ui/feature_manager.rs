@@ -8,6 +8,7 @@
 //! - Amber/Red error badges + tooltip diagnostics, context menus, and 3D highlight sync
 
 use crate::document::DocumentController;
+use crate::ui::i18n::t;
 use crate::ui::icons::{cad_icon_for_feature, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GOLD, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
@@ -552,7 +553,7 @@ pub fn draw_feature_manager_contents(
                         ui,
                         "fm_sec_bodies",
                         CadIcon::SolidBody,
-                        &format!("Volumenkoerper ({body_cnt})"),
+                        &format!("{} ({body_cnt})", t("Volumenkoerper", "Solid Bodies")),
                         body_cnt > 0,
                         |ui| {
                             if body_cnt > 0 {
@@ -578,9 +579,12 @@ pub fn draw_feature_manager_contents(
                                 });
                             } else {
                                 ui.label(
-                                    RichText::new("(Kein aktiver Volumenkoerper)")
-                                        .small()
-                                        .color(CAD_MUTED),
+                                    RichText::new(t(
+                                        "(Kein aktiver Volumenkoerper)",
+                                        "(No active solid body)",
+                                    ))
+                                    .small()
+                                    .color(CAD_MUTED),
                                 );
                             }
                         },
@@ -596,7 +600,7 @@ pub fn draw_feature_manager_contents(
                             ui,
                             "fm_sec_refs",
                             CadIcon::RefPlane,
-                            &format!("Bezugselemente ({ref_total})"),
+                            &format!("{} ({ref_total})", t("Bezugselemente", "Reference Geometry")),
                             true,
                             |ui| {
                                 for (fid, rname, kind_tag, active, tip) in &user_ref_items {
@@ -648,7 +652,7 @@ pub fn draw_feature_manager_contents(
                         ui,
                         "fm_sec_origin",
                         CadIcon::Origin,
-                        "Ursprung (0, 0, 0)",
+                        t("Ursprung (0, 0, 0)", "Origin (0, 0, 0)"),
                         false,
                         |ui| {
                             for (lbl, col, plane, tip) in [
@@ -691,14 +695,17 @@ pub fn draw_feature_manager_contents(
                         ui,
                         "fm_sec_threads",
                         CadIcon::Thread,
-                        &format!("Gewinde & Raendel ({tk_count})"),
+                        &format!("{} ({tk_count})", t("Gewinde & Raendel", "Threads & Knurls")),
                         tk_count > 0,
                         |ui| {
                             if tk_count == 0 {
                                 ui.label(
-                                    RichText::new("(Keine Gewinde oder Raendel erkannt)")
-                                        .small()
-                                        .color(CAD_MUTED),
+                                    RichText::new(t(
+                                        "(Keine Gewinde oder Raendel erkannt)",
+                                        "(No threads or knurls detected)",
+                                    ))
+                                    .small()
+                                    .color(CAD_MUTED),
                                 );
                             } else {
                                 for t in &ctrl.detected_threads {

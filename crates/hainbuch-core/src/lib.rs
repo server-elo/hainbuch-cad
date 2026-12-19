@@ -18,6 +18,7 @@ pub mod live_sync;
 pub mod params;
 pub mod project;
 pub mod sheet_metal;
+pub mod surfacing;
 pub mod threads;
 pub mod tnp;
 pub mod toolbox;
@@ -959,6 +960,20 @@ pub enum FeatureKind {
         boundary_3d: Vec<[f64; 3]>,
         thickness_mm: f64,
     },
+    /// Tree-native Sheet Metal base plate feature (starts an editable bend-by-bend FeatureManager workflow).
+    SheetBaseFlange {
+        base_width_mm: f64,
+        base_depth_mm: f64,
+        params: crate::sheet_metal::SheetMetalParams,
+    },
+    /// Tree-native Sheet Metal individual edge flange bend (independently suppressible & editable in tree).
+    SheetEdgeFlange {
+        flange: crate::sheet_metal::EdgeFlangeSpec,
+    },
+    /// Tree-native Sheet Metal live Unfold / Refold state toggle (suppress to refold back to 3D!).
+    SheetUnfold {
+        unfolded: bool,
+    },
 }
 
 impl FeatureKind {
@@ -1002,6 +1017,9 @@ impl FeatureKind {
             FeatureKind::TextEngrave { .. } => "3D-Gravur",
             FeatureKind::ThickenSurface { .. } => "Flaeche aufdicken",
             FeatureKind::FillPatch { .. } => "Flaeche fuellen",
+            FeatureKind::SheetBaseFlange { .. } => "Blech-Basisflansch",
+            FeatureKind::SheetEdgeFlange { .. } => "Blech-Kantenlasche",
+            FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
         }
     }
 }
@@ -1098,6 +1116,9 @@ impl FeatureNode {
             FeatureKind::TextEngrave { .. } => "[TX]",
             FeatureKind::ThickenSurface { .. } => "[TH]",
             FeatureKind::FillPatch { .. } => "[FP]",
+            FeatureKind::SheetBaseFlange { .. } => "[BF]",
+            FeatureKind::SheetEdgeFlange { .. } => "[EF]",
+            FeatureKind::SheetUnfold { .. } => "[UF]",
         }
     }
 }
@@ -1140,6 +1161,14 @@ pub struct PartDocument {
     /// Persistent custom 3D camera views saved with the part document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_views: Vec<SavedCameraView>,
+    /// History-backed OCCT `BRepTools_History` Topological Naming face references keyed by feature ID.
+    /// When present for a feature, `PartDocument::rebuild()` resolves these exact topological provenance
+    /// keys FIRST, falling back to geometric `FaceSignature` only when absent or for imported STEP bodies.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+    /// History-backed OCCT `BRepTools_History` Topological Naming edge references keyed by feature ID.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
     #[serde(default)]
     next_id: FeatureId,
 }
@@ -1256,6 +1285,7 @@ pub struct RebuildOutput {
     pub feature_timings: Vec<FeatureTiming>,
     pub geometry_audit: Option<GeometryAuditReport>,
     pub last_heal_report: Option<DeepHealReport>,
+    pub tnp_registry: crate::tnp::TnpRegistry,
     pub elapsed_ms: f64,
     pub reused_features: usize,
     pub evaluated_features: usize,
@@ -1309,10 +1339,17 @@ struct EvalState {
     solid_generation: u64,
     last_face_count: usize,
     last_edge_count: usize,
+    tnp_registry: crate::tnp::TnpRegistry,
+    tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+    tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    active_sheet_metal: Option<crate::sheet_metal::SheetMetalPart>,
 }
 
 impl EvalState {
-    fn new() -> Self {
+    fn new(
+        tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
+        tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
+    ) -> Self {
         Self {
             sketches: HashMap::new(),
             failed_sketches: HashSet::new(),
@@ -1334,7 +1371,106 @@ impl EvalState {
             solid_generation: 0,
             last_face_count: 0,
             last_edge_count: 0,
+            tnp_registry: crate::tnp::TnpRegistry::new(),
+            tnp_face_refs,
+            tnp_edge_refs,
+            active_sheet_metal: None,
         }
+    }
+
+    /// Propagates the live OCCT `BRepTools_History` TNP registry after a feature updates `current_solid`.
+    fn advance_tnp_after_feature(&mut self, feat_id: FeatureId, prev_had_solid: bool) {
+        let Some(ref solid) = self.current_solid else {
+            self.tnp_registry = crate::tnp::TnpRegistry::new();
+            return;
+        };
+        if !prev_had_solid {
+            self.tnp_registry = crate::tnp::TnpRegistry::from_generated_solid(feat_id, solid);
+        } else {
+            let next = crate::tnp::TnpRegistry::propagate_operation(
+                feat_id,
+                &self.tnp_registry,
+                None,
+                solid,
+            );
+            self.tnp_registry = next;
+        }
+    }
+
+    /// Resolves face references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
+    /// falling back to geometric `FaceSignature` only when no TNP keys are bound.
+    fn resolve_faces_for_feature(
+        &mut self,
+        feat_id: FeatureId,
+        raw_ids: &[u32],
+        sigs: &[FaceSignature],
+    ) -> Resolution {
+        if let Some(keys) = self.tnp_face_refs.get(&feat_id) {
+            if !keys.is_empty() {
+                let mut ids = Vec::new();
+                let mut missing = Vec::new();
+                for (idx, k) in keys.iter().enumerate() {
+                    let hits = self.tnp_registry.resolve_face(k);
+                    if hits.is_empty() {
+                        missing.push(idx);
+                    } else {
+                        for h in hits {
+                            if !ids.contains(&h) {
+                                ids.push(h);
+                            }
+                        }
+                    }
+                }
+                if !ids.is_empty() && missing.is_empty() {
+                    return Resolution {
+                        ids,
+                        uncertain: Vec::new(),
+                        ambiguous: Vec::new(),
+                        missing: Vec::new(),
+                    };
+                }
+            }
+        }
+        let mesh = self.get_or_build_resolve_mesh().unwrap();
+        resolve_faces(mesh, raw_ids, sigs)
+    }
+
+    /// Resolves edge references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
+    /// falling back to geometric `EdgeSignature` only when no TNP keys are bound.
+    fn resolve_edges_for_feature(
+        &mut self,
+        feat_id: FeatureId,
+        raw_ids: &[u32],
+        sigs: &[EdgeSignature],
+    ) -> Resolution {
+        if let Some(keys) = self.tnp_edge_refs.get(&feat_id) {
+            if !keys.is_empty() {
+                let mut ids = Vec::new();
+                let mut missing = Vec::new();
+                for (idx, k) in keys.iter().enumerate() {
+                    let hits = self.tnp_registry.resolve_edge(k);
+                    if hits.is_empty() {
+                        missing.push(idx);
+                    } else {
+                        for h in hits {
+                            if !ids.contains(&h) {
+                                ids.push(h);
+                            }
+                        }
+                    }
+                }
+                if !ids.is_empty() && missing.is_empty() {
+                    return Resolution {
+                        ids,
+                        uncertain: Vec::new(),
+                        ambiguous: Vec::new(),
+                        missing: Vec::new(),
+                    };
+                }
+            }
+        }
+        let mesh = self.get_or_build_resolve_mesh().unwrap();
+        resolve_edges(mesh, raw_ids, sigs)
     }
 
     fn set_solid(&mut self, solid: Option<BrepSolid>) {
@@ -1395,6 +1531,10 @@ impl EvalState {
             solid_generation: self.solid_generation,
             last_face_count: self.last_face_count,
             last_edge_count: self.last_edge_count,
+            tnp_registry: self.tnp_registry.clone(),
+            tnp_face_refs: self.tnp_face_refs.clone(),
+            tnp_edge_refs: self.tnp_edge_refs.clone(),
+            active_sheet_metal: self.active_sheet_metal.clone(),
         })
     }
 }
@@ -1430,7 +1570,29 @@ impl PartDocument {
             parameter_bindings: Vec::new(),
             standard_plane_visibility: default_std_plane_visibility(),
             saved_views: Vec::new(),
+            tnp_face_refs: HashMap::new(),
+            tnp_edge_refs: HashMap::new(),
             next_id: 1,
+        }
+    }
+
+    /// Binds exact OCCT `BRepTools_History` TNP face keys to a downstream feature (`SketchOnFace`,
+    /// `Shell`, `MoveFace`, `DeleteFace`, `SplitFace`, `ThickenSurface`).
+    pub fn bind_tnp_faces(&mut self, feat_id: FeatureId, keys: Vec<crate::tnp::TnpFaceKey>) {
+        if keys.is_empty() {
+            self.tnp_face_refs.remove(&feat_id);
+        } else {
+            self.tnp_face_refs.insert(feat_id, keys);
+        }
+    }
+
+    /// Binds exact OCCT `BRepTools_History` TNP edge keys to a downstream feature (`Fillet`,
+    /// `Chamfer`, `AsymmetricChamfer`).
+    pub fn bind_tnp_edges(&mut self, feat_id: FeatureId, keys: Vec<crate::tnp::TnpEdgeKey>) {
+        if keys.is_empty() {
+            self.tnp_edge_refs.remove(&feat_id);
+        } else {
+            self.tnp_edge_refs.insert(feat_id, keys);
         }
     }
 
@@ -2296,15 +2458,19 @@ impl PartDocument {
             let mut start = k.min(limit);
             let mut st = if start > 0 {
                 match c.entries[start - 1].state.try_clone() {
-                    Ok(cloned) => cloned,
+                    Ok(mut cloned) => {
+                        cloned.tnp_face_refs = self.tnp_face_refs.clone();
+                        cloned.tnp_edge_refs = self.tnp_edge_refs.clone();
+                        cloned
+                    }
                     Err(_) => {
                         c.clear();
                         start = 0;
-                        EvalState::new()
+                        EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
                     }
                 }
             } else {
-                EvalState::new()
+                EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone())
             };
 
             let mut timings = Vec::with_capacity(limit);
@@ -2326,10 +2492,12 @@ impl PartDocument {
             for i in start..limit {
                 let feat = &eval_features[i];
                 let prev_gen = st.solid_generation;
+                let prev_had_solid = st.current_solid.is_some();
                 let ft0 = Instant::now();
                 st.apply_feature(feat);
                 let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                 if st.solid_generation != prev_gen {
+                    st.advance_tnp_after_feature(feat.id, prev_had_solid);
                     st.refresh_topology_counts();
                 }
                 timings.push(FeatureTiming {
@@ -2360,14 +2528,16 @@ impl PartDocument {
             }
             (st, timings, start, limit.saturating_sub(start))
         } else {
-            let mut st = EvalState::new();
+            let mut st = EvalState::new(self.tnp_face_refs.clone(), self.tnp_edge_refs.clone());
             let mut timings = Vec::with_capacity(limit);
             for feat in &eval_features[..limit] {
                 let prev_gen = st.solid_generation;
+                let prev_had_solid = st.current_solid.is_some();
                 let ft0 = Instant::now();
                 st.apply_feature(feat);
                 let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                 if st.solid_generation != prev_gen {
+                    st.advance_tnp_after_feature(feat.id, prev_had_solid);
                     st.refresh_topology_counts();
                 }
                 timings.push(FeatureTiming {
@@ -2447,6 +2617,7 @@ impl PartDocument {
             feature_timings,
             geometry_audit,
             last_heal_report: state.last_heal_report,
+            tnp_registry: state.tnp_registry,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             reused_features,
             evaluated_features,
@@ -2600,6 +2771,19 @@ fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64) -> bool {
         (FeatureKind::TextEngrave { plane, .. }, "angle_deg") => plane.angle_deg = val,
         (FeatureKind::ThickenSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
+            *base_width_mm = val
+        }
+        (FeatureKind::SheetBaseFlange { base_depth_mm, .. }, "base_depth_mm") => {
+            *base_depth_mm = val
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "thickness_mm") => params.thickness_mm = val,
+        (FeatureKind::SheetBaseFlange { params, .. }, "bend_radius_mm") => {
+            params.bend_radius_mm = val
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "k_factor") => params.k_factor = val,
+        (FeatureKind::SheetEdgeFlange { flange }, "length_mm") => flange.length_mm = val,
+        (FeatureKind::SheetEdgeFlange { flange }, "angle_deg") => flange.angle_deg = val,
         (FeatureKind::SheetMetal { part }, "base_width_mm") => part.base_width_mm = val,
         (FeatureKind::SheetMetal { part }, "base_depth_mm") => part.base_depth_mm = val,
         (FeatureKind::SheetMetal { part }, "thickness_mm") => part.params.thickness_mm = val,
@@ -3256,13 +3440,15 @@ impl EvalState {
                         "Verrundungsradius muss endlich und größer als 0 sein",
                     ));
                 } else if self.current_solid.is_some() {
-                    let target_ids = if edge_signatures.is_empty() {
+                    let has_tnp = self
+                        .tnp_edge_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_ids = if !has_tnp && edge_signatures.is_empty() {
                         edge_ids.clone()
                     } else {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_edges(mesh, edge_ids, edge_signatures)
-                        };
+                        let res =
+                            self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -3319,13 +3505,15 @@ impl EvalState {
                         "Fasenabstand muss endlich und größer als 0 sein",
                     ));
                 } else if self.current_solid.is_some() {
-                    let target_ids = if edge_signatures.is_empty() {
+                    let has_tnp = self
+                        .tnp_edge_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_ids = if !has_tnp && edge_signatures.is_empty() {
                         edge_ids.clone()
                     } else {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_edges(mesh, edge_ids, edge_signatures)
-                        };
+                        let res =
+                            self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -3388,13 +3576,18 @@ impl EvalState {
                         "Wandstärke (Shell) erfordert mindestens eine explizit ausgewählte Öffnungsfläche",
                     ));
                 } else if self.current_solid.is_some() {
-                    let target_ids = if face_signatures.is_empty() {
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_ids = if !has_tnp && face_signatures.is_empty() {
                         remove_face_ids.clone()
                     } else {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, remove_face_ids, face_signatures)
-                        };
+                        let res = self.resolve_faces_for_feature(
+                            feat.id,
+                            remove_face_ids,
+                            face_signatures,
+                        );
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -4515,10 +4708,11 @@ impl EvalState {
                     self.failed_sketches.insert(feat.id);
                     return;
                 }
-                let res = {
-                    let mesh = self.get_or_build_resolve_mesh().unwrap();
-                    resolve_faces(mesh, &[*face_id], std::slice::from_ref(face_signature))
-                };
+                let res = self.resolve_faces_for_feature(
+                    feat.id,
+                    &[*face_id],
+                    std::slice::from_ref(face_signature),
+                );
                 if let Some(&idx) = res.ambiguous.first() {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -4649,13 +4843,15 @@ impl EvalState {
                         "Beide Fasenabstände müssen endlich und > 0 mm sein",
                     ));
                 } else if self.current_solid.is_some() {
-                    let target_ids = if edge_signatures.is_empty() {
+                    let has_tnp = self
+                        .tnp_edge_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_ids = if !has_tnp && edge_signatures.is_empty() {
                         edge_ids.clone()
                     } else {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_edges(mesh, edge_ids, edge_signatures)
-                        };
+                        let res =
+                            self.resolve_edges_for_feature(feat.id, edge_ids, edge_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -5357,11 +5553,13 @@ impl EvalState {
                         "Kein Grundkoerper vorhanden",
                     ));
                 } else {
-                    let target_ids = if !face_signatures.is_empty() {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, face_ids, face_signatures)
-                        };
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_ids = if has_tnp || !face_signatures.is_empty() {
+                        let res =
+                            self.resolve_faces_for_feature(feat.id, face_ids, face_signatures);
                         if let Some(&idx) = res.ambiguous.first() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -5445,11 +5643,13 @@ impl EvalState {
                         "Kein Grundkoerper vorhanden",
                     ));
                 } else {
-                    let target_id = if let Some(sig) = face_signature {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
-                        };
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_id = if has_tnp || face_signature.is_some() {
+                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
+                        let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -5799,11 +5999,13 @@ impl EvalState {
                         "Kein Grundkoerper vorhanden",
                     ));
                 } else {
-                    let target_id = if let Some(sig) = face_signature {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
-                        };
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_id = if has_tnp || face_signature.is_some() {
+                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
+                        let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -5867,6 +6069,95 @@ impl EvalState {
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
+            FeatureKind::SheetBaseFlange {
+                base_width_mm,
+                base_depth_mm,
+                params,
+            } => {
+                let sm = crate::sheet_metal::SheetMetalPart {
+                    name: feat.name.clone(),
+                    params: *params,
+                    base_width_mm: *base_width_mm,
+                    base_depth_mm: *base_depth_mm,
+                    flanges: Vec::new(),
+                    holes: Vec::new(),
+                };
+                match crate::sheet_metal::build_bent_3d_solid(&sm) {
+                    Ok(solid) => {
+                        self.active_sheet_metal = Some(sm);
+                        self.set_solid(Some(solid));
+                    }
+                    Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    )),
+                }
+            }
+            FeatureKind::SheetEdgeFlange { flange } => {
+                let Some(mut sm) = self.active_sheet_metal.clone() else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Blech-Kantenlasche erfordert einen vorherigen Blech-Basisflansch",
+                    ));
+                    return;
+                };
+                sm.flanges.push(flange.clone());
+                match crate::sheet_metal::build_bent_3d_solid(&sm) {
+                    Ok(solid) => {
+                        self.active_sheet_metal = Some(sm);
+                        self.set_solid(Some(solid));
+                    }
+                    Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    )),
+                }
+            }
+            FeatureKind::SheetUnfold { unfolded } => {
+                let Some(ref sm) = self.active_sheet_metal else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "Blech-Abwicklung erfordert einen vorherigen Blech-Basisflansch",
+                    ));
+                    return;
+                };
+                if *unfolded {
+                    match crate::sheet_metal::compute_flat_pattern(sm) {
+                        Ok(fp) => {
+                            let pts: Vec<[f64; 2]> = fp.outer_contour.clone();
+                            match BrepSolid::extrude_polygon(
+                                PlaneFrame::top(),
+                                &pts,
+                                sm.params.thickness_mm,
+                                false,
+                            ) {
+                                Ok(flat_solid) => self.set_solid(Some(flat_solid)),
+                                Err(e) => self
+                                    .diagnostics
+                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                            }
+                        }
+                        Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            msg,
+                        )),
+                    }
+                } else {
+                    match crate::sheet_metal::build_bent_3d_solid(sm) {
+                        Ok(bent) => self.set_solid(Some(bent)),
+                        Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::InvalidParameter,
+                            msg,
+                        )),
+                    }
+                }
+            }
         }
     }
 

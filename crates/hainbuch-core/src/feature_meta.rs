@@ -335,6 +335,33 @@ impl FeatureMeta for FeatureKind {
                 editable_numeric_fields: &["thickness_mm"],
                 editable_bool_fields: &[],
             },
+            FeatureKind::SheetBaseFlange { .. } => FeatureDescriptor {
+                type_code: "sheet_base_flange",
+                category: FeatureCategory::SheetMetal,
+                requires_base_solid: false,
+                editable_numeric_fields: &[
+                    "base_width_mm",
+                    "base_depth_mm",
+                    "thickness_mm",
+                    "bend_radius_mm",
+                    "k_factor",
+                ],
+                editable_bool_fields: &[],
+            },
+            FeatureKind::SheetEdgeFlange { .. } => FeatureDescriptor {
+                type_code: "sheet_edge_flange",
+                category: FeatureCategory::SheetMetal,
+                requires_base_solid: true,
+                editable_numeric_fields: &["length_mm", "angle_deg"],
+                editable_bool_fields: &[],
+            },
+            FeatureKind::SheetUnfold { .. } => FeatureDescriptor {
+                type_code: "sheet_unfold",
+                category: FeatureCategory::SheetMetal,
+                requires_base_solid: true,
+                editable_numeric_fields: &[],
+                editable_bool_fields: &["unfolded"],
+            },
         }
     }
 }

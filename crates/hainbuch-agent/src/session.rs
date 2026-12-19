@@ -7073,6 +7073,22 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         }
         (FeatureKind::ThickenSurface { both_sides, .. }, "both_sides") => *both_sides = as_bool()?,
         (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
+        (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
+            *base_width_mm = as_f64()?
+        }
+        (FeatureKind::SheetBaseFlange { base_depth_mm, .. }, "base_depth_mm") => {
+            *base_depth_mm = as_f64()?
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "thickness_mm") => {
+            params.thickness_mm = as_f64()?
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "bend_radius_mm") => {
+            params.bend_radius_mm = as_f64()?
+        }
+        (FeatureKind::SheetBaseFlange { params, .. }, "k_factor") => params.k_factor = as_f64()?,
+        (FeatureKind::SheetEdgeFlange { flange }, "length_mm") => flange.length_mm = as_f64()?,
+        (FeatureKind::SheetEdgeFlange { flange }, "angle_deg") => flange.angle_deg = as_f64()?,
+        (FeatureKind::SheetUnfold { unfolded }, "unfolded") => *unfolded = as_bool()?,
         _ => {
             return Err(format!(
                 "Field '{field}' is not editable on this feature kind"

@@ -205,10 +205,10 @@ impl Default for LeftManagerOutput {
 /// Returns the compact German tab label for the 4-tab top strip (strictly ASCII/Latin-1).
 pub fn left_tab_label(tab: LeftManagerTab) -> &'static str {
     match tab {
-        LeftManagerTab::FeatureManager => "Baum",
-        LeftManagerTab::PropertyManager => "Eigensch.",
-        LeftManagerTab::ConfigurationManager => "Konfig.",
-        LeftManagerTab::DimXpertManager => "Toleranz",
+        LeftManagerTab::FeatureManager => crate::ui::i18n::t("Baum", "Tree"),
+        LeftManagerTab::PropertyManager => crate::ui::i18n::t("Eigensch.", "Props"),
+        LeftManagerTab::ConfigurationManager => crate::ui::i18n::t("Konfig.", "Configs"),
+        LeftManagerTab::DimXpertManager => crate::ui::i18n::t("Toleranz", "GD&T"),
     }
 }
 

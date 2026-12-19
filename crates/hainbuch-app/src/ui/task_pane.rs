@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
@@ -285,19 +286,31 @@ pub fn draw_task_pane(
                 for (tab, tip) in [
                     (
                         TaskPaneTab::DesignLibrary,
-                        "Design Library (DIN/ISO Norm-Bausteine)",
+                        t(
+                            "Design Library (DIN/ISO Norm-Bausteine)",
+                            "Design Library (DIN/ISO Standard Blocks)",
+                        ),
                     ),
                     (
                         TaskPaneTab::Toolbox,
-                        "DIN/ISO Normteil-Toolbox (Schrauben, Muttern, Scheiben, Stifte, Lager)",
+                        t(
+                            "DIN/ISO Normteil-Toolbox (Schrauben, Muttern, Scheiben, Stifte, Lager)",
+                            "DIN/ISO Standard Parts Toolbox (Screws, Nuts, Washers, Pins, Bearings)",
+                        ),
                     ),
                     (
                         TaskPaneTab::FileExplorer,
-                        "Datei-Explorer (.hcad / .hcproj / .step / .iges / .brep / .stl)",
+                        t(
+                            "Datei-Explorer (.hcad / .hcproj / .step / .iges / .brep / .stl)",
+                            "File Explorer (.hcad / .hcproj / .step / .iges / .brep / .stl)",
+                        ),
                     ),
                     (
                         TaskPaneTab::Appearances,
-                        "Erscheinungsbilder (PBR Oberflaechen)",
+                        t(
+                            "Erscheinungsbilder (PBR Oberflaechen)",
+                            "Appearances (PBR Materials)",
+                        ),
                     ),
                 ] {
                     let is_active = panels.show_task_pane && panels.active_task_tab == tab;
