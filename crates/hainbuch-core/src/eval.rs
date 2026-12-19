@@ -2918,6 +2918,7 @@ impl EvalState {
 
                             let mut acc = base;
                             let mut thread_ok = true;
+                            let mut body_mutated = false;
                             if *modeled_3d {
                                 match acc.apply_helical_thread(
                                     start_origin,
@@ -2928,7 +2929,11 @@ impl EvalState {
                                     eff_internal,
                                     *left_hand,
                                 ) {
-                                    Ok(res) => acc = res,
+                                    Ok(res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        body_mutated = true;
+                                    }
                                     Err(e) => {
                                         thread_ok = false;
                                         self.diagnostics
@@ -2949,7 +2954,11 @@ impl EvalState {
                                             true,
                                         ) {
                                             match acc.cut(&cone) {
-                                                Ok(cut_res) => acc = cut_res,
+                                                Ok(cut_res) => {
+                                                    self.step_tnp_on_solid(feat.id, true, &cut_res);
+                                                    acc = cut_res;
+                                                    body_mutated = true;
+                                                }
                                                 Err(e) => self.diagnostics.push(
                                                     FeatureDiagnostic::warning(
                                                         feat.id,
@@ -2986,7 +2995,11 @@ impl EvalState {
                                     *modeled_3d,
                                 ));
                             }
-                            self.set_solid(Some(acc));
+                            if body_mutated {
+                                self.set_solid(Some(acc));
+                            } else {
+                                self.restore_solid_unchanged(acc);
+                            }
                         }
                     }
                 }
@@ -3066,6 +3079,7 @@ impl EvalState {
                                 };
 
                             let mut acc = base;
+                            let mut body_mutated = false;
                             if *modeled_3d {
                                 let clamped_depth = (*depth_mm).min(dia_mm * 0.19).max(0.06);
                                 match acc.apply_knurl(
@@ -3077,7 +3091,11 @@ impl EvalState {
                                     clamped_depth,
                                     pattern.to_kernel_code(),
                                 ) {
-                                    Ok(res) => acc = res,
+                                    Ok(res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        body_mutated = true;
+                                    }
                                     Err(e) => self
                                         .diagnostics
                                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -3097,7 +3115,11 @@ impl EvalState {
                                 mid_origin,
                                 axis_dir,
                             ));
-                            self.set_solid(Some(acc));
+                            if body_mutated {
+                                self.set_solid(Some(acc));
+                            } else {
+                                self.restore_solid_unchanged(acc);
+                            }
                         }
                     }
                 }

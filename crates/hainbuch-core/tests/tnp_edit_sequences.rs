@@ -731,7 +731,7 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
         FeatureKind::Fillet {
             edge_ids: vec![top_edge_id],
             edge_signatures: vec![],
-            radius_mm: 2.0,
+            radius_mm: 4.0,
         },
     );
     doc.auto_bind_tnp_for_feature(fil_id, &out_h.tnp_registry);
@@ -754,7 +754,7 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
         FeatureKind::Shell {
             remove_face_ids: vec![top_fid],
             face_signatures: vec![],
-            thickness_mm: 3.0,
+            thickness_mm: 2.0,
         },
     );
     doc.auto_bind_tnp_for_feature(shell_id, &out_f.tnp_registry);

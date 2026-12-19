@@ -313,6 +313,45 @@ impl SparseLdltFactor {
         }
         x
     }
+    /// Returns `true` iff every diagonal pivot `D[k]` is strictly positive (`K` is SPD).
+    pub fn is_spd(&self) -> bool {
+        self.d.iter().all(|&dk| dk.is_finite() && dk > 1e-18)
+    }
+}
+
+/// Solves a strictly symmetric positive-definite (SPD) sparse system `K * u = f` via RCM-ordered
+/// Sparse $LDL^T$, rejecting indefinite matrices (negative pivots) before solving.
+pub fn solve_sparse_ldlt_spd(
+    k: &SparseSymCsc,
+    rhs: &[f64],
+) -> Result<(Vec<f64>, f64, usize), String> {
+    let factor = SparseLdltFactor::factorize(k)?;
+    if !factor.is_spd() {
+        return Err(
+            "Steifigkeitsmatrix K ist nicht positiv definit (negativer Pivot in LDL^T)".into(),
+        );
+    }
+    let mut u = factor.solve(rhs);
+    let ku0 = k.matvec(&u);
+    let r0: Vec<f64> = (0..k.n).map(|i| rhs[i] - ku0[i]).collect();
+    let du = factor.solve(&r0);
+    for i in 0..k.n {
+        u[i] += du[i];
+    }
+    let ku = k.matvec(&u);
+    let mut r_sq = 0.0;
+    let mut b_sq = 0.0;
+    for i in 0..k.n {
+        let d = ku[i] - rhs[i];
+        r_sq += d * d;
+        b_sq += rhs[i] * rhs[i];
+    }
+    let rel_res = if b_sq > 0.0 {
+        (r_sq / b_sq).sqrt()
+    } else {
+        r_sq.sqrt()
+    };
+    Ok((u, rel_res, factor.nnz_l))
 }
 
 /// Solves symmetric sparse linear system `K * u = f` directly via RCM-ordered Sparse $LDL^T$,

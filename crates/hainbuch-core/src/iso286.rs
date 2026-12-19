@@ -252,7 +252,15 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
                 let es = SHAFT_ES_D[band] as f64;
                 (es, es - it)
             }
-            "js" => (0.5 * it, -0.5 * it),
+            "js" => {
+                // ISO 286-1 Table 2: for odd IT values (grades 7..11), js/JS rounds inward to floor(IT/2)
+                let half = if parsed.grade >= 7 {
+                    (0.5 * it).floor()
+                } else {
+                    0.5 * it
+                };
+                (half, -half)
+            }
             "k" => {
                 let ei = if parsed.grade <= 7 {
                     SHAFT_EI_K[band] as f64
@@ -329,7 +337,14 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
                     let ei = -(SHAFT_ES_D[band] as f64);
                     (ei + it, ei)
                 }
-                "JS" => (0.5 * it, -0.5 * it),
+                "JS" => {
+                    let half = if parsed.grade >= 7 {
+                        (0.5 * it).floor()
+                    } else {
+                        0.5 * it
+                    };
+                    (half, -half)
+                }
                 "K" => {
                     let es = if parsed.grade <= 8 {
                         -(SHAFT_EI_K[band] as f64) + delta_kmn
@@ -545,5 +560,10 @@ mod tests {
         let k5 = evaluate_iso286(30.0, "K5").expect("30 K5");
         assert!((k5.upper_um - 1.0).abs() < 1e-6);
         assert!((k5.lower_um - (-8.0)).abs() < 1e-6);
+
+        // ISO 286-1 odd-IT JS7 rule: Ø30 IT7=21 µm -> ±floor(21/2) = ±10 µm (never ±10.5 -> ±0.011)
+        let js7 = evaluate_iso286(30.0, "JS7").expect("30 JS7");
+        assert!((js7.upper_um - 10.0).abs() < 1e-6);
+        assert!((js7.lower_um - (-10.0)).abs() < 1e-6);
     }
 }

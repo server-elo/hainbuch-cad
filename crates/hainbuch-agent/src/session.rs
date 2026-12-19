@@ -5857,18 +5857,18 @@ impl AgentSession {
                 json!({}),
             );
         };
+        if other_doc.features.len() > 256 {
+            return ToolResult::err(
+                "compare_doc exceeds maximum allowed feature count (256)",
+                json!({}),
+            );
+        }
         // Security: enforce workspace sandbox & path canonicalization on ImportedStep paths inside compare_doc/compare_path
         if let Err(msg) = self.canonicalize_part_paths_in_place(
             &mut other_doc,
             self.hcproj_temp_dir.as_ref().map(|d| d.path()),
         ) {
             return ToolResult::err(msg, json!({}));
-        }
-        if other_doc.features.len() > 256 {
-            return ToolResult::err(
-                "compare_doc exceeds maximum allowed feature count (256)",
-                json!({}),
-            );
         }
         let report =
             hainbuch_core::diff::diff_part_documents(&self.doc, &other_doc, self.deflection);

@@ -676,8 +676,13 @@ pub fn solve_linear_buckling(
         basis_v.push(cur);
         basis_kv.push(kv0);
     }
+    if basis_v.is_empty() {
+        return Err("Failed to initialize K-orthonormal buckling Krylov vector".into());
+    }
     while basis_v.len() < subspace_dim {
-        let last = basis_v.last().unwrap();
+        let Some(last) = basis_v.last() else {
+            break;
+        };
         let rhs_g = neg_kg.matvec(last);
         let mut w = factor.solve(&rhs_g);
         for &fd in &fixed_dofs {
@@ -720,7 +725,14 @@ pub fn solve_linear_buckling(
         }
     }
 
-    // Symmetric Jacobi eigendecomposition of H = Q * diag(mu) * Q^T
+    // Scale-relative Jacobi eigendecomposition of H = Q * diag(mu) * Q^T
+    let h_scale = h_mat
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max)
+        .max(1e-30);
+    let jacobi_tol = 1e-12 * h_scale;
     let mut q_mat = vec![vec![0.0_f64; m]; m];
     for (i, row) in q_mat.iter_mut().enumerate() {
         row[i] = 1.0;
@@ -740,7 +752,7 @@ pub fn solve_linear_buckling(
                 }
             }
         }
-        if max_off <= 1e-14 {
+        if max_off <= jacobi_tol {
             break;
         }
         let app = h_mat[p][p];
@@ -778,11 +790,12 @@ pub fn solve_linear_buckling(
         }
     }
 
-    // Collect strictly positive eigenvalues mu = 1 / lambda_cr (compressive buckling modes)
+    // Collect strictly positive eigenvalues mu = 1 / lambda_cr (scale-relative cutoff)
+    let pos_cutoff = (1e-10 * h_scale).max(1e-18);
     let mut pos_eigs: Vec<(f64, usize)> = (0..m)
         .filter_map(|i| {
             let mu = h_mat[i][i];
-            (mu.is_finite() && mu > 1e-12).then_some((mu, i))
+            (mu.is_finite() && mu > pos_cutoff).then_some((mu, i))
         })
         .collect();
     // Largest positive mu corresponds to SMALLEST positive critical buckling load factor lambda_cr
@@ -802,6 +815,27 @@ pub fn solve_linear_buckling(
         }
         for &fd in &fixed_dofs {
             phi[fd] = 0.0;
+        }
+        // Verify eigenpair Rayleigh-Ritz residual ||(-K_G)phi - mu*K*phi|| / (mu*||K*phi||)
+        let kg_phi = neg_kg.matvec(&phi);
+        let k_phi = k_mat.matvec(&phi);
+        let mut res_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for i in 0..n_dof {
+            if fixed_dofs.contains(&i) {
+                continue;
+            }
+            let d = kg_phi[i] - mu * k_phi[i];
+            res_sq += d * d;
+            ref_sq += (mu * k_phi[i]).powi(2);
+        }
+        let rel_eig_res = if ref_sq > 1e-30 {
+            (res_sq / ref_sq).sqrt()
+        } else {
+            f64::INFINITY
+        };
+        if !rel_eig_res.is_finite() || rel_eig_res > 0.25 {
+            continue;
         }
         let max_amp = phi
             .iter()

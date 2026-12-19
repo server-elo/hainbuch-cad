@@ -4342,6 +4342,9 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
         // makeAssembly = Standard_False keeps single or multi-body flat compounds as a single
         // clean named part (zero anonymous nested sub-assemblies in SolidWorks).
         TDF_Label part_label = shape_tool->AddShape(flat, Standard_False);
+        if (part_label.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF AddShape returned null label");
+        }
         TDataStd_Name::Set(part_label, TCollection_ExtendedString(prod_name.c_str(), Standard_True));
         shape_tool->UpdateAssemblies();
 
@@ -4446,6 +4449,9 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
         }
 
         TDF_Label root_label = shape_tool->NewShape();
+        if (root_label.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF NewShape returned null root label");
+        }
         TDataStd_Name::Set(root_label, TCollection_ExtendedString(root_name.c_str(), Standard_True));
 
         size_t part_idx = 0;
@@ -4468,6 +4474,9 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             // makeAssembly = Standard_False keeps multi-body parts as single leaf parts
             // instead of expanding into anonymous nested sub-assemblies.
             TDF_Label part_label = shape_tool->AddShape(unique_shape, Standard_False);
+            if (part_label.IsNull()) {
+                throw std::runtime_error("E_IO|OCCT XCAF AddShape returned null part label");
+            }
             TDataStd_Name::Set(part_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
 
             Quantity_Color col(
@@ -4479,7 +4488,9 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             color_tool->SetColor(part_label, col, XCAFDoc_ColorGen);
 
             TDF_Label comp_label = shape_tool->AddComponent(root_label, part_label, TopLoc_Location());
-            TDataStd_Name::Set(comp_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
+            if (!comp_label.IsNull()) {
+                TDataStd_Name::Set(comp_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
+            }
         }
 
         shape_tool->UpdateAssemblies();

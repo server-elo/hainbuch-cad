@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.0.2] - 2026-12-19
+
+### Fixed
+- **Cross-Platform CI (`tnp_seq7` on Linux OCCT 7.6 & macOS OCCT 7.9):** Updated `tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet` to use valid inward-offset geometry (`Fillet radius_mm = 4.0`, `Shell thickness_mm = 2.0`, so inner offset radius `+2.0 mm > 0`).
+- **Desktop PropertyManager & UX Polish:**
+  - Clearing stale `edge_signatures` / `face_signatures` when updating `Fillet`, `Chamfer`, `AsymmetricChamfer`, or `Shell` selections in `PropertyManager` so edits never snap back to old geometry.
+  - Auto-hiding unselected standard planes once the user picks a plane or face (`isolate_standard_plane_visibility`), automatically re-showing `Vorne / Oben / Rechts` when picking another plane or swapping sketch planes.
+- **Cosmetic `Thread`/`Knurl` TNP Protection (`eval.rs`):** Cosmetic (`modeled_3d == false`) or failed `Thread`/`Knurl` features now call `restore_solid_unchanged` instead of bumping `solid_generation` and corrupting `TnpRegistry`.
+- **FEM Direct Sparse $LDL^T$ & Krylov Buckling Hardening (`fem.rs`, `fem_direct.rs`, `fem_physics.rs`):**
+  - `solve_pcg_linear` rejects non-finite matrix entries instead of filtering them and enforces strictly positive pivots via `solve_sparse_ldlt_spd`.
+  - `solve_linear_buckling` guards empty initial Krylov basis, uses scale-relative Jacobi/positive thresholds, and verifies Ritz eigenpair residuals.
+- **Standard & Security Edge Cases:**
+  - Exact ISO 286-1 odd-IT `JS`/`js` inward rounding (`±floor(IT/2)`, e.g. `Ø30 JS7 = ±10 µm`).
+  - `cad_diff_models` checks the 256-feature DoS cap *before* path canonicalization; `parse_length_to_mm` rejects `"1-0/2 in"` and `"--1/2 in"`; XCAF STEP export checks `.IsNull()` on `part_label`, `root_label`, and `comp_label`.
+
+---
+
 ## [v6.0.1] - 2026-12-19
 
 ### Fixed

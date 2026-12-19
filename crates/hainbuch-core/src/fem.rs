@@ -621,20 +621,23 @@ pub(crate) fn solve_pcg_linear(
         return Err(0);
     }
 
-    // Direct Sparse LDL^T fast-path (RCM fill-in reordering + iterative refinement) for small/medium
-    // meshes (<= 3600 DOFs): eliminates PCG convergence drift and yields machine-precision solutions
-    // in a single direct factorization; larger systems fall through seamlessly to Jacobi PCG below.
+    // Direct Sparse LDL^T SPD fast-path (RCM fill-in reordering + iterative refinement) for
+    // small/medium meshes (<= 3600 DOFs): rejects any non-finite matrix entry or indefinite pivot!
     if ndof <= 3600 {
         let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(ndof * 16);
         for (r, row) in csr_cols.iter().enumerate() {
             for &(c, v) in row {
-                if r <= c && v != 0.0 && v.is_finite() {
+                if !v.is_finite() {
+                    return Err(0);
+                }
+                if r <= c && v != 0.0 {
                     triplets.push((r, c, v));
                 }
             }
         }
         let k_csc = crate::fem_direct::SparseSymCsc::from_triplets(ndof, &triplets);
-        if let Ok((u_direct, rel_res, _nnz)) = crate::fem_direct::solve_sparse_ldlt(&k_csc, rhs) {
+        if let Ok((u_direct, rel_res, _nnz)) = crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs)
+        {
             if rel_res.is_finite()
                 && rel_res <= rel_tol.max(1e-8)
                 && u_direct.iter().all(|v| v.is_finite())

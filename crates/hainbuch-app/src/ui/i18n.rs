@@ -202,8 +202,16 @@ fn parse_number_or_fraction(s: &str, allow_mixed_fraction: bool) -> Option<f64> 
         return None;
     }
     if s.contains('/') {
-        let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
-        let body = s.trim_start_matches(['+', '-']).trim();
+        let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
+            (-1.0, rest.trim())
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (1.0, rest.trim())
+        } else {
+            (1.0, s)
+        };
+        if body.starts_with(['+', '-']) {
+            return None;
+        }
         let (left_raw, den_raw) = body.split_once('/')?;
         let left = left_raw.trim();
         let den_str = den_raw.trim();
@@ -216,7 +224,7 @@ fn parse_number_or_fraction(s: &str, allow_mixed_fraction: bool) -> Option<f64> 
         }
         // Mixed imperial fraction like "1-1/2", "1 - 1/2", or "1 1/2":
         // STRICT: only valid for inch inputs where whole >= 0 integer and 0 < num < den integer
-        // so arithmetic expressions like "100-20/2" are NEVER misparsed as 100 + 20/2 = 110!
+        // so arithmetic expressions like "100-20/2" or "1-0/2 in" are rejected!
         let split_pos = left.rfind('-').or_else(|| left.rfind(' '));
         if let Some(sep) = split_pos {
             if !allow_mixed_fraction {
@@ -227,7 +235,7 @@ fn parse_number_or_fraction(s: &str, allow_mixed_fraction: bool) -> Option<f64> 
             let whole_u: u64 = whole_str.parse().ok()?;
             let num_u: u64 = num_str.parse().ok()?;
             let den_u: u64 = den_str.parse().ok()?;
-            if den_u == 0 || num_u >= den_u {
+            if den_u == 0 || num_u == 0 || num_u >= den_u {
                 return None;
             }
             let v = sign * ((whole_u as f64) + (num_u as f64) / (den_u as f64));
@@ -335,9 +343,11 @@ mod tests {
         assert!((parse_length_to_mm("2.0", UnitSystem::Inch).unwrap() - 50.8).abs() < 1e-9);
         assert!((parse_length_to_mm("2.0", UnitSystem::Mm).unwrap() - 2.0).abs() < 1e-9);
         assert!(parse_length_to_mm("1/0 in", UnitSystem::Mm).is_none());
-        // Arithmetic expression must NEVER misparse as 100 + 20/2 = 110!
+        // Arithmetic expression and malformed fractions must be rejected
         assert!(parse_length_to_mm("100-20/2", UnitSystem::Mm).is_none());
         assert!(parse_length_to_mm("100-20/2 in", UnitSystem::Inch).is_none());
+        assert!(parse_length_to_mm("1-0/2 in", UnitSystem::Inch).is_none());
+        assert!(parse_length_to_mm("--1/2 in", UnitSystem::Inch).is_none());
     }
 
     #[test]

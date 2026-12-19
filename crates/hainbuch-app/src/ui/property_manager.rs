@@ -1435,31 +1435,37 @@ fn draw_feature_kind_editor(
         }
         FeatureKind::Fillet {
             edge_ids,
+            edge_signatures,
             radius_mm,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Radius R:", "Radius R:"));
                 changed |= drag_length_mm(ui, radius_mm, 0.1, 0.1..=25.0).changed();
             });
-            changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
+            if draw_edge_selection_box(ui, edge_ids, selected_edges) {
+                edge_signatures.clear();
+                changed = true;
+            }
         }
         FeatureKind::Chamfer {
             edge_ids,
+            edge_signatures,
             distance_mm,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Abstand (45°):", "Distance (45°):"));
                 changed |= drag_length_mm(ui, distance_mm, 0.1, 0.1..=25.0).changed();
             });
-            changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
+            if draw_edge_selection_box(ui, edge_ids, selected_edges) {
+                edge_signatures.clear();
+                changed = true;
+            }
         }
         FeatureKind::AsymmetricChamfer {
             edge_ids,
+            edge_signatures,
             dist1_mm,
             dist2_mm,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Abstand 1:", "Distance 1:"));
@@ -1469,12 +1475,15 @@ fn draw_feature_kind_editor(
                 ui.label(t("Abstand 2:", "Distance 2:"));
                 changed |= drag_length_mm(ui, dist2_mm, 0.2, 0.1..=50.0).changed();
             });
-            changed |= draw_edge_selection_box(ui, edge_ids, selected_edges);
+            if draw_edge_selection_box(ui, edge_ids, selected_edges) {
+                edge_signatures.clear();
+                changed = true;
+            }
         }
         FeatureKind::Shell {
             remove_face_ids,
+            face_signatures,
             thickness_mm,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Wandstaerke:", "Wall Thickness:"));
@@ -1497,6 +1506,7 @@ fn draw_feature_kind_editor(
                 && ui.small_button("Markierte Flaechen uebernehmen").clicked()
             {
                 *remove_face_ids = selected_faces.to_vec();
+                face_signatures.clear();
                 changed = true;
             }
         }
