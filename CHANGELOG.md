@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v7.1.0] - 2026-12-19
+
+### Neu in v7.1.0 — 3D-Assoziative Zeichnungsmaße, Automatische Mittellinien/Lochkreise & ISO-2553-Schweißsymbole
+
+- **3D-Assoziative Zeichnungsbemaßung (`AssociativeDimTarget` in `drawing.rs`):**
+  - Verifizierte Fertigungsmaße können direkt an 3D-Geometrie verankert werden (`BboxSpan`, `CylinderDiameter`, `FaceToFaceDistance`); bei jeder 3D-Änderung aktualisieren sich Maßwert und 2D-Blattkoordinaten automatisch, während gelöschte Referenzen explizit als `orphaned` (`[VERWAIST]`, Bernstein-Warnfarbe) markiert werden.
+- **Automatische ISO-128-Mittellinien & Lochkreise (`CenterlineMark`, `PitchCircleMark`):**
+  - Automatische Erkennung achsparalleler Bohrungen/Zylinder pro Ansicht mit Strichpunkt-Mittelkreuzen sowie automatischer Cluster-Erkennung von Bohrungsmustern (`≥ 3` ko-radiale Bohrungen → Lochkreis `LK Ø... (Nx)`) konsistent in **SVG**, **PDF** und **DXF** (eigener Layer `CENTERLINES`).
+- **ISO-2553-Schweißsymbole (`WeldSymbolCallout`):**
+  - Vollständige Schweißnaht-Annotation (`Fillet`/Kehlnaht, `VGroove`, `Bevel`, `UGroove`, `PlugSlot`, `Seam`) mit Nahtdicke `a`/`z`, Länge, Umlaufkreis, Baustellenfähnchen, Gegenseite und ISO-4063-Prozessnummer (z. B. `135` MAG / `141` WIG) in **SVG**, **PDF**, **DXF** (`WELDS`-Layer) und MCP `cad_drawing_annotate`.
+- **Verifikation:** Neue Engineering-Benchmark `bench21_associative_drawing_dims_centerlines_and_iso2553_welds`.
+
 ## [v7.0.0] - 2026-12-19
 
 ### Neu in v7.0.0 — Live AI Bridge (`--connect`), 3MF, URDF-Robotik, Stufenschnitte/Bruchansichten & STEP AP242 PMI

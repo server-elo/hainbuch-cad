@@ -914,6 +914,7 @@ pub fn tool_definitions() -> Value {
                     "sheet_size": { "type": "string", "enum": ["A4", "A3", "A2", "A1", "A0"] },
                     "orientation": { "type": "string", "enum": ["landscape", "portrait"] },
                     "show_hole_table": { "type": "boolean" },
+                    "show_centerlines": { "type": "boolean", "default": true, "description": "Automatically draw ISO 128 centermarks and bolt-circle pitch circles (Lochkreise)" },
                     "detail_views": {
                         "type": "array",
                         "items": {
@@ -982,7 +983,40 @@ pub fn tool_definitions() -> Value {
                                 "text_x_mm": { "type": "number" },
                                 "text_y_mm": { "type": "number" },
                                 "value_text": { "type": "string" },
-                                "tolerance_fit": { "type": "string" }
+                                "tolerance_fit": { "type": "string" },
+                                "associative": {
+                                    "type": "object",
+                                    "description": "Optional 3D-associative target automatically re-computed on model edits",
+                                    "properties": {
+                                        "kind": { "type": "string", "enum": ["bbox_span", "cylinder_diameter", "face_to_face"] },
+                                        "view_name": { "type": "string", "default": "front" },
+                                        "axis": { "type": "string", "enum": ["X", "Y", "Z"] },
+                                        "face_id": { "type": "integer" },
+                                        "face_a_id": { "type": "integer" },
+                                        "face_b_id": { "type": "integer" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "weld_symbols": {
+                        "type": "array",
+                        "description": "ISO 2553 welding symbol callouts (Fillet, VGroove, Bevel, UGroove, PlugSlot, Seam)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["fillet", "v_groove", "bevel", "u_groove", "plug_slot", "seam"], "default": "fillet" },
+                                "size_mm": { "type": "number", "default": 4.0 },
+                                "size_prefix": { "type": "string", "enum": ["a", "z"], "default": "a" },
+                                "length_mm": { "type": "number" },
+                                "all_around": { "type": "boolean", "default": false },
+                                "field_weld": { "type": "boolean", "default": false },
+                                "other_side": { "type": "boolean", "default": false },
+                                "process_iso4063": { "type": "string" },
+                                "arrow_x_mm": { "type": "number" },
+                                "arrow_y_mm": { "type": "number" },
+                                "ref_x_mm": { "type": "number" },
+                                "ref_y_mm": { "type": "number" }
                             }
                         }
                     },

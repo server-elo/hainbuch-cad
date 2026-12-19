@@ -1576,3 +1576,175 @@ fn bench20_v7_full_industrial_formats_3mf_urdf_ap242_pmi_and_drawing_views() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+/// Benchmark 21 (v7.1.0 — 3D-Associative Drawing Dimensions, Auto-Centerlines/Lochkreis & ISO 2553 Welds):
+///
+/// 1. Verifies that an associative `BboxSpan` dimension and `CylinderDiameter` dimension automatically
+///    update their exact values & 2D sheet coordinates when the 3D solid is modified upstream.
+/// 2. Verifies orphaned detection (`[VERWAIST]`) when a referenced cylindrical face ID disappears.
+/// 3. Verifies automatic ISO 128 centermarks, bolt-circle pitch circles (`LK Ø... (6x)`), and
+///    ISO 2553 weld symbols (`a4.0 x 60 (135)`) render cleanly across SVG, PDF, and DXF.
+#[test]
+fn bench21_associative_drawing_dims_centerlines_and_iso2553_welds() {
+    use hainbuch_core::drawing::{
+        export_drawing_dxf, export_drawing_pdf, generate_drawing, AssociativeDimTarget,
+        DrawingDocument, ManualDimension, ManualDimensionKind, WeldSymbolCallout, WeldSymbolKind,
+    };
+
+    // Build a 120 mm flange with 6 bolt holes on an Ø80 mm bolt circle
+    let mut doc = PartDocument::empty("WeldedBoltedFlange");
+    let mut sk = Sketch2D::new();
+    sk.add_circle(0.0, 0.0, 60.0, false);
+    sk.add_circle(0.0, 0.0, 20.0, false);
+    let sid = doc.push_feature(
+        "FlangeSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    let ext_id = doc.push_feature(
+        "FlangeExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 18.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let mut sk_holes = Sketch2D::new();
+    for i in 0..6 {
+        let ang = (i as f64) * std::f64::consts::TAU / 6.0;
+        sk_holes.add_circle(40.0 * ang.cos(), 40.0 * ang.sin(), 4.5, false);
+    }
+    let holes_sid = doc.push_feature(
+        "BoltCircle6xSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_holes,
+        },
+    );
+    doc.push_feature(
+        "BoltCircle6xCut",
+        FeatureKind::ExtrudeCut {
+            sketch_id: holes_sid,
+            depth_mm: 40.0,
+            symmetric: true,
+            through_all: true,
+            reverse: false,
+        },
+    );
+    let out1 = doc.rebuild(0.3);
+    let solid1 = out1.solid.as_ref().expect("valid flange");
+
+    let mut cfg = DrawingDocument {
+        title: "Schweissflansch_DN120".into(),
+        show_centerlines: true,
+        ..Default::default()
+    };
+    // Associative Y height dimension + an intentionally invalid face ID to verify orphan flagging
+    cfg.manual_dimensions.push(ManualDimension {
+        id: 1,
+        kind: ManualDimensionKind::Linear,
+        x1_mm: 0.0,
+        y1_mm: 0.0,
+        x2_mm: 0.0,
+        y2_mm: 0.0,
+        text_x_mm: 0.0,
+        text_y_mm: 0.0,
+        value_text: "0.00".into(),
+        tolerance_fit: String::new(),
+        tnp_face_key: None,
+        associative: Some(AssociativeDimTarget::BboxSpan {
+            view_name: "front".into(),
+            axis: "Y".into(),
+        }),
+        orphaned: false,
+    });
+    cfg.manual_dimensions.push(ManualDimension {
+        id: 2,
+        kind: ManualDimensionKind::Diameter,
+        x1_mm: 10.0,
+        y1_mm: 10.0,
+        x2_mm: 20.0,
+        y2_mm: 10.0,
+        text_x_mm: 15.0,
+        text_y_mm: 8.0,
+        value_text: "99.00".into(),
+        tolerance_fit: String::new(),
+        tnp_face_key: None,
+        associative: Some(AssociativeDimTarget::CylinderDiameter {
+            view_name: "top".into(),
+            face_id: 999_999,
+            tnp_face_key: None,
+        }),
+        orphaned: false,
+    });
+    cfg.weld_symbols.push(WeldSymbolCallout {
+        kind: WeldSymbolKind::Fillet,
+        size_mm: 4.0,
+        size_prefix: "a".into(),
+        length_mm: Some(60.0),
+        all_around: true,
+        field_weld: false,
+        other_side: false,
+        process_iso4063: "135".into(),
+        arrow_x_mm: 70.0,
+        arrow_y_mm: 70.0,
+        ref_x_mm: 92.0,
+        ref_y_mm: 58.0,
+    });
+
+    let drw1 = generate_drawing(
+        &doc,
+        solid1,
+        &out1.mesh,
+        &out1.mass_props,
+        out1.mass_grams,
+        &cfg,
+    );
+    assert_eq!(drw1.config.manual_dimensions[0].value_text, "18.00");
+    assert!(!drw1.config.manual_dimensions[0].orphaned);
+    assert!(drw1.config.manual_dimensions[1].orphaned);
+    assert!(!drw1.centerlines.is_empty());
+    assert!(
+        drw1.pitch_circles
+            .iter()
+            .any(|p| p.hole_count == 6 && (p.pcd_diameter_3d_mm - 80.0).abs() < 1.5),
+        "Expected Ø80 mm 6-hole pitch circle, got: {:?}",
+        drw1.pitch_circles
+    );
+
+    // Edit 3D flange thickness 18 mm -> 32 mm and re-generate drawing: associative dim MUST follow!
+    if let Some(f) = doc.features.iter_mut().find(|f| f.id == ext_id) {
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
+            *depth_mm = 32.0;
+        }
+    }
+    let out2 = doc.rebuild(0.3);
+    let solid2 = out2.solid.as_ref().expect("rebuilt thicker flange");
+    let drw2 = generate_drawing(
+        &doc,
+        solid2,
+        &out2.mesh,
+        &out2.mass_props,
+        out2.mass_grams,
+        &cfg,
+    );
+    assert_eq!(
+        drw2.config.manual_dimensions[0].value_text, "32.00",
+        "Associative BboxSpan dimension must automatically update from 18.00 -> 32.00 mm"
+    );
+    assert!(drw2.svg.contains("32.00") && drw2.svg.contains("[VERWAIST]"));
+    assert!(drw2.svg.contains("LK Ø80.0 (6x)"));
+    assert!(drw2.svg.contains("a4.0 x 60 (135)"));
+
+    let pdf = String::from_utf8_lossy(&export_drawing_pdf(&drw2)).into_owned();
+    assert!(pdf.contains("32.00") && pdf.contains(r"FILLET a4.0 \(135\)"));
+    let dxf = export_drawing_dxf(&drw2);
+    assert!(
+        dxf.contains("CENTERLINES") && dxf.contains("WELDS") && dxf.contains("FILLET a4.0 (135)")
+    );
+}

@@ -4597,6 +4597,7 @@ impl AgentSession {
             drw.auxiliary_views.clear();
             drw.offset_sections.clear();
             drw.broken_views.clear();
+            drw.weld_symbols.clear();
         }
 
         if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
@@ -4628,6 +4629,9 @@ impl AgentSession {
         }
         if let Some(ht) = args.get("show_hole_table").and_then(|v| v.as_bool()) {
             drw.show_hole_table = ht;
+        }
+        if let Some(sc) = args.get("show_centerlines").and_then(|v| v.as_bool()) {
+            drw.show_centerlines = sc;
         }
         let mut added_details = 0usize;
         if let Some(dv_arr) = args.get("detail_views").and_then(|v| v.as_array()) {
@@ -4773,6 +4777,49 @@ impl AgentSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let associative = d.get("associative").and_then(|a| {
+                    let kind_str = a.get("kind").and_then(|v| v.as_str())?;
+                    let view_name = a
+                        .get("view_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("front")
+                        .to_string();
+                    match kind_str.to_ascii_lowercase().as_str() {
+                        "bbox_span" => {
+                            Some(hainbuch_core::drawing::AssociativeDimTarget::BboxSpan {
+                                view_name,
+                                axis: a
+                                    .get("axis")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("X")
+                                    .to_string(),
+                            })
+                        }
+                        "cylinder_diameter" => {
+                            a.get("face_id").and_then(|v| v.as_u64()).map(|fid| {
+                                hainbuch_core::drawing::AssociativeDimTarget::CylinderDiameter {
+                                    view_name,
+                                    face_id: fid as u32,
+                                    tnp_face_key: None,
+                                }
+                            })
+                        }
+                        "face_to_face" => {
+                            let fa = a.get("face_a_id").and_then(|v| v.as_u64())? as u32;
+                            let fb = a.get("face_b_id").and_then(|v| v.as_u64())? as u32;
+                            Some(
+                                hainbuch_core::drawing::AssociativeDimTarget::FaceToFaceDistance {
+                                    view_name,
+                                    face_a_id: fa,
+                                    face_b_id: fb,
+                                    tnp_face_a: None,
+                                    tnp_face_b: None,
+                                },
+                            )
+                        }
+                        _ => None,
+                    }
+                });
                 drw.manual_dimensions.push(ManualDimension {
                     id: next_id,
                     kind,
@@ -4785,8 +4832,84 @@ impl AgentSession {
                     value_text,
                     tolerance_fit,
                     tnp_face_key: None,
+                    associative,
+                    orphaned: false,
                 });
                 added_dims += 1;
+            }
+        }
+
+        if let Some(welds) = args.get("weld_symbols").and_then(|v| v.as_array()) {
+            for (idx, w) in welds.iter().enumerate() {
+                let kind = match w
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("fillet")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "fillet" | "kehlnaht" => hainbuch_core::drawing::WeldSymbolKind::Fillet,
+                    "v_groove" | "v" => hainbuch_core::drawing::WeldSymbolKind::VGroove,
+                    "bevel" | "hv" => hainbuch_core::drawing::WeldSymbolKind::Bevel,
+                    "u_groove" | "u" => hainbuch_core::drawing::WeldSymbolKind::UGroove,
+                    "plug_slot" | "plug" => hainbuch_core::drawing::WeldSymbolKind::PlugSlot,
+                    "seam" => hainbuch_core::drawing::WeldSymbolKind::Seam,
+                    other => {
+                        return ToolResult::err(
+                            format!("weld_symbols[{idx}]: unknown weld kind '{other}'"),
+                            json!({}),
+                        );
+                    }
+                };
+                let size_mm = w.get("size_mm").and_then(|v| v.as_f64()).unwrap_or(4.0);
+                let size_prefix = w
+                    .get("size_prefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("a")
+                    .to_string();
+                let length_mm = w.get("length_mm").and_then(|v| v.as_f64());
+                let all_around = w
+                    .get("all_around")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let field_weld = w
+                    .get("field_weld")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let other_side = w
+                    .get("other_side")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let process_iso4063 = w
+                    .get("process_iso4063")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let arrow_x_mm = w.get("arrow_x_mm").and_then(|v| v.as_f64()).unwrap_or(80.0);
+                let arrow_y_mm = w.get("arrow_y_mm").and_then(|v| v.as_f64()).unwrap_or(80.0);
+                let ref_x_mm = w
+                    .get("ref_x_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(arrow_x_mm + 16.0);
+                let ref_y_mm = w
+                    .get("ref_y_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(arrow_y_mm - 12.0);
+                drw.weld_symbols
+                    .push(hainbuch_core::drawing::WeldSymbolCallout {
+                        kind,
+                        size_mm,
+                        size_prefix,
+                        length_mm,
+                        all_around,
+                        field_weld,
+                        other_side,
+                        process_iso4063,
+                        arrow_x_mm,
+                        arrow_y_mm,
+                        ref_x_mm,
+                        ref_y_mm,
+                    });
             }
         }
 

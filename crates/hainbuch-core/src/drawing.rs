@@ -295,6 +295,114 @@ impl ManualDimensionKind {
     }
 }
 
+/// 3D topological anchor enabling associative 2D drawing dimensions that automatically
+/// update their sheet coordinates and measured value when the 3D B-Rep model changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AssociativeDimTarget {
+    /// Tracks exact 3D B-Rep bounding-box span along `"X"`, `"Y"`, or `"Z"` on `view_name`.
+    BboxSpan { view_name: String, axis: String },
+    /// Tracks a cylindrical B-Rep face's diameter (`2 * radius_mm`) and projected center on `view_name`.
+    CylinderDiameter {
+        view_name: String,
+        face_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    },
+    /// Tracks exact distance between two parallel planar B-Rep faces on `view_name`.
+    FaceToFaceDistance {
+        view_name: String,
+        face_a_id: u32,
+        face_b_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tnp_face_a: Option<crate::tnp::TnpFaceKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tnp_face_b: Option<crate::tnp::TnpFaceKey>,
+    },
+}
+
+/// ISO 2553 standardized welding joint symbol type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeldSymbolKind {
+    /// Kehlnaht (right triangle)
+    Fillet,
+    /// V-Naht (V groove)
+    VGroove,
+    /// HV-Naht (bevel groove)
+    Bevel,
+    /// U-Naht
+    UGroove,
+    /// Loch-/Schlitznaht
+    PlugSlot,
+    /// Nahtschweißung (seam weld)
+    Seam,
+}
+
+impl WeldSymbolKind {
+    pub fn iso_code(self) -> &'static str {
+        match self {
+            WeldSymbolKind::Fillet => "FILLET",
+            WeldSymbolKind::VGroove => "V-GROOVE",
+            WeldSymbolKind::Bevel => "BEVEL",
+            WeldSymbolKind::UGroove => "U-GROOVE",
+            WeldSymbolKind::PlugSlot => "PLUG",
+            WeldSymbolKind::Seam => "SEAM",
+        }
+    }
+}
+
+fn default_weld_prefix() -> String {
+    "a".to_string()
+}
+
+/// ISO 2553 technical drawing welding symbol callout (leader arrow, reference line, dashed
+/// identification line, all-around ring, field-weld flag, throat/leg size, and ISO 4063 process).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeldSymbolCallout {
+    pub kind: WeldSymbolKind,
+    /// Throat thickness `a` or leg length `z` in mm.
+    pub size_mm: f64,
+    #[serde(default = "default_weld_prefix")]
+    pub size_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    #[serde(default)]
+    pub all_around: bool,
+    #[serde(default)]
+    pub field_weld: bool,
+    #[serde(default)]
+    pub other_side: bool,
+    /// Optional ISO 4063 welding process code (e.g. `"135"` MAG, `"141"` WIG/TIG).
+    #[serde(default)]
+    pub process_iso4063: String,
+    /// Sheet coordinates (mm) of the leader arrow tip pointing at the weld joint.
+    pub arrow_x_mm: f64,
+    pub arrow_y_mm: f64,
+    /// Sheet coordinates (mm) of the reference-line bend / start point.
+    pub ref_x_mm: f64,
+    pub ref_y_mm: f64,
+}
+
+/// Automatic ISO 128 circular centermark projected onto a 2D drawing view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CenterlineMark {
+    pub view_name: String,
+    pub cx_mm: f64,
+    pub cy_mm: f64,
+    pub radius_sheet_mm: f64,
+    pub diameter_3d_mm: f64,
+}
+
+/// Automatic ISO 128 bolt-circle pitch circle (`Lochkreis`) connecting co-radial holes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PitchCircleMark {
+    pub view_name: String,
+    pub cx_mm: f64,
+    pub cy_mm: f64,
+    pub pcd_radius_sheet_mm: f64,
+    pub pcd_diameter_3d_mm: f64,
+    pub hole_count: usize,
+}
+
 /// User-placed verified manufacturing dimension on the 2D drawing sheet (distinct from `(REF)` auto-dimensions).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualDimension {
@@ -312,6 +420,12 @@ pub struct ManualDimension {
     /// Optional TNP face key anchoring this dimension associatively to a 3D B-Rep face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tnp_face_key: Option<crate::tnp::TnpFaceKey>,
+    /// Optional full 3D associative target automatically re-evaluated on every `generate_drawing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associative: Option<AssociativeDimTarget>,
+    /// True if an associative 3D target could no longer be resolved after a topology edit.
+    #[serde(default)]
+    pub orphaned: bool,
 }
 
 impl ManualDimension {
@@ -998,6 +1112,12 @@ pub struct DrawingDocument {
     pub datum_tags: Vec<DatumTag>,
     #[serde(default)]
     pub balloons: Vec<BalloonCallout>,
+    /// ISO 2553 welding symbol callouts on the drawing sheet.
+    #[serde(default)]
+    pub weld_symbols: Vec<WeldSymbolCallout>,
+    /// Automatically draw ISO 128 centermarks and bolt-circle pitch circles (`Lochkreise`).
+    #[serde(default = "default_show_centerlines")]
+    pub show_centerlines: bool,
     /// Optional user drag offsets `[dx_mm, dy_mm]` per view name (`"front"`, `"left"`, `"top"`, `"section"`, `"iso"`).
     #[serde(default)]
     pub view_offsets_mm: std::collections::BTreeMap<String, [f64; 2]>,
@@ -1036,6 +1156,9 @@ fn default_show_hidden() -> bool {
 fn default_show_section() -> bool {
     true
 }
+fn default_show_centerlines() -> bool {
+    true
+}
 
 impl Default for DrawingDocument {
     fn default() -> Self {
@@ -1061,6 +1184,8 @@ impl Default for DrawingDocument {
             gdt_callouts: Vec::new(),
             manual_dimensions: Vec::new(),
             balloons: Vec::new(),
+            weld_symbols: Vec::new(),
+            show_centerlines: true,
             datum_tags: Vec::new(),
             view_offsets_mm: std::collections::BTreeMap::new(),
             approval: None,
@@ -1350,6 +1475,10 @@ pub struct DrawingOutput {
     pub detected_knurls: Vec<DetectedKnurl>,
     #[serde(default)]
     pub hole_table: Vec<HoleTableEntry>,
+    #[serde(default)]
+    pub centerlines: Vec<CenterlineMark>,
+    #[serde(default)]
+    pub pitch_circles: Vec<PitchCircleMark>,
     #[serde(default)]
     pub model_fingerprint: String,
     #[serde(default)]
@@ -1859,6 +1988,15 @@ pub fn generate_drawing(
         cfg.part_number = DrawingDocument::for_part(part_doc).part_number;
     }
 
+    // Re-evaluate 3D-associative dimensions against current rebuilt B-Rep & projected views
+    update_associative_dimensions(&mut cfg.manual_dimensions, &views, mesh, mass_props);
+
+    let (centerlines, pitch_circles) = if cfg.show_centerlines {
+        extract_drawing_centerlines(&views, mesh)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let (explicit_threads, detected_knurls) =
         collect_resolved_explicit_threads_and_knurls(part_doc, mesh);
     let detected_threads = recognize_threads_from_mesh(mesh, &explicit_threads);
@@ -1884,6 +2022,8 @@ pub fn generate_drawing(
         detected_threads,
         detected_knurls,
         hole_table,
+        centerlines,
+        pitch_circles,
         model_fingerprint,
         content_fingerprint,
         approval_valid,
@@ -1892,6 +2032,288 @@ pub fn generate_drawing(
     };
     out.svg = render_drawing_svg(&out);
     out
+}
+
+/// Projects a 3D model point `[x, y, z]` into sheet `(sx, sy)` coordinates of a standard orthographic view.
+fn project_model_pt_to_view_sheet(view: &DrawingViewSheet, p: [f64; 3]) -> Option<[f64; 2]> {
+    let (u, v) = match view.name.to_ascii_lowercase().as_str() {
+        "front" | "section" => (p[0], p[1]),
+        "top" => (p[0], -p[2]),
+        "left" => (-p[2], p[1]),
+        _ => return None,
+    };
+    let hlr_cx = 0.5 * (view.hlr.min_x + view.hlr.max_x);
+    let hlr_cy = 0.5 * (view.hlr.min_y + view.hlr.max_y);
+    let sx = view.center_mm[0] + (u - hlr_cx) * view.scale;
+    let sy = view.center_mm[1] - (v - hlr_cy) * view.scale;
+    Some([sx, sy])
+}
+
+/// Recomputes 2D endpoints and numeric value text for all associative dimensions anchored to 3D B-Rep topology.
+fn update_associative_dimensions(
+    dims: &mut [ManualDimension],
+    views: &[DrawingViewSheet],
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+) {
+    for dim in dims.iter_mut() {
+        let Some(ref target) = dim.associative else {
+            continue;
+        };
+        match target {
+            AssociativeDimTarget::BboxSpan { view_name, axis } => {
+                let vname = view_name.trim().to_ascii_lowercase();
+                let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
+                    dim.orphaned = true;
+                    continue;
+                };
+                let (bmin, bmax) = (mass_props.bbox_min, mass_props.bbox_max);
+                let (p1, p2, span_mm, is_vert) = match axis.trim().to_ascii_uppercase().as_str() {
+                    "Y" => (
+                        [bmax[0], bmin[1], 0.5 * (bmin[2] + bmax[2])],
+                        [bmax[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
+                        (bmax[1] - bmin[1]).abs(),
+                        true,
+                    ),
+                    "Z" => (
+                        [0.5 * (bmin[0] + bmax[0]), bmax[1], bmin[2]],
+                        [0.5 * (bmin[0] + bmax[0]), bmax[1], bmax[2]],
+                        (bmax[2] - bmin[2]).abs(),
+                        false,
+                    ),
+                    _ => (
+                        [bmin[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
+                        [bmax[0], bmax[1], 0.5 * (bmin[2] + bmax[2])],
+                        (bmax[0] - bmin[0]).abs(),
+                        false,
+                    ),
+                };
+                if let (Some(s1), Some(s2)) = (
+                    project_model_pt_to_view_sheet(view, p1),
+                    project_model_pt_to_view_sheet(view, p2),
+                ) {
+                    let off = 6.0;
+                    if is_vert {
+                        dim.x1_mm = s1[0] + off;
+                        dim.y1_mm = s1[1];
+                        dim.x2_mm = s2[0] + off;
+                        dim.y2_mm = s2[1];
+                        dim.text_x_mm = s1[0] + off + 4.0;
+                        dim.text_y_mm = 0.5 * (s1[1] + s2[1]);
+                    } else {
+                        dim.x1_mm = s1[0];
+                        dim.y1_mm = s1[1] - off;
+                        dim.x2_mm = s2[0];
+                        dim.y2_mm = s2[1] - off;
+                        dim.text_x_mm = 0.5 * (s1[0] + s2[0]);
+                        dim.text_y_mm = s1[1] - off - 1.5;
+                    }
+                    dim.value_text = format!("{span_mm:.2}");
+                    dim.orphaned = false;
+                } else {
+                    dim.orphaned = true;
+                }
+            }
+            AssociativeDimTarget::CylinderDiameter {
+                view_name, face_id, ..
+            } => {
+                let vname = view_name.trim().to_ascii_lowercase();
+                let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
+                    dim.orphaned = true;
+                    continue;
+                };
+                let face_opt = mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == *face_id && f.is_cylindrical && f.radius_mm > 0.05);
+                if let Some(face) = face_opt {
+                    let c3 = [
+                        face.centroid[0] as f64,
+                        face.centroid[1] as f64,
+                        face.centroid[2] as f64,
+                    ];
+                    if let Some(sc) = project_model_pt_to_view_sheet(view, c3) {
+                        let r_sh = face.radius_mm * view.scale;
+                        dim.x1_mm = sc[0] - r_sh * 0.707;
+                        dim.y1_mm = sc[1] - r_sh * 0.707;
+                        dim.x2_mm = sc[0] + r_sh * 0.707;
+                        dim.y2_mm = sc[1] + r_sh * 0.707;
+                        dim.text_x_mm = sc[0] + r_sh + 6.0;
+                        dim.text_y_mm = sc[1] - r_sh * 0.5;
+                        dim.value_text = format!("{:.2}", 2.0 * face.radius_mm);
+                        dim.orphaned = false;
+                    } else {
+                        dim.orphaned = true;
+                    }
+                } else {
+                    dim.orphaned = true;
+                }
+            }
+            AssociativeDimTarget::FaceToFaceDistance {
+                view_name,
+                face_a_id,
+                face_b_id,
+                ..
+            } => {
+                let vname = view_name.trim().to_ascii_lowercase();
+                let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
+                    dim.orphaned = true;
+                    continue;
+                };
+                let fa = mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == *face_a_id && f.is_planar);
+                let fb = mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == *face_b_id && f.is_planar);
+                if let (Some(a), Some(b)) = (fa, fb) {
+                    let na = [a.normal[0] as f64, a.normal[1] as f64, a.normal[2] as f64];
+                    let ca = [
+                        a.centroid[0] as f64,
+                        a.centroid[1] as f64,
+                        a.centroid[2] as f64,
+                    ];
+                    let cb = [
+                        b.centroid[0] as f64,
+                        b.centroid[1] as f64,
+                        b.centroid[2] as f64,
+                    ];
+                    let dist = ((cb[0] - ca[0]) * na[0]
+                        + (cb[1] - ca[1]) * na[1]
+                        + (cb[2] - ca[2]) * na[2])
+                        .abs();
+                    if let (Some(s1), Some(s2)) = (
+                        project_model_pt_to_view_sheet(view, ca),
+                        project_model_pt_to_view_sheet(view, cb),
+                    ) {
+                        dim.x1_mm = s1[0];
+                        dim.y1_mm = s1[1];
+                        dim.x2_mm = s2[0];
+                        dim.y2_mm = s2[1];
+                        dim.text_x_mm = 0.5 * (s1[0] + s2[0]);
+                        dim.text_y_mm = 0.5 * (s1[1] + s2[1]) - 3.0;
+                        dim.value_text = format!("{dist:.2}");
+                        dim.orphaned = false;
+                    } else {
+                        dim.orphaned = true;
+                    }
+                } else {
+                    dim.orphaned = true;
+                }
+            }
+        }
+    }
+}
+
+/// Extracts ISO 128 centermarks for axis-aligned cylindrical features and automatically detects
+/// circular bolt-circle patterns (`Lochkreise`) of >= 3 co-radial equal-diameter holes.
+fn extract_drawing_centerlines(
+    views: &[DrawingViewSheet],
+    mesh: &RenderMesh,
+) -> (Vec<CenterlineMark>, Vec<PitchCircleMark>) {
+    let mut marks: Vec<CenterlineMark> = Vec::new();
+    let mut pcds: Vec<PitchCircleMark> = Vec::new();
+
+    for view in views {
+        let view_axis: [f64; 3] = match view.name.to_ascii_lowercase().as_str() {
+            "front" => [0.0, 0.0, 1.0],
+            "top" => [0.0, 1.0, 0.0],
+            "left" => [1.0, 0.0, 0.0],
+            _ => continue,
+        };
+
+        let mut view_marks: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for f in &mesh.faces {
+            if !f.is_cylindrical || f.radius_mm < 0.4 {
+                continue;
+            }
+            let ax = [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64];
+            let dot = (ax[0] * view_axis[0] + ax[1] * view_axis[1] + ax[2] * view_axis[2]).abs();
+            if dot < 0.92 {
+                continue;
+            }
+            let c3 = [
+                f.centroid[0] as f64,
+                f.centroid[1] as f64,
+                f.centroid[2] as f64,
+            ];
+            let Some([sx, sy]) = project_model_pt_to_view_sheet(view, c3) else {
+                continue;
+            };
+            let r_sheet = f.radius_mm * view.scale;
+            if r_sheet < 0.8 {
+                continue;
+            }
+            // Deduplicate coaxial cylindrical segments on the same view center
+            if let Some(existing) = view_marks
+                .iter_mut()
+                .find(|m| (m.0 - sx).hypot(m.1 - sy) < 0.6)
+            {
+                if r_sheet > existing.2 {
+                    existing.2 = r_sheet;
+                    existing.3 = 2.0 * f.radius_mm;
+                }
+            } else {
+                view_marks.push((sx, sy, r_sheet, 2.0 * f.radius_mm));
+            }
+        }
+
+        for &(sx, sy, r_sh, dia3d) in &view_marks {
+            marks.push(CenterlineMark {
+                view_name: view.name.clone(),
+                cx_mm: sx,
+                cy_mm: sy,
+                radius_sheet_mm: r_sh,
+                diameter_3d_mm: dia3d,
+            });
+        }
+
+        // Detect Bolt-Circle Pitch Circles (Lochkreise): >= 3 holes with equal diameter on a shared ring
+        if view_marks.len() >= 3 {
+            let mut used = vec![false; view_marks.len()];
+            for i in 0..view_marks.len() {
+                if used[i] {
+                    continue;
+                }
+                let d_ref = view_marks[i].3;
+                let group: Vec<usize> = (i..view_marks.len())
+                    .filter(|&j| !used[j] && (view_marks[j].3 - d_ref).abs() < 0.25)
+                    .collect();
+                if group.len() < 3 {
+                    continue;
+                }
+                let cx = group.iter().map(|&k| view_marks[k].0).sum::<f64>() / (group.len() as f64);
+                let cy = group.iter().map(|&k| view_marks[k].1).sum::<f64>() / (group.len() as f64);
+                let radii: Vec<f64> = group
+                    .iter()
+                    .map(|&k| (view_marks[k].0 - cx).hypot(view_marks[k].1 - cy))
+                    .collect();
+                let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
+                if r_mean > 3.0
+                    && radii
+                        .iter()
+                        .all(|&r| (r - r_mean).abs() <= (r_mean * 0.03).max(0.5))
+                {
+                    for &k in &group {
+                        used[k] = true;
+                    }
+                    let pcd_3d = (2.0 * r_mean / view.scale.max(1e-6)).max(1.0);
+                    pcds.push(PitchCircleMark {
+                        view_name: view.name.clone(),
+                        cx_mm: cx,
+                        cy_mm: cy,
+                        pcd_radius_sheet_mm: r_mean,
+                        pcd_diameter_3d_mm: pcd_3d,
+                        hole_count: group.len(),
+                    });
+                }
+            }
+        }
+    }
+
+    (marks, pcds)
 }
 
 /// Generates a full ISO assembly drawing with live BOM table, numbered balloons,
@@ -2851,20 +3273,176 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         );
     }
 
-    // User-placed verified manufacturing dimensions (distinct dark-navy styling, never labeled REF)
-    for m in &drw.config.manual_dimensions {
+    // Automatic ISO 128 Centermarks & Bolt-Circle Pitch Circles (Mittellinien & Lochkreise)
+    for cl in &drw.centerlines {
+        let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
         let _ = writeln!(
             svg,
-            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f172a" stroke-width="0.28"/>"##,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f766e" stroke-width="0.18" stroke-dasharray="4.0,1.2,0.8,1.2"/>"##,
+            cl.cx_mm - arm,
+            cl.cy_mm,
+            cl.cx_mm + arm,
+            cl.cy_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#0f766e" stroke-width="0.18" stroke-dasharray="4.0,1.2,0.8,1.2"/>"##,
+            cl.cx_mm,
+            cl.cy_mm - arm,
+            cl.cx_mm,
+            cl.cy_mm + arm
+        );
+    }
+    for pcd in &drw.pitch_circles {
+        let _ = writeln!(
+            svg,
+            r##"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" fill="none" stroke="#0f766e" stroke-width="0.20" stroke-dasharray="5.0,1.5,0.8,1.5"/>"##,
+            pcd.cx_mm, pcd.cy_mm, pcd.pcd_radius_sheet_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="2.6" fill="#0f766e">LK Ø{:.1} ({}x)</text>"##,
+            pcd.cx_mm + pcd.pcd_radius_sheet_mm * 0.72 + 1.5,
+            pcd.cy_mm - pcd.pcd_radius_sheet_mm * 0.72 - 1.0,
+            pcd.pcd_diameter_3d_mm,
+            pcd.hole_count
+        );
+    }
+
+    // User-placed & 3D-associative verified manufacturing dimensions (amber warning if orphaned)
+    for m in &drw.config.manual_dimensions {
+        let stroke_col = if m.orphaned { "#d97706" } else { "#0f172a" };
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{stroke_col}" stroke-width="0.28"/>"##,
             m.x1_mm, m.y1_mm, m.x2_mm, m.y2_mm
         );
-        let full_lbl = m.formatted_label();
+        let mut full_lbl = m.formatted_label();
+        if m.orphaned {
+            full_lbl.push_str(" [VERWAIST]");
+        }
         let _ = writeln!(
             svg,
-            r##"<text x="{:.2}" y="{:.2}" font-size="3.1" font-weight="bold" fill="#0f172a" text-anchor="middle">{}</text>"##,
+            r##"<text x="{:.2}" y="{:.2}" font-size="3.1" font-weight="bold" fill="{stroke_col}" text-anchor="middle">{}</text>"##,
             m.text_x_mm,
             m.text_y_mm - 1.0,
             escape_xml(&full_lbl)
+        );
+    }
+
+    // ISO 2553 Welding Symbols (Schweißsymbole)
+    for w in &drw.config.weld_symbols {
+        let dir = if w.ref_x_mm >= w.arrow_x_mm {
+            1.0
+        } else {
+            -1.0
+        };
+        let tail_x = w.ref_x_mm + dir * 22.0;
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#111827" stroke-width="0.30"/>"##,
+            w.arrow_x_mm, w.arrow_y_mm, w.ref_x_mm, w.ref_y_mm
+        );
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#111827" stroke-width="0.32"/>"##,
+            w.ref_x_mm, w.ref_y_mm, tail_x, w.ref_y_mm
+        );
+        // Dashed ISO 2553 identification line
+        let id_y = if w.other_side {
+            w.ref_y_mm - 1.4
+        } else {
+            w.ref_y_mm + 1.4
+        };
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#111827" stroke-width="0.18" stroke-dasharray="1.8,1.0"/>"##,
+            w.ref_x_mm, id_y, tail_x, id_y
+        );
+        if w.all_around {
+            let _ = writeln!(
+                svg,
+                r##"<circle cx="{:.2}" cy="{:.2}" r="1.4" fill="none" stroke="#111827" stroke-width="0.28"/>"##,
+                w.ref_x_mm, w.ref_y_mm
+            );
+        }
+        if w.field_weld {
+            let _ = writeln!(
+                svg,
+                r##"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2} Z" fill="#111827"/>"##,
+                w.ref_x_mm,
+                w.ref_y_mm,
+                w.ref_x_mm,
+                w.ref_y_mm - 4.5,
+                w.ref_x_mm + dir * 3.2,
+                w.ref_y_mm - 3.3,
+                w.ref_x_mm,
+                w.ref_y_mm - 2.2
+            );
+        }
+        // Geometric ISO 2553 symbol at center of reference line
+        let sx = 0.5 * (w.ref_x_mm + tail_x);
+        let sy = w.ref_y_mm;
+        let sdir = if w.other_side { 1.0 } else { -1.0 };
+        match w.kind {
+            WeldSymbolKind::Fillet => {
+                let _ = writeln!(
+                    svg,
+                    r##"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2} Z" fill="none" stroke="#111827" stroke-width="0.30"/>"##,
+                    sx - 2.0,
+                    sy,
+                    sx - 2.0,
+                    sy + sdir * 3.4,
+                    sx + 2.0,
+                    sy
+                );
+            }
+            WeldSymbolKind::VGroove => {
+                let _ = writeln!(
+                    svg,
+                    r##"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="#111827" stroke-width="0.30"/>"##,
+                    sx - 2.0,
+                    sy + sdir * 3.4,
+                    sx,
+                    sy,
+                    sx + 2.0,
+                    sy + sdir * 3.4
+                );
+            }
+            WeldSymbolKind::Bevel => {
+                let _ = writeln!(
+                    svg,
+                    r##"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="#111827" stroke-width="0.30"/>"##,
+                    sx - 1.5,
+                    sy + sdir * 3.4,
+                    sx - 1.5,
+                    sy,
+                    sx + 2.0,
+                    sy + sdir * 3.4
+                );
+            }
+            WeldSymbolKind::UGroove | WeldSymbolKind::PlugSlot | WeldSymbolKind::Seam => {
+                let _ = writeln!(
+                    svg,
+                    r##"<rect x="{:.2}" y="{:.2}" width="4.0" height="2.6" fill="none" stroke="#111827" stroke-width="0.28"/>"##,
+                    sx - 2.0,
+                    if w.other_side { sy } else { sy - 2.6 }
+                );
+            }
+        }
+        let mut weld_txt = format!("{}{:.1}", w.size_prefix, w.size_mm);
+        if let Some(len) = w.length_mm {
+            let _ = write!(weld_txt, " x {:.0}", len);
+        }
+        if !w.process_iso4063.trim().is_empty() {
+            let _ = write!(weld_txt, " ({})", w.process_iso4063.trim());
+        }
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" font-size="2.7" font-weight="bold" fill="#111827">{}</text>"##,
+            sx + 3.0,
+            if w.other_side { sy + 4.2 } else { sy - 1.2 },
+            escape_xml(&weld_txt)
         );
     }
 
@@ -3830,6 +4408,50 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
         );
     }
 
+    // Automatic ISO 128 Centermarks & Pitch Circles in PDF
+    if !drw.centerlines.is_empty() || !drw.pitch_circles.is_empty() {
+        let _ = writeln!(content, "0.06 0.46 0.43 RG 0.45 w [6 2 1.5 2] 0 d");
+        for cl in &drw.centerlines {
+            let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
+            let _ = writeln!(
+                content,
+                "{:.2} {:.2} m {:.2} {:.2} l S {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(cl.cx_mm - arm),
+                y_pdf(cl.cy_mm),
+                x_pdf(cl.cx_mm + arm),
+                y_pdf(cl.cy_mm),
+                x_pdf(cl.cx_mm),
+                y_pdf(cl.cy_mm - arm),
+                x_pdf(cl.cx_mm),
+                y_pdf(cl.cy_mm + arm)
+            );
+        }
+        for pcd in &drw.pitch_circles {
+            let segs = 32usize;
+            for s in 0..segs {
+                let a0 = (s as f64) * std::f64::consts::TAU / (segs as f64);
+                let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (segs as f64);
+                let _ = writeln!(
+                    content,
+                    "{:.2} {:.2} m {:.2} {:.2} l S",
+                    x_pdf(pcd.cx_mm + pcd.pcd_radius_sheet_mm * a0.cos()),
+                    y_pdf(pcd.cy_mm + pcd.pcd_radius_sheet_mm * a0.sin()),
+                    x_pdf(pcd.cx_mm + pcd.pcd_radius_sheet_mm * a1.cos()),
+                    y_pdf(pcd.cy_mm + pcd.pcd_radius_sheet_mm * a1.sin())
+                );
+            }
+            let _ = writeln!(
+                content,
+                "BT /F1 7 Tf 0.06 0.46 0.43 rg {:.2} {:.2} Td (LK D{:.1} {}x) Tj ET",
+                x_pdf(pcd.cx_mm + pcd.pcd_radius_sheet_mm * 0.72 + 1.5),
+                y_pdf(pcd.cy_mm - pcd.pcd_radius_sheet_mm * 0.72 - 1.0),
+                pcd.pcd_diameter_3d_mm,
+                pcd.hole_count
+            );
+        }
+        let _ = writeln!(content, "[] 0 d");
+    }
+
     // Manual verified manufacturing dimensions (lines + arrowheads + value/tolerance text)
     if !drw.config.manual_dimensions.is_empty() {
         let _ = writeln!(content, "0.06 0.09 0.16 RG 0.7 w");
@@ -3842,7 +4464,10 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
                 x_pdf(m.x2_mm),
                 y_pdf(m.y2_mm)
             );
-            let full_lbl = m.formatted_label();
+            let mut full_lbl = m.formatted_label();
+            if m.orphaned {
+                full_lbl.push_str(" [VERWAIST]");
+            }
             let _ = writeln!(
                 content,
                 "BT /F1 8 Tf 0.06 0.09 0.16 rg {:.2} {:.2} Td ({}) Tj ET",
@@ -3851,6 +4476,37 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
                 pdf_escape(&full_lbl)
             );
         }
+    }
+
+    // ISO 2553 Welding Symbols in PDF
+    for w in &drw.config.weld_symbols {
+        let dir = if w.ref_x_mm >= w.arrow_x_mm {
+            1.0
+        } else {
+            -1.0
+        };
+        let tail_x = w.ref_x_mm + dir * 22.0;
+        let _ = writeln!(
+            content,
+            "0.07 0.09 0.13 RG 0.75 w {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S",
+            x_pdf(w.arrow_x_mm),
+            y_pdf(w.arrow_y_mm),
+            x_pdf(w.ref_x_mm),
+            y_pdf(w.ref_y_mm),
+            x_pdf(tail_x),
+            y_pdf(w.ref_y_mm)
+        );
+        let mut weld_txt = format!("{} {}{:.1}", w.kind.iso_code(), w.size_prefix, w.size_mm);
+        if !w.process_iso4063.trim().is_empty() {
+            let _ = write!(weld_txt, " ({})", w.process_iso4063.trim());
+        }
+        let _ = writeln!(
+            content,
+            "BT /F1 7.5 Tf 0.07 0.09 0.13 rg {:.2} {:.2} Td ({}) Tj ET",
+            x_pdf(w.ref_x_mm + dir * 2.0),
+            y_pdf(w.ref_y_mm - 2.0),
+            pdf_escape(&weld_txt)
+        );
     }
 
     // Assembly BOM Position Balloons in PDF
@@ -4700,26 +5356,105 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
         );
     }
 
+    // Automatic ISO 128 Centermarks & Bolt-Circle Pitch Circles in DXF
+    for cl in &drw.centerlines {
+        let arm = (cl.radius_sheet_mm + 2.2).clamp(3.0, 28.0);
+        emit_line(
+            &mut dxf,
+            "CENTERLINES",
+            3,
+            cl.cx_mm - arm,
+            cl.cy_mm,
+            cl.cx_mm + arm,
+            cl.cy_mm,
+        );
+        emit_line(
+            &mut dxf,
+            "CENTERLINES",
+            3,
+            cl.cx_mm,
+            cl.cy_mm - arm,
+            cl.cx_mm,
+            cl.cy_mm + arm,
+        );
+    }
+    for pcd in &drw.pitch_circles {
+        let _ = write!(
+            dxf,
+            "0\nCIRCLE\n8\nCENTERLINES\n6\nCENTER\n62\n3\n10\n{:.3}\n20\n{:.3}\n30\n0.0\n40\n{:.3}\n",
+            pcd.cx_mm,
+            sh - pcd.cy_mm,
+            pcd.pcd_radius_sheet_mm
+        );
+        emit_text(
+            &mut dxf,
+            "CENTERLINES",
+            3,
+            pcd.cx_mm + pcd.pcd_radius_sheet_mm * 0.72 + 1.5,
+            pcd.cy_mm - pcd.pcd_radius_sheet_mm * 0.72 - 1.0,
+            2.4,
+            &format!("LK D{:.1} ({}x)", pcd.pcd_diameter_3d_mm, pcd.hole_count),
+        );
+    }
+
     // Manual/associative verified dimensions (crisp solid ink ACI 7 on DIMENSIONS layer)
     for m in &drw.config.manual_dimensions {
         emit_line(
             &mut dxf,
             "DIMENSIONS",
-            7,
+            if m.orphaned { 2 } else { 7 },
             m.x1_mm,
             m.y1_mm,
             m.x2_mm,
             m.y2_mm,
         );
-        let full_lbl = m.formatted_label();
+        let mut full_lbl = m.formatted_label();
+        if m.orphaned {
+            full_lbl.push_str(" [VERWAIST]");
+        }
         emit_text(
             &mut dxf,
             "DIMENSIONS",
-            7,
+            if m.orphaned { 2 } else { 7 },
             m.text_x_mm - 4.0,
             m.text_y_mm - 1.0,
             2.8,
             &full_lbl,
+        );
+    }
+
+    // ISO 2553 Welding Symbols in DXF
+    for w in &drw.config.weld_symbols {
+        let dir = if w.ref_x_mm >= w.arrow_x_mm {
+            1.0
+        } else {
+            -1.0
+        };
+        let tail_x = w.ref_x_mm + dir * 22.0;
+        emit_line(
+            &mut dxf,
+            "WELDS",
+            7,
+            w.arrow_x_mm,
+            w.arrow_y_mm,
+            w.ref_x_mm,
+            w.ref_y_mm,
+        );
+        emit_line(
+            &mut dxf, "WELDS", 7, w.ref_x_mm, w.ref_y_mm, tail_x, w.ref_y_mm,
+        );
+        let mut weld_txt = format!("{} {}{:.1}", w.kind.iso_code(), w.size_prefix, w.size_mm);
+        if !w.process_iso4063.trim().is_empty() {
+            let _ = write!(weld_txt, " ({})", w.process_iso4063.trim());
+        }
+        emit_text(
+            &mut dxf,
+            "WELDS",
+            7,
+            w.ref_x_mm + dir * 2.0,
+            w.ref_y_mm - 2.2,
+            2.5,
+            &weld_txt,
         );
     }
 
@@ -5344,6 +6079,8 @@ mod tests {
             value_text: "120.0".into(),
             tolerance_fit: "H7".into(),
             tnp_face_key: None,
+            associative: None,
+            orphaned: false,
         });
         cfg.datum_tags.push(DatumTag {
             letter: "A".into(),
@@ -5684,6 +6421,8 @@ mod tests {
             value_text: "110.0".into(),
             tolerance_fit: "h6".into(),
             tnp_face_key: None,
+            associative: None,
+            orphaned: false,
         });
 
         let drw_compact =
@@ -5909,6 +6648,8 @@ mod tests {
             value_text: "45° ±0.5".into(),
             tolerance_fit: "±0.1°".into(),
             tnp_face_key: None,
+            associative: None,
+            orphaned: false,
         });
 
         let drw_draft = generate_drawing(
@@ -6344,6 +7085,8 @@ mod tests {
             value_text: "30".into(),
             tolerance_fit: "H7".into(),
             tnp_face_key: None,
+            associative: None,
+            orphaned: false,
         });
         cfg.balloons.push(BalloonCallout {
             item_no: 1,
