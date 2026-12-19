@@ -34,6 +34,8 @@ pub enum DisplayMode {
     Shaded,
     Transparent,
     Wireframe,
+    ZebraStripes,
+    CurvatureAnalysis,
 }
 
 impl DisplayMode {
@@ -43,6 +45,8 @@ impl DisplayMode {
             DisplayMode::Shaded => "Schattiert",
             DisplayMode::Transparent => "Transparent",
             DisplayMode::Wireframe => "Drahtgitter",
+            DisplayMode::ZebraStripes => "Zebrastreifen (G1/G2)",
+            DisplayMode::CurvatureAnalysis => "Kruemmungsanalyse",
         }
     }
 
@@ -51,7 +55,17 @@ impl DisplayMode {
             DisplayMode::ShadedWithEdges => DisplayMode::Shaded,
             DisplayMode::Shaded => DisplayMode::Transparent,
             DisplayMode::Transparent => DisplayMode::Wireframe,
-            DisplayMode::Wireframe => DisplayMode::ShadedWithEdges,
+            DisplayMode::Wireframe => DisplayMode::ZebraStripes,
+            DisplayMode::ZebraStripes => DisplayMode::CurvatureAnalysis,
+            DisplayMode::CurvatureAnalysis => DisplayMode::ShadedWithEdges,
+        }
+    }
+
+    pub fn shader_diagnostic_id(self) -> u32 {
+        match self {
+            DisplayMode::ZebraStripes => 1,
+            DisplayMode::CurvatureAnalysis => 2,
+            _ => 0,
         }
     }
 }
@@ -353,9 +367,29 @@ fn fs_main(f_in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(
     let dpdy_v = dpdy(f_in.world_pos);
     let dndx_v = dpdx(n);
     let dndy_v = dpdy(n);
+    let refl_dir = reflect(-v, n);
+
+    // Real-time Class-A Surface Diagnostic Shaders (u.cap_body_flags.w: 1=Zebra, 2=Curvature)
+    if (u.cap_body_flags.w == 1u) {
+        // High-contrast studio Zebra-Stripe reflection bands for G0/G1/G2 surface continuity inspection
+        let band_arg = refl_dir.y * 28.0 + refl_dir.x * 10.0;
+        let stripe = smoothstep(-0.08, 0.08, sin(band_arg));
+        let zebra_col = mix(vec3<f32>(0.05, 0.06, 0.08), vec3<f32>(0.97, 0.98, 1.00), stripe);
+        let rim_tint = 0.88 + 0.12 * ndotv;
+        return vec4<f32>(zebra_col * rim_tint, alpha);
+    }
+    if (u.cap_body_flags.w == 2u) {
+        // Screen-space Mean Surface Curvature Heatmap (blue=flat, green=moderate, red=tight fillet/high curvature)
+        let dn_len = length(dndx_v) + length(dndy_v);
+        let dp_len = max(length(dpdx_v) + length(dpdy_v), 1e-4);
+        let k_metric = clamp((dn_len / dp_len) * 4.5, 0.0, 1.0);
+        let curv_rgb = fem_heatmap_rgb(k_metric);
+        let shade = 0.55 + 0.45 * max(dot(n, key_dir), 0.15);
+        return vec4<f32>(clamp(curv_rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    }
+
     let curv = clamp(dot(dndx_v, dpdx_v) + dot(dndy_v, dpdy_v), -1.0, 1.0);
     let cavity_ao = clamp(1.0 + curv * 0.16, 0.78, 1.06);
-    let refl_dir = reflect(-v, n);
     let env_col = studio_env_sample(refl_dir);
     let env_fres = fresnel_schlick(ndotv, f0);
     let env_diff = albedo * (1.0 - metalness) * mix(vec3<f32>(0.34, 0.38, 0.44), vec3<f32>(0.58, 0.63, 0.70), n.y * 0.5 + 0.5);
@@ -1496,7 +1530,7 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
                 n_cf,
                 u32::from(self.body_selected),
                 u32::from(fem_active),
-                0,
+                self.display_mode.shader_diagnostic_id(),
             ],
             sel_faces: sel_f,
             sel_edges: sel_e,
@@ -1580,7 +1614,10 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             }
         }
 
-        if self.display_mode != DisplayMode::Shaded {
+        if !matches!(
+            self.display_mode,
+            DisplayMode::Shaded | DisplayMode::ZebraStripes | DisplayMode::CurvatureAnalysis
+        ) {
             if let Some(evb) = &res.edge_vbuf {
                 if res.edge_vert_count > 0 {
                     render_pass.set_pipeline(&res.line_pipeline);

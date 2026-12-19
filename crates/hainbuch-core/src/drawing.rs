@@ -506,16 +506,109 @@ impl Iso128HatchStyle {
     }
 }
 
-/// Exports a STEP AP242 file with embedded ISO-GPS PMI metadata (GD&T, ISO 286 fits,
-/// surface roughness, general tolerances, and detected ISO threads).
+/// Exports a STEP AP242 file with **native OCCT XCAF `XCAFDoc_DimTolTool` ISO 10303-242
+/// semantic PMI entities** (`GEOMETRIC_TOLERANCE`, `DATUM`) bound directly to B-Rep faces,
+/// plus structured ISO 16792 `.pmi.json` sidecar metadata.
 pub fn export_step_ap242_with_pmi(
     solid: &BrepSolid,
     drw: &DrawingOutput,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    solid
-        .export_step_ap242(path)
-        .map_err(|e| format!("STEP AP242 Export fehlgeschlagen: {e}"))?;
+    let mesh = solid.tessellate(0.4, 0.35);
+    let planar_ids: Vec<u32> = mesh
+        .faces
+        .iter()
+        .filter(|f| f.is_planar)
+        .map(|f| f.id)
+        .collect();
+    let cyl_ids: Vec<u32> = mesh
+        .faces
+        .iter()
+        .filter(|f| f.is_cylindrical)
+        .map(|f| f.id)
+        .collect();
+    let fallback_fid = mesh.faces.first().map_or(1, |f| f.id);
+
+    // Collect explicit Datum tags + any datum letters referenced in GD&T callouts
+    let mut seen_datums: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pmi_datums: Vec<hainbuch_kernel::PmiDatumSpec> = Vec::new();
+    for (idx, dt) in drw.config.datum_tags.iter().enumerate() {
+        let letter = dt.letter.trim().to_string();
+        if !letter.is_empty() && seen_datums.insert(letter.clone()) {
+            let fid = planar_ids
+                .get(idx % planar_ids.len().max(1))
+                .copied()
+                .unwrap_or(fallback_fid);
+            pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
+                letter,
+                face_id: fid,
+            });
+        }
+    }
+    for g in &drw.config.gdt_callouts {
+        let dref = g.datum.trim().to_string();
+        if !dref.is_empty() && seen_datums.insert(dref.clone()) {
+            let idx = pmi_datums.len();
+            let fid = planar_ids
+                .get(idx % planar_ids.len().max(1))
+                .copied()
+                .unwrap_or(fallback_fid);
+            pmi_datums.push(hainbuch_kernel::PmiDatumSpec {
+                letter: dref,
+                face_id: fid,
+            });
+        }
+    }
+
+    let pmi_gdts: Vec<hainbuch_kernel::PmiGdtSpec> = drw
+        .config
+        .gdt_callouts
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.tolerance_mm.is_finite() && g.tolerance_mm > 0.0)
+        .map(|(idx, g)| {
+            let (kind, prefer_cyl) = match g.symbol {
+                GdtSymbol::Flatness => (hainbuch_kernel::PmiGdtKind::Flatness, false),
+                GdtSymbol::Straightness => (hainbuch_kernel::PmiGdtKind::Straightness, false),
+                GdtSymbol::Circularity => (hainbuch_kernel::PmiGdtKind::Circularity, true),
+                GdtSymbol::Cylindricity => (hainbuch_kernel::PmiGdtKind::Cylindricity, true),
+                GdtSymbol::ProfileLine => (hainbuch_kernel::PmiGdtKind::ProfileOfLine, false),
+                GdtSymbol::ProfileSurface => (hainbuch_kernel::PmiGdtKind::ProfileOfSurface, false),
+                GdtSymbol::Parallelism => (hainbuch_kernel::PmiGdtKind::Parallelism, false),
+                GdtSymbol::Perpendicularity => {
+                    (hainbuch_kernel::PmiGdtKind::Perpendicularity, false)
+                }
+                GdtSymbol::Angularity => (hainbuch_kernel::PmiGdtKind::Angularity, false),
+                GdtSymbol::Position => (hainbuch_kernel::PmiGdtKind::Position, true),
+                GdtSymbol::Concentricity => (hainbuch_kernel::PmiGdtKind::Concentricity, true),
+                GdtSymbol::Runout => (hainbuch_kernel::PmiGdtKind::CircularRunout, true),
+            };
+            let fid = if prefer_cyl && !cyl_ids.is_empty() {
+                cyl_ids[idx % cyl_ids.len()]
+            } else if !planar_ids.is_empty() {
+                planar_ids[idx % planar_ids.len()]
+            } else {
+                fallback_fid
+            };
+            hainbuch_kernel::PmiGdtSpec {
+                gdt_type: kind,
+                tolerance_mm: g.tolerance_mm,
+                face_id: fid,
+                datum_letter: g.datum.trim().to_string(),
+                note: g.note.clone(),
+            }
+        })
+        .collect();
+
+    if !pmi_gdts.is_empty() || !pmi_datums.is_empty() {
+        solid
+            .export_step_ap242_semantic_pmi(path, &drw.config.title, &pmi_gdts, &pmi_datums)
+            .map_err(|e| format!("STEP AP242 Semantic PMI Export fehlgeschlagen: {e}"))?;
+    } else {
+        solid
+            .export_step_ap242(path)
+            .map_err(|e| format!("STEP AP242 Export fehlgeschlagen: {e}"))?;
+    }
     let mut step_txt = std::fs::read_to_string(path)
         .map_err(|e| format!("STEP-Datei konnte für PMI-Anreicherung nicht gelesen werden: {e}"))?;
     let mut pmi = String::from("\n/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN\n");

@@ -3194,6 +3194,38 @@ fn draw_feature_kind_editor(
                 )
                 .changed();
         }
+        FeatureKind::SurfaceKnit { tolerance_mm } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Naehtoleranz (mm):", "Sewing Tolerance (mm):"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(tolerance_mm)
+                            .speed(0.001)
+                            .range(1e-5..=5.0)
+                            .fixed_decimals(4),
+                    )
+                    .changed();
+            });
+        }
+        FeatureKind::RuledSurface {
+            loop_a_3d,
+            loop_b_3d,
+            thickness_mm,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Wanddicke (0 = Vollkoerper):", "Thickness (0 = Solid):"));
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.0..=200.0).changed();
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Profil A: {} Pkt. | Profil B: {} Pkt.",
+                    loop_a_3d.len(),
+                    loop_b_3d.len()
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
         FeatureKind::FillPatch {
             boundary_3d,
             thickness_mm,

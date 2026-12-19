@@ -210,6 +210,21 @@ mod ffi {
         length_mm: f64,
     }
 
+    #[derive(Debug, Clone)]
+    struct PmiDatumFfi {
+        letter: String,
+        face_id: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    struct PmiGdtFfi {
+        gdt_type: u32,
+        tolerance_mm: f64,
+        face_id: u32,
+        datum_letter: String,
+        note: String,
+    }
+
     unsafe extern "C++" {
         include!("occt_bridge.h");
 
@@ -461,6 +476,15 @@ mod ffi {
 
         fn make_fill_boundary_patch(
             flat_xyz: &[f64],
+            thickness_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn knit_sew_shape(shape: &ShapeHandle, tolerance_mm: f64)
+            -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_ruled_surface_solid(
+            loop_a_xyz: &[f64],
+            loop_b_xyz: &[f64],
             thickness_mm: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
@@ -723,6 +747,13 @@ mod ffi {
 
         fn export_step_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_step_ap242_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+        fn export_step_ap242_semantic_pmi_file(
+            shape: &ShapeHandle,
+            path: &str,
+            part_name: &str,
+            gdts: &[PmiGdtFfi],
+            datums: &[PmiDatumFfi],
+        ) -> Result<()>;
         fn new_assembly_step_builder(assembly_name: &str)
             -> Result<UniquePtr<AssemblyStepBuilder>>;
         fn add_assembly_step_part(
@@ -748,6 +779,44 @@ mod ffi {
         fn export_brep_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn export_brep_ascii(shape: &ShapeHandle) -> Result<String>;
     }
+}
+
+/// ISO-GPS / ASME Y14.5 Geometric Tolerance type codes mapped to OCCT `XCAFDimTolObjects_GeomToleranceType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum PmiGdtKind {
+    Flatness = 0,
+    Straightness = 1,
+    Circularity = 2,
+    Cylindricity = 3,
+    ProfileOfLine = 4,
+    ProfileOfSurface = 5,
+    Parallelism = 6,
+    Perpendicularity = 7,
+    Angularity = 8,
+    Position = 9,
+    Concentricity = 10,
+    CircularRunout = 11,
+    TotalRunout = 12,
+}
+
+/// Semantic ISO 10303-242 Datum feature attached to a B-Rep face (`A`, `B`, `C`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmiDatumSpec {
+    pub letter: String,
+    /// 1-based B-Rep face index (0 falls back to face 1).
+    pub face_id: u32,
+}
+
+/// Semantic ISO 10303-242 Geometric Tolerance (GD&T) entity attached to a B-Rep face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PmiGdtSpec {
+    pub gdt_type: PmiGdtKind,
+    pub tolerance_mm: f64,
+    /// 1-based B-Rep face index (0 falls back to face 1).
+    pub face_id: u32,
+    pub datum_letter: String,
+    pub note: String,
 }
 
 /// Topological provenance role captured from OCCT `BRepTools_History` (`Modified`/`Generated`/`IsRemoved`).
@@ -2161,6 +2230,72 @@ impl BrepSolid {
         let s = path.to_string_lossy();
         ffi::export_step_ap242_file(&self.inner, &s)?;
         Ok(())
+    }
+
+    /// Exports this B-Rep solid using native OCCT **XCAF `XCAFDoc_DimTolTool`** +
+    /// **`STEPCAFControl_Writer::SetDimTolMode(true)`** so downstream CAD/CMM systems read real
+    /// ISO 10303-242 semantic `GEOMETRIC_TOLERANCE` and `DATUM` entities bound directly to B-Rep faces.
+    pub fn export_step_ap242_semantic_pmi(
+        &self,
+        path: &Path,
+        part_name: &str,
+        gdts: &[PmiGdtSpec],
+        datums: &[PmiDatumSpec],
+    ) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        let ffi_gdts: Vec<ffi::PmiGdtFfi> = gdts
+            .iter()
+            .map(|g| ffi::PmiGdtFfi {
+                gdt_type: g.gdt_type as u32,
+                tolerance_mm: g.tolerance_mm,
+                face_id: g.face_id,
+                datum_letter: g.datum_letter.clone(),
+                note: g.note.clone(),
+            })
+            .collect();
+        let ffi_datums: Vec<ffi::PmiDatumFfi> = datums
+            .iter()
+            .map(|d| ffi::PmiDatumFfi {
+                letter: d.letter.clone(),
+                face_id: d.face_id,
+            })
+            .collect();
+        ffi::export_step_ap242_semantic_pmi_file(
+            &self.inner,
+            &s,
+            part_name,
+            &ffi_gdts,
+            &ffi_datums,
+        )?;
+        Ok(())
+    }
+
+    /// Stitches/sews all B-Rep faces of this shape within `tolerance_mm` using OCCT
+    /// `BRepBuilderAPI_Sewing` and reconstructs watertight closed solids.
+    pub fn knit_sew(&self, tolerance_mm: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::knit_sew_shape(&self.inner, tolerance_mm)?,
+        })
+    }
+
+    /// Builds a developable ruled-surface solid (or thin-walled ruled shell when `thickness_mm > 0`)
+    /// connecting two 3D closed polygon loops via OCCT `BRepOffsetAPI_ThruSections(ruled=true)`.
+    pub fn make_ruled_surface(
+        loop_a: &[[f64; 3]],
+        loop_b: &[[f64; 3]],
+        thickness_mm: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat_a = Vec::with_capacity(loop_a.len() * 3);
+        for p in loop_a {
+            flat_a.extend_from_slice(p);
+        }
+        let mut flat_b = Vec::with_capacity(loop_b.len() * 3);
+        for p in loop_b {
+            flat_b.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_ruled_surface_solid(&flat_a, &flat_b, thickness_mm)?,
+        })
     }
 
     /// Exports a flat 1-level named + colored AP214 XDE assembly STEP file via OCCT
@@ -4467,6 +4602,91 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let vol_rt = imported.mass_properties().volume_mm3;
         assert!((vol_rt - vol_orig).abs() / vol_orig < 1e-4);
+    }
+
+    #[test]
+    fn export_step_ap242_semantic_pmi_emits_real_iso_entities_and_roundtrips() {
+        let block = BrepSolid::make_box([60.0, 20.0, 40.0], [-30.0, 0.0, -20.0]).expect("box");
+        let vol_orig = block.mass_properties().volume_mm3;
+        let tmp = std::env::temp_dir().join(format!(
+            "hainbuch_ap242_xcaf_pmi_{}.step",
+            std::process::id()
+        ));
+        let datums = vec![PmiDatumSpec {
+            letter: "A".into(),
+            face_id: 1,
+        }];
+        let gdts = vec![
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Flatness,
+                tolerance_mm: 0.02,
+                face_id: 1,
+                datum_letter: String::new(),
+                note: "Auflageflaeche".into(),
+            },
+            PmiGdtSpec {
+                gdt_type: PmiGdtKind::Perpendicularity,
+                tolerance_mm: 0.05,
+                face_id: 2,
+                datum_letter: "A".into(),
+                note: "Bezug A".into(),
+            },
+        ];
+        block
+            .export_step_ap242_semantic_pmi(&tmp, "PMI_Spannplatte", &gdts, &datums)
+            .expect("export native XCAF AP242 PMI");
+        let text = std::fs::read_to_string(&tmp).expect("read AP242 PMI step");
+        assert!(
+            text.contains("AP242") || text.contains("MANAGED_MODEL_BASED_3D_ENGINEERING"),
+            "Expected AP242 schema in semantic PMI STEP"
+        );
+        // Verify REAL ISO 10303-242 semantic PMI entities exist in STEP DATA section!
+        assert!(
+            text.contains("FLATNESS_TOLERANCE") || text.contains("GEOMETRIC_TOLERANCE"),
+            "Expected native ISO 10303-242 FLATNESS_TOLERANCE / GEOMETRIC_TOLERANCE entity in STEP DATA"
+        );
+        assert!(
+            text.contains("PERPENDICULARITY_TOLERANCE")
+                || text.contains("DATUM_SYSTEM")
+                || text.contains("DATUM("),
+            "Expected native ISO 10303-242 PERPENDICULARITY_TOLERANCE / DATUM entity in STEP DATA"
+        );
+        let imported = BrepSolid::import_step(&tmp).expect("re-import semantic PMI AP242 STEP");
+        let _ = std::fs::remove_file(&tmp);
+        let vol_rt = imported.mass_properties().volume_mm3;
+        assert!((vol_rt - vol_orig).abs() / vol_orig < 1e-4);
+    }
+
+    #[test]
+    fn knit_sew_and_ruled_surface_produce_valid_watertight_solids() {
+        // 1. Knit/Sew on a watertight box preserves exact volume
+        let bx = BrepSolid::make_box([30.0, 20.0, 15.0], [0.0, 0.0, 0.0]).expect("box");
+        let sewn = bx.knit_sew(1e-3).expect("knit_sew");
+        let mp_sewn = sewn.mass_properties();
+        assert!((mp_sewn.volume_mm3 - 9000.0).abs() < 1.0);
+        assert!(sewn.validate_geometry_report().is_valid);
+
+        // 2. Developable Ruled Surface between 40x40 base and 20x20 top at y=30 (frustum)
+        let loop_a = [
+            [-20.0, 0.0, -20.0],
+            [20.0, 0.0, -20.0],
+            [20.0, 0.0, 20.0],
+            [-20.0, 0.0, 20.0],
+        ];
+        let loop_b = [
+            [-10.0, 30.0, -10.0],
+            [10.0, 30.0, -10.0],
+            [10.0, 30.0, 10.0],
+            [-10.0, 30.0, 10.0],
+        ];
+        let ruled = BrepSolid::make_ruled_surface(&loop_a, &loop_b, 0.0).expect("ruled solid");
+        // Exact frustum volume: V = h/3 * (A1 + A2 + sqrt(A1*A2)) = 30/3 * (1600 + 400 + 800) = 28,000 mm^3
+        let vol_ruled = ruled.mass_properties().volume_mm3;
+        assert!(
+            (vol_ruled - 28_000.0).abs() < 50.0,
+            "Expected frustum volume 28000 mm^3, got {vol_ruled:.2}"
+        );
+        assert!(ruled.validate_geometry_report().is_valid);
     }
 
     #[test]

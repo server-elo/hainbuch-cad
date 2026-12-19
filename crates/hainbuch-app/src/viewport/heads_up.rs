@@ -88,6 +88,8 @@ pub const DISPLAY_STYLE_MENU: &[(DisplayMode, &str)] = &[
     (DisplayMode::Shaded, "Schattiert"),
     (DisplayMode::Transparent, "Transparent"),
     (DisplayMode::Wireframe, "Drahtmodell"),
+    (DisplayMode::ZebraStripes, "Zebrastreifen (G1/G2)"),
+    (DisplayMode::CurvatureAnalysis, "Kruemmungsanalyse"),
 ];
 
 /// Compact button labels used by the Heads-Up View Toolbar (strictly ASCII + Latin-1).
@@ -354,7 +356,7 @@ mod tests {
         for &(_, lbl) in STANDARD_VIEW_MENU {
             assert!(is_ascii_or_latin1(lbl));
         }
-        assert_eq!(DISPLAY_STYLE_MENU.len(), 4);
+        assert_eq!(DISPLAY_STYLE_MENU.len(), 6);
         for &(_, lbl) in DISPLAY_STYLE_MENU {
             assert!(is_ascii_or_latin1(lbl));
         }

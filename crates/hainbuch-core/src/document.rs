@@ -319,6 +319,17 @@ pub enum FeatureKind {
         boundary_3d: Vec<[f64; 3]>,
         thickness_mm: f64,
     },
+    /// Surface modeling: stitch/sew B-Rep faces within `tolerance_mm` into a watertight solid (`BRepBuilderAPI_Sewing`).
+    SurfaceKnit {
+        tolerance_mm: f64,
+    },
+    /// Surface modeling: developable ruled surface solid/shell between two 3D closed profile loops.
+    RuledSurface {
+        loop_a_3d: Vec<[f64; 3]>,
+        loop_b_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        thickness_mm: f64,
+    },
     /// Tree-native Sheet Metal base plate feature (starts an editable bend-by-bend FeatureManager workflow).
     SheetBaseFlange {
         base_width_mm: f64,
@@ -376,6 +387,8 @@ impl FeatureKind {
             FeatureKind::TextEngrave { .. } => "3D-Gravur",
             FeatureKind::ThickenSurface { .. } => "Flaeche aufdicken",
             FeatureKind::FillPatch { .. } => "Flaeche fuellen",
+            FeatureKind::SurfaceKnit { .. } => "Flaechen zusammenfuegen (Knit)",
+            FeatureKind::RuledSurface { .. } => "Regelflaeche (Ruled)",
             FeatureKind::SheetBaseFlange { .. } => "Blech-Basisflansch",
             FeatureKind::SheetEdgeFlange { .. } => "Blech-Kantenlasche",
             FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
@@ -512,6 +525,8 @@ impl FeatureNode {
             FeatureKind::TextEngrave { .. } => "[TX]",
             FeatureKind::ThickenSurface { .. } => "[TH]",
             FeatureKind::FillPatch { .. } => "[FP]",
+            FeatureKind::SurfaceKnit { .. } => "[KN]",
+            FeatureKind::RuledSurface { .. } => "[RL]",
             FeatureKind::SheetBaseFlange { .. } => "[BF]",
             FeatureKind::SheetEdgeFlange { .. } => "[EF]",
             FeatureKind::SheetUnfold { .. } => "[UF]",
@@ -1220,6 +1235,27 @@ impl PartDocument {
         )
     }
 
+    pub fn add_surface_knit(&mut self, name: impl Into<String>, tolerance_mm: f64) -> FeatureId {
+        self.push_feature(name, FeatureKind::SurfaceKnit { tolerance_mm })
+    }
+
+    pub fn add_ruled_surface(
+        &mut self,
+        name: impl Into<String>,
+        loop_a_3d: Vec<[f64; 3]>,
+        loop_b_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                thickness_mm,
+            },
+        )
+    }
+
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
         self.features.iter().find(|f| f.id == id)
     }
@@ -1883,6 +1919,8 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
         (FeatureKind::TextEngrave { plane, .. }, "angle_deg") => plane.angle_deg = val,
         (FeatureKind::ThickenSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::SurfaceKnit { tolerance_mm }, "tolerance_mm") => *tolerance_mm = val,
+        (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = val
         }

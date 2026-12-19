@@ -173,6 +173,13 @@ fn validate_part_dos_caps_with_budget(
             FeatureKind::FillPatch { boundary_3d, .. } if boundary_3d.len() > 512 => {
                 return Err("FillPatch exceeds maximum boundary point limit (512)".into());
             }
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                ..
+            } if loop_a_3d.len() > 512 || loop_b_3d.len() > 512 => {
+                return Err("RuledSurface exceeds maximum loop point limit (512)".into());
+            }
             _ => {}
         }
     }

@@ -2,6 +2,7 @@
 #include "hainbuch-kernel/src/lib.rs.h"
 
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -105,9 +106,18 @@
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Wire.hxx>
 #include <XCAFApp_Application.hxx>
+#include <XCAFDimTolObjects_DatumObject.hxx>
+#include <XCAFDimTolObjects_GeomToleranceObject.hxx>
+#include <XCAFDimTolObjects_GeomToleranceType.hxx>
+#include <XCAFDimTolObjects_GeomToleranceTypeValue.hxx>
 #include <XCAFDoc_ColorTool.hxx>
+#include <XCAFDoc_Datum.hxx>
+#include <XCAFDoc_DimTolTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_GeomTolerance.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
+#include <TCollection_HAsciiString.hxx>
+#include <TDF_LabelSequence.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
@@ -2874,6 +2884,144 @@ std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
     }
 }
 
+std::unique_ptr<ShapeHandle> knit_sew_shape(
+    const ShapeHandle& shape,
+    double tolerance_mm) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|SurfaceKnit: Quellgeometrie ist leer");
+    }
+    if (!std::isfinite(tolerance_mm) || tolerance_mm < 1e-6 || tolerance_mm > 10.0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|SurfaceKnit tolerance_mm must be finite and in [1e-6, 10.0]");
+    }
+    try {
+        BRepBuilderAPI_Copy copy(shape.shape, Standard_True);
+        TopoDS_Shape src = (copy.IsDone() && !copy.Shape().IsNull()) ? copy.Shape() : shape.shape;
+        BRepBuilderAPI_Sewing sewer(tolerance_mm);
+        sewer.SetTolerance(tolerance_mm);
+        sewer.SetMinTolerance(tolerance_mm * 0.1);
+        sewer.SetMaxTolerance(tolerance_mm * 10.0);
+        for (TopExp_Explorer fexp(src, TopAbs_FACE); fexp.More(); fexp.Next()) {
+            sewer.Add(fexp.Current());
+        }
+        sewer.Perform();
+        TopoDS_Shape sewed = sewer.SewedShape();
+        if (sewed.IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|SurfaceKnit: BRepBuilderAPI_Sewing produced null shape");
+        }
+        TopoDS_Compound comp;
+        BRep_Builder bb;
+        bb.MakeCompound(comp);
+        int solid_count = 0;
+        for (TopExp_Explorer sexp(sewed, TopAbs_SHELL); sexp.More(); sexp.Next()) {
+            TopoDS_Shell sh = TopoDS::Shell(sexp.Current());
+            BRepBuilderAPI_MakeSolid ms(sh);
+            if (ms.IsDone() && !ms.Solid().IsNull()) {
+                TopoDS_Solid sol = ms.Solid();
+                BRepLib::OrientClosedSolid(sol);
+                bb.Add(comp, sol);
+                ++solid_count;
+            }
+        }
+        TopoDS_Shape candidate = (solid_count == 1)
+            ? TopoDS_Iterator(comp).Value()
+            : (solid_count > 1 ? TopoDS_Shape(comp) : sewed);
+        return finalize_solid(candidate, "SurfaceKnit");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT SurfaceKnit error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_ruled_surface_solid(
+    rust::Slice<const double> loop_a_xyz,
+    rust::Slice<const double> loop_b_xyz,
+    double thickness_mm) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (loop_a_xyz.size() < 9 || (loop_a_xyz.size() % 3) != 0 ||
+        loop_b_xyz.size() < 9 || (loop_b_xyz.size() % 3) != 0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|RuledSurface requires at least 3 3D points per profile loop");
+    }
+    if (!std::isfinite(thickness_mm) || thickness_mm < 0.0 || thickness_mm > 500.0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|RuledSurface thickness_mm must be finite and in [0.0, 500.0]");
+    }
+    auto build_wire = [](rust::Slice<const double> flat) -> TopoDS_Wire {
+        const size_t n = flat.size() / 3;
+        BRepBuilderAPI_MakePolygon poly;
+        gp_Pnt prev;
+        bool has_prev = false;
+        size_t added = 0;
+        for (size_t i = 0; i < n; ++i) {
+            double x = flat[3 * i];
+            double y = flat[3 * i + 1];
+            double z = flat[3 * i + 2];
+            if (!is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z)) {
+                throw std::runtime_error("E_INVALID_INPUT|RuledSurface contains non-finite coordinates");
+            }
+            gp_Pnt p(x, y, z);
+            if (!has_prev || prev.Distance(p) > 1e-5) {
+                poly.Add(p);
+                prev = p;
+                has_prev = true;
+                ++added;
+            }
+        }
+        if (added < 3) {
+            throw std::runtime_error("E_INVALID_INPUT|RuledSurface loop has fewer than 3 distinct points");
+        }
+        poly.Close();
+        if (!poly.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|RuledSurface polygon wire creation failed");
+        }
+        return poly.Wire();
+    };
+    try {
+        TopoDS_Wire wa = build_wire(loop_a_xyz);
+        TopoDS_Wire wb = build_wire(loop_b_xyz);
+        BRepOffsetAPI_ThruSections ruled_solid(Standard_True, Standard_True, 1e-5);
+        ruled_solid.AddWire(wa);
+        ruled_solid.AddWire(wb);
+        ruled_solid.CheckCompatibility(Standard_True);
+        ruled_solid.Build();
+        if (!ruled_solid.IsDone() || ruled_solid.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT RuledSurface ThruSections failed");
+        }
+        TopoDS_Shape base_solid = ruled_solid.Shape();
+        if (thickness_mm > 1e-4) {
+            TopTools_ListOfShape cap_faces;
+            TopoDS_Face first_f = ruled_solid.FirstShape().ShapeType() == TopAbs_FACE
+                ? TopoDS::Face(ruled_solid.FirstShape())
+                : TopoDS_Face();
+            TopoDS_Face last_f = ruled_solid.LastShape().ShapeType() == TopAbs_FACE
+                ? TopoDS::Face(ruled_solid.LastShape())
+                : TopoDS_Face();
+            if (!first_f.IsNull()) {
+                cap_faces.Append(first_f);
+            }
+            if (!last_f.IsNull()) {
+                cap_faces.Append(last_f);
+            }
+            if (!cap_faces.IsEmpty()) {
+                try {
+                    BRepOffsetAPI_MakeThickSolid sheller;
+                    sheller.MakeThickSolidByJoin(base_solid, cap_faces, -thickness_mm, 1e-3);
+                    if (sheller.IsDone() && !sheller.Shape().IsNull()) {
+                        return finalize_solid(sheller.Shape(), "RuledSurfaceShell");
+                    }
+                } catch (const Standard_Failure&) {
+                }
+            }
+        }
+        return finalize_solid(base_solid, "RuledSurfaceSolid");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT RuledSurface error: ") + occt_err_msg(ex));
+    }
+}
+
 std::unique_ptr<ShapeHandle> make_loft_circles(
     double ox, double oy, double oz,
     double ux, double uy, double uz,
@@ -4641,6 +4789,195 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 
 void export_step_ap242_file(const ShapeHandle& shape, rust::Str path) {
     export_step_file_with_schema(shape, path, "AP242DIS");
+}
+
+static XCAFDimTolObjects_GeomToleranceType map_pmi_gdt_type(uint32_t code) {
+    switch (code) {
+        case 0: return XCAFDimTolObjects_GeomToleranceType_Flatness;
+        case 1: return XCAFDimTolObjects_GeomToleranceType_Straightness;
+        case 2: return XCAFDimTolObjects_GeomToleranceType_CircularityOrRoundness;
+        case 3: return XCAFDimTolObjects_GeomToleranceType_Cylindricity;
+        case 4: return XCAFDimTolObjects_GeomToleranceType_ProfileOfLine;
+        case 5: return XCAFDimTolObjects_GeomToleranceType_ProfileOfSurface;
+        case 6: return XCAFDimTolObjects_GeomToleranceType_Parallelism;
+        case 7: return XCAFDimTolObjects_GeomToleranceType_Perpendicularity;
+        case 8: return XCAFDimTolObjects_GeomToleranceType_Angularity;
+        case 9: return XCAFDimTolObjects_GeomToleranceType_Position;
+        case 10: return XCAFDimTolObjects_GeomToleranceType_Concentricity;
+        case 11: return XCAFDimTolObjects_GeomToleranceType_CircularRunout;
+        case 12: return XCAFDimTolObjects_GeomToleranceType_TotalRunout;
+        default: return XCAFDimTolObjects_GeomToleranceType_Flatness;
+    }
+}
+
+void export_step_ap242_semantic_pmi_file(
+    const ShapeHandle& shape,
+    rust::Str path,
+    rust::Str part_name,
+    rust::Slice<const PmiGdtFfi> gdts,
+    rust::Slice<const PmiDatumFfi> datums) {
+    std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|Cannot export null shape to STEP AP242 PMI");
+    }
+    try {
+        std::lock_guard<std::mutex> lock(g_occt_exchange_mutex);
+        silence_occt_stdout();
+        STEPControl_Controller::Init();
+        std::string p = to_std_string(path);
+        std::string clean_part_name = sanitize_step_name(
+            to_std_string(part_name),
+            stem_from_path(p, "Hainbuch_Part"));
+
+        struct SchemaRestorer {
+            ~SchemaRestorer() {
+                Interface_Static::SetCVal("write.step.schema", "AP214IS");
+            }
+        } schema_guard;
+
+        Interface_Static::SetCVal("write.step.schema", "AP242DIS");
+        Interface_Static::SetCVal("write.step.unit", "MM");
+        Interface_Static::SetCVal("write.step.product.name", clean_part_name.c_str());
+
+        Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        if (app.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAFApp_Application returned null");
+        }
+        Handle(TDocStd_Document) doc;
+        app->NewDocument("MDTV-XCAF", doc);
+        if (doc.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
+        }
+
+        struct DocCloser {
+            Handle(XCAFApp_Application) app;
+            Handle(TDocStd_Document) doc;
+            ~DocCloser() {
+                try {
+                    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+                    if (!app.IsNull() && !doc.IsNull()) {
+                        app->Close(doc);
+                    }
+                    doc.Nullify();
+                    app.Nullify();
+                } catch (...) {
+                }
+            }
+        } doc_guard{app, doc};
+
+        Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        Handle(XCAFDoc_DimTolTool) dimtol_tool = XCAFDoc_DocumentTool::DimTolTool(doc->Main());
+        if (shape_tool.IsNull() || dimtol_tool.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF ShapeTool or DimTolTool is null");
+        }
+
+        TopoDS_Shape flat = flatten_shape(shape.shape);
+        BRepBuilderAPI_Copy unique_copy(flat, Standard_True);
+        TopoDS_Shape unique_shape = (unique_copy.IsDone() && !unique_copy.Shape().IsNull())
+            ? unique_copy.Shape()
+            : flat;
+
+        TDF_Label part_label = shape_tool->AddShape(unique_shape, Standard_False);
+        if (part_label.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF AddShape returned null part label");
+        }
+        TDataStd_Name::Set(part_label, TCollection_ExtendedString(clean_part_name.c_str(), Standard_True));
+
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(unique_shape, TopAbs_FACE, face_map);
+        const int num_faces = face_map.Extent();
+
+        auto get_face_label = [&](uint32_t face_id) -> TDF_Label {
+            if (num_faces <= 0) {
+                return part_label;
+            }
+            int idx = (face_id >= 1 && static_cast<int>(face_id) <= num_faces)
+                ? static_cast<int>(face_id)
+                : 1;
+            const TopoDS_Shape& f = face_map(idx);
+            TDF_Label sub = shape_tool->AddSubShape(part_label, f);
+            return sub.IsNull() ? part_label : sub;
+        };
+
+        // 1. Register semantic XCAF Datums (A, B, C...) attached to target B-Rep faces
+        std::map<std::string, TDF_Label> datum_labels;
+        for (const auto& d : datums) {
+            std::string letter = to_std_string(d.letter);
+            if (letter.empty()) {
+                continue;
+            }
+            TDF_Label flab = get_face_label(d.face_id);
+            TDF_Label dat_lab = dimtol_tool->AddDatum();
+            if (dat_lab.IsNull()) {
+                continue;
+            }
+            Handle(XCAFDimTolObjects_DatumObject) dobj = new XCAFDimTolObjects_DatumObject();
+            dobj->SetName(new TCollection_HAsciiString(letter.c_str()));
+            dobj->SetSemanticName(new TCollection_HAsciiString(("Datum_" + letter).c_str()));
+            Handle(XCAFDoc_Datum) dat_attr = XCAFDoc_Datum::Set(dat_lab);
+            if (!dat_attr.IsNull()) {
+                dat_attr->SetObject(dobj);
+            }
+            TDF_LabelSequence seq;
+            seq.Append(flab);
+            dimtol_tool->SetDatum(seq, dat_lab);
+            datum_labels[letter] = dat_lab;
+        }
+
+        // 2. Register semantic ISO-GPS Geometric Tolerances (GD&T) linked to faces and Datums
+        for (const auto& g : gdts) {
+            if (!std::isfinite(g.tolerance_mm) || g.tolerance_mm <= 0.0) {
+                continue;
+            }
+            TDF_Label flab = get_face_label(g.face_id);
+            TDF_Label gt_lab = dimtol_tool->AddGeomTolerance();
+            if (gt_lab.IsNull()) {
+                continue;
+            }
+            Handle(XCAFDimTolObjects_GeomToleranceObject) gobj =
+                new XCAFDimTolObjects_GeomToleranceObject();
+            gobj->SetType(map_pmi_gdt_type(g.gdt_type));
+            gobj->SetValue(g.tolerance_mm);
+            bool diametral = (g.gdt_type == 9 || g.gdt_type == 10);
+            gobj->SetTypeOfValue(
+                diametral ? XCAFDimTolObjects_GeomToleranceTypeValue_Diameter
+                          : XCAFDimTolObjects_GeomToleranceTypeValue_None);
+            std::string note = to_std_string(g.note);
+            if (!note.empty()) {
+                gobj->SetSemanticName(new TCollection_HAsciiString(note.c_str()));
+            }
+            Handle(XCAFDoc_GeomTolerance) gt_attr = XCAFDoc_GeomTolerance::Set(gt_lab);
+            if (!gt_attr.IsNull()) {
+                gt_attr->SetObject(gobj);
+            }
+            dimtol_tool->SetGeomTolerance(flab, gt_lab);
+
+            std::string dref = to_std_string(g.datum_letter);
+            if (!dref.empty()) {
+                auto it = datum_labels.find(dref);
+                if (it != datum_labels.end()) {
+                    dimtol_tool->SetDatumToGeomTol(it->second, gt_lab);
+                }
+            }
+        }
+
+        shape_tool->UpdateAssemblies();
+
+        STEPCAFControl_Writer writer;
+        writer.SetNameMode(Standard_True);
+        writer.SetColorMode(Standard_True);
+        writer.SetDimTolMode(Standard_True);
+        if (!writer.Transfer(doc, STEPControl_AsIs)) {
+            throw std::runtime_error("E_IO|OCCT STEPCAFControl_Writer AP242 PMI Transfer failed");
+        }
+        IFSelect_ReturnStatus status = writer.Write(p.c_str());
+        if (status != IFSelect_RetDone) {
+            throw std::runtime_error("E_IO|OCCT STEPCAFControl_Writer AP242 PMI Write failed");
+        }
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_IO|OCCT STEP AP242 PMI export error: ") + occt_err_msg(ex));
+    }
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {

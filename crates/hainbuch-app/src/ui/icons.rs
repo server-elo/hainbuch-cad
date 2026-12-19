@@ -281,6 +281,8 @@ pub fn cad_icon_for_feature(kind: &FeatureKind) -> CadIcon {
         FeatureKind::TextEngrave { .. } => CadIcon::TextEngrave,
         FeatureKind::ThickenSurface { .. } => CadIcon::Thicken,
         FeatureKind::FillPatch { .. } => CadIcon::FillPatch,
+        FeatureKind::SurfaceKnit { .. } => CadIcon::DeepHeal,
+        FeatureKind::RuledSurface { .. } => CadIcon::FillPatch,
         FeatureKind::SheetBaseFlange { .. } => CadIcon::SheetMetal,
         FeatureKind::SheetEdgeFlange { .. } => CadIcon::SheetMetal,
         FeatureKind::SheetUnfold { .. } => CadIcon::FlatPattern,

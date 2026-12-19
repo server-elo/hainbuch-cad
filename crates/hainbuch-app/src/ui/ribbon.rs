@@ -501,6 +501,8 @@ pub fn draw_command_ribbon(
                         (DisplayMode::Shaded, "Schattiert (ohne Kanten)"),
                         (DisplayMode::Wireframe, "Drahtgitter"),
                         (DisplayMode::Transparent, "Transparent"),
+                        (DisplayMode::ZebraStripes, "Zebrastreifen (G1/G2)"),
+                        (DisplayMode::CurvatureAnalysis, "Kruemmungsanalyse"),
                     ] {
                         if ui.selectable_label(*display_mode == mode, lbl).clicked() {
                             action = RibbonAction::SetDisplayMode(mode);
@@ -1857,6 +1859,8 @@ pub fn draw_command_ribbon(
                             (CadIcon::DisplayShaded, DisplayMode::ShadedWithEdges, "Schattiert+K"),
                             (CadIcon::DisplayWireframe, DisplayMode::Wireframe, "Draht"),
                             (CadIcon::Visibility, DisplayMode::Transparent, "Transp."),
+                            (CadIcon::FlatPattern, DisplayMode::ZebraStripes, "Zebra"),
+                            (CadIcon::GeometryAudit, DisplayMode::CurvatureAnalysis, "Kruemm."),
                         ] {
                             if draw_icon_button(ui, icon, lbl, *display_mode == mode, false, true)
                                 .clicked()

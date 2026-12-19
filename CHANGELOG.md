@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v8.0.0] - 2026-12-19
+
+### Neu in v8.0.0 — Natives OCCT XCAF STEP-AP242 Semantic PMI, Surfacing (`SurfaceKnit`/`RuledSurface`), Blech-Umschlag/-Abkröpfung & Live-GPU-Zebra-/Krümmungsanalyse
+
+- **Natives OCCT `XCAFDoc_DimTolTool` STEP-AP242 Semantic PMI (`occt_bridge.cpp`, `hainbuch-kernel`, `drawing.rs`):**
+  - Echte ISO-10303-242-Semantik-Entities (`FLATNESS_TOLERANCE`, `PERPENDICULARITY_TOLERANCE`, `PARALLELISM_TOLERANCE`, `POSITION_TOLERANCE`, `CONCENTRICITY_TOLERANCE`, `CIRCULAR_RUNOUT_TOLERANCE`, `DATUM`) werden über OCCT `XCAFDoc_DimTolTool` + `STEPCAFControl_Writer::SetDimTolMode(Standard_True)` direkt an B-Rep-Flächen im STEP-`DATA;`-Abschnitt eingebettet (inkl. ISO-16792-`.pmi.json`-Sidecar und vollständiger Geometrie-Roundtrip-Verifikation).
+- **Erweiterte Flächenmodellierung (`SurfaceKnit` & `RuledSurface`):**
+  - Parametrisches **`FeatureKind::SurfaceKnit`** (`BRepBuilderAPI_Sewing` + wasserdichte Solid-Rekonstruktion) und **`FeatureKind::RuledSurface`** (abwickelbare Regelflächen-Volumenkörper/-Schalen via `BRepOffsetAPI_ThruSections(ruled=true)`) durchgängig in Kernel, Core, PropertyManager, Web-Security und MCP `cad_add_feature`.
+- **Blechkonstruktion: 180°-Umschlag (`SheetHemSpec`) & Z-Abkröpfung (`SheetJogSpec`):**
+  - Vollständige 3D-B-Rep-Erzeugung und exakte DIN-6935-2D-Abwicklung (`FlatPattern2D`) mit Laser-DXF-/SVG-Biegelinien (`UMSCHLAG 180.0 deg` & doppelte `KROEPFUNG 1/2`-Biegelinien) in `sheet_metal.rs` und MCP `cad_sheet_metal`.
+- **Live-GPU-Class-A-Flächendiagnose (`DisplayMode::ZebraStripes` & `DisplayMode::CurvatureAnalysis`):**
+  - Hardware-WGSL-Fragment-Shader für Echtzeit-**Zebrastreifen** (`reflect(-v, n)` für $G^0/G^1/G^2$-Stetigkeitsprüfung) und **Krümmungsanalyse-Heatmap** (`dpdx(n)/dpdy(n)`), direkt umschaltbar in Heads-Up-Toolbar, Ansichts-Menü und Ribbon (naga-verifiziert).
+- **Verifikation:** Neue Engineering-Benchmark `bench24_v8_native_ap242_xcaf_pmi_surfacing_and_sheet_metal_hem_jog` sowie Kernel-Tests für XCAF-AP242-PMI, `knit_sew` & `make_ruled_surface`.
+
 ## [v7.3.0] - 2026-12-19
 
 ### Neu in v7.3.0 — Nichtlineare J2-Elastoplastizität & Mehrkörper-Baugruppen-Kontakt-FEM

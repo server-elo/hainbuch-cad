@@ -180,6 +180,42 @@ pub struct SheetHoleSpec {
     pub diameter_mm: f64,
 }
 
+/// Specification of a 180-degree folded sheet-metal safety Hem (Umschlag) along a base plate edge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetHemSpec {
+    /// Target base plate edge (must not conflict with an edge flange or jog on the same edge).
+    pub edge: FlangeEdge,
+    /// Folded return leg length in mm (typically 4*t .. 25 mm).
+    pub leg_length_mm: f64,
+    /// Clear gap between the folded return leg and base plate in mm (`0.0` = closed flat hem).
+    #[serde(default)]
+    pub gap_mm: f64,
+    /// Fold direction (`Up` or `Down`, default `Up`).
+    #[serde(default = "default_bend_direction")]
+    pub direction: BendDirection,
+}
+
+fn default_jog_angle_deg() -> f64 {
+    45.0
+}
+
+/// Specification of a Z-step sheet-metal Jog (Abkröpfung) along a base plate edge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetJogSpec {
+    /// Target base plate edge (must not conflict with an edge flange or hem on the same edge).
+    pub edge: FlangeEdge,
+    /// Vertical step offset height in mm.
+    pub offset_mm: f64,
+    /// Horizontal stepped flange run length after the angled riser in mm.
+    pub run_mm: f64,
+    /// Riser bend angle in degrees within `[20.0, 89.0]` (default `45.0`).
+    #[serde(default = "default_jog_angle_deg")]
+    pub angle_deg: f64,
+    /// Step direction (`Up` or `Down`, default `Up`).
+    #[serde(default = "default_bend_direction")]
+    pub direction: BendDirection,
+}
+
 /// Standard sheet-metal alloys for DIN 6935 shop-floor air-bending tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SheetMetalMaterial {
@@ -354,6 +390,8 @@ pub fn convert_solid_to_sheet_metal(
         base_width_mm,
         base_depth_mm,
         flanges: Vec::new(),
+        hems: Vec::new(),
+        jogs: Vec::new(),
         holes,
     })
 }
@@ -373,6 +411,12 @@ pub struct SheetMetalPart {
     /// Edge flanges attached to base plate edges (at most one per `FlangeEdge`).
     #[serde(default)]
     pub flanges: Vec<EdgeFlangeSpec>,
+    /// 180-degree folded safety Hems (Umschläge) attached to base plate edges.
+    #[serde(default)]
+    pub hems: Vec<SheetHemSpec>,
+    /// Z-step offset Jogs (Abkröpfungen) attached to base plate edges.
+    #[serde(default)]
+    pub jogs: Vec<SheetJogSpec>,
     /// Laser-cut through-holes on the base plate.
     #[serde(default)]
     pub holes: Vec<SheetHoleSpec>,
@@ -407,6 +451,8 @@ impl SheetMetalPart {
                     relief_depth_mm: None,
                 },
             ],
+            hems: Vec::new(),
+            jogs: Vec::new(),
             holes: vec![
                 SheetHoleSpec {
                     x_mm: -32.0,
@@ -607,6 +653,49 @@ pub fn validate_sheet_metal_part(part: &SheetMetalPart) -> Result<(), String> {
             FlangeEdge::NegX => ossb_nx = ossb,
             FlangeEdge::PosZ => ossb_pz = ossb,
             FlangeEdge::NegZ => ossb_nz = ossb,
+        }
+    }
+
+    for hem in &part.hems {
+        if !seen_edges.insert(hem.edge) {
+            return Err(format!(
+                "Umschlag (Hem) an {} kollidiert mit bestehender Kantenlasche/Abkroepfung",
+                hem.edge.label_de()
+            ));
+        }
+        if !is_pos_finite(hem.leg_length_mm) || hem.leg_length_mm < p.thickness_mm {
+            return Err(format!(
+                "Umschlag-Schenkellaenge an {} muss >= Blechdicke ({:.2} mm) sein",
+                hem.edge.label_de(),
+                p.thickness_mm
+            ));
+        }
+        if !is_nonneg_finite(hem.gap_mm) {
+            return Err(format!(
+                "Umschlag-Spalt an {} muss endlich und >= 0 sein",
+                hem.edge.label_de()
+            ));
+        }
+    }
+
+    for jog in &part.jogs {
+        if !seen_edges.insert(jog.edge) {
+            return Err(format!(
+                "Abkroepfung (Jog) an {} kollidiert mit bestehender Kantenlasche/Umschlag",
+                jog.edge.label_de()
+            ));
+        }
+        if !is_pos_finite(jog.offset_mm) || !is_pos_finite(jog.run_mm) {
+            return Err(format!(
+                "Abkroepfung an {} erfordert positive Hoehe (offset_mm) und Schenkellaenge (run_mm)",
+                jog.edge.label_de()
+            ));
+        }
+        if !jog.angle_deg.is_finite() || !(20.0..=89.0).contains(&jog.angle_deg) {
+            return Err(format!(
+                "Abkroepfungs-Winkel an {} muss in [20, 89] deg liegen",
+                jog.edge.label_de()
+            ));
         }
     }
 
@@ -1052,6 +1141,150 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
         })?;
     }
 
+    // Helper: local (u = outward from edge, v = bend direction) PlaneFrame for Hem / Jog extrusion
+    let edge_profile_frame = |edge: FlangeEdge, dir: BendDirection| -> (PlaneFrame, f64) {
+        let (origin_y, v_axis) = match dir {
+            BendDirection::Up => (0.0, [0.0, 1.0, 0.0]),
+            BendDirection::Down => (t, [0.0, -1.0, 0.0]),
+        };
+        match edge {
+            FlangeEdge::PosX => {
+                let span = (z_max_base - z_min_base).max(t);
+                let mid = 0.5 * (z_min_base + z_max_base);
+                let n = if dir == BendDirection::Up {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 0.0, -1.0]
+                };
+                (
+                    PlaneFrame {
+                        origin: [hx, origin_y, mid],
+                        u_axis: [1.0, 0.0, 0.0],
+                        v_axis,
+                        normal: n,
+                    },
+                    span,
+                )
+            }
+            FlangeEdge::NegX => {
+                let span = (z_max_base - z_min_base).max(t);
+                let mid = 0.5 * (z_min_base + z_max_base);
+                let n = if dir == BendDirection::Up {
+                    [0.0, 0.0, -1.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                (
+                    PlaneFrame {
+                        origin: [-hx, origin_y, mid],
+                        u_axis: [-1.0, 0.0, 0.0],
+                        v_axis,
+                        normal: n,
+                    },
+                    span,
+                )
+            }
+            FlangeEdge::PosZ => {
+                let span = (x_max_base - x_min_base).max(t);
+                let mid = 0.5 * (x_min_base + x_max_base);
+                let n = if dir == BendDirection::Up {
+                    [-1.0, 0.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                (
+                    PlaneFrame {
+                        origin: [mid, origin_y, hz],
+                        u_axis: [0.0, 0.0, 1.0],
+                        v_axis,
+                        normal: n,
+                    },
+                    span,
+                )
+            }
+            FlangeEdge::NegZ => {
+                let span = (x_max_base - x_min_base).max(t);
+                let mid = 0.5 * (x_min_base + x_max_base);
+                let n = if dir == BendDirection::Up {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [-1.0, 0.0, 0.0]
+                };
+                (
+                    PlaneFrame {
+                        origin: [mid, origin_y, -hz],
+                        u_axis: [0.0, 0.0, -1.0],
+                        v_axis,
+                        normal: n,
+                    },
+                    span,
+                )
+            }
+        }
+    };
+
+    // Build and fuse 3D 180-degree folded Hems (Umschlaege)
+    for hem in &part.hems {
+        let (frame, span) = edge_profile_frame(hem.edge, hem.direction);
+        let g_eff = hem.gap_mm.max(0.15 * t);
+        let r_in = 0.5 * g_eff;
+        let r_out = r_in + t;
+        let leg = hem.leg_length_mm.max(t);
+        let poly = [
+            [-0.1, 0.0],
+            [r_out, 0.0],
+            [r_out, 2.0 * t + g_eff],
+            [-leg, 2.0 * t + g_eff],
+            [-leg, t + g_eff],
+            [r_in, t + g_eff],
+            [r_in, t],
+            [-0.1, t],
+        ];
+        let hem_solid = BrepSolid::extrude_polygon(frame, &poly, span, true).map_err(|e| {
+            format!(
+                "3D-Umschlag (Hem) an {} fehlgeschlagen: {e}",
+                hem.edge.label_de()
+            )
+        })?;
+        solid = solid.fuse(&hem_solid).map_err(|e| {
+            format!(
+                "Boolean-Vereinigung des Umschlags {} fehlgeschlagen: {e}",
+                hem.edge.label_de()
+            )
+        })?;
+    }
+
+    // Build and fuse 3D Z-step Jogs (Abkroepfungen)
+    for jog in &part.jogs {
+        let (frame, span) = edge_profile_frame(jog.edge, jog.direction);
+        let th = jog.angle_deg.clamp(20.0, 89.0).to_radians();
+        let dx = jog.offset_mm / th.tan();
+        let h = jog.offset_mm;
+        let r = jog.run_mm;
+        let poly = [
+            [-0.1, 0.0],
+            [0.0, 0.0],
+            [dx, h],
+            [dx + r, h],
+            [dx + r, h + t],
+            [dx, h + t],
+            [0.0, t],
+            [-0.1, t],
+        ];
+        let jog_solid = BrepSolid::extrude_polygon(frame, &poly, span, true).map_err(|e| {
+            format!(
+                "3D-Abkroepfung (Jog) an {} fehlgeschlagen: {e}",
+                jog.edge.label_de()
+            )
+        })?;
+        solid = solid.fuse(&jog_solid).map_err(|e| {
+            format!(
+                "Boolean-Vereinigung der Abkroepfung {} fehlgeschlagen: {e}",
+                jog.edge.label_de()
+            )
+        })?;
+    }
+
     // Merge coplanar faces cleanly where possible while keeping solid integrity.
     if let Ok(unified) = solid.unify_same_domain() {
         let u_audit = unified.validate_geometry_report();
@@ -1105,11 +1338,33 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
     let hy = 0.5 * part.base_depth_mm;
     let map = EdgeFlangeMap::from_part(part);
 
-    // Base flat core bounds (between bend tangent lines).
-    let bx_pos = hx - map.pos_x.map_or(0.0, |f| f.ossb_mm);
-    let bx_neg = -hx + map.neg_x.map_or(0.0, |f| f.ossb_mm);
-    let by_pos = hy - map.pos_z.map_or(0.0, |f| f.ossb_mm);
-    let by_neg = -hy + map.neg_z.map_or(0.0, |f| f.ossb_mm);
+    // Extra DIN 6935 flat-pattern edge extensions from Hems (Umschlaege) and Jogs (Abkroepfungen)
+    let p_sm = &part.params;
+    let hem_for = |e: FlangeEdge| part.hems.iter().find(|h| h.edge == e).copied();
+    let jog_for = |e: FlangeEdge| part.jogs.iter().find(|j| j.edge == e).copied();
+    let extra_add_for = |e: FlangeEdge| -> f64 {
+        if let Some(h) = hem_for(e) {
+            hem_flat_addition_mm(p_sm.thickness_mm, h.leg_length_mm, p_sm.k_factor)
+        } else if let Some(j) = jog_for(e) {
+            let dx = j.offset_mm / j.angle_deg.clamp(20.0, 89.0).to_radians().tan();
+            dx + j.run_mm
+                + jog_flat_addition_mm(
+                    p_sm.thickness_mm,
+                    j.offset_mm,
+                    j.angle_deg,
+                    p_sm.bend_radius_mm,
+                    p_sm.k_factor,
+                )
+        } else {
+            0.0
+        }
+    };
+
+    // Base flat core bounds (between bend tangent lines), extended cleanly for Hem/Jog edges.
+    let bx_pos = hx - map.pos_x.map_or(0.0, |f| f.ossb_mm) + extra_add_for(FlangeEdge::PosX);
+    let bx_neg = -hx + map.neg_x.map_or(0.0, |f| f.ossb_mm) - extra_add_for(FlangeEdge::NegX);
+    let by_pos = hy - map.pos_z.map_or(0.0, |f| f.ossb_mm) + extra_add_for(FlangeEdge::PosZ);
+    let by_neg = -hy + map.neg_z.map_or(0.0, |f| f.ossb_mm) - extra_add_for(FlangeEdge::NegZ);
 
     let core_w = bx_pos - bx_neg;
     let core_h = by_pos - by_neg;
@@ -1439,6 +1694,87 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             bend_allowance_mm: fz.ba_mm,
             bend_deduction_mm: fz.bd_mm,
             label: make_label(&fz),
+        });
+    }
+
+    // Emit DIN 6935 press-brake bend lines for Hems (180 deg Umschlag) & Jogs (double bend Abkroepfung)
+    for hem in &part.hems {
+        let r_hem = 0.5 * hem.gap_mm.max(0.2 * p_sm.thickness_mm);
+        let ba = PI * (r_hem + p_sm.k_factor * p_sm.thickness_mm);
+        let (start, end) = match hem.edge {
+            FlangeEdge::PosX => ([hx, -hy], [hx, hy]),
+            FlangeEdge::NegX => ([-hx, -hy], [-hx, hy]),
+            FlangeEdge::PosZ => ([-hx, hy], [hx, hy]),
+            FlangeEdge::NegZ => ([-hx, -hy], [hx, -hy]),
+        };
+        bend_lines.push(BendLine2D {
+            start,
+            end,
+            angle_deg: 180.0,
+            inner_radius_mm: r_hem,
+            direction: hem.direction,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: 0.0,
+            label: format!(
+                "UMSCHLAG {} 180.0 deg L={:.1}",
+                hem.direction.dxf_keyword(),
+                hem.leg_length_mm
+            ),
+        });
+    }
+    for jog in &part.jogs {
+        let ba = bend_allowance_mm(
+            jog.angle_deg,
+            p_sm.bend_radius_mm,
+            p_sm.thickness_mm,
+            p_sm.k_factor,
+        );
+        let bd = bend_deduction_mm(
+            jog.angle_deg,
+            p_sm.bend_radius_mm,
+            p_sm.thickness_mm,
+            p_sm.k_factor,
+        );
+        let slant = jog.offset_mm / jog.angle_deg.clamp(20.0, 89.0).to_radians().sin();
+        let opp_dir = match jog.direction {
+            BendDirection::Up => BendDirection::Down,
+            BendDirection::Down => BendDirection::Up,
+        };
+        let (s1, e1, s2, e2) = match jog.edge {
+            FlangeEdge::PosX => ([hx, -hy], [hx, hy], [hx + slant, -hy], [hx + slant, hy]),
+            FlangeEdge::NegX => ([-hx, -hy], [-hx, hy], [-hx - slant, -hy], [-hx - slant, hy]),
+            FlangeEdge::PosZ => ([-hx, hy], [hx, hy], [-hx, hy + slant], [hx, hy + slant]),
+            FlangeEdge::NegZ => ([-hx, -hy], [hx, -hy], [-hx, -hy - slant], [hx, -hy - slant]),
+        };
+        bend_lines.push(BendLine2D {
+            start: s1,
+            end: e1,
+            angle_deg: jog.angle_deg,
+            inner_radius_mm: p_sm.bend_radius_mm,
+            direction: jog.direction,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: bd,
+            label: format!(
+                "KROEPFUNG 1 {} {:.1} deg H={:.1}",
+                jog.direction.dxf_keyword(),
+                jog.angle_deg,
+                jog.offset_mm
+            ),
+        });
+        bend_lines.push(BendLine2D {
+            start: s2,
+            end: e2,
+            angle_deg: jog.angle_deg,
+            inner_radius_mm: p_sm.bend_radius_mm,
+            direction: opp_dir,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: bd,
+            label: format!(
+                "KROEPFUNG 2 {} {:.1} deg H={:.1}",
+                opp_dir.dxf_keyword(),
+                jog.angle_deg,
+                jog.offset_mm
+            ),
         });
     }
 
@@ -1914,6 +2250,8 @@ mod tests {
                 relief_width_mm: None,
                 relief_depth_mm: None,
             }],
+            hems: vec![],
+            jogs: vec![],
             holes: vec![],
         };
 
@@ -2020,6 +2358,8 @@ mod tests {
                     relief_depth_mm: None,
                 },
             ],
+            hems: vec![],
+            jogs: vec![],
             holes: vec![SheetHoleSpec {
                 x_mm: 0.0,
                 z_mm: 0.0,
@@ -2219,6 +2559,8 @@ mod tests {
                     base_width_mm: base_w,
                     base_depth_mm: base_d,
                     flanges,
+                    hems: vec![],
+                    jogs: vec![],
                     holes: vec![],
                 };
                 let fp = compute_flat_pattern(&part).expect("valid flat pattern");
@@ -2269,6 +2611,8 @@ mod tests {
                 relief_width_mm: None,
                 relief_depth_mm: None,
             }],
+            hems: vec![],
+            jogs: vec![],
             holes: vec![],
         };
         let solid = build_bent_3d_solid(&down_part).expect("downward 3D solid");

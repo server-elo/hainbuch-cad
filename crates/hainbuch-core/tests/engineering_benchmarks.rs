@@ -1958,3 +1958,141 @@ fn bench23_elastoplastic_j2_and_multibody_contact_fem() {
     );
     assert!(contact.mean_contact_pressure_mpa > 20.0);
 }
+
+#[test]
+fn bench24_v8_native_ap242_xcaf_pmi_surfacing_and_sheet_metal_hem_jog() {
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi, generate_drawing, DatumTag, DrawingDocument, GdtCallout,
+        GdtSymbol,
+    };
+    use hainbuch_core::sheet_metal::{
+        build_bent_3d_solid, compute_flat_pattern, export_flat_pattern_dxf, BendDirection,
+        FlangeEdge, SheetHemSpec, SheetJogSpec, SheetMetalParams, SheetMetalPart,
+    };
+
+    // 1. Native OCCT XCAFDoc_DimTolTool STEP AP242 Semantic PMI Export (real STEP DATA entities!)
+    let mut doc = PartDocument::empty("Bench24_Ruled_Knit_PMI");
+    let loop_a = vec![
+        [-25.0, 0.0, -20.0],
+        [25.0, 0.0, -20.0],
+        [25.0, 0.0, 20.0],
+        [-25.0, 0.0, 20.0],
+    ];
+    let loop_b = vec![
+        [-15.0, 30.0, -12.0],
+        [15.0, 30.0, -12.0],
+        [15.0, 30.0, 12.0],
+        [-15.0, 30.0, 12.0],
+    ];
+    doc.add_ruled_surface("Regelflaeche_Konus", loop_a, loop_b, 0.0);
+    doc.add_surface_knit("Flaechen_Knit", 1e-3);
+    let out = doc.rebuild(0.35);
+    assert!(
+        out.diagnostics
+            .iter()
+            .all(|d| d.severity != hainbuch_core::Severity::Error),
+        "RuledSurface + SurfaceKnit errors: {:?}",
+        out.diagnostics
+    );
+    let solid = out.solid.as_ref().expect("valid ruled+sewn solid");
+    // Exact frustum volume: 30/3 * (2000 + 720 + sqrt(2000*720)) = 10 * (2720 + 1200) = 39,200 mm^3
+    assert!(
+        (out.mass_props.volume_mm3 - 39_200.0).abs() < 80.0,
+        "Expected exact ruled frustum volume 39200 mm^3, got {:.1}",
+        out.mass_props.volume_mm3
+    );
+
+    let mut dcfg = DrawingDocument {
+        title: "Bench24_PMI_Adapter".into(),
+        ..Default::default()
+    };
+    dcfg.datum_tags.push(DatumTag {
+        letter: "A".into(),
+        x_mm: 80.0,
+        y_mm: 120.0,
+    });
+    dcfg.gdt_callouts.push(GdtCallout {
+        symbol: GdtSymbol::Flatness,
+        tolerance_mm: 0.02,
+        datum: String::new(),
+        note: "Basisflaeche".into(),
+    });
+    dcfg.gdt_callouts.push(GdtCallout {
+        symbol: GdtSymbol::Perpendicularity,
+        tolerance_mm: 0.05,
+        datum: "A".into(),
+        note: "Seitenflaeche zu A".into(),
+    });
+    let drw = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &dcfg,
+    );
+    let step_path = std::env::temp_dir().join(format!(
+        "hainbuch_bench24_xcaf_pmi_{}.step",
+        std::process::id()
+    ));
+    export_step_ap242_with_pmi(solid, &drw, &step_path).expect("native XCAF AP242 PMI export");
+    let step_txt = std::fs::read_to_string(&step_path).expect("read AP242 PMI step");
+    assert!(
+        step_txt.contains("FLATNESS_TOLERANCE") || step_txt.contains("GEOMETRIC_TOLERANCE"),
+        "STEP AP242 DATA must contain native ISO 10303-242 geometric tolerance entity"
+    );
+    assert!(
+        step_txt.contains("PERPENDICULARITY_TOLERANCE") || step_txt.contains("DATUM"),
+        "STEP AP242 DATA must contain native ISO 10303-242 datum/perpendicularity entity"
+    );
+    let _ = std::fs::remove_file(&step_path);
+    let _ = std::fs::remove_file(step_path.with_extension("pmi.json"));
+
+    // 2. Sheet-Metal Hem (180-deg Umschlag) + Jog (Z-step Abkroepfung): 3D B-Rep + DIN 6935 Flat Pattern DXF
+    let sm = SheetMetalPart {
+        name: "Blech_Umschlag_Abkroepfung".into(),
+        params: SheetMetalParams {
+            thickness_mm: 2.0,
+            bend_radius_mm: 2.0,
+            k_factor: 0.44,
+            relief_width_mm: 2.0,
+            relief_depth_mm: 2.0,
+        },
+        base_width_mm: 100.0,
+        base_depth_mm: 60.0,
+        flanges: vec![],
+        hems: vec![SheetHemSpec {
+            edge: FlangeEdge::NegX,
+            leg_length_mm: 12.0,
+            gap_mm: 0.5,
+            direction: BendDirection::Up,
+        }],
+        jogs: vec![SheetJogSpec {
+            edge: FlangeEdge::PosX,
+            offset_mm: 10.0,
+            run_mm: 20.0,
+            angle_deg: 45.0,
+            direction: BendDirection::Up,
+        }],
+        holes: vec![],
+    };
+    let sm_solid = build_bent_3d_solid(&sm).expect("3D sheet metal solid with Hem + Jog");
+    assert!(sm_solid.validate_geometry_report().is_valid);
+    let sm_mp = sm_solid.mass_properties();
+    // Baseplate height is 2 mm, Jog raises top to 10 + 2 = 12 mm!
+    assert!(
+        sm_mp.bbox_max[1] > 11.5 && sm_mp.bbox_max[1] < 12.5,
+        "Expected 12 mm jogged height, got {:.2} mm",
+        sm_mp.bbox_max[1]
+    );
+    let fp = compute_flat_pattern(&sm).expect("DIN 6935 flat pattern for Hem + Jog");
+    assert!(
+        fp.flat_width_mm > 130.0,
+        "Expected unfolded blank width > 130 mm (100 base + hem + jog), got {:.2} mm",
+        fp.flat_width_mm
+    );
+    // 1 Hem bend line (180 deg) + 2 Jog bend lines (45 deg up + 45 deg down) = 3 bend lines
+    assert_eq!(fp.bend_lines.len(), 3);
+    let dxf = export_flat_pattern_dxf(&fp);
+    assert!(dxf.contains("UMSCHLAG") && dxf.contains("KROEPFUNG"));
+}

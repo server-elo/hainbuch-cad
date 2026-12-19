@@ -286,3 +286,16 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - Offizielle NAFEMS-Verifikations-Benchmarks (`bench18` Thermik/Robin-Konvektion/Thermo-Mechanik & `bench19` `Tet10`-Timoshenko-Kragträger + Euler-Bernoulli-Modalanalyse).
 - **Release 7.0.0 – Live-AI-Bridge (`--connect`), 3MF, URDF-Robotik, Stufenschnitte/Bruchansichten & STEP AP242 PMI:**
   - `hainbuch-mcp --connect [PATH]` für unmittelbare Echtzeit-Kopplung mit der Desktop-App, normkonformer **3MF**-OPC-ZIP-Export, ROS/MuJoCo/Isaac-**URDF**-Export aus gelösten 6-DOF-Baugruppen, **Stufenschnitte (`STUFENSCHNITT`)** & **Bruchansichten (`BRUCHANSICHT`)** in SVG/PDF/DXF sowie echter **STEP-AP242 (`AP242DIS`) + ISO-16792-PMI**-Export (`bench20`).
+
+---
+
+## Releases 7.1.0 – 8.0.0 – Tier-1-Industrie-CAD-Vollendung *(Umgesetzt)*
+
+- **Release 7.1.0 – 3D-Assoziative Zeichnungsmaße, Auto-Mittellinien/Lochkreise & ISO-2553-Schweißsymbole:**
+  - Verankerte `AssociativeDimTarget`-Maße (`BboxSpan`, `CylinderDiameter`, `FaceToFaceDistance` + automatisches Update / `[VERWAIST]`-Erkennung), automatische ISO-128-Mittellinien & Lochkreise (`LK Ø... (Nx)`), vollständige ISO-2553-Schweißsymbole (`WeldSymbolCallout`) in SVG/PDF/DXF/MCP (`bench21`).
+- **Release 7.2.0 – Interaktives 3D-Baugruppen-Mate-Picking & Baugruppen-Konfigurationen:**
+  - Exaktes Möller-Trumbore-3D-Flächen-Picking (`pick_assembly_face_ray`) mit intelligenter Mate-Ableitung (`infer_mate_from_picked_faces`) direkt im Hardware-Baugruppen-Viewport und benannte Baugruppen-Varianten (`AssemblyConfiguration`) in Core, Desktop-UI & MCP (`bench22`).
+- **Release 7.3.0 – Nichtlineare J2-Elastoplastizität & Mehrkörper-Baugruppen-Kontakt-FEM:**
+  - 3D-Elastoplastizitäts-Solver (`solve_elastoplastic_fem`, `run_elastoplastic_analysis`) mit Simo-Hughes-Radial-Return, konsistenter algorithmischer Tangente $D_{\text{alg}}$, RCM-Sparse-$LDL^T$-Faktor-Wiederverwendung und Newton-Raphson Load-Stepping sowie Mehrkörper-Kontakt-FEM (`Bonded` & Active-Set `FrictionlessCompressionOnly` + Schrauben-Vorspannkraft, `bench23`).
+- **Release 8.0.0 – Natives OCCT XCAF STEP-AP242 Semantic PMI, Surfacing (`SurfaceKnit`/`RuledSurface`), Blech-Hem/-Jog & Live-GPU-Zebra-/Krümmungsshader:**
+  - Echte ISO-10303-242-Semantik-Entities (`FLATNESS_TOLERANCE`, `PERPENDICULARITY_TOLERANCE`, `DATUM`) via `XCAFDoc_DimTolTool` + `STEPCAFControl_Writer::SetDimTolMode(true)`, parametrisches `SurfaceKnit` & `RuledSurface`, 3D+2D DIN-6935 Blech-Umschlag (`SheetHemSpec`) & Z-Abkröpfung (`SheetJogSpec`) sowie Echtzeit-GPU-**Zebrastreifen** (`DisplayMode::ZebraStripes`) & **Krümmungsanalyse** (`DisplayMode::CurvatureAnalysis`, naga-verifiziert, `bench24`).

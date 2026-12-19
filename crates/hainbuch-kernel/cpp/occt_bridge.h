@@ -25,6 +25,8 @@ struct DeepHealFfiResult;
 struct FaceHistoryEntryFfi;
 struct ShapeHistoryFfi;
 struct EdgeAdjacencyFfi;
+struct PmiDatumFfi;
+struct PmiGdtFfi;
 
 struct FaceHistoryRecordCpp {
     uint32_t out_face_id = 0;
@@ -202,6 +204,13 @@ std::unique_ptr<ShapeHandle> thicken_face_shape(
 
 std::unique_ptr<ShapeHandle> make_fill_boundary_patch(
     rust::Slice<const double> flat_xyz,
+    double thickness_mm);
+std::unique_ptr<ShapeHandle> knit_sew_shape(
+    const ShapeHandle& shape,
+    double tolerance_mm);
+std::unique_ptr<ShapeHandle> make_ruled_surface_solid(
+    rust::Slice<const double> loop_a_xyz,
+    rust::Slice<const double> loop_b_xyz,
     double thickness_mm);
 
 std::unique_ptr<ShapeHandle> make_loft_circles(
@@ -391,6 +400,12 @@ struct AssemblyStepBuilder {
 
 void export_step_file(const ShapeHandle& shape, rust::Str path);
 void export_step_ap242_file(const ShapeHandle& shape, rust::Str path);
+void export_step_ap242_semantic_pmi_file(
+    const ShapeHandle& shape,
+    rust::Str path,
+    rust::Str part_name,
+    rust::Slice<const PmiGdtFfi> gdts,
+    rust::Slice<const PmiDatumFfi> datums);
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name);
 void add_assembly_step_part(
     AssemblyStepBuilder& builder,

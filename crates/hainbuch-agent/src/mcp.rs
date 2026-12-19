@@ -564,7 +564,10 @@ fn add_feature_schema_properties() -> Value {
         "emboss": { "type": "boolean", "default": false, "description": "true = raised 3D emboss, false = cut 3D engrave" },
         "plane_feature_id": { "type": "integer", "description": "Optional RefPlane feature ID for type='text_engrave'" },
         "both_sides": { "type": "boolean", "default": false, "description": "Symmetric thickening on both sides for type='thicken_surface'" },
-        "boundary_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Closed 3D boundary loop points [[x,y,z], ...] for type='fill_patch'" }
+        "boundary_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Closed 3D boundary loop points [[x,y,z], ...] for type='fill_patch'" },
+        "tolerance_mm": { "type": "number", "default": 0.001, "description": "Sewing tolerance in mm for type='surface_knit'" },
+        "loop_a_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "First closed 3D profile loop [[x,y,z], ...] for type='ruled_surface'" },
+        "loop_b_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Second closed 3D profile loop [[x,y,z], ...] for type='ruled_surface'" }
     });
     if let Value::Object(m) = core_props {
         props.extend(m);
@@ -713,7 +716,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], surface_knit [BRepBuilderAPI_Sewing watertight stitch], ruled_surface [developable ruled solid/shell between two 3D loops], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -1236,7 +1239,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_sheet_metal",
-            "description": "Create or add a parametric DIN 6935 sheet-metal part (Blechbauteil) with true 3D bent flanges and laser-cut holes, compute its exact 2D FlatPattern2D unfolding (bend allowance/deduction, bend lines, blank area), and optionally export industrial Laser-DXF (CUT_OUTER, CUT_HOLES, BEND_UP, BEND_DOWN, BEND_TEXT) and SVG.",
+            "description": "Create or add a parametric DIN 6935 sheet-metal part (Blechbauteil) with true 3D bent edge flanges, 180-degree folded safety Hems (Umschlag), Z-step Jogs (Abkroepfung), and laser-cut holes, compute its exact 2D FlatPattern2D unfolding (bend allowance/deduction, bend lines, blank area), and optionally export industrial Laser-DXF (CUT_OUTER, CUT_HOLES, BEND_UP, BEND_DOWN, BEND_TEXT) and SVG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1274,6 +1277,35 @@ pub fn tool_definitions() -> Value {
                                 "x_mm": { "type": "number" },
                                 "z_mm": { "type": "number" },
                                 "diameter_mm": { "type": "number" }
+                            }
+                        }
+                    },
+                    "hems": {
+                        "type": "array",
+                        "description": "180-degree folded safety Hems (Umschlaege) along free base edges",
+                        "items": {
+                            "type": "object",
+                            "required": ["edge", "leg_length_mm"],
+                            "properties": {
+                                "edge": { "type": "string", "enum": ["pos_x", "neg_x", "pos_z", "neg_z"] },
+                                "leg_length_mm": { "type": "number" },
+                                "gap_mm": { "type": "number", "default": 0.0 },
+                                "direction": { "type": "string", "enum": ["up", "down"], "default": "up" }
+                            }
+                        }
+                    },
+                    "jogs": {
+                        "type": "array",
+                        "description": "Z-step offset Jogs (Abkroepfungen) along free base edges",
+                        "items": {
+                            "type": "object",
+                            "required": ["edge", "offset_mm", "run_mm"],
+                            "properties": {
+                                "edge": { "type": "string", "enum": ["pos_x", "neg_x", "pos_z", "neg_z"] },
+                                "offset_mm": { "type": "number" },
+                                "run_mm": { "type": "number" },
+                                "angle_deg": { "type": "number", "default": 45.0 },
+                                "direction": { "type": "string", "enum": ["up", "down"], "default": "up" }
                             }
                         }
                     },

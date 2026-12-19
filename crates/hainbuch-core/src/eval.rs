@@ -3695,6 +3695,40 @@ impl EvalState {
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
+            FeatureKind::SurfaceKnit { tolerance_mm } => {
+                if !tolerance_mm.is_finite() || *tolerance_mm < 1e-6 || *tolerance_mm > 10.0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "SurfaceKnit Toleranz muss endlich und in [1e-6, 10.0] mm liegen",
+                    ));
+                } else if let Some(ref solid) = self.current_solid {
+                    match solid.knit_sew(*tolerance_mm) {
+                        Ok(sewn) => self.set_solid(Some(sewn)),
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "SurfaceKnit erfordert einen bestehenden Grundkoerper",
+                    ));
+                }
+            }
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                thickness_mm,
+            } => match BrepSolid::make_ruled_surface(loop_a_3d, loop_b_3d, *thickness_mm) {
+                Ok(ruled) => {
+                    self.apply_boolean_or_restore(feat.id, ruled, false);
+                }
+                Err(e) => self
+                    .diagnostics
+                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+            },
             FeatureKind::SheetBaseFlange {
                 base_width_mm,
                 base_depth_mm,
@@ -3706,6 +3740,8 @@ impl EvalState {
                     base_width_mm: *base_width_mm,
                     base_depth_mm: *base_depth_mm,
                     flanges: Vec::new(),
+                    hems: Vec::new(),
+                    jogs: Vec::new(),
                     holes: Vec::new(),
                 };
                 match crate::sheet_metal::build_bent_3d_solid(&sm) {

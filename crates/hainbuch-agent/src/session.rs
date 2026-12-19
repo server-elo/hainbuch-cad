@@ -21,7 +21,8 @@ use hainbuch_core::library::{builtin_library, insert_library_item};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, BendDirection,
-    EdgeFlangeSpec, FlangeEdge, SheetHoleSpec, SheetMetalParams, SheetMetalPart,
+    EdgeFlangeSpec, FlangeEdge, SheetHemSpec, SheetHoleSpec, SheetJogSpec, SheetMetalParams,
+    SheetMetalPart,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::{
@@ -2866,8 +2867,47 @@ impl AgentSession {
                     thickness_mm,
                 })
             }
+            "surface_knit" | "knit_surface" => {
+                let tolerance_mm = args
+                    .get("tolerance_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1e-3);
+                Ok(FeatureKind::SurfaceKnit { tolerance_mm })
+            }
+            "ruled_surface" => {
+                let parse_loop = |field: &str| -> Result<Vec<[f64; 3]>, String> {
+                    let arr = args
+                        .get(field)
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| format!("ruled_surface requires '{field}' array of [x,y,z]"))?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, pt) in arr.iter().enumerate() {
+                        let c = pt
+                            .as_array()
+                            .filter(|a| a.len() == 3)
+                            .ok_or_else(|| format!("{field}[{i}] must be [x,y,z]"))?;
+                        out.push([
+                            c[0].as_f64().ok_or_else(|| format!("{field}[{i}][0] numeric"))?,
+                            c[1].as_f64().ok_or_else(|| format!("{field}[{i}][1] numeric"))?,
+                            c[2].as_f64().ok_or_else(|| format!("{field}[{i}][2] numeric"))?,
+                        ]);
+                    }
+                    Ok(out)
+                };
+                let loop_a_3d = parse_loop("loop_a_3d")?;
+                let loop_b_3d = parse_loop("loop_b_3d")?;
+                let thickness_mm = args
+                    .get("thickness_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                Ok(FeatureKind::RuledSurface {
+                    loop_a_3d,
+                    loop_b_3d,
+                    thickness_mm,
+                })
+            }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface"
             )),
         }
     }
@@ -6271,6 +6311,8 @@ impl AgentSession {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(60.0),
                 flanges: Vec::new(),
+                hems: Vec::new(),
+                jogs: Vec::new(),
                 holes: Vec::new(),
             }
         };
@@ -6355,6 +6397,70 @@ impl AgentSession {
                 });
             }
             part.holes = parsed_holes;
+        }
+
+        if let Some(hems_arr) = args.get("hems").and_then(|v| v.as_array()) {
+            let mut parsed_hems = Vec::with_capacity(hems_arr.len());
+            for (idx, h) in hems_arr.iter().enumerate() {
+                let edge_str = h.get("edge").and_then(|v| v.as_str()).unwrap_or("pos_x");
+                let edge = match parse_flange_edge(edge_str) {
+                    Ok(e) => e,
+                    Err(e) => return ToolResult::err(format!("hems[{idx}]: {e}"), json!({})),
+                };
+                let Some(leg_length_mm) = h.get("leg_length_mm").and_then(|v| v.as_f64()) else {
+                    return ToolResult::err(
+                        format!("hems[{idx}] requires numeric 'leg_length_mm'"),
+                        json!({}),
+                    );
+                };
+                let gap_mm = h.get("gap_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dir_str = h.get("direction").and_then(|v| v.as_str()).unwrap_or("up");
+                let direction = match parse_bend_direction(dir_str) {
+                    Ok(d) => d,
+                    Err(e) => return ToolResult::err(format!("hems[{idx}]: {e}"), json!({})),
+                };
+                parsed_hems.push(SheetHemSpec {
+                    edge,
+                    leg_length_mm,
+                    gap_mm,
+                    direction,
+                });
+            }
+            part.hems = parsed_hems;
+        }
+
+        if let Some(jogs_arr) = args.get("jogs").and_then(|v| v.as_array()) {
+            let mut parsed_jogs = Vec::with_capacity(jogs_arr.len());
+            for (idx, j) in jogs_arr.iter().enumerate() {
+                let edge_str = j.get("edge").and_then(|v| v.as_str()).unwrap_or("pos_x");
+                let edge = match parse_flange_edge(edge_str) {
+                    Ok(e) => e,
+                    Err(e) => return ToolResult::err(format!("jogs[{idx}]: {e}"), json!({})),
+                };
+                let (Some(offset_mm), Some(run_mm)) = (
+                    j.get("offset_mm").and_then(|v| v.as_f64()),
+                    j.get("run_mm").and_then(|v| v.as_f64()),
+                ) else {
+                    return ToolResult::err(
+                        format!("jogs[{idx}] requires numeric 'offset_mm' and 'run_mm'"),
+                        json!({}),
+                    );
+                };
+                let angle_deg = j.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(45.0);
+                let dir_str = j.get("direction").and_then(|v| v.as_str()).unwrap_or("up");
+                let direction = match parse_bend_direction(dir_str) {
+                    Ok(d) => d,
+                    Err(e) => return ToolResult::err(format!("jogs[{idx}]: {e}"), json!({})),
+                };
+                parsed_jogs.push(SheetJogSpec {
+                    edge,
+                    offset_mm,
+                    run_mm,
+                    angle_deg,
+                    direction,
+                });
+            }
+            part.jogs = parsed_jogs;
         }
 
         let flat_pattern = match compute_flat_pattern(&part) {
@@ -7822,6 +7928,10 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         }
         (FeatureKind::ThickenSurface { both_sides, .. }, "both_sides") => *both_sides = as_bool()?,
         (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = as_f64()?,
+        (FeatureKind::SurfaceKnit { tolerance_mm }, "tolerance_mm") => *tolerance_mm = as_f64()?,
+        (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => {
+            *thickness_mm = as_f64()?
+        }
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = as_f64()?
         }
