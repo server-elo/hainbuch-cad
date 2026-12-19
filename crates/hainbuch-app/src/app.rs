@@ -2,7 +2,7 @@
 //! Delegates cleanly to modular subsystems: `document`, `viewport`, `commands`, `ui`, and `workspaces`.
 
 use crate::commands::sketch_cmd::toggle_construction_for_entities;
-use crate::commands::{PendingFeatureCmd, PendingFeatureType, SketchTool};
+use crate::commands::{HolePickStage, PendingFeatureCmd, PendingFeatureType, SketchTool};
 use crate::document::{
     autosave, commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo,
     inspect_pdm_for_file, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
@@ -1269,7 +1269,8 @@ impl HainbuchCadApp {
 
         let needs_solid = matches!(
             cmd_type,
-            PendingFeatureType::DeleteFace
+            PendingFeatureType::HoleWizard
+                | PendingFeatureType::DeleteFace
                 | PendingFeatureType::MoveFace
                 | PendingFeatureType::SplitFace
                 | PendingFeatureType::DeepHeal
@@ -1299,11 +1300,29 @@ impl HainbuchCadApp {
             self.ctrl.solid.as_ref(),
             Some(&self.ctrl.mesh),
         );
-        self.status_toast = format!(
-            "{} im PropertyManager geoeffnet - Vorschau pruefen & mit OK bestaetigen",
-            cmd_type.title_de()
-        );
+        self.status_toast = match cmd.hole_pick_stage {
+            Some(HolePickStage::SelectFace) => {
+                self.selection.selected_faces.clear();
+                self.selection.selected_edges.clear();
+                "Bohrung Schritt 1/2: Bitte zuerst eine ebene 3D-Flaeche im Viewport anklicken"
+                    .to_string()
+            }
+            Some(HolePickStage::PlacePoint { face_id }) => {
+                self.selection.selected_faces = vec![face_id];
+                self.selection.selected_edges.clear();
+                format!(
+                    "Bohrung Schritt 2/2: Flaeche F{face_id} gewaehlt - jetzt Punkt mit der Maus anklicken"
+                )
+            }
+            _ => format!(
+                "{} im PropertyManager geoeffnet - Vorschau pruefen & mit OK bestaetigen",
+                cmd_type.title_de()
+            ),
+        };
         self.panels.show_property_manager = true;
+        if self.panels.unified_left_tabs {
+            self.panels.select_left_tab(LeftManagerTab::PropertyManager);
+        }
         self.pending_cmd = Some(cmd);
     }
 
@@ -2639,6 +2658,12 @@ impl HainbuchCadApp {
                 let mut sketch_cursor_hover: Option<(Pos2, SketchPlaneHover)> = None;
                 let mut sketch_pick_plane: Option<PlaneTarget> = None;
                 let mut sketch_pick_face: Option<u32> = None;
+                let mut hole_cursor_badge: Option<(Pos2, String, Color32)> = None;
+                let active_hole_stage = if !picking_plane_mode && self.tool != ViewportTool::Measure {
+                    self.pending_cmd.as_ref().and_then(|c| c.hole_pick_stage)
+                } else {
+                    None
+                };
 
                 if let Some(pos) = response.hover_pos() {
                     if rect.contains(pos) && self.marquee_start.is_none() {
@@ -2702,6 +2727,207 @@ impl HainbuchCadApp {
                                 }
                             }
                             sketch_cursor_hover = hover_res.map(|h| (pos, h));
+                        } else if let Some(hole_stage) = active_hole_stage {
+                            let alt_mod = ui.input(|i| i.modifiers.alt);
+                            let mesh_hit = pick_mesh_bvh(
+                                &display_mesh,
+                                &self.bvh,
+                                &self.camera,
+                                u,
+                                v,
+                                rect.width(),
+                                rect.height(),
+                                false,
+                                SelectionFilter::FacesOnly,
+                            );
+                            self.hover_plane = None;
+                            self.selection.hover_edge = 0;
+
+                            match hole_stage {
+                                HolePickStage::SelectFace => {
+                                    if let Some(ref mut cmd) = self.pending_cmd {
+                                        cmd.hole_hover_world = None;
+                                    }
+                                    if let Some(hit) = mesh_hit {
+                                        self.cursor_world_pos = Some(hit.hit_point.to_array());
+                                        if let Some(fid) = hit.face_id {
+                                            if let Some(fm) =
+                                                display_mesh.faces.iter().find(|f| f.id == fid)
+                                            {
+                                                if fm.is_planar {
+                                                    self.selection.hover_face = fid;
+                                                    hole_cursor_badge = Some((
+                                                        pos,
+                                                        format!(
+                                                            "Planflaeche F{fid} - Klicken fuer Bohrung"
+                                                        ),
+                                                        CAD_GREEN,
+                                                    ));
+                                                    if response
+                                                        .clicked_by(egui::PointerButton::Primary)
+                                                    {
+                                                        let fm_cl = fm.clone();
+                                                        if let Some(ref mut cmd) = self.pending_cmd
+                                                        {
+                                                            match cmd.select_hole_face(&fm_cl) {
+                                                                Ok(msg) => {
+                                                                    self.selected_plane = None;
+                                                                    self.selection.selected_faces =
+                                                                        vec![fid];
+                                                                    self.selection
+                                                                        .selected_edges
+                                                                        .clear();
+                                                                    self.status_toast = msg;
+                                                                }
+                                                                Err(err) => {
+                                                                    self.status_toast = err;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.selection.hover_face = 0;
+                                                    hole_cursor_badge = Some((
+                                                        pos,
+                                                        format!(
+                                                            "F{fid} nicht planar - ebene Flaeche waehlen"
+                                                        ),
+                                                        CAD_MUTED,
+                                                    ));
+                                                    if response
+                                                        .clicked_by(egui::PointerButton::Primary)
+                                                    {
+                                                        self.status_toast = format!(
+                                                            "Flaeche F{fid} ist nicht planar - bitte eine ebene 3D-Flaeche anklicken."
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        self.selection.hover_face = 0;
+                                    }
+                                }
+                                HolePickStage::PlacePoint { face_id }
+                                | HolePickStage::PointPlaced { face_id } => {
+                                    let frame_opt = self
+                                        .pending_cmd
+                                        .as_ref()
+                                        .and_then(|c| c.hole_plane_frame());
+                                    let hit_world: Option<[f32; 3]> =
+                                        if let Some(hit) = mesh_hit {
+                                            if hit.face_id == Some(face_id) {
+                                                Some(hit.hit_point.to_array())
+                                            } else {
+                                                frame_opt.and_then(|fr| {
+                                                    let (ro, rd) = self
+                                                        .camera
+                                                        .screen_ray(u, v, aspect_hover);
+                                                    let n = Vec3::new(
+                                                        fr.normal[0] as f32,
+                                                        fr.normal[1] as f32,
+                                                        fr.normal[2] as f32,
+                                                    );
+                                                    let o = Vec3::new(
+                                                        fr.origin[0] as f32,
+                                                        fr.origin[1] as f32,
+                                                        fr.origin[2] as f32,
+                                                    );
+                                                    let denom = rd.dot(n);
+                                                    if denom.abs() > 1e-5 {
+                                                        let t = (o - ro).dot(n) / denom;
+                                                        (t > 0.0).then_some((ro + rd * t).to_array())
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            }
+                                        } else {
+                                            frame_opt.and_then(|fr| {
+                                                let (ro, rd) =
+                                                    self.camera.screen_ray(u, v, aspect_hover);
+                                                let n = Vec3::new(
+                                                    fr.normal[0] as f32,
+                                                    fr.normal[1] as f32,
+                                                    fr.normal[2] as f32,
+                                                );
+                                                let o = Vec3::new(
+                                                    fr.origin[0] as f32,
+                                                    fr.origin[1] as f32,
+                                                    fr.origin[2] as f32,
+                                                );
+                                                let denom = rd.dot(n);
+                                                if denom.abs() > 1e-5 {
+                                                    let t = (o - ro).dot(n) / denom;
+                                                    (t > 0.0).then_some((ro + rd * t).to_array())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        };
+
+                                    self.selection.hover_face = face_id;
+                                    if let Some(wpt) = hit_world {
+                                        let snapped_local = self
+                                            .pending_cmd
+                                            .as_ref()
+                                            .and_then(|c| c.project_hole_point_local(wpt, alt_mod));
+                                        let snapped_world = match (frame_opt, snapped_local) {
+                                            (Some(fr), Some((su, sv))) => [
+                                                (fr.origin[0]
+                                                    + su * fr.u_axis[0]
+                                                    + sv * fr.v_axis[0])
+                                                    as f32,
+                                                (fr.origin[1]
+                                                    + su * fr.u_axis[1]
+                                                    + sv * fr.v_axis[1])
+                                                    as f32,
+                                                (fr.origin[2]
+                                                    + su * fr.u_axis[2]
+                                                    + sv * fr.v_axis[2])
+                                                    as f32,
+                                            ],
+                                            _ => wpt,
+                                        };
+                                        self.cursor_world_pos = Some(snapped_world);
+                                        if let Some(ref mut cmd) = self.pending_cmd {
+                                            cmd.hole_hover_world = Some(snapped_world);
+                                        }
+                                        if let Some((su, sv)) = snapped_local {
+                                            let snap_hint = if alt_mod { "0,1" } else { "0,5" };
+                                            hole_cursor_badge = Some((
+                                                pos,
+                                                format!(
+                                                    "Bohrung X: {su:.1}  Y: {sv:.1} mm ({snap_hint} mm)"
+                                                ),
+                                                HAINBUCH_RED,
+                                            ));
+                                        }
+                                        if response.clicked_by(egui::PointerButton::Primary) {
+                                            if let Some(ref mut cmd) = self.pending_cmd {
+                                                match cmd.place_hole_point(wpt, alt_mod) {
+                                                    Ok((ux, vy)) => {
+                                                        cmd.update_preview_if_needed(
+                                                            &self.ctrl.doc,
+                                                            &self.ctrl.resolved_planes,
+                                                            self.ctrl.solid.as_ref(),
+                                                            Some(&self.ctrl.mesh),
+                                                        );
+                                                        self.status_toast = format!(
+                                                            "Bohrungspunkt auf F{face_id}: X = {ux:.1} mm, Y = {vy:.1} mm (Klick versetzt | OK bestaetigt)"
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_toast = err;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(ref mut cmd) = self.pending_cmd {
+                                        cmd.hole_hover_world = None;
+                                    }
+                                }
+                            }
                         } else {
                             let mesh_hit = if planes_only {
                                 None
@@ -2840,6 +3066,9 @@ impl HainbuchCadApp {
                 } else {
                     self.cursor_world_pos = None;
                     self.hover_plane = None;
+                    if let Some(ref mut cmd) = self.pending_cmd {
+                        cmd.hole_hover_world = None;
+                    }
                     if picking_plane_mode {
                         self.selection.hover_face = 0;
                         self.selection.hover_edge = 0;
@@ -3197,11 +3426,19 @@ impl HainbuchCadApp {
                 let aspect = rect.width() / rect.height().max(1.0);
                 let view_proj = self.camera.view_proj(aspect);
                 let (ghost_mesh, ghost_rev, ghost_color) = match &self.pending_cmd {
-                    Some(cmd) if cmd.preview_enabled => (
-                        cmd.preview_mesh.clone(),
-                        cmd.preview_revision,
-                        cmd.ghost_color(),
-                    ),
+                    Some(cmd)
+                        if cmd.preview_enabled
+                            && !matches!(
+                                cmd.hole_pick_stage,
+                                Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
+                            ) =>
+                    {
+                        (
+                            cmd.preview_mesh.clone(),
+                            cmd.preview_revision,
+                            cmd.ghost_color(),
+                        )
+                    }
                     _ => (None, 0, [0.14, 0.72, 0.46, 0.42]),
                 };
                 // Resolve optional 3D FEM Von-Mises Heatmap OR 3D Modal Amplitude Overlay
@@ -3973,6 +4210,157 @@ impl HainbuchCadApp {
                     }
                 }
 
+                // Interactive 2-Step HoleWizard 3D Crosshair + Target Circle + Cursor Coordinate Pill
+                if let Some(ref cmd) = self.pending_cmd {
+                    if let (Some(stage), Some(fr), Some((bore_d, outer_d))) = (
+                        cmd.hole_pick_stage,
+                        cmd.hole_plane_frame(),
+                        cmd.hole_preview_diameters_mm(),
+                    ) {
+                        if matches!(
+                            stage,
+                            HolePickStage::PlacePoint { .. } | HolePickStage::PointPlaced { .. }
+                        ) {
+                            let vp_painter = ui.painter_at(rect);
+                            let draw_hole_target =
+                                |center_w: [f32; 3], col: Color32, draw_outer: bool| {
+                                    let draw_ring = |radius_mm: f64, width: f32| {
+                                        if radius_mm <= 0.1 {
+                                            return;
+                                        }
+                                        let segs = 32usize;
+                                        let mut pts: Vec<Pos2> = Vec::with_capacity(segs + 1);
+                                        for i in 0..=segs {
+                                            let ang =
+                                                (i as f64 / segs as f64) * std::f64::consts::TAU;
+                                            let ca = ang.cos() * radius_mm;
+                                            let sa = ang.sin() * radius_mm;
+                                            let wpt = Vec3::new(
+                                                center_w[0]
+                                                    + (ca * fr.u_axis[0] + sa * fr.v_axis[0])
+                                                        as f32,
+                                                center_w[1]
+                                                    + (ca * fr.u_axis[1] + sa * fr.v_axis[1])
+                                                        as f32,
+                                                center_w[2]
+                                                    + (ca * fr.u_axis[2] + sa * fr.v_axis[2])
+                                                        as f32,
+                                            );
+                                            if let Some(px) = project_world_to_viewport(
+                                                view_proj,
+                                                wpt,
+                                                rect.width(),
+                                                rect.height(),
+                                            ) {
+                                                pts.push(Pos2::new(
+                                                    rect.left() + px.x,
+                                                    rect.top() + px.y,
+                                                ));
+                                            }
+                                        }
+                                        if pts.len() >= 3 {
+                                            vp_painter
+                                                .add(egui::Shape::line(pts, Stroke::new(width, col)));
+                                        }
+                                    };
+
+                                    draw_ring(bore_d * 0.5, 1.8_f32);
+                                    if draw_outer && outer_d > bore_d + 0.5 {
+                                        draw_ring(outer_d * 0.5, 1.1_f32);
+                                    }
+
+                                    // 3D crosshair aligned with hole plane U/V axes
+                                    let arm = (outer_d * 0.65).max(6.0);
+                                    for axis in [fr.u_axis, fr.v_axis] {
+                                        let a = Vec3::new(
+                                            center_w[0] - (arm * axis[0]) as f32,
+                                            center_w[1] - (arm * axis[1]) as f32,
+                                            center_w[2] - (arm * axis[2]) as f32,
+                                        );
+                                        let b = Vec3::new(
+                                            center_w[0] + (arm * axis[0]) as f32,
+                                            center_w[1] + (arm * axis[1]) as f32,
+                                            center_w[2] + (arm * axis[2]) as f32,
+                                        );
+                                        if let (Some(pa), Some(pb)) = (
+                                            project_world_to_viewport(
+                                                view_proj,
+                                                a,
+                                                rect.width(),
+                                                rect.height(),
+                                            ),
+                                            project_world_to_viewport(
+                                                view_proj,
+                                                b,
+                                                rect.width(),
+                                                rect.height(),
+                                            ),
+                                        ) {
+                                            vp_painter.line_segment(
+                                                [
+                                                    Pos2::new(rect.left() + pa.x, rect.top() + pa.y),
+                                                    Pos2::new(rect.left() + pb.x, rect.top() + pb.y),
+                                                ],
+                                                Stroke::new(1.3_f32, col),
+                                            );
+                                        }
+                                    }
+                                    if let Some(pc) = project_world_to_viewport(
+                                        view_proj,
+                                        Vec3::from_array(center_w),
+                                        rect.width(),
+                                        rect.height(),
+                                    ) {
+                                        vp_painter.circle_filled(
+                                            Pos2::new(rect.left() + pc.x, rect.top() + pc.y),
+                                            3.5_f32,
+                                            col,
+                                        );
+                                    }
+                                };
+
+                            if matches!(stage, HolePickStage::PointPlaced { .. }) {
+                                if let Some(placed_w) = cmd.hole_center_world() {
+                                    draw_hole_target(placed_w, CAD_GREEN, true);
+                                }
+                            }
+                            if let Some(hover_w) = cmd.hole_hover_world {
+                                draw_hole_target(hover_w, HAINBUCH_RED, true);
+                            }
+                        }
+                    }
+                }
+                if let Some((cursor_pos, badge_text, border_col)) = hole_cursor_badge {
+                    let galley = ui.painter().layout_no_wrap(
+                        badge_text,
+                        FontId::proportional(11.5),
+                        CAD_NAVY,
+                    );
+                    let pad = Vec2::new(7.0, 3.5);
+                    let sz = galley.size() + pad * 2.0;
+                    let bx = (cursor_pos.x + 16.0).clamp(
+                        rect.left() + 8.0,
+                        (rect.right() - sz.x - 8.0).max(rect.left() + 8.0),
+                    );
+                    let by = (cursor_pos.y - sz.y - 10.0).clamp(
+                        rect.top() + 8.0,
+                        (rect.bottom() - sz.y - 8.0).max(rect.top() + 8.0),
+                    );
+                    let pill = Rect::from_min_size(Pos2::new(bx, by), sz);
+                    ui.painter().rect_filled(
+                        pill,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(255, 250, 245, 246),
+                    );
+                    ui.painter().rect_stroke(
+                        pill,
+                        4.0_f32,
+                        Stroke::new(1.3_f32, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(pill.min + pad, galley, CAD_NAVY);
+                }
+
                 // Draw Marquee Box overlay when dragging
                 if let (Some(p0), Some(p1)) = (self.marquee_start, self.marquee_current) {
                     if p0.distance(p1) > 4.0 {
@@ -4296,6 +4684,120 @@ impl HainbuchCadApp {
                 if new_banner_hover != self.banner_hover_plane {
                     self.banner_hover_plane = new_banner_hover;
                     ctx.request_repaint();
+                }
+
+                // Floating top-center HUD Banner during 2-step interactive HoleWizard placement
+                let mut hole_banner_reset_face = false;
+                let mut hole_banner_commit = false;
+                let mut hole_banner_cancel = false;
+                if !picking_plane_mode {
+                    if let Some(ref cmd) = self.pending_cmd {
+                        if let Some(stage) = cmd.hole_pick_stage {
+                            let (title_txt, border_col, show_ok, show_change_face) = match stage {
+                                HolePickStage::SelectFace => (
+                                    "Bohrung (Schritt 1/2): Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken"
+                                        .to_string(),
+                                    HAINBUCH_RED,
+                                    false,
+                                    false,
+                                ),
+                                HolePickStage::PlacePoint { face_id } => (
+                                    format!(
+                                        "Bohrung (Schritt 2/2): Jetzt Punkt auf Flaeche F{face_id} anklicken (Alt = 0,1 mm Raster)"
+                                    ),
+                                    CAD_BLUE,
+                                    false,
+                                    true,
+                                ),
+                                HolePickStage::PointPlaced { face_id } => {
+                                    let (hx, hy) =
+                                        if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &cmd.kind
+                                        {
+                                            (*x_mm, *y_mm)
+                                        } else {
+                                            (0.0, 0.0)
+                                        };
+                                    (
+                                        format!(
+                                            "Bohrung auf F{face_id} gesetzt (X = {hx:.1} mm, Y = {hy:.1} mm) - Klick auf Flaeche versetzt"
+                                        ),
+                                        CAD_GREEN,
+                                        true,
+                                        true,
+                                    )
+                                }
+                            };
+                            let banner_max_w = (rect.width() - 28.0).clamp(280.0, 740.0);
+                            egui::Area::new(egui::Id::new("hole_wizard_two_step_banner_v11"))
+                                .anchor(
+                                    egui::Align2::CENTER_TOP,
+                                    Vec2::new(
+                                        rect.center().x - ctx.screen_rect().center().x,
+                                        rect.top() + 46.0 - ctx.screen_rect().top(),
+                                    ),
+                                )
+                                .constrain_to(rect)
+                                .show(ctx, |ui| {
+                                    ui.set_max_width(banner_max_w);
+                                    egui::Frame::popup(ui.style())
+                                        .fill(Color32::from_rgba_unmultiplied(248, 251, 255, 246))
+                                        .stroke(Stroke::new(1.5_f32, border_col))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(title_txt)
+                                                        .strong()
+                                                        .size(11.8)
+                                                        .color(CAD_NAVY),
+                                                );
+                                                if show_ok
+                                                    && ui
+                                                        .small_button(
+                                                            egui::RichText::new("OK")
+                                                                .strong()
+                                                                .color(CAD_GREEN),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    hole_banner_commit = true;
+                                                }
+                                                if show_change_face
+                                                    && ui
+                                                        .small_button(
+                                                            egui::RichText::new("Andere Flaeche")
+                                                                .color(CAD_BLUE),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    hole_banner_reset_face = true;
+                                                }
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new("Abbrechen")
+                                                            .color(HAINBUCH_RED),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    hole_banner_cancel = true;
+                                                }
+                                            });
+                                        });
+                                });
+                        }
+                    }
+                }
+                if hole_banner_reset_face {
+                    if let Some(ref mut cmd) = self.pending_cmd {
+                        cmd.reset_hole_face_selection();
+                    }
+                    self.selection.selected_faces.clear();
+                    self.status_toast =
+                        "Bohrung Schritt 1/2: Bitte eine neue ebene 3D-Flaeche anklicken".into();
+                } else if hole_banner_commit {
+                    self.commit_pending_feature();
+                } else if hole_banner_cancel {
+                    self.pending_cmd = None;
+                    self.status_toast = "Bohrungsassistent abgebrochen".into();
                 }
 
                 // Compact Hainbuch CAD floating mini action bar when any plane is selected

@@ -224,6 +224,17 @@ impl PendingFeatureType {
     }
 }
 
+/// Interactive 2-step mouse placement workflow for `HoleWizard`:
+/// Step 1 (`SelectFace`): click a planar 3D face to align the hole plane & inward drill axis.
+/// Step 2 (`PlacePoint`): move cursor over that face (live 3D crosshair) and click exact `(x_mm, y_mm)`.
+/// Step 3 (`PointPlaced`): live 3D OCCT hole preview at the clicked point; click again to reposition or OK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolePickStage {
+    SelectFace,
+    PlacePoint { face_id: u32 },
+    PointPlaced { face_id: u32 },
+}
+
 pub struct PendingFeatureCmd {
     pub cmd_type: PendingFeatureType,
     pub name: String,
@@ -235,6 +246,8 @@ pub struct PendingFeatureCmd {
     pub preview_heal_report: Option<DeepHealReport>,
     pub preview_revision: u64,
     pub preview_error: Option<String>,
+    pub hole_pick_stage: Option<HolePickStage>,
+    pub hole_hover_world: Option<[f32; 3]>,
     dirty_since: Option<Instant>,
     has_initial_preview: bool,
     rebuild_cache: RebuildCache,
@@ -351,23 +364,38 @@ impl PendingFeatureCmd {
                     cut: false,
                 },
             ),
-            PendingFeatureType::HoleWizard => (
-                "ISO-Bohrung M10".into(),
-                FeatureKind::HoleWizard {
-                    plane: PlaneRef::new(BasePlane::Top, 0.0),
-                    x_mm: 0.0,
-                    y_mm: 0.0,
-                    diameter_mm: 10.5,
-                    depth_mm: 30.0,
-                    through_all: true,
-                    counterbore_dia_mm: 18.0,
-                    counterbore_depth_mm: 10.0,
-                    thread_designation: None,
-                    countersink_dia_mm: 0.0,
-                    countersink_angle_deg: 90.0,
-                    modeled_thread_3d: false,
-                },
-            ),
+            PendingFeatureType::HoleWizard => {
+                let preselected_planar = mesh.and_then(|m| {
+                    selected_faces
+                        .iter()
+                        .rev()
+                        .find_map(|&fid| m.faces.iter().find(|f| f.id == fid && f.is_planar))
+                });
+                let (plane, x_mm, y_mm) = if let Some(fm) = preselected_planar {
+                    let pl = Self::hole_plane_from_face(fm);
+                    let (cx, cy) = Self::project_world_onto_plane(pl, fm.centroid, false);
+                    (pl, cx, cy)
+                } else {
+                    (PlaneRef::new(BasePlane::Top, 0.0), 0.0, 0.0)
+                };
+                (
+                    "ISO-Bohrung M10".into(),
+                    FeatureKind::HoleWizard {
+                        plane,
+                        x_mm,
+                        y_mm,
+                        diameter_mm: 10.5,
+                        depth_mm: 30.0,
+                        through_all: true,
+                        counterbore_dia_mm: 18.0,
+                        counterbore_depth_mm: 10.0,
+                        thread_designation: None,
+                        countersink_dia_mm: 0.0,
+                        countersink_angle_deg: 90.0,
+                        modeled_thread_3d: false,
+                    },
+                )
+            }
             PendingFeatureType::BoltCircle => (
                 "Lochkreis".into(),
                 FeatureKind::CircularHolePattern {
@@ -876,6 +904,24 @@ impl PendingFeatureCmd {
             ),
         };
 
+        let hole_pick_stage = if cmd_type == PendingFeatureType::HoleWizard {
+            if let Some(m) = mesh {
+                if let Some(fm) = selected_faces
+                    .iter()
+                    .rev()
+                    .find_map(|&fid| m.faces.iter().find(|f| f.id == fid && f.is_planar))
+                {
+                    Some(HolePickStage::PlacePoint { face_id: fm.id })
+                } else {
+                    Some(HolePickStage::SelectFace)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Self {
             cmd_type,
             name,
@@ -887,6 +933,8 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            hole_pick_stage,
+            hole_hover_world: None,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
@@ -939,9 +987,182 @@ impl PendingFeatureCmd {
             preview_heal_report: None,
             preview_revision: 500_000,
             preview_error: None,
+            hole_pick_stage: None,
+            hole_hover_world: None,
             dirty_since: None,
             has_initial_preview: false,
             rebuild_cache: RebuildCache::default(),
+        }
+    }
+
+    /// Computes a `PlaneRef` seated flush on a clicked planar 3D face with its normal
+    /// pointing **inward** (`-face.normal`) so `HoleWizard` drills cleanly into the solid.
+    pub fn hole_plane_from_face(face: &hainbuch_kernel::FaceInfo) -> PlaneRef {
+        let nx = -(face.normal[0] as f64);
+        let ny = -(face.normal[1] as f64);
+        let nz = -(face.normal[2] as f64);
+        let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+        let drill = if nlen > 1e-9 {
+            [nx / nlen, ny / nlen, nz / nlen]
+        } else {
+            [0.0, -1.0, 0.0]
+        };
+
+        let mut best_base = BasePlane::Bottom;
+        let mut best_dot = f64::NEG_INFINITY;
+        for bp in BasePlane::ALL_SIX {
+            let fnm = bp.frame().normal;
+            let d = fnm[0] * drill[0] + fnm[1] * drill[1] + fnm[2] * drill[2];
+            if d > best_dot {
+                best_dot = d;
+                best_base = bp;
+            }
+        }
+
+        let base_n = best_base.frame().normal;
+        let cx = face.centroid[0] as f64;
+        let cy = face.centroid[1] as f64;
+        let cz = face.centroid[2] as f64;
+        let offset_mm = cx * base_n[0] + cy * base_n[1] + cz * base_n[2];
+        PlaneRef::new(best_base, (offset_mm * 1000.0).round() / 1000.0)
+    }
+
+    fn project_world_onto_plane(
+        plane: PlaneRef,
+        world_pt: [f32; 3],
+        fine_snap: bool,
+    ) -> (f64, f64) {
+        let frame = plane.to_frame();
+        let rx = world_pt[0] as f64 - frame.origin[0];
+        let ry = world_pt[1] as f64 - frame.origin[1];
+        let rz = world_pt[2] as f64 - frame.origin[2];
+        let u = rx * frame.u_axis[0] + ry * frame.u_axis[1] + rz * frame.u_axis[2];
+        let v = rx * frame.v_axis[0] + ry * frame.v_axis[1] + rz * frame.v_axis[2];
+        let step = if fine_snap { 0.1 } else { 0.5 };
+        let su = ((u / step).round() * step * 1000.0).round() / 1000.0;
+        let sv = ((v / step).round() * step * 1000.0).round() / 1000.0;
+        (su, sv)
+    }
+
+    /// Step 1 of 2: selects a planar 3D face for `HoleWizard` and advances to `PlacePoint`.
+    pub fn select_hole_face(&mut self, face: &hainbuch_kernel::FaceInfo) -> Result<String, String> {
+        if !face.is_planar {
+            return Err(format!(
+                "Flaeche F{} ist nicht planar - bitte eine ebene 3D-Flaeche fuer die Bohrung anklicken.",
+                face.id
+            ));
+        }
+        let pl = Self::hole_plane_from_face(face);
+        let (cx, cy) = Self::project_world_onto_plane(pl, face.centroid, false);
+        if let FeatureKind::HoleWizard {
+            plane, x_mm, y_mm, ..
+        } = &mut self.kind
+        {
+            *plane = pl;
+            *x_mm = cx;
+            *y_mm = cy;
+            self.hole_pick_stage = Some(HolePickStage::PlacePoint { face_id: face.id });
+            self.hole_hover_world = None;
+            self.preview_mesh = None;
+            self.preview_error = None;
+            self.preview_dirty = false;
+            return Ok(format!(
+                "Bohrung Schritt 2/2: Flaeche F{} ({}) gewaehlt - jetzt Punkt auf der Flaeche anklicken",
+                face.id,
+                pl.base.short_label()
+            ));
+        }
+        Err("Aktiver Befehl ist kein Bohrungsassistent.".into())
+    }
+
+    /// Projects a 3D cursor position onto the active `HoleWizard` plane's local `(x_mm, y_mm)`.
+    pub fn project_hole_point_local(
+        &self,
+        world_pt: [f32; 3],
+        fine_snap: bool,
+    ) -> Option<(f64, f64)> {
+        if let FeatureKind::HoleWizard { plane, .. } = &self.kind {
+            Some(Self::project_world_onto_plane(*plane, world_pt, fine_snap))
+        } else {
+            None
+        }
+    }
+
+    /// Step 2 of 2: places (or repositions) the hole center at the clicked 3D point on the target face.
+    pub fn place_hole_point(
+        &mut self,
+        world_pt: [f32; 3],
+        fine_snap: bool,
+    ) -> Result<(f64, f64), String> {
+        let Some((u, v)) = self.project_hole_point_local(world_pt, fine_snap) else {
+            return Err("Aktiver Befehl ist kein Bohrungsassistent.".into());
+        };
+        let face_id = match self.hole_pick_stage {
+            Some(HolePickStage::PlacePoint { face_id })
+            | Some(HolePickStage::PointPlaced { face_id }) => face_id,
+            _ => 0,
+        };
+        if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &mut self.kind {
+            *x_mm = u;
+            *y_mm = v;
+            self.hole_pick_stage = Some(HolePickStage::PointPlaced { face_id });
+            self.preview_dirty = true;
+            self.has_initial_preview = false;
+            return Ok((u, v));
+        }
+        Err("Aktiver Befehl ist kein Bohrungsassistent.".into())
+    }
+
+    /// Returns to Step 1 (`SelectFace`) so the user can choose a different planar 3D face.
+    pub fn reset_hole_face_selection(&mut self) {
+        if self.cmd_type == PendingFeatureType::HoleWizard {
+            self.hole_pick_stage = Some(HolePickStage::SelectFace);
+            self.hole_hover_world = None;
+            self.preview_mesh = None;
+            self.preview_error = None;
+            self.preview_dirty = false;
+        }
+    }
+
+    /// Active `PlaneFrame` of a pending `HoleWizard`.
+    pub fn hole_plane_frame(&self) -> Option<PlaneFrame> {
+        if let FeatureKind::HoleWizard { plane, .. } = self.kind {
+            Some(plane.to_frame())
+        } else {
+            None
+        }
+    }
+
+    /// Current 3D world-space center of a pending `HoleWizard` on its plane.
+    pub fn hole_center_world(&self) -> Option<[f32; 3]> {
+        if let FeatureKind::HoleWizard {
+            plane, x_mm, y_mm, ..
+        } = self.kind
+        {
+            let f = plane.to_frame();
+            Some([
+                (f.origin[0] + x_mm * f.u_axis[0] + y_mm * f.v_axis[0]) as f32,
+                (f.origin[1] + x_mm * f.u_axis[1] + y_mm * f.v_axis[1]) as f32,
+                (f.origin[2] + x_mm * f.u_axis[2] + y_mm * f.v_axis[2]) as f32,
+            ])
+        } else {
+            None
+        }
+    }
+
+    /// Hole bore diameter and outer (counterbore/countersink) diameter in mm for 3D cursor target ring.
+    pub fn hole_preview_diameters_mm(&self) -> Option<(f64, f64)> {
+        if let FeatureKind::HoleWizard {
+            diameter_mm,
+            counterbore_dia_mm,
+            countersink_dia_mm,
+            ..
+        } = self.kind
+        {
+            let outer = diameter_mm.max(counterbore_dia_mm).max(countersink_dia_mm);
+            Some((diameter_mm, outer))
+        } else {
+            None
         }
     }
 
@@ -1537,6 +1758,16 @@ impl PendingFeatureCmd {
             }
         }
 
+        if matches!(
+            self.hole_pick_stage,
+            Some(HolePickStage::SelectFace | HolePickStage::PlacePoint { .. })
+        ) {
+            self.preview_dirty = false;
+            self.preview_mesh = None;
+            self.preview_error = None;
+            return false;
+        }
+
         let mut scratch = doc.clone();
         scratch.rollback_count = None;
         let fid = scratch.push_feature(self.name.clone(), self.kind.clone());
@@ -1556,6 +1787,22 @@ impl PendingFeatureCmd {
 
     /// Validates strict face / parameter prerequisites before committing to the document.
     pub fn validate_before_commit(&self) -> Result<(), String> {
+        if let Some(stage) = self.hole_pick_stage {
+            match stage {
+                HolePickStage::SelectFace => {
+                    return Err(
+                        "Bohrung Schritt 1/2: Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken."
+                            .into(),
+                    );
+                }
+                HolePickStage::PlacePoint { face_id } => {
+                    return Err(format!(
+                        "Bohrung Schritt 2/2: Bitte noch den Bohrungspunkt auf Flaeche F{face_id} mit der Maus anklicken."
+                    ));
+                }
+                HolePickStage::PointPlaced { .. } => {}
+            }
+        }
         match &self.kind {
             FeatureKind::Shell {
                 remove_face_ids, ..
@@ -2405,5 +2652,120 @@ mod tests {
         ));
         assert!(rl_ctrl.solid.is_some());
         assert!(rl_ctrl.mass_props.volume_mm3 > 38_000.0);
+    }
+
+    #[test]
+    fn hole_wizard_two_step_face_then_point_click_drills_exact_clicked_location() {
+        let mut doc = PartDocument::empty("HoleTwoStepTest");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(0.0, 0.0, 80.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "Basis",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Block",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 30.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut ctrl = DocumentController::new(doc);
+        let base_vol = ctrl.mass_props.volume_mm3;
+        assert!(
+            (base_vol - 80.0 * 60.0 * 30.0).abs() < 5.0,
+            "unexpected base block volume: {base_vol}"
+        );
+
+        // Start HoleWizard with no face selected -> must start in Step 1 (SelectFace)
+        let mut cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::HoleWizard,
+            None,
+            &[],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        assert_eq!(cmd.hole_pick_stage, Some(HolePickStage::SelectFace));
+        assert!(
+            cmd.validate_before_commit().is_err(),
+            "must block commit before face selection"
+        );
+
+        // Step 1: click top planar face (outward normal +Y at y = 30 mm)
+        let top_face = ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.95 && f.centroid[1] > 29.0)
+            .expect("top planar face at y=30")
+            .clone();
+        let msg = cmd.select_hole_face(&top_face).expect("select top face");
+        assert!(msg.contains("Schritt 2/2"));
+        assert_eq!(
+            cmd.hole_pick_stage,
+            Some(HolePickStage::PlacePoint {
+                face_id: top_face.id
+            })
+        );
+        assert!(
+            cmd.validate_before_commit().is_err(),
+            "must block commit before point placement"
+        );
+
+        // Step 2: click exact point (20, 30, -10) on the top face, blind 15 mm dia 10 mm
+        if let FeatureKind::HoleWizard {
+            diameter_mm,
+            depth_mm,
+            through_all,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
+            ..
+        } = &mut cmd.kind
+        {
+            *diameter_mm = 10.0;
+            *depth_mm = 15.0;
+            *through_all = false;
+            *counterbore_dia_mm = 0.0;
+            *counterbore_depth_mm = 0.0;
+        }
+        let (u, v) = cmd
+            .place_hole_point([20.2, 30.0, -10.1], false)
+            .expect("place point");
+        assert!((u - 20.0).abs() < 1e-6);
+        assert!((v - 10.0).abs() < 1e-6 || (v + 10.0).abs() < 1e-6);
+        assert_eq!(
+            cmd.hole_pick_stage,
+            Some(HolePickStage::PointPlaced {
+                face_id: top_face.id
+            })
+        );
+        let world = cmd.hole_center_world().expect("hole world center");
+        assert!((world[0] - 20.0).abs() < 0.01);
+        assert!((world[1] - 30.0).abs() < 0.01);
+        assert!((world[2] - (-10.0)).abs() < 0.01);
+
+        // Live preview and commit must drill exact blind cylinder volume pi * 5^2 * 15 = 1178.1 mm^3
+        cmd.update_preview_if_needed(
+            &ctrl.doc,
+            &ctrl.resolved_planes,
+            ctrl.solid.as_ref(),
+            Some(&ctrl.mesh),
+        );
+        assert!(cmd.preview_error.is_none());
+        assert!(cmd.preview_mesh.is_some());
+
+        cmd.commit(&mut ctrl).expect("commit 2-step hole");
+        let removed = base_vol - ctrl.mass_props.volume_mm3;
+        let expected = std::f64::consts::PI * 5.0 * 5.0 * 15.0;
+        assert!(
+            (removed - expected).abs() < 8.0,
+            "expected blind hole volume ~{expected:.1} mm^3, removed {removed:.1} mm^3"
+        );
     }
 }

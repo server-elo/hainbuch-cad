@@ -5,7 +5,7 @@
 //! 2. Transactional Editing of Selected Existing Feature ([Uebernehmen] / [Verwerfen] -> 1 Undo step!)
 //! 3. Real OpenCASCADE Section View Controls (Multi-Plane X/Y/Z, Cap Color, Saved Presets)
 
-use crate::commands::{PendingFeatureCmd, Sketch3DCreateMode};
+use crate::commands::{HolePickStage, PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
 use crate::ui::i18n::{drag_length_mm, t};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
@@ -183,25 +183,33 @@ pub fn draw_property_manager_contents(
         );
         ui.add_space(4.0);
 
-        let missing_face_tip: Option<&'static str> = match &cmd.kind {
-            FeatureKind::Shell {
-                remove_face_ids, ..
-            } if remove_face_ids.is_empty() => {
-                Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
+        let missing_face_tip: Option<&'static str> = match cmd.hole_pick_stage {
+            Some(HolePickStage::SelectFace) => {
+                Some("Schritt 1/2: Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken.")
             }
-            FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
-                Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
-            }
-            FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
-                Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
-            }
-            FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
-                Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
-            }
-            FeatureKind::ThickenSurface { face_id, .. } if *face_id == 0 => {
-                Some("Bitte eine 3D-Flaeche zum Aufdicken im 3D-Viewport anklicken.")
-            }
-            _ => None,
+            Some(HolePickStage::PlacePoint { .. }) => Some(
+                "Schritt 2/2: Bitte den Bohrungspunkt auf der Flaeche anklicken (oder X/Y eingeben).",
+            ),
+            _ => match &cmd.kind {
+                FeatureKind::Shell {
+                    remove_face_ids, ..
+                } if remove_face_ids.is_empty() => {
+                    Some("Bitte mindestens 1 Oeffnungsflaeche im 3D-Viewport anklicken.")
+                }
+                FeatureKind::DeleteFace { face_ids, .. } if face_ids.is_empty() => {
+                    Some("Bitte mindestens 1 Flaeche im 3D-Viewport zum Loeschen anklicken.")
+                }
+                FeatureKind::MoveFace { face_id, .. } if *face_id == 0 => {
+                    Some("Bitte eine planare oder zylindrische Flaeche im 3D-Viewport anklicken.")
+                }
+                FeatureKind::SplitFace { face_id, .. } if *face_id == 0 => {
+                    Some("Bitte eine 3D-Flaeche zum Teilen im 3D-Viewport anklicken.")
+                }
+                FeatureKind::ThickenSurface { face_id, .. } if *face_id == 0 => {
+                    Some("Bitte eine 3D-Flaeche zum Aufdicken im 3D-Viewport anklicken.")
+                }
+                _ => None,
+            },
         };
         let ok_label = if matches!(cmd.kind, FeatureKind::DeepHeal) {
             "OK (Heilen)"
@@ -282,6 +290,64 @@ pub fn draw_property_manager_contents(
                         });
                         ui.add_space(4.0);
 
+                        if let Some(stage) = cmd.hole_pick_stage {
+                            let (step_txt, step_col) = match stage {
+                                HolePickStage::SelectFace => (
+                                    t(
+                                        "Schritt 1/2: Ziel-Flaeche im 3D-Viewport anklicken",
+                                        "Step 1/2: Click target planar face in 3D viewport",
+                                    ),
+                                    HAINBUCH_RED,
+                                ),
+                                HolePickStage::PlacePoint { face_id } => (
+                                    if crate::ui::i18n::active_language()
+                                        == crate::ui::UiLanguage::En
+                                    {
+                                        "Step 2/2: Click hole center point on selected face"
+                                    } else {
+                                        let _ = face_id;
+                                        "Schritt 2/2: Jetzt Punkt auf der Flaeche anklicken"
+                                    },
+                                    CAD_BLUE,
+                                ),
+                                HolePickStage::PointPlaced { .. } => (
+                                    t(
+                                        "Punkt gesetzt (Klick auf Flaeche versetzt | OK bestaetigt)",
+                                        "Point placed (click face to reposition | OK commits)",
+                                    ),
+                                    CAD_GREEN,
+                                ),
+                            };
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(245, 248, 252))
+                                .stroke(egui::Stroke::new(1.0_f32, step_col))
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.colored_label(
+                                        step_col,
+                                        RichText::new(step_txt).strong().small(),
+                                    );
+                                    if let HolePickStage::PlacePoint { face_id }
+                                    | HolePickStage::PointPlaced { face_id } = stage
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("Flaeche: F{face_id}"))
+                                                    .small()
+                                                    .color(CAD_MUTED),
+                                            );
+                                            if ui
+                                                .small_button(t("Andere Flaeche", "Change Face"))
+                                                .clicked()
+                                            {
+                                                cmd.reset_hole_face_selection();
+                                            }
+                                        });
+                                    }
+                                });
+                            ui.add_space(4.0);
+                        }
+
                         if matches!(cmd.kind, FeatureKind::Sketch3D { .. }) {
                             let active_mode = match &cmd.kind {
                                 FeatureKind::Sketch3D { sketch } => match sketch.entities.first() {
@@ -320,6 +386,11 @@ pub fn draw_property_manager_contents(
                             });
                             ui.add_space(2.0);
                         }
+                        let prev_hole_xy = if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &cmd.kind {
+                            Some((*x_mm, *y_mm))
+                        } else {
+                            None
+                        };
                         let preview_heal = cmd.preview_heal_report.as_ref();
                         if draw_feature_kind_editor(
                             ui,
@@ -333,6 +404,20 @@ pub fn draw_property_manager_contents(
                             &selection.selected_faces,
                             preview_heal,
                         ) {
+                            if let (
+                                Some((old_x, old_y)),
+                                FeatureKind::HoleWizard { x_mm, y_mm, .. },
+                            ) = (prev_hole_xy, &cmd.kind)
+                            {
+                                if (*x_mm - old_x).abs() > 1e-9 || (*y_mm - old_y).abs() > 1e-9 {
+                                    if let Some(HolePickStage::PlacePoint { face_id }) =
+                                        cmd.hole_pick_stage
+                                    {
+                                        cmd.hole_pick_stage =
+                                            Some(HolePickStage::PointPlaced { face_id });
+                                    }
+                                }
+                            }
                             cmd.preview_dirty = true;
                         }
 
