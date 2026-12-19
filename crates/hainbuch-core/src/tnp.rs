@@ -83,6 +83,26 @@ impl TnpEdgeKey {
     }
 }
 
+/// Explicit resolution policy governing how split parent faces are handled during TNP lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TnpResolutionPolicy {
+    /// Succeeds ONLY when the reference resolves to a single unambiguous face;
+    /// if a parent face split into 2+ descendants, returns `AmbiguousSplit`.
+    ExactOne,
+    /// Returns all surviving descendants of a split parent face (useful for multi-face operations).
+    AllDescendants,
+    /// Succeeds on exact unique key match; any split fallback requires explicit user selection.
+    RequireUserSelection,
+}
+
+/// Outcome of policy-controlled TNP face resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TnpResolutionOutcome {
+    Resolved(Vec<u32>),
+    AmbiguousSplit(Vec<u32>),
+    Missing,
+}
+
 /// Live TNP registry mapping current B-Rep `face_id` / `edge_id` (1-based OCCT indices)
 /// to/from stable [`TnpFaceKey`] and [`TnpEdgeKey`] descriptors.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -235,12 +255,15 @@ impl TnpRegistry {
         next
     }
 
-    /// Computes canonical edge keys `(face_a_key, face_b_key, intersection_idx)` from B-Rep edge-face adjacency.
+    /// Computes canonical edge keys `(face_a_key, face_b_key, intersection_idx)` from B-Rep
+    /// edge-face adjacency, sorting edges that share the same face pair by quantized 3D geometric
+    /// midpoint `(x, y, z)` and edge length rather than OCCT traversal order.
     pub fn populate_edge_keys(&mut self, solid: &BrepSolid) {
         self.edge_id_to_key.clear();
         self.key_to_edge_ids.clear();
         let adj = solid.edge_face_adjacency();
-        let mut pair_counts: HashMap<(TnpFaceKey, TnpFaceKey), u32> = HashMap::new();
+        type EdgeSortEntry = (i64, i64, i64, i64, u32);
+        let mut grouped: HashMap<(TnpFaceKey, TnpFaceKey), Vec<EdgeSortEntry>> = HashMap::new();
         for a in adj {
             if a.face_a == 0 || a.face_b == 0 {
                 continue;
@@ -250,25 +273,44 @@ impl TnpRegistry {
                 self.face_id_to_key.get(&a.face_b).cloned(),
             ) {
                 let ordered = if ka <= kb { (ka, kb) } else { (kb, ka) };
-                let idx_ref = pair_counts.entry(ordered.clone()).or_insert(0);
-                let inter_idx = *idx_ref;
-                *idx_ref += 1;
-                let ek = TnpEdgeKey::canonical(ordered.0, ordered.1, inter_idx);
-                self.edge_id_to_key.insert(a.edge_id, ek.clone());
-                self.key_to_edge_ids.entry(ek).or_default().push(a.edge_id);
+                // Quantize midpoint & length to 0.01 mm for deterministic geometric ordering
+                // completely independent of OCCT internal edge map traversal order.
+                let qx = (a.midpoint_mm[0] * 100.0).round() as i64;
+                let qy = (a.midpoint_mm[1] * 100.0).round() as i64;
+                let qz = (a.midpoint_mm[2] * 100.0).round() as i64;
+                let qlen = (a.length_mm * 100.0).round() as i64;
+                grouped
+                    .entry(ordered)
+                    .or_default()
+                    .push((qx, qy, qz, qlen, a.edge_id));
+            }
+        }
+        for (ordered, mut edges) in grouped {
+            edges.sort_unstable();
+            for (inter_idx, (_qx, _qy, _qz, _qlen, edge_id)) in edges.into_iter().enumerate() {
+                let ek =
+                    TnpEdgeKey::canonical(ordered.0.clone(), ordered.1.clone(), inter_idx as u32);
+                self.edge_id_to_key.insert(edge_id, ek.clone());
+                self.key_to_edge_ids.entry(ek).or_default().push(edge_id);
             }
         }
     }
 
-    /// Resolves a face by exact `TnpFaceKey` first, then by same `(feature_id, role, local_index)`
-    /// across splits (so if a face was split into 2 pieces by a slot, ALL resulting sub-faces are found!).
-    pub fn resolve_face(&self, key: &TnpFaceKey) -> Vec<u32> {
+    /// Resolves a face using an explicit [`TnpResolutionPolicy`] so single-face operations never
+    /// silently attach to multiple split descendants.
+    pub fn resolve_face_with_policy(
+        &self,
+        key: &TnpFaceKey,
+        policy: TnpResolutionPolicy,
+    ) -> TnpResolutionOutcome {
         if let Some(exact) = self.key_to_face_ids.get(key) {
             if !exact.is_empty() {
-                return exact.clone();
+                if exact.len() == 1 || matches!(policy, TnpResolutionPolicy::AllDescendants) {
+                    return TnpResolutionOutcome::Resolved(exact.clone());
+                }
+                return TnpResolutionOutcome::AmbiguousSplit(exact.clone());
             }
         }
-        // Fallback within TNP: match all splits of the same logical parent face `(feature_id, role, local_index)`
         let mut splits: Vec<u32> = self
             .face_id_to_key
             .iter()
@@ -280,7 +322,31 @@ impl TnpRegistry {
             .map(|(&fid, _)| fid)
             .collect();
         splits.sort_unstable();
-        splits
+        if splits.is_empty() {
+            return TnpResolutionOutcome::Missing;
+        }
+        match policy {
+            TnpResolutionPolicy::AllDescendants => TnpResolutionOutcome::Resolved(splits),
+            TnpResolutionPolicy::ExactOne => {
+                if splits.len() == 1 {
+                    TnpResolutionOutcome::Resolved(splits)
+                } else {
+                    TnpResolutionOutcome::AmbiguousSplit(splits)
+                }
+            }
+            TnpResolutionPolicy::RequireUserSelection => {
+                TnpResolutionOutcome::AmbiguousSplit(splits)
+            }
+        }
+    }
+
+    /// Resolves a face by exact `TnpFaceKey` first, then by same `(feature_id, role, local_index)`
+    /// across splits (`TnpResolutionPolicy::AllDescendants`).
+    pub fn resolve_face(&self, key: &TnpFaceKey) -> Vec<u32> {
+        match self.resolve_face_with_policy(key, TnpResolutionPolicy::AllDescendants) {
+            TnpResolutionOutcome::Resolved(ids) | TnpResolutionOutcome::AmbiguousSplit(ids) => ids,
+            TnpResolutionOutcome::Missing => Vec::new(),
+        }
     }
 
     /// Resolves an edge by exact `TnpEdgeKey` first, then by parent-face pair ignoring `split_index`.
@@ -401,5 +467,47 @@ mod tests {
         let reg_big = TnpRegistry::from_generated_solid(1, &boss_big);
         assert_eq!(reg_big.resolve_face(&top_key).len(), 1);
         assert_eq!(reg_big.resolve_edge(&top_side0_edge_key).len(), 1);
+
+        // 4. Policy enforcement on split CapTop: ExactOne/RequireUserSelection flag AmbiguousSplit
+        // when the exact split_index=0 key no longer exists uniquely and multiple splits survive.
+        let mut reg_ambig = TnpRegistry::new();
+        let parent_key = TnpFaceKey {
+            feature_id: 1,
+            role: TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        };
+        reg_ambig.face_id_to_key.insert(
+            10,
+            TnpFaceKey {
+                feature_id: 1,
+                role: TnpRole::CapTop,
+                local_index: 0,
+                split_index: 1,
+            },
+        );
+        reg_ambig.face_id_to_key.insert(
+            11,
+            TnpFaceKey {
+                feature_id: 1,
+                role: TnpRole::CapTop,
+                local_index: 0,
+                split_index: 2,
+            },
+        );
+        reg_ambig.rebuild_reverse_face_index();
+        assert_eq!(
+            reg_ambig.resolve_face_with_policy(&parent_key, TnpResolutionPolicy::ExactOne),
+            TnpResolutionOutcome::AmbiguousSplit(vec![10, 11])
+        );
+        assert_eq!(
+            reg_ambig
+                .resolve_face_with_policy(&parent_key, TnpResolutionPolicy::RequireUserSelection),
+            TnpResolutionOutcome::AmbiguousSplit(vec![10, 11])
+        );
+        assert_eq!(
+            reg_ambig.resolve_face_with_policy(&parent_key, TnpResolutionPolicy::AllDescendants),
+            TnpResolutionOutcome::Resolved(vec![10, 11])
+        );
     }
 }

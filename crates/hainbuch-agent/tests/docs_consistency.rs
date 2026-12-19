@@ -73,6 +73,8 @@ fn mcp_tool_catalog_count_and_names_match_all_agent_documentation() {
     let agents = read_repo_file("AGENTS.md");
     let ai_guide = read_repo_file("docs/AI_AGENT_GUIDE.md");
     let agent_lib = read_repo_file("crates/hainbuch-agent/src/lib.rs");
+    let mcp_src = read_repo_file("crates/hainbuch-agent/src/mcp.rs");
+    let session_src = read_repo_file("crates/hainbuch-agent/src/session.rs");
 
     assert!(
         readme.contains(&format!("{count} MCP tools"))
@@ -92,6 +94,15 @@ fn mcp_tool_catalog_count_and_names_match_all_agent_documentation() {
     assert!(
         agent_lib.contains(&format!("{count} typed agent tools")),
         "crates/hainbuch-agent/src/lib.rs doc comment must advertise exact live MCP tool count ({count})"
+    );
+    assert!(
+        mcp_src.contains(&format!("all {count} Hainbuch CAD MCP tools"))
+            && mcp_src.contains(&format!("exposes {count} full-lifecycle")),
+        "crates/hainbuch-agent/src/mcp.rs doc comments must advertise exact live MCP tool count ({count})"
+    );
+    assert!(
+        session_src.contains(&format!("providing {count} typed, schema-driven tools")),
+        "crates/hainbuch-agent/src/session.rs doc comment must advertise exact live MCP tool count ({count})"
     );
 
     // Every single live MCP tool must be documented in BOTH AGENTS.md and docs/AI_AGENT_GUIDE.md

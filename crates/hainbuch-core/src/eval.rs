@@ -271,25 +271,38 @@ impl EvalState {
     ) -> Resolution {
         if let Some(keys) = self.tnp_face_refs.get(&feat_id) {
             if !keys.is_empty() {
+                let policy = if keys.len() == 1 && raw_ids.len() == 1 {
+                    crate::tnp::TnpResolutionPolicy::ExactOne
+                } else {
+                    crate::tnp::TnpResolutionPolicy::AllDescendants
+                };
                 let mut ids = Vec::new();
+                let mut ambiguous = Vec::new();
                 let mut missing = Vec::new();
                 for (idx, k) in keys.iter().enumerate() {
-                    let hits = self.tnp_registry.resolve_face(k);
-                    if hits.is_empty() {
-                        missing.push(idx);
-                    } else {
-                        for h in hits {
-                            if !ids.contains(&h) {
-                                ids.push(h);
+                    match self.tnp_registry.resolve_face_with_policy(k, policy) {
+                        crate::tnp::TnpResolutionOutcome::Resolved(hits) => {
+                            for h in hits {
+                                if !ids.contains(&h) {
+                                    ids.push(h);
+                                }
                             }
+                        }
+                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_) => {
+                            ambiguous.push(idx);
+                        }
+                        crate::tnp::TnpResolutionOutcome::Missing => {
+                            missing.push(idx);
                         }
                     }
                 }
-                if (!ids.is_empty() && missing.is_empty()) || sigs.is_empty() {
+                if (!ids.is_empty() && missing.is_empty() && ambiguous.is_empty())
+                    || sigs.is_empty()
+                {
                     return Resolution {
                         ids,
                         uncertain: Vec::new(),
-                        ambiguous: Vec::new(),
+                        ambiguous,
                         missing,
                     };
                 }

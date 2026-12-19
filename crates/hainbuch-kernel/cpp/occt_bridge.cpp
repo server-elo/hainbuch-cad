@@ -6566,6 +6566,32 @@ rust::Vec<EdgeAdjacencyFfi> get_edge_face_adjacency(const ShapeHandle& shape) {
             adj.edge_id = static_cast<uint32_t>(ei);
             adj.face_a = fa;
             adj.face_b = fb;
+            adj.mid_x = 0.0;
+            adj.mid_y = 0.0;
+            adj.mid_z = 0.0;
+            adj.length_mm = 0.0;
+            try {
+                const TopoDS_Edge& te = TopoDS::Edge(edge);
+                if (!BRep_Tool::Degenerated(te)) {
+                    GProp_GProps lp;
+                    BRepGProp::LinearProperties(te, lp);
+                    if (std::isfinite(lp.Mass()) && lp.Mass() > 0.0) {
+                        adj.length_mm = lp.Mass();
+                    }
+                    BRepAdaptor_Curve ac(te);
+                    double u0 = ac.FirstParameter();
+                    double u1 = ac.LastParameter();
+                    if (std::isfinite(u0) && std::isfinite(u1)) {
+                        gp_Pnt mp = ac.Value(0.5 * (u0 + u1));
+                        if (std::isfinite(mp.X()) && std::isfinite(mp.Y()) && std::isfinite(mp.Z())) {
+                            adj.mid_x = mp.X();
+                            adj.mid_y = mp.Y();
+                            adj.mid_z = mp.Z();
+                        }
+                    }
+                }
+            } catch (...) {
+            }
             out.push_back(adj);
         }
     } catch (...) {

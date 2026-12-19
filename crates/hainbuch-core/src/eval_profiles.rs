@@ -2,7 +2,7 @@
 //! TNP-Preserving Nested Extrusion, and Sweep Cutter Spine Extension helpers for `eval.rs`.
 
 use crate::FeatureId;
-use hainbuch_kernel::{BrepSolid, KernelError, PlaneFrame};
+use hainbuch_kernel::{BrepSolid, KernelError, KernelErrorCode, PlaneFrame};
 use hainbuch_sketch::{evaluate_spline_2d, sample_ellipse_points, ClosedProfile2D, WireSegment2D};
 
 /// Samples a 3-point circular arc from `start` through `mid` toward `end` (excluding `end`
@@ -158,6 +158,109 @@ fn point_in_profile_2d(
     }
 }
 
+/// Exact 2D orientation cross-product `(b - a) x (c - a)`.
+fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_on_segment_strict(p: [f64; 2], a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
+    let min_x = a[0].min(b[0]) - eps;
+    let max_x = a[0].max(b[0]) + eps;
+    let min_y = a[1].min(b[1]) - eps;
+    let max_y = a[1].max(b[1]) + eps;
+    p[0] >= min_x && p[0] <= max_x && p[1] >= min_y && p[1] <= max_y
+}
+
+/// Returns `true` if 2D segments `[a1, a2]` and `[b1, b2]` intersect (proper crossing or
+/// collinear overlap), excluding mere shared endpoints within `1e-7 mm`.
+pub(crate) fn segments_intersect_2d(
+    a1: [f64; 2],
+    a2: [f64; 2],
+    b1: [f64; 2],
+    b2: [f64; 2],
+) -> bool {
+    let eps = 1e-7;
+    // Fast AABB rejection
+    if a1[0].max(a2[0]) + eps < b1[0].min(b2[0])
+        || b1[0].max(b2[0]) + eps < a1[0].min(a2[0])
+        || a1[1].max(a2[1]) + eps < b1[1].min(b2[1])
+        || b1[1].max(b2[1]) + eps < a1[1].min(a2[1])
+    {
+        return false;
+    }
+    let o1 = orient2d(a1, a2, b1);
+    let o2 = orient2d(a1, a2, b2);
+    let o3 = orient2d(b1, b2, a1);
+    let o4 = orient2d(b1, b2, a2);
+    if (o1 > eps && o2 < -eps || o1 < -eps && o2 > eps)
+        && (o3 > eps && o4 < -eps || o3 < -eps && o4 > eps)
+    {
+        return true;
+    }
+    // Check collinear overlap or T-junction touching (ignoring exact shared vertices)
+    let same = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) <= eps;
+    if same(a1, b1) || same(a1, b2) || same(a2, b1) || same(a2, b2) {
+        return false;
+    }
+    if o1.abs() <= eps && point_on_segment_strict(b1, a1, a2, eps) {
+        return true;
+    }
+    if o2.abs() <= eps && point_on_segment_strict(b2, a1, a2, eps) {
+        return true;
+    }
+    if o3.abs() <= eps && point_on_segment_strict(a1, b1, b2, eps) {
+        return true;
+    }
+    if o4.abs() <= eps && point_on_segment_strict(a2, b1, b2, eps) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if a closed 2D polygon has any non-adjacent self-intersecting edges.
+pub(crate) fn polygon_has_self_intersection(poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a1 = poly[i];
+        let a2 = poly[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue; // adjacent closing edge
+            }
+            let b1 = poly[j];
+            let b2 = poly[(j + 1) % n];
+            if segments_intersect_2d(a1, a2, b1, b2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if the boundaries of two closed 2D polygons cross or touch each other.
+pub(crate) fn polygons_boundaries_intersect(poly_a: &[[f64; 2]], poly_b: &[[f64; 2]]) -> bool {
+    let na = poly_a.len();
+    let nb = poly_b.len();
+    if na < 3 || nb < 3 {
+        return false;
+    }
+    for i in 0..na {
+        let a1 = poly_a[i];
+        let a2 = poly_a[(i + 1) % na];
+        for j in 0..nb {
+            let b1 = poly_b[j];
+            let b2 = poly_b[(j + 1) % nb];
+            if segments_intersect_2d(a1, a2, b1, b2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn profile_contained_in(
     inner: &ClosedProfile2D,
     inner_poly: &[[f64; 2]],
@@ -186,13 +289,16 @@ fn profile_contained_in(
     {
         return (ix - ox).hypot(iy - oy) + ir < *or - 1e-5;
     }
-    if inner_poly.is_empty() {
+    if inner_poly.is_empty() || outer_poly.is_empty() {
         return false;
     }
-    let step = (inner_poly.len() / 16).max(1);
+    // Reject crossing/touching boundaries so overlapping profiles are never misclassified as nested holes
+    if polygons_boundaries_intersect(inner_poly, outer_poly) {
+        return false;
+    }
+    // Verify EVERY boundary vertex of `inner_poly` lies strictly inside `outer`
     inner_poly
         .iter()
-        .step_by(step)
         .all(|&pt| point_in_profile_2d(pt, outer, outer_poly))
 }
 
@@ -224,14 +330,21 @@ pub(crate) fn extrude_profiles_nested(
     let n = profiles.len();
     let polys: Vec<Vec<[f64; 2]>> = profiles.iter().map(profile_to_polygon_2d).collect();
     let areas: Vec<f64> = profiles.iter().map(profile_area_2d).collect();
+    let self_intersecting: Vec<bool> = polys
+        .iter()
+        .map(|p| polygon_has_self_intersection(p))
+        .collect();
 
     let mut nesting_depth = vec![0usize; n];
     let mut immediate_parent: Vec<Option<usize>> = vec![None; n];
 
     for i in 0..n {
+        if self_intersecting[i] {
+            continue;
+        }
         let mut containers: Vec<usize> = Vec::new();
         for j in 0..n {
-            if i == j {
+            if i == j || self_intersecting[j] {
                 continue;
             }
             if profile_contained_in(
@@ -264,6 +377,15 @@ pub(crate) fn extrude_profiles_nested(
     let mut solids = Vec::new();
     let mut errs = Vec::new();
     for i in 0..n {
+        if self_intersecting[i] {
+            errs.push(KernelError {
+                code: KernelErrorCode::InvalidInput,
+                message: format!(
+                    "Geschlossenes 2D-Profil #{i} ist selbstueberschneidend und kann nicht sauber extrudiert werden"
+                ),
+            });
+            continue;
+        }
         if !nesting_depth[i].is_multiple_of(2) {
             continue;
         }
@@ -436,4 +558,58 @@ pub(crate) fn extend_sweep_cutter_spine(spine_points: &[[f64; 3]], ext_mm: f64) 
         ];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_intersecting_bowtie_polygon_is_detected() {
+        let bowtie = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]];
+        assert!(polygon_has_self_intersection(&bowtie));
+
+        let clean_rect = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        assert!(!polygon_has_self_intersection(&clean_rect));
+    }
+
+    #[test]
+    fn crossing_profiles_are_not_misclassified_as_nested() {
+        let outer = ClosedProfile2D::Polygon {
+            points: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+            entity_ids: vec![],
+        };
+        // Crossing rectangle: overlaps edge x=20 despite smaller area
+        let crossing = ClosedProfile2D::Polygon {
+            points: vec![[15.0, 5.0], [25.0, 5.0], [25.0, 15.0], [15.0, 15.0]],
+            entity_ids: vec![],
+        };
+        let outer_poly = profile_to_polygon_2d(&outer);
+        let cross_poly = profile_to_polygon_2d(&crossing);
+        assert!(polygons_boundaries_intersect(&cross_poly, &outer_poly));
+        assert!(!profile_contained_in(
+            &crossing,
+            &cross_poly,
+            profile_area_2d(&crossing),
+            &outer,
+            &outer_poly,
+            profile_area_2d(&outer),
+        ));
+
+        // Strictly interior rectangle must be classified as nested
+        let inner = ClosedProfile2D::Polygon {
+            points: vec![[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]],
+            entity_ids: vec![],
+        };
+        let inner_poly = profile_to_polygon_2d(&inner);
+        assert!(!polygons_boundaries_intersect(&inner_poly, &outer_poly));
+        assert!(profile_contained_in(
+            &inner,
+            &inner_poly,
+            profile_area_2d(&inner),
+            &outer,
+            &outer_poly,
+            profile_area_2d(&outer),
+        ));
+    }
 }

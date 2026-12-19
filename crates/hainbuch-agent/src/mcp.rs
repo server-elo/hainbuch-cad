@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 28 full-lifecycle typed CAD/Blech/Normteile/DFM/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 33 full-lifecycle typed CAD/Blech/Normteile/DFM/Verify/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -573,7 +573,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 28 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 33 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -1547,7 +1547,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 28 unique tools in tools/list
+        // 1. Verify all 33 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2625,7 +2625,7 @@ mod tests {
     fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
         let mut srv = McpServer::default();
 
-        // 0. Confirm tools/list exposes all 28 tools including the v5.0 tools
+        // 0. Confirm tools/list exposes all 33 tools including v5/v6 engineering tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2944,7 +2944,7 @@ DN140_Big,140,24,Aluminum6061
     fn mcp_v44_direct_edit_move_split_delete_and_deep_heal() {
         let mut srv = McpServer::default();
 
-        // Verify 28 MCP tools including cad_direct_edit
+        // Verify 33 MCP tools including cad_direct_edit
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",

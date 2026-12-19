@@ -1,4 +1,4 @@
-//! Stateful transactional CAD session providing 28 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 33 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};

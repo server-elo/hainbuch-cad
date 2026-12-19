@@ -791,9 +791,11 @@ pub fn verify_part_engineering(
 
     // 10. Optional Linear-Static FEM Check
     if let Some(fem_req) = &spec.fem_static {
+        let effective_res = fem_req.grid_resolution.clamp(4, 24);
+        let res_clamped = effective_res != fem_req.grid_resolution;
         let cfg = FemConfig {
             material: doc.material,
-            grid_resolution: fem_req.grid_resolution.clamp(4, 24),
+            grid_resolution: effective_res,
             fixed_side: fem_req.fixed_side,
             load_side: fem_req.load_side,
             force_n: fem_req.force_n,
@@ -817,13 +819,27 @@ pub fn verify_part_engineering(
                 fres.max_displacement_mm
             ));
         }
+        let clamp_note = if res_clamped {
+            hints.push(format!(
+                "Static FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
+                fem_req.grid_resolution, effective_res
+            ));
+            format!(
+                ", grid_res={effective_res} (clamped from {})",
+                fem_req.grid_resolution
+            )
+        } else {
+            format!(", grid_res={effective_res}")
+        };
         checks.push(VerificationCheckResult {
             category: "FEM Static".into(),
             name: "Linear-Static Structural Safety Factor".into(),
-            status: if ok {
-                CheckStatus::Pass
-            } else {
+            status: if !ok {
                 CheckStatus::Fail
+            } else if res_clamped {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Pass
             },
             actual: format!(
                 "SF={:.2}, max_von_mises={:.2} MPa, max_disp={:.4} mm ({})",
@@ -844,17 +860,19 @@ pub fn verify_part_engineering(
                 fres.min_safety_factor - fem_req.min_safety_factor
             ),
             detail: format!(
-                "status={:?}, elements={}, nodes={}, converged={}",
-                fres.status, fres.num_elements, fres.num_nodes, fres.converged
+                "status={:?}, elements={}, nodes={}, converged={}{}",
+                fres.status, fres.num_elements, fres.num_nodes, fres.converged, clamp_note
             ),
         });
     }
 
     // 11. Optional 3D Thermal Conduction FEM Check
     if let Some(th_req) = &spec.fem_thermal {
+        let effective_res = th_req.grid_resolution.clamp(4, 24);
+        let res_clamped = effective_res != th_req.grid_resolution;
         let cfg = FemConfig {
             material: doc.material,
-            grid_resolution: th_req.grid_resolution.clamp(4, 24),
+            grid_resolution: effective_res,
             fixed_side: th_req.cold_side,
             load_side: th_req.hot_side,
             ..FemConfig::default()
@@ -880,13 +898,27 @@ pub fn verify_part_engineering(
                         th_req.max_allowed_heat_flux_w_m2.unwrap_or(0.0)
                     ));
                 }
+                let clamp_note = if res_clamped {
+                    hints.push(format!(
+                        "Thermal FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
+                        th_req.grid_resolution, effective_res
+                    ));
+                    format!(
+                        ", grid_res={effective_res} (clamped from {})",
+                        th_req.grid_resolution
+                    )
+                } else {
+                    format!(", grid_res={effective_res}")
+                };
                 checks.push(VerificationCheckResult {
                     category: "FEM Thermal".into(),
                     name: "3D Steady-State Heat Conduction".into(),
-                    status: if flux_ok {
-                        CheckStatus::Pass
-                    } else {
+                    status: if !flux_ok {
                         CheckStatus::Fail
+                    } else if res_clamped {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Pass
                     },
                     actual: format!(
                         "T=[{:.2}, {:.2}] C, max_flux={:.1} W/m^2",
@@ -898,8 +930,8 @@ pub fn verify_part_engineering(
                     },
                     margin: format!("rel_res={:.2e}", tres.relative_residual),
                     detail: format!(
-                        "DOFs={}, k={:.2} W/(m*K)",
-                        tres.dof_count, th_req.conductivity_w_mk
+                        "DOFs={}, k={:.2} W/(m*K){}",
+                        tres.dof_count, th_req.conductivity_w_mk, clamp_note
                     ),
                 });
             }
@@ -920,9 +952,11 @@ pub fn verify_part_engineering(
 
     // 12. Optional Linear Buckling FEM Check
     if let Some(bk_req) = &spec.fem_buckling {
+        let effective_res = bk_req.grid_resolution.clamp(4, 24);
+        let res_clamped = effective_res != bk_req.grid_resolution;
         let cfg = FemConfig {
             material: doc.material,
-            grid_resolution: bk_req.grid_resolution.clamp(4, 24),
+            grid_resolution: effective_res,
             fixed_side: bk_req.fixed_side,
             load_side: bk_req.load_side,
             force_n: bk_req.force_n,
@@ -938,13 +972,27 @@ pub fn verify_part_engineering(
                         bres.critical_load_factor, bk_req.min_critical_load_factor
                     ));
                 }
+                let clamp_note = if res_clamped {
+                    hints.push(format!(
+                        "Buckling FEM grid_resolution was clamped from requested {} to supported range [4, 24] (used {})",
+                        bk_req.grid_resolution, effective_res
+                    ));
+                    format!(
+                        ", grid_res={effective_res} (clamped from {})",
+                        bk_req.grid_resolution
+                    )
+                } else {
+                    format!(", grid_res={effective_res}")
+                };
                 checks.push(VerificationCheckResult {
                     category: "FEM Buckling".into(),
                     name: "Linear Eigenvalue Buckling Safety".into(),
-                    status: if ok {
-                        CheckStatus::Pass
-                    } else {
+                    status: if !ok {
                         CheckStatus::Fail
+                    } else if res_clamped {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Pass
                     },
                     actual: format!(
                         "lambda_cr={:.2} (safe={})",
@@ -956,10 +1004,11 @@ pub fn verify_part_engineering(
                         bres.critical_load_factor - bk_req.min_critical_load_factor
                     ),
                     detail: format!(
-                        "DOFs={}, extracted_modes={}, pre_disp={:.4} mm",
+                        "DOFs={}, extracted_modes={}, pre_disp={:.4} mm{}",
                         bres.dof_count,
                         bres.modes.len(),
-                        bres.pre_buckling_max_disp_mm
+                        bres.pre_buckling_max_disp_mm,
+                        clamp_note
                     ),
                 });
             }
@@ -1084,6 +1133,8 @@ pub struct DesignRequirements {
     pub target_safety_factor: f64,
 }
 
+const MAX_ENGINEERING_DIM_MM: f64 = 100_000.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineeringDesignPlan {
     pub part_name: String,
@@ -1091,25 +1142,94 @@ pub struct EngineeringDesignPlan {
     pub ready_to_model: bool,
     pub missing_specifications: Vec<String>,
     pub specification_conflicts: Vec<String>,
+    /// Strictly user-supplied & range-validated engineering dimensions (never includes fallbacks).
+    pub approved_parameters: std::collections::BTreeMap<String, f64>,
+    /// Deterministically derived engineering metrics computed from approved inputs (mass, volume, ISO 286).
+    pub derived_parameters: std::collections::BTreeMap<String, f64>,
+    /// Provisional suggestions for missing parameters (must be explicitly approved before manufacturing).
+    pub suggested_defaults: std::collections::BTreeMap<String, f64>,
+    /// Combined approved + derived parameters (strictly excludes unapproved provisional suggestions).
     pub computed_parameters: std::collections::BTreeMap<String, f64>,
     pub modeling_steps: Vec<String>,
     pub verification_spec: EngineeringSpec,
 }
 
+/// Shared strict validator for required positive engineering dimensions (`[min_mm, max_mm]`).
+/// Returns `Some(valid_value)` only when user-supplied and physically valid; otherwise records
+/// either a missing specification (with a provisional entry in `suggested`) or a conflict.
+#[allow(clippy::too_many_arguments)]
+fn validate_required_dim(
+    param_key: &str,
+    label: &str,
+    raw: Option<f64>,
+    min_mm: f64,
+    max_mm: f64,
+    suggested_fallback: f64,
+    approved: &mut std::collections::BTreeMap<String, f64>,
+    suggested: &mut std::collections::BTreeMap<String, f64>,
+    missing: &mut Vec<String>,
+    conflicts: &mut Vec<String>,
+) -> Option<f64> {
+    match raw {
+        Some(v) if v.is_finite() && v >= min_mm && v <= max_mm => {
+            approved.insert(param_key.into(), v);
+            Some(v)
+        }
+        Some(v) => {
+            conflicts.push(format!(
+                "{param_key} ({v}) must be finite and within [{min_mm}, {max_mm}] mm"
+            ));
+            None
+        }
+        None => {
+            missing.push(format!("{param_key} ({label})"));
+            suggested.insert(param_key.into(), suggested_fallback);
+            None
+        }
+    }
+}
+
+/// Shared strict validator for optional engineering dimensions with a standard-derived default.
+#[allow(clippy::too_many_arguments)]
+fn validate_optional_dim(
+    param_key: &str,
+    raw: Option<f64>,
+    min_mm: f64,
+    max_mm: f64,
+    default_val: f64,
+    approved: &mut std::collections::BTreeMap<String, f64>,
+    derived: &mut std::collections::BTreeMap<String, f64>,
+    conflicts: &mut Vec<String>,
+) -> Option<f64> {
+    match raw {
+        Some(v) if v.is_finite() && v >= min_mm && v <= max_mm => {
+            approved.insert(param_key.into(), v);
+            Some(v)
+        }
+        Some(v) => {
+            conflicts.push(format!(
+                "{param_key} ({v}) must be finite and within [{min_mm}, {max_mm}] mm"
+            ));
+            None
+        }
+        None => {
+            derived.insert(param_key.into(), default_val);
+            Some(default_val)
+        }
+    }
+}
+
 /// Deterministically validates mechanical design requirements, flags missing or conflicting
-/// parameters, computes DIN/ISO defaults (without hallucinating unverified geometry), and
+/// parameters, separates user-approved vs standard-derived vs suggested dimensions, and
 /// emits a concrete modeling plan + matching [`EngineeringSpec`] for `verify_part_engineering`.
 pub fn plan_engineering_design(req: &DesignRequirements) -> EngineeringDesignPlan {
     let ptype = req.part_type.trim().to_ascii_lowercase();
     let mut missing = Vec::new();
     let mut conflicts = Vec::new();
-    let mut params = std::collections::BTreeMap::new();
+    let mut approved = std::collections::BTreeMap::new();
+    let mut derived = std::collections::BTreeMap::new();
+    let mut suggested = std::collections::BTreeMap::new();
     let mut steps = Vec::new();
-    let mut spec = EngineeringSpec {
-        max_mass_kg: req.max_mass_kg,
-        verify_step_roundtrip: true,
-        ..EngineeringSpec::default()
-    };
 
     if req.part_name.trim().is_empty() {
         missing.push("part_name is required".into());
@@ -1117,193 +1237,310 @@ pub fn plan_engineering_design(req: &DesignRequirements) -> EngineeringDesignPla
     if !req.target_safety_factor.is_finite() || req.target_safety_factor < 1.0 {
         conflicts.push("target_safety_factor must be finite and >= 1.0".into());
     }
+    let validated_max_mass = match req.max_mass_kg {
+        Some(m) if m.is_finite() && m > 0.0 && m <= 1_000_000.0 => Some(m),
+        Some(m) => {
+            conflicts.push(format!(
+                "max_mass_kg ({m}) must be finite and strictly positive"
+            ));
+            None
+        }
+        None => None,
+    };
+
+    let mut spec = EngineeringSpec {
+        max_mass_kg: validated_max_mass,
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
 
     match ptype.as_str() {
         "flange" => {
-            let od = match req.outer_dia_mm {
-                Some(v) if v.is_finite() && v > 5.0 => v,
-                Some(_) => {
-                    conflicts.push("outer_dia_mm must be > 5 mm".into());
-                    110.0
-                }
-                None => {
-                    missing.push("outer_dia_mm (flange outside diameter in mm)".into());
-                    110.0
-                }
-            };
-            let id = match req.bore_dia_mm {
-                Some(v) if v.is_finite() && v > 0.0 => v,
-                Some(_) => {
-                    conflicts.push("bore_dia_mm must be > 0 mm".into());
-                    40.0
-                }
-                None => {
-                    missing.push("bore_dia_mm (central bore diameter in mm)".into());
-                    40.0
-                }
-            };
-            let t = match req.length_or_thickness_mm {
-                Some(v) if v.is_finite() && v >= 2.0 => v,
-                Some(_) => {
-                    conflicts
-                        .push("length_or_thickness_mm (flange thickness) must be >= 2 mm".into());
-                    18.0
-                }
-                None => {
-                    missing.push("length_or_thickness_mm (flange thickness in mm)".into());
-                    18.0
-                }
-            };
-            if id >= od - 6.0 {
-                conflicts.push(format!(
-                    "bore_dia_mm ({id:.1}) must leave at least 3 mm radial wall inside outer_dia_mm ({od:.1})"
-                ));
-            }
-            let n_bolts = req.bolt_count.unwrap_or(6);
-            let bcd = req.bolt_circle_dia_mm.unwrap_or((od + id) * 0.5);
-            let bolt_d = req.bolt_hole_dia_mm.unwrap_or(9.0);
-            if n_bolts > 0 {
-                if bcd - bolt_d <= id + 2.0 || bcd + bolt_d >= od - 2.0 {
-                    conflicts.push(format!(
-                        "bolt_circle_dia_mm ({bcd:.1}) + bolt_hole_dia_mm ({bolt_d:.1}) violates >= 2 mm edge distance to bore ({id:.1}) or OD ({od:.1})"
-                    ));
-                }
-                let pitch = std::f64::consts::PI * bcd / (n_bolts as f64);
-                if pitch <= bolt_d * 1.6 {
-                    conflicts.push(format!(
-                        "{n_bolts} bolts of Ø{bolt_d:.1} on BCD {bcd:.1} mm have insufficient hole-to-hole web (pitch {pitch:.1} mm)"
-                    ));
-                }
-            }
-            let est_vol = std::f64::consts::FRAC_PI_4 * (od * od - id * id) * t
-                - (n_bolts as f64) * std::f64::consts::FRAC_PI_4 * bolt_d * bolt_d * t;
-            params.insert("outer_dia_mm".into(), od);
-            params.insert("bore_dia_mm".into(), id);
-            params.insert("thickness_mm".into(), t);
-            params.insert("bolt_count".into(), n_bolts as f64);
-            params.insert("bolt_circle_dia_mm".into(), bcd);
-            params.insert("bolt_hole_dia_mm".into(), bolt_d);
-            params.insert("estimated_volume_mm3".into(), est_vol.max(0.0));
-            params.insert(
-                "estimated_mass_kg".into(),
-                est_vol.max(0.0) * req.material.density_g_cm3() * 1e-6,
+            let od_opt = validate_required_dim(
+                "outer_dia_mm",
+                "flange outside diameter in mm",
+                req.outer_dia_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                110.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
             );
-            if est_vol > 0.0 {
-                spec.target_volume_mm3 = Some(est_vol);
-                spec.volume_tolerance_pct = 5.0; // allows edge chamfers / fillets
+            let id_opt = validate_required_dim(
+                "bore_dia_mm",
+                "central bore diameter in mm",
+                req.bore_dia_mm,
+                0.5,
+                MAX_ENGINEERING_DIM_MM,
+                40.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            let t_opt = validate_required_dim(
+                "thickness_mm",
+                "flange thickness in mm",
+                req.length_or_thickness_mm,
+                2.0,
+                MAX_ENGINEERING_DIM_MM,
+                18.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            if let (Some(od), Some(id), Some(t)) = (od_opt, id_opt, t_opt) {
+                if id >= od - 6.0 {
+                    conflicts.push(format!(
+                        "bore_dia_mm ({id:.1}) must leave at least 3 mm radial wall inside outer_dia_mm ({od:.1})"
+                    ));
+                }
+                let n_bolts = match req.bolt_count {
+                    Some(n) if n <= 128 => {
+                        approved.insert("bolt_count".into(), n as f64);
+                        n
+                    }
+                    Some(n) => {
+                        conflicts.push(format!("bolt_count ({n}) exceeds maximum 128"));
+                        0
+                    }
+                    None => {
+                        derived.insert("bolt_count".into(), 6.0);
+                        6
+                    }
+                };
+                let bcd_opt = validate_optional_dim(
+                    "bolt_circle_dia_mm",
+                    req.bolt_circle_dia_mm,
+                    1.0,
+                    MAX_ENGINEERING_DIM_MM,
+                    (od + id) * 0.5,
+                    &mut approved,
+                    &mut derived,
+                    &mut conflicts,
+                );
+                let bolt_d_opt = validate_optional_dim(
+                    "bolt_hole_dia_mm",
+                    req.bolt_hole_dia_mm,
+                    0.5,
+                    MAX_ENGINEERING_DIM_MM,
+                    9.0,
+                    &mut approved,
+                    &mut derived,
+                    &mut conflicts,
+                );
+                if let (Some(bcd), Some(bolt_d)) = (bcd_opt, bolt_d_opt) {
+                    if n_bolts > 0 {
+                        if bcd - bolt_d <= id + 2.0 || bcd + bolt_d >= od - 2.0 {
+                            conflicts.push(format!(
+                                "bolt_circle_dia_mm ({bcd:.1}) + bolt_hole_dia_mm ({bolt_d:.1}) violates >= 2 mm edge distance to bore ({id:.1}) or OD ({od:.1})"
+                            ));
+                        }
+                        let pitch = std::f64::consts::PI * bcd / (n_bolts as f64);
+                        if pitch <= bolt_d * 1.6 {
+                            conflicts.push(format!(
+                                "{n_bolts} bolts of Ø{bolt_d:.1} on BCD {bcd:.1} mm have insufficient hole-to-hole web (pitch {pitch:.1} mm)"
+                            ));
+                        }
+                    }
+                    let est_vol = std::f64::consts::FRAC_PI_4 * (od * od - id * id) * t
+                        - (n_bolts as f64) * std::f64::consts::FRAC_PI_4 * bolt_d * bolt_d * t;
+                    derived.insert("estimated_volume_mm3".into(), est_vol.max(0.0));
+                    derived.insert(
+                        "estimated_mass_kg".into(),
+                        est_vol.max(0.0) * req.material.density_g_cm3() * 1e-6,
+                    );
+                    if conflicts.is_empty() && est_vol > 0.0 {
+                        spec.target_volume_mm3 = Some(est_vol);
+                        spec.volume_tolerance_pct = 5.0;
+                        spec.expected_bbox_size_mm = Some([od, t, od]);
+                        spec.bbox_tolerance_mm = 1.0;
+                    }
+                    steps.push(format!(
+                        "1. Create base sketch on Top plane: concentric outer circle Ø{od:.1} mm and central bore Ø{id:.1} mm"
+                    ));
+                    steps.push(format!(
+                        "2. ExtrudeBoss by {t:.1} mm to form the parametric flange disc"
+                    ));
+                    if n_bolts > 0 {
+                        steps.push(format!(
+                            "3. Add CircularHolePattern: {n_bolts}x Ø{bolt_d:.1} mm through-holes on BCD Ø{bcd:.1} mm"
+                        ));
+                    }
+                    steps.push("4. Inspect edges via cad_inspect_topology and apply protective 1.0 mm chamfers on bore/OD".into());
+                    steps.push("5. Run cad_verify_engineering with verification_spec and cad_generate_drawing (ISO A3/A4)".into());
+                }
             }
-            spec.expected_bbox_size_mm = Some([od, t, od]);
-            spec.bbox_tolerance_mm = 1.0;
-
-            steps.push(format!(
-                "1. Create base sketch on Top plane: concentric outer circle Ø{od:.1} mm and central bore Ø{id:.1} mm"
-            ));
-            steps.push(format!(
-                "2. ExtrudeBoss by {t:.1} mm to form the parametric flange disc"
-            ));
-            if n_bolts > 0 {
-                steps.push(format!(
-                    "3. Add CircularHolePattern: {n_bolts}x Ø{bolt_d:.1} mm through-holes on BCD Ø{bcd:.1} mm"
-                ));
-            }
-            steps.push("4. Inspect edges via cad_inspect_topology and apply protective 1.0 mm chamfers on bore/OD".into());
-            steps.push("5. Run cad_verify_engineering with verification_spec and cad_generate_drawing (ISO A3/A4)".into());
         }
         "shaft" => {
-            let d = match req.outer_dia_mm {
-                Some(v) if v.is_finite() && v > 2.0 => v,
-                _ => {
-                    missing.push("outer_dia_mm (nominal shaft diameter in mm)".into());
-                    30.0
-                }
-            };
-            let len = match req.length_or_thickness_mm {
-                Some(v) if v.is_finite() && v > 5.0 => v,
-                _ => {
-                    missing.push("length_or_thickness_mm (total shaft length in mm)".into());
-                    120.0
-                }
-            };
-            let est_vol = std::f64::consts::FRAC_PI_4 * d * d * len;
-            params.insert("nominal_dia_mm".into(), d);
-            params.insert("total_length_mm".into(), len);
-            params.insert("estimated_volume_mm3".into(), est_vol);
-            spec.min_volume_mm3 = Some(est_vol * 0.25);
-            spec.max_volume_mm3 = Some(est_vol * 1.15);
-            steps.push(format!(
-                "1. Sketch half-profile of stepped shaft (max Ø{d:.1} mm, total length {len:.1} mm) on Front plane"
-            ));
-            steps.push("2. RevolveBoss 360 deg around shaft axis".into());
-            steps.push(
-                "3. Apply shoulder fillets (R >= 1.0 mm) and lead-in chamfers (1x45 deg)".into(),
+            let d_opt = validate_required_dim(
+                "nominal_dia_mm",
+                "nominal shaft diameter in mm",
+                req.outer_dia_mm,
+                2.0,
+                MAX_ENGINEERING_DIM_MM,
+                30.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
             );
-            steps.push("4. Verify ISO 286 bearing seat fit and run cad_verify_engineering".into());
+            let len_opt = validate_required_dim(
+                "total_length_mm",
+                "total shaft length in mm",
+                req.length_or_thickness_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                120.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            if let (Some(d), Some(len)) = (d_opt, len_opt) {
+                let est_vol = std::f64::consts::FRAC_PI_4 * d * d * len;
+                derived.insert("estimated_volume_mm3".into(), est_vol);
+                derived.insert(
+                    "estimated_mass_kg".into(),
+                    est_vol * req.material.density_g_cm3() * 1e-6,
+                );
+                if conflicts.is_empty() {
+                    spec.min_volume_mm3 = Some(est_vol * 0.25);
+                    spec.max_volume_mm3 = Some(est_vol * 1.15);
+                }
+                steps.push(format!(
+                    "1. Sketch half-profile of stepped shaft (max Ø{d:.1} mm, total length {len:.1} mm) on Front plane"
+                ));
+                steps.push("2. RevolveBoss 360 deg around shaft axis".into());
+                steps.push(
+                    "3. Apply shoulder fillets (R >= 1.0 mm) and lead-in chamfers (1x45 deg)"
+                        .into(),
+                );
+                steps.push(
+                    "4. Verify ISO 286 bearing seat fit and run cad_verify_engineering".into(),
+                );
+            }
         }
         "bracket" => {
-            let w = req.width_mm.unwrap_or_else(|| {
-                missing.push("width_mm (sheet-metal base width in mm)".into());
-                80.0
-            });
-            let d = req.depth_mm.unwrap_or_else(|| {
-                missing.push("depth_mm (sheet-metal base depth in mm)".into());
-                50.0
-            });
-            let t = req.wall_thickness_mm.unwrap_or(2.0);
-            if t < 0.5 {
-                conflicts
-                    .push("wall_thickness_mm for sheet-metal bracket should be >= 0.5 mm".into());
-            }
-            let bend_r = (t * 1.2).max(1.5);
-            params.insert("base_width_mm".into(), w);
-            params.insert("base_depth_mm".into(), d);
-            params.insert("sheet_thickness_mm".into(), t);
-            params.insert("recommended_bend_radius_mm".into(), bend_r);
-            params.insert("recommended_k_factor".into(), 0.44);
-            spec.min_wall_thickness_mm = t.min(1.0);
-            steps.push(format!(
-                "1. Create DIN 6935 SheetMetal part ({w:.1} x {d:.1} mm, t={t:.2} mm, R={bend_r:.2} mm, K=0.44) via cad_sheet_metal"
-            ));
-            steps.push(
-                "2. Add mounting flanges and fastener holes respecting >= 2*t bend clearance"
-                    .into(),
+            let w_opt = validate_required_dim(
+                "base_width_mm",
+                "sheet-metal base width in mm",
+                req.width_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                80.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
             );
-            steps.push("3. Export 2D FlatPattern Laser-DXF and verify bent 3D solid via cad_verify_engineering".into());
+            let d_opt = validate_required_dim(
+                "base_depth_mm",
+                "sheet-metal base depth in mm",
+                req.depth_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                50.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            let t_opt = validate_optional_dim(
+                "sheet_thickness_mm",
+                req.wall_thickness_mm,
+                0.5,
+                25.0,
+                2.0,
+                &mut approved,
+                &mut derived,
+                &mut conflicts,
+            );
+            if let (Some(w), Some(d), Some(t)) = (w_opt, d_opt, t_opt) {
+                let bend_r = (t * 1.2).max(1.5);
+                derived.insert("recommended_bend_radius_mm".into(), bend_r);
+                derived.insert("recommended_k_factor".into(), 0.44);
+                spec.min_wall_thickness_mm = t.min(1.0);
+                steps.push(format!(
+                    "1. Create DIN 6935 SheetMetal part ({w:.1} x {d:.1} mm, t={t:.2} mm, R={bend_r:.2} mm, K=0.44) via cad_sheet_metal"
+                ));
+                steps.push(
+                    "2. Add mounting flanges and fastener holes respecting >= 2*t bend clearance"
+                        .into(),
+                );
+                steps.push("3. Export 2D FlatPattern Laser-DXF and verify bent 3D solid via cad_verify_engineering".into());
+            }
         }
         "enclosure" | "housing" => {
-            let w = req.width_mm.unwrap_or_else(|| {
-                missing.push("width_mm (housing X width in mm)".into());
-                100.0
-            });
-            let d = req.depth_mm.unwrap_or_else(|| {
-                missing.push("depth_mm (housing Z depth in mm)".into());
-                80.0
-            });
-            let h = req.length_or_thickness_mm.unwrap_or_else(|| {
-                missing.push("length_or_thickness_mm (housing Y height in mm)".into());
-                50.0
-            });
-            let wall = req.wall_thickness_mm.unwrap_or(3.0);
-            if wall * 2.0 >= w.min(d).min(h) {
-                conflicts
-                    .push("wall_thickness_mm exceeds half of minimum housing dimension".into());
+            let w_opt = validate_required_dim(
+                "width_mm",
+                "housing X width in mm",
+                req.width_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                100.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            let d_opt = validate_required_dim(
+                "depth_mm",
+                "housing Z depth in mm",
+                req.depth_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                80.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            let h_opt = validate_required_dim(
+                "height_mm",
+                "housing Y height in mm",
+                req.length_or_thickness_mm,
+                5.0,
+                MAX_ENGINEERING_DIM_MM,
+                50.0,
+                &mut approved,
+                &mut suggested,
+                &mut missing,
+                &mut conflicts,
+            );
+            let wall_opt = validate_optional_dim(
+                "wall_thickness_mm",
+                req.wall_thickness_mm,
+                0.8,
+                500.0,
+                3.0,
+                &mut approved,
+                &mut derived,
+                &mut conflicts,
+            );
+            if let (Some(w), Some(d), Some(h), Some(wall)) = (w_opt, d_opt, h_opt, wall_opt) {
+                if wall * 2.0 >= w.min(d).min(h) {
+                    conflicts
+                        .push("wall_thickness_mm exceeds half of minimum housing dimension".into());
+                } else {
+                    spec.expected_bbox_size_mm = Some([w, h, d]);
+                    spec.bbox_tolerance_mm = 1.0;
+                    spec.min_wall_thickness_mm = wall.min(1.5);
+                }
+                steps.push(format!(
+                    "1. Sketch {w:.1} x {d:.1} mm footprint on Top plane and ExtrudeBoss by {h:.1} mm"
+                ));
+                steps.push(format!(
+                    "2. Fillet vertical edges (R > {wall:.1} mm) BEFORE shelling to keep inner offset fillets smooth"
+                ));
+                steps.push(format!(
+                    "3. Inspect top face via cad_inspect_topology and apply Shell (thickness={wall:.1} mm)"
+                ));
+                steps.push("4. Run cad_verify_engineering and cad_dfm_check".into());
             }
-            params.insert("width_mm".into(), w);
-            params.insert("depth_mm".into(), d);
-            params.insert("height_mm".into(), h);
-            params.insert("wall_thickness_mm".into(), wall);
-            spec.expected_bbox_size_mm = Some([w, h, d]);
-            spec.bbox_tolerance_mm = 1.0;
-            spec.min_wall_thickness_mm = wall.min(1.5);
-            steps.push(format!(
-                "1. Sketch {w:.1} x {d:.1} mm footprint on Top plane and ExtrudeBoss by {h:.1} mm"
-            ));
-            steps.push(format!(
-                "2. Fillet vertical edges (R > {wall:.1} mm) BEFORE shelling to keep inner offset fillets smooth"
-            ));
-            steps.push(format!(
-                "3. Inspect top face via cad_inspect_topology and apply Shell (thickness={wall:.1} mm)"
-            ));
-            steps.push("4. Run cad_verify_engineering and cad_dfm_check".into());
         }
         _ => {
             steps.push("1. Define primary datum sketch on an explicit standard plane".into());
@@ -1315,27 +1552,34 @@ pub fn plan_engineering_design(req: &DesignRequirements) -> EngineeringDesignPla
         }
     }
 
-    // Attach optional ISO 286 fit check if both zones & a nominal diameter are supplied
+    // Attach optional ISO 286 fit check if both zones & a valid nominal diameter are supplied
     if let (Some(hz), Some(sz)) = (&req.fit_hole_zone, &req.fit_shaft_zone) {
-        let nom = req.bore_dia_mm.or(req.outer_dia_mm).unwrap_or(30.0);
-        match evaluate_fit_pair(nom, hz, sz) {
-            Ok(fit) => {
-                params.insert(
-                    "iso286_min_clearance_um".into(),
-                    fit.min_clearance_mm * 1000.0,
-                );
-                params.insert(
-                    "iso286_max_clearance_um".into(),
-                    fit.max_clearance_mm * 1000.0,
-                );
-                spec.iso286_fit = Some(Iso286FitRequirement {
-                    nominal_dia_mm: nom,
-                    hole_zone: hz.clone(),
-                    shaft_zone: sz.clone(),
-                    expected_fit_kind: None,
-                });
+        let nom_opt = req
+            .bore_dia_mm
+            .or(req.outer_dia_mm)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(nom) = nom_opt {
+            match evaluate_fit_pair(nom, hz, sz) {
+                Ok(fit) => {
+                    derived.insert(
+                        "iso286_min_clearance_um".into(),
+                        fit.min_clearance_mm * 1000.0,
+                    );
+                    derived.insert(
+                        "iso286_max_clearance_um".into(),
+                        fit.max_clearance_mm * 1000.0,
+                    );
+                    spec.iso286_fit = Some(Iso286FitRequirement {
+                        nominal_dia_mm: nom,
+                        hole_zone: hz.clone(),
+                        shaft_zone: sz.clone(),
+                        expected_fit_kind: None,
+                    });
+                }
+                Err(e) => conflicts.push(format!("Invalid ISO 286 fit ({hz}/{sz}): {e}")),
             }
-            Err(e) => conflicts.push(format!("Invalid ISO 286 fit ({hz}/{sz}): {e}")),
+        } else {
+            missing.push("bore_dia_mm or outer_dia_mm required to evaluate ISO 286 fit".into());
         }
     }
 
@@ -1344,7 +1588,7 @@ pub fn plan_engineering_design(req: &DesignRequirements) -> EngineeringDesignPla
         if !load.is_finite() || load.abs() < 1e-6 {
             conflicts.push("axial_load_n must be finite and non-zero".into());
         } else {
-            params.insert("axial_load_n".into(), load);
+            approved.insert("axial_load_n".into(), load);
             spec.fem_static = Some(FemStaticRequirement {
                 fixed_side: BoundarySide::BottomY,
                 load_side: BoundarySide::TopY,
@@ -1356,13 +1600,22 @@ pub fn plan_engineering_design(req: &DesignRequirements) -> EngineeringDesignPla
         }
     }
 
+    // Combine ONLY approved + derived parameters (never provisional suggested_defaults!)
+    let mut computed_parameters = approved.clone();
+    for (k, v) in &derived {
+        computed_parameters.entry(k.clone()).or_insert(*v);
+    }
+
     EngineeringDesignPlan {
         part_name: req.part_name.clone(),
         part_type: ptype,
         ready_to_model: missing.is_empty() && conflicts.is_empty(),
         missing_specifications: missing,
         specification_conflicts: conflicts,
-        computed_parameters: params,
+        approved_parameters: approved,
+        derived_parameters: derived,
+        suggested_defaults: suggested,
+        computed_parameters,
         modeling_steps: steps,
         verification_spec: spec,
     }
@@ -1448,5 +1701,113 @@ mod tests {
         assert!(good_plan.verification_spec.target_volume_mm3.is_some());
         assert!(good_plan.verification_spec.iso286_fit.is_some());
         assert!(good_plan.verification_spec.fem_static.is_some());
+    }
+
+    #[test]
+    fn planner_rejects_nan_negative_dims_and_separates_approved_vs_suggested() {
+        // 1. Bracket with NaN width & negative depth must produce conflicts and zero approved params
+        let bad_bracket = DesignRequirements {
+            part_name: "BadBracket".into(),
+            part_type: "bracket".into(),
+            material: MaterialKind::Aluminum6061,
+            outer_dia_mm: None,
+            bore_dia_mm: None,
+            length_or_thickness_mm: None,
+            width_mm: Some(f64::NAN),
+            depth_mm: Some(-25.0),
+            wall_thickness_mm: Some(f64::INFINITY),
+            bolt_count: None,
+            bolt_circle_dia_mm: None,
+            bolt_hole_dia_mm: None,
+            fit_hole_zone: None,
+            fit_shaft_zone: None,
+            max_mass_kg: Some(-1.0),
+            axial_load_n: None,
+            target_safety_factor: 1.5,
+        };
+        let bplan = plan_engineering_design(&bad_bracket);
+        assert!(!bplan.ready_to_model);
+        assert!(bplan.specification_conflicts.len() >= 4);
+        assert!(bplan.approved_parameters.is_empty());
+        assert!(!bplan.computed_parameters.contains_key("base_width_mm"));
+
+        // 2. Housing with missing dimensions: suggestions MUST live ONLY in suggested_defaults,
+        // NEVER in approved_parameters or computed_parameters!
+        let incomplete_housing = DesignRequirements {
+            part_name: "PartialHousing".into(),
+            part_type: "housing".into(),
+            material: MaterialKind::Aluminum6061,
+            outer_dia_mm: None,
+            bore_dia_mm: None,
+            length_or_thickness_mm: None,
+            width_mm: Some(120.0),
+            depth_mm: None,
+            wall_thickness_mm: None,
+            bolt_count: None,
+            bolt_circle_dia_mm: None,
+            bolt_hole_dia_mm: None,
+            fit_hole_zone: None,
+            fit_shaft_zone: None,
+            max_mass_kg: None,
+            axial_load_n: None,
+            target_safety_factor: 1.5,
+        };
+        let hplan = plan_engineering_design(&incomplete_housing);
+        assert!(!hplan.ready_to_model);
+        assert_eq!(hplan.approved_parameters.get("width_mm"), Some(&120.0));
+        assert!(!hplan.approved_parameters.contains_key("depth_mm"));
+        assert!(!hplan.computed_parameters.contains_key("depth_mm"));
+        assert_eq!(hplan.suggested_defaults.get("depth_mm"), Some(&80.0));
+        assert_eq!(hplan.suggested_defaults.get("height_mm"), Some(&50.0));
+        assert!(hplan.verification_spec.expected_bbox_size_mm.is_none());
+    }
+
+    #[test]
+    fn fem_resolution_clamping_is_explicitly_disclosed_in_verification_report() {
+        let mut doc = PartDocument::empty("ClampTestBlock");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(-10.0, -10.0, 20.0, 20.0, false);
+        let sk_id = doc.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Ext",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Request grid_resolution = 2 (below min 4) -> clamped to 4 and explicitly disclosed as WARN
+        let spec = EngineeringSpec {
+            fem_static: Some(FemStaticRequirement {
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n: [0.0, -1000.0, 0.0],
+                min_safety_factor: 2.0,
+                max_displacement_mm: None,
+                grid_resolution: 2,
+            }),
+            ..EngineeringSpec::default()
+        };
+        let rep = verify_part_engineering(&doc, &spec, 0.3);
+        let fem_chk = rep
+            .checks
+            .iter()
+            .find(|c| c.category == "FEM Static")
+            .expect("FEM Static check");
+        assert_eq!(fem_chk.status, CheckStatus::Warn);
+        assert!(
+            fem_chk.detail.contains("clamped from 2"),
+            "Expected clamp disclosure in detail: {}",
+            fem_chk.detail
+        );
+        assert!(rep.remediation_hints.iter().any(|h| h.contains("clamped")));
     }
 }

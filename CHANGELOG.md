@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.2.1] - 2026-12-19
+
+### Fixed
+- **Strict Shared Engineering Input Validation & Parameter Separation (`crates/hainbuch-core/src/verify.rs`):**
+  - Replaced ad-hoc `unwrap_or` fallbacks across `bracket`, `housing`/`enclosure`, `shaft`, and `flange` branches with shared `validate_required_dim` / `validate_optional_dim` validators rejecting `NaN`, `Inf`, negative, zero, and out-of-range values consistently.
+  - Separated `EngineeringDesignPlan` into `approved_parameters`, `derived_parameters`, and `suggested_defaults` so provisional fallback suggestions for missing dimensions never leak into `approved_parameters`, `computed_parameters`, or `verification_spec`.
+  - Explicitly disclosed FEM `grid_resolution` clamping (`[4, 24]`) in verification check details, remediation hints, and `WARN` status across Static, Thermal, and Buckling FEM verification.
+- **Canonical Geometric TNP Edge Ordering & Split-Face Resolution Policies (`crates/hainbuch-kernel`, `crates/hainbuch-core/src/tnp.rs`, `eval.rs`):**
+  - Extended `EdgeFaceAdjacency` with exact OCCT 3D edge midpoint `(x, y, z)` and arc length (`occt_bridge.cpp`), sorting multi-edge face-pair intersections canonically by quantized geometry instead of OCCT traversal order.
+  - Added `TnpResolutionPolicy` (`ExactOne`, `AllDescendants`, `RequireUserSelection`) and `resolve_face_with_policy`, wired into `eval.rs::resolve_faces_for_feature` so split parent faces flag `ambiguous` for single-face references instead of silently applying to arbitrary splits.
+- **Exact 2D Profile Crossing & Self-Intersection Detection (`crates/hainbuch-core/src/eval_profiles.rs`):**
+  - Added exact 2D segment-segment intersection (`segments_intersect_2d`), self-intersection detection (`polygon_has_self_intersection`), and cross-boundary intersection checks (`polygons_boundaries_intersect`) so overlapping/bowtie contours are rejected cleanly rather than misclassified as nested holes.
+- **Global Assembly Security Budgets, Nesting Depth & Symlink Protection (`crates/hainbuch-web/src/security.rs`):**
+  - Enforced `MAX_ASSEMBLY_NESTING_DEPTH = 8`, cumulative global assembly budgets (`<= 128` components, `<= 256` mates, `<= 1024` features, `<= 4096` sketch entities, `<= 1024` pattern instances), and `MAX_IMPORTED_FILE_BYTES = 64 MiB`, verified with depth-bomb, cumulative-budget, and symlink-escape unit tests.
+- **MCP / Session Doc Comment Sync (`crates/hainbuch-agent`):**
+  - Updated remaining stale `28 tools` comments in `mcp.rs` and `session.rs` to `33` and extended `docs_consistency.rs` to enforce `mcp.rs` and `session.rs` doc comments in CI.
+
+---
+
 ## [v6.2.0] - 2026-12-19
 
 ### Added

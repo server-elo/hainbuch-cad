@@ -1,6 +1,7 @@
 //! Security & DoS-Protection Layer for `hainbuch-web`:
-//! - Strict external CAD file path sandboxing (only session-imported temp files or already-authorized paths)
-//! - Deterministic payload size/complexity caps for 2D/3D sketches, patterns, sheet metal, parts, and assemblies.
+//! - Strict external CAD file path sandboxing (canonicalized symlink-escape protection + max file size)
+//! - Deterministic per-document AND cumulative global assembly resource budgets
+//! - Recursive sub-assembly depth limit to defeat nesting bombs.
 
 use crate::{PrivateTempDir, ServerState};
 use hainbuch_core::assembly::{AssemblyDocument, ComponentSource};
@@ -8,6 +9,26 @@ use hainbuch_core::{FeatureKind, PartDocument};
 use hainbuch_sketch::Sketch2D;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// Maximum permitted recursive `SubAssembly` nesting depth.
+pub(crate) const MAX_ASSEMBLY_NESTING_DEPTH: usize = 8;
+/// Maximum permitted size of an external CAD file referenced via session imports (64 MiB).
+pub(crate) const MAX_IMPORTED_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Cumulative global budgets across an entire assembly tree (all embedded parts & sub-assemblies).
+pub(crate) const MAX_GLOBAL_ASSEMBLY_COMPONENTS: usize = 128;
+pub(crate) const MAX_GLOBAL_ASSEMBLY_MATES: usize = 256;
+pub(crate) const MAX_GLOBAL_ASSEMBLY_FEATURES: usize = 1024;
+pub(crate) const MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES: usize = 4096;
+pub(crate) const MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES: usize = 1024;
+
+#[derive(Default)]
+struct GlobalResourceUsage {
+    components: usize,
+    mates: usize,
+    features: usize,
+    sketch_entities: usize,
+    pattern_instances: usize,
+}
 
 pub(crate) fn collect_part_external_paths(doc: &PartDocument, out: &mut HashSet<PathBuf>) {
     for feat in &doc.features {
@@ -18,19 +39,25 @@ pub(crate) fn collect_part_external_paths(doc: &PartDocument, out: &mut HashSet<
 }
 
 pub(crate) fn collect_assembly_external_paths(asm: &AssemblyDocument, out: &mut HashSet<PathBuf>) {
-    for comp in &asm.components {
-        match &comp.source {
-            ComponentSource::StepFile { path } => {
-                out.insert(path.clone());
-            }
-            ComponentSource::EmbeddedPart(part) => {
-                collect_part_external_paths(part, out);
-            }
-            ComponentSource::SubAssembly(sub) => {
-                collect_assembly_external_paths(sub, out);
+    fn walk(asm: &AssemblyDocument, depth: usize, out: &mut HashSet<PathBuf>) {
+        if depth > MAX_ASSEMBLY_NESTING_DEPTH {
+            return;
+        }
+        for comp in &asm.components {
+            match &comp.source {
+                ComponentSource::StepFile { path } => {
+                    out.insert(path.clone());
+                }
+                ComponentSource::EmbeddedPart(part) => {
+                    collect_part_external_paths(part, out);
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    walk(sub, depth + 1, out);
+                }
             }
         }
     }
+    walk(asm, 0, out);
 }
 
 pub(crate) fn is_external_cad_path_allowed(
@@ -38,16 +65,21 @@ pub(crate) fn is_external_cad_path_allowed(
     existing_allowed: &HashSet<PathBuf>,
     import_temp_dirs: &[PrivateTempDir],
 ) -> bool {
-    if existing_allowed.contains(candidate) {
-        return true;
-    }
     if candidate.as_os_str().is_empty() {
         return false;
     }
+    if existing_allowed.contains(candidate) {
+        return true;
+    }
+    // Canonicalize resolves all `..` segments and symlinks so symlink escapes outside
+    // `import_temp_dirs` are always rejected.
     let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
         return false;
     };
-    if !canon_candidate.is_file() {
+    let Ok(meta) = std::fs::metadata(&canon_candidate) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_IMPORTED_FILE_BYTES {
         return false;
     }
     import_temp_dirs.iter().any(|dir| {
@@ -74,19 +106,27 @@ pub(crate) fn validate_sketch2d_dos_caps(sketch: &Sketch2D) -> Result<(), String
     Ok(())
 }
 
-pub(crate) fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
+fn validate_part_dos_caps_with_budget(
+    doc: &PartDocument,
+    budget: Option<&mut GlobalResourceUsage>,
+) -> Result<(), String> {
     if doc.features.len() > 256 {
         return Err("PartDocument exceeds maximum allowed feature count (256)".into());
     }
+    let mut part_sketch_entities = 0usize;
+    let mut part_pattern_instances = 0usize;
+
     for feat in &doc.features {
         match &feat.kind {
             FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
                 validate_sketch2d_dos_caps(sketch)?;
+                part_sketch_entities = part_sketch_entities.saturating_add(sketch.entities.len());
             }
             FeatureKind::Sketch3D { sketch } => {
                 if sketch.entities.len() > 256 {
                     return Err("Sketch3D exceeds maximum entity count (256)".into());
                 }
+                part_sketch_entities = part_sketch_entities.saturating_add(sketch.entities.len());
                 for ent in &sketch.entities {
                     if let hainbuch_sketch::Sketch3DEntity::Spline3D { points, .. } = ent {
                         if points.len() > 512 {
@@ -105,16 +145,22 @@ pub(crate) fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
             }
             FeatureKind::LinearPattern {
                 count_x, count_z, ..
-            } if *count_x > 64 || *count_z > 64 || (*count_x as u64) * (*count_z as u64) > 256 => {
-                return Err(
-                    "LinearPattern exceeds maximum instance limit (64 per axis, 256 total)".into(),
-                );
+            } => {
+                let total = (*count_x as u64).saturating_mul(*count_z as u64);
+                if *count_x > 64 || *count_z > 64 || total > 256 {
+                    return Err(
+                        "LinearPattern exceeds maximum instance limit (64 per axis, 256 total)"
+                            .into(),
+                    );
+                }
+                part_pattern_instances = part_pattern_instances.saturating_add(total as usize);
             }
             FeatureKind::CircularBodyPattern { count, .. }
-            | FeatureKind::CircularHolePattern { count, .. }
-                if *count > 128 =>
-            {
-                return Err("Circular pattern exceeds maximum count (128)".into());
+            | FeatureKind::CircularHolePattern { count, .. } => {
+                if *count > 128 {
+                    return Err("Circular pattern exceeds maximum count (128)".into());
+                }
+                part_pattern_instances = part_pattern_instances.saturating_add(*count as usize);
             }
             FeatureKind::SheetMetal { part } => {
                 if part.holes.len() > 512 {
@@ -130,24 +176,75 @@ pub(crate) fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
-}
 
-pub(crate) fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), String> {
-    if asm.components.len() > 128 {
-        return Err("Assembly exceeds maximum component count (128)".into());
-    }
-    if asm.mates.len() > 256 {
-        return Err("Assembly exceeds maximum mate count (256)".into());
-    }
-    for c in &asm.components {
-        match &c.source {
-            ComponentSource::EmbeddedPart(doc) => validate_part_dos_caps(doc)?,
-            ComponentSource::SubAssembly(sub) => validate_assembly_dos_caps(sub)?,
-            _ => {}
+    if let Some(usage) = budget {
+        usage.features = usage.features.saturating_add(doc.features.len());
+        usage.sketch_entities = usage.sketch_entities.saturating_add(part_sketch_entities);
+        usage.pattern_instances = usage
+            .pattern_instances
+            .saturating_add(part_pattern_instances);
+        if usage.features > MAX_GLOBAL_ASSEMBLY_FEATURES {
+            return Err(format!(
+                "Assembly exceeds global cumulative feature budget ({MAX_GLOBAL_ASSEMBLY_FEATURES})"
+            ));
+        }
+        if usage.sketch_entities > MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES {
+            return Err(format!(
+                "Assembly exceeds global cumulative sketch entity budget ({MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES})"
+            ));
+        }
+        if usage.pattern_instances > MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES {
+            return Err(format!(
+                "Assembly exceeds global cumulative pattern instance budget ({MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES})"
+            ));
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
+    validate_part_dos_caps_with_budget(doc, None)
+}
+
+pub(crate) fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), String> {
+    fn walk(
+        asm: &AssemblyDocument,
+        depth: usize,
+        usage: &mut GlobalResourceUsage,
+    ) -> Result<(), String> {
+        if depth > MAX_ASSEMBLY_NESTING_DEPTH {
+            return Err(format!(
+                "Assembly exceeds maximum recursive nesting depth ({MAX_ASSEMBLY_NESTING_DEPTH})"
+            ));
+        }
+        usage.components = usage.components.saturating_add(asm.components.len());
+        if usage.components > MAX_GLOBAL_ASSEMBLY_COMPONENTS {
+            return Err(format!(
+                "Assembly exceeds global component count limit ({MAX_GLOBAL_ASSEMBLY_COMPONENTS})"
+            ));
+        }
+        usage.mates = usage.mates.saturating_add(asm.mates.len());
+        if usage.mates > MAX_GLOBAL_ASSEMBLY_MATES {
+            return Err(format!(
+                "Assembly exceeds global mate count limit ({MAX_GLOBAL_ASSEMBLY_MATES})"
+            ));
+        }
+        for c in &asm.components {
+            match &c.source {
+                ComponentSource::EmbeddedPart(doc) => {
+                    validate_part_dos_caps_with_budget(doc, Some(usage))?;
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    walk(sub, depth + 1, usage)?;
+                }
+                ComponentSource::StepFile { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut usage = GlobalResourceUsage::default();
+    walk(asm, 0, &mut usage)
 }
 
 pub(crate) fn validate_part_external_paths(
@@ -176,9 +273,13 @@ pub(crate) fn validate_assembly_external_paths(
 
     fn check_asm(
         asm: &AssemblyDocument,
+        depth: usize,
         existing: &HashSet<PathBuf>,
         temp_dirs: &[PrivateTempDir],
     ) -> Result<(), PathBuf> {
+        if depth > MAX_ASSEMBLY_NESTING_DEPTH {
+            return Err(PathBuf::from("max_assembly_nesting_depth_exceeded"));
+        }
         for comp in &asm.components {
             match &comp.source {
                 ComponentSource::StepFile { path } => {
@@ -196,19 +297,20 @@ pub(crate) fn validate_assembly_external_paths(
                     }
                 }
                 ComponentSource::SubAssembly(sub) => {
-                    check_asm(sub, existing, temp_dirs)?;
+                    check_asm(sub, depth + 1, existing, temp_dirs)?;
                 }
             }
         }
         Ok(())
     }
 
-    check_asm(asm, &existing, &st.import_temp_dirs)
+    check_asm(asm, 0, &existing, &st.import_temp_dirs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hainbuch_core::assembly::AssemblyComponent;
 
     #[test]
     fn dos_caps_reject_excessive_patterns_and_sketches() {
@@ -229,5 +331,93 @@ mod tests {
             },
         );
         assert!(validate_part_dos_caps(&doc).is_err());
+    }
+
+    #[test]
+    fn assembly_dos_caps_reject_recursive_depth_bomb_and_global_feature_budget() {
+        // 1. Recursive depth > MAX_ASSEMBLY_NESTING_DEPTH must be rejected
+        let mut nested = AssemblyDocument::empty("Leaf");
+        for lvl in 0..=(MAX_ASSEMBLY_NESTING_DEPTH + 1) {
+            let mut parent = AssemblyDocument::empty(format!("Level{lvl}"));
+            parent.components.push(AssemblyComponent {
+                id: 1,
+                name: format!("Sub{lvl}"),
+                part_number: String::new(),
+                source: ComponentSource::SubAssembly(Box::new(nested)),
+                translation_mm: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                fixed: false,
+                color: [0.7, 0.7, 0.7],
+                material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+                suppressed: false,
+                flexible: false,
+            });
+            nested = parent;
+        }
+        let depth_err = validate_assembly_dos_caps(&nested).unwrap_err();
+        assert!(depth_err.contains("nesting depth"), "{depth_err}");
+
+        // 2. Cumulative global feature budget: 8 embedded parts x 150 features = 1200 > 1024
+        let mut fat_part = PartDocument::empty("FatPart");
+        for i in 0..150 {
+            fat_part.push_feature(format!("Heal{i}"), FeatureKind::DeepHeal);
+        }
+        assert!(validate_part_dos_caps(&fat_part).is_ok()); // individual part is under 256
+        let mut asm = AssemblyDocument::empty("GlobalBudgetTest");
+        for cid in 1..=8 {
+            asm.components.push(AssemblyComponent {
+                id: cid,
+                name: format!("Comp{cid}"),
+                part_number: String::new(),
+                source: ComponentSource::EmbeddedPart(Box::new(fat_part.clone())),
+                translation_mm: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                fixed: false,
+                color: [0.7, 0.7, 0.7],
+                material: Some(hainbuch_core::MaterialKind::AlloySteel42CrMo4),
+                suppressed: false,
+                flexible: false,
+            });
+        }
+        let budget_err = validate_assembly_dos_caps(&asm).unwrap_err();
+        assert!(
+            budget_err.contains("global cumulative feature"),
+            "{budget_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_outside_import_temp_dir_is_blocked() {
+        let sandbox = PrivateTempDir::new("sec_symlink").expect("temp dir");
+        let outside = std::env::temp_dir().join(format!(
+            "hainbuch_outside_secret_{}.step",
+            std::process::id()
+        ));
+        std::fs::write(&outside, b"ISO-10303-21;").expect("write outside");
+
+        let link_inside = sandbox.path().join("evil_link.step");
+        let _ = std::fs::remove_file(&link_inside);
+        std::os::unix::fs::symlink(&outside, &link_inside).expect("create symlink");
+
+        let allowed_existing = HashSet::new();
+        let dirs = vec![sandbox];
+        // Symlink inside sandbox pointing outside MUST be rejected after canonicalization!
+        assert!(!is_external_cad_path_allowed(
+            &link_inside,
+            &allowed_existing,
+            &dirs
+        ));
+
+        // Regular file genuinely inside sandbox MUST be allowed
+        let legit = dirs[0].path().join("legit.step");
+        std::fs::write(&legit, b"ISO-10303-21;").expect("write legit");
+        assert!(is_external_cad_path_allowed(
+            &legit,
+            &allowed_existing,
+            &dirs
+        ));
+
+        let _ = std::fs::remove_file(&outside);
     }
 }

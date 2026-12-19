@@ -204,6 +204,10 @@ mod ffi {
         edge_id: u32,
         face_a: u32,
         face_b: u32,
+        mid_x: f64,
+        mid_y: f64,
+        mid_z: f64,
+        length_mm: f64,
     }
 
     unsafe extern "C++" {
@@ -781,11 +785,13 @@ pub struct ShapeHistory {
     pub deleted_b_faces: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EdgeFaceAdjacency {
     pub edge_id: u32,
     pub face_a: u32,
     pub face_b: u32,
+    pub midpoint_mm: [f64; 3],
+    pub length_mm: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1809,7 +1815,7 @@ impl BrepSolid {
         }
     }
 
-    /// Returns `(edge_id, face_a, face_b)` for every topological edge in this B-Rep solid.
+    /// Returns `(edge_id, face_a, face_b, midpoint_mm, length_mm)` for every topological edge in this B-Rep solid.
     pub fn edge_face_adjacency(&self) -> Vec<EdgeFaceAdjacency> {
         ffi::get_edge_face_adjacency(&self.inner)
             .into_iter()
@@ -1817,6 +1823,8 @@ impl BrepSolid {
                 edge_id: a.edge_id,
                 face_a: a.face_a,
                 face_b: a.face_b,
+                midpoint_mm: [a.mid_x, a.mid_y, a.mid_z],
+                length_mm: a.length_mm,
             })
             .collect()
     }
