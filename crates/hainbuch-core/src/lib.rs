@@ -15,6 +15,7 @@ pub mod export_3mf;
 pub mod featureworks;
 pub mod fem;
 pub mod fem_direct;
+pub mod fem_nonlinear;
 pub mod fem_physics;
 pub mod history;
 pub mod iso286;

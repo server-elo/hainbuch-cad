@@ -3730,3 +3730,71 @@ fn v500_wave_a_sheet_metal_text_engrave_thicken_and_fill_patch_rebuild_and_round
         serde_json::from_str(&fill_json).expect("deserialize FillPatch .hcad");
     assert!(!fill_rt.rebuild(0.35).has_errors());
 }
+
+#[test]
+fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
+    let mut doc = PartDocument::empty("TnpRepairTest");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-20.0, -15.0, 20.0, 15.0, false);
+    let sid = doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "BaseExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 25.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base_out = doc.rebuild(0.35);
+    let top_fid = base_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[1] > 0.9)
+        .expect("top face")
+        .id;
+    let first_eid = base_out.mesh.edges.first().expect("edge").id;
+
+    // Deliberately create a Fillet with an invalid/broken edge ID (9999) and Shell with invalid face ID (9999)
+    let fil_id = doc.push_feature(
+        "BrokenFillet",
+        FeatureKind::Fillet {
+            edge_ids: vec![9999],
+            edge_signatures: vec![],
+            radius_mm: 2.0,
+            radius_end_mm: None,
+        },
+    );
+    let sh_id = doc.push_feature(
+        "BrokenShell",
+        FeatureKind::Shell {
+            remove_face_ids: vec![9999],
+            face_signatures: vec![],
+            thickness_mm: 2.5,
+            face_thickness_overrides: vec![],
+        },
+    );
+    let broken_out = doc.rebuild(0.35);
+    assert!(broken_out.has_errors(), "Invalid IDs must produce errors");
+
+    // Repair both via TNP repair wizard API
+    doc.repair_broken_reference(fil_id, &[], &[first_eid])
+        .expect("repair fillet");
+    doc.repair_broken_reference(sh_id, &[top_fid], &[])
+        .expect("repair shell");
+    let fixed_out = doc.rebuild(0.35);
+    assert!(
+        !fixed_out.has_errors(),
+        "Repaired features must rebuild cleanly: {:?}",
+        fixed_out.diagnostics
+    );
+    assert!(fixed_out.mass_props.volume_mm3 > 1000.0);
+}

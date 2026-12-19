@@ -1492,6 +1492,124 @@ impl PartDocument {
     }
 
     /// Evaluates the feature tree sequentially through OpenCASCADE up to the rollback bar.
+    /// Repairs a broken/ambiguous topological reference (`MissingReference`, `AmbiguousReference`,
+    /// `ReferenceUncertain`) on `feature_id` by re-binding it to newly picked 3D face/edge IDs,
+    /// clearing stale geometric signatures and stale TNP history entries so the next rebuild
+    /// binds cleanly to the replacement topology.
+    pub fn repair_broken_reference(
+        &mut self,
+        feature_id: FeatureId,
+        replacement_face_ids: &[u32],
+        replacement_edge_ids: &[u32],
+    ) -> Result<String, String> {
+        let Some(node) = self.features.iter_mut().find(|f| f.id == feature_id) else {
+            return Err(format!("Feature #{feature_id} nicht gefunden"));
+        };
+        let label = node.name.clone();
+        match &mut node.kind {
+            FeatureKind::Fillet {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::Chamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            }
+            | FeatureKind::AsymmetricChamfer {
+                edge_ids,
+                edge_signatures,
+                ..
+            } => {
+                if replacement_edge_ids.is_empty() {
+                    return Err("Bitte mindestens 1 Ersatz-Kante im 3D-Viewport waehlen".into());
+                }
+                *edge_ids = replacement_edge_ids.to_vec();
+                edge_signatures.clear();
+            }
+            FeatureKind::Shell {
+                remove_face_ids,
+                face_signatures,
+                ..
+            } => {
+                if replacement_face_ids.is_empty() {
+                    return Err(
+                        "Bitte mindestens 1 Ersatz-Oeffnungsflaeche im 3D-Viewport waehlen".into(),
+                    );
+                }
+                *remove_face_ids = replacement_face_ids.to_vec();
+                face_signatures.clear();
+            }
+            FeatureKind::DeleteFace {
+                face_ids,
+                face_signatures,
+            } => {
+                if replacement_face_ids.is_empty() {
+                    return Err("Bitte mindestens 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                }
+                *face_ids = replacement_face_ids.to_vec();
+                face_signatures.clear();
+            }
+            FeatureKind::SketchOnFace { face_id, .. } => {
+                let Some(&fid) = replacement_face_ids.first() else {
+                    return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                };
+                *face_id = fid;
+            }
+            FeatureKind::Thread {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Knurl {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::Groove {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::MoveFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SplitFace {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                let Some(&fid) = replacement_face_ids.first() else {
+                    return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                };
+                *face_id = fid;
+                *face_signature = None;
+            }
+            _ => {
+                return Err(format!(
+                    "Feature '{}' besitzt keine reparierbare Flaechen-/Kantenreferenz",
+                    label
+                ));
+            }
+        }
+        self.tnp_face_refs.remove(&feature_id);
+        self.tnp_edge_refs.remove(&feature_id);
+        Ok(format!(
+            "TNP-Referenz fuer '{}' neu gebunden ({} Flaechen, {} Kanten)",
+            label,
+            replacement_face_ids.len(),
+            replacement_edge_ids.len()
+        ))
+    }
+
     pub fn rebuild(&self, linear_deflection: f64) -> RebuildOutput {
         self.rebuild_impl(None, linear_deflection)
     }

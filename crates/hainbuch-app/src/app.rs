@@ -4842,6 +4842,18 @@ impl eframe::App for HainbuchCadApp {
                         self.workspaces.fem.elastoplastic_out = Some(result);
                     }
                 }
+                BackgroundResult::DrawingGeneration {
+                    doc_name,
+                    mesh_revision,
+                    output,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.workspaces.drawing.drawing_out = Some(*output);
+                        self.workspaces.drawing.last_mesh_revision = mesh_revision;
+                        self.status_toast =
+                            "2D-Zeichnung (OCCT HLR) im Hintergrund aktualisiert".into();
+                    }
+                }
             }
         }
         if self.worker.is_busy() {
@@ -5149,7 +5161,28 @@ impl eframe::App for HainbuchCadApp {
                 });
             }
             CenterMode::Drawing => {
+                let mut trigger_async_hlr = false;
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.ctrl.solid.is_some() && !self.worker.is_busy(),
+                                egui::Button::new("HLR-Zeichnung im Hintergrund aktualisieren"),
+                            )
+                            .clicked()
+                        {
+                            trigger_async_hlr = true;
+                        }
+                        if self.worker.is_busy() {
+                            ui.label(format!(
+                                "Worker aktiv: {}...",
+                                self.worker.active_label().unwrap_or("HLR")
+                            ));
+                            if ui.small_button("Abbrechen").clicked() {
+                                self.worker.cancel_current();
+                            }
+                        }
+                    });
                     crate::workspaces::drawing::ui_drawing(
                         &mut self.workspaces.drawing,
                         ui,
@@ -5162,6 +5195,26 @@ impl eframe::App for HainbuchCadApp {
                         &mut self.status_toast,
                     );
                 });
+                if trigger_async_hlr {
+                    if let Some(ref solid) = self.ctrl.solid {
+                        let mut cfg = self.workspaces.drawing.drawing_cfg.clone();
+                        cfg.title = self.ctrl.doc.name.clone();
+                        if let Err(e) = self.worker.submit_drawing_generation(
+                            self.ctrl.doc.clone(),
+                            self.ctrl.mesh_revision,
+                            solid,
+                            self.ctrl.mesh.clone(),
+                            self.ctrl.mass_props,
+                            self.ctrl.mass_grams,
+                            cfg,
+                        ) {
+                            self.status_toast = format!("Async-HLR Fehler: {e}");
+                        } else {
+                            self.status_toast =
+                                "2D-Zeichnung (OCCT HLR) im Hintergrund gestartet...".into();
+                        }
+                    }
+                }
             }
             CenterMode::Fem => {
                 let mut fem_act = FemAction::None;

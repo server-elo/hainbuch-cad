@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v8.3.0] - 2026-12-19
+
+### Neu in v8.3.0 — Generation-Gesicherter Async-Worker, Interaktiver TNP-Reparatur-Assistent & FEM-Modularisierung (Phase 3)
+
+- **Generation-gesicherter Hintergrund-Worker & Async-HLR-Zeichnung (`crates/hainbuch-app/src/document/worker.rs`, `app.rs`):**
+  - Atomarer `AtomicU64`-Generation-Token für sofortiges Abbrechen veralteter Hintergrund-Aufträge ohne Race Conditions sowie neue nicht-blockierende Hintergrund-Pipeline `submit_drawing_generation` für OCCT-HLR-Zeichnungen (verifiziert durch `worker_generation_token_cancels_stale_jobs_and_completes_async_hlr_drawing`).
+- **Interaktiver TNP-Referenz-Reparatur-Assistent (`document.rs`, `ui/property_manager.rs`):**
+  - `PartDocument::repair_broken_reference(...)` bindet fehlende oder mehrdeutige Flächen-/Kantenreferenzen (`MissingReference`, `AmbiguousReference`, `ReferenceUncertain`) mit 1 Klick im PropertyManager auf neu gewählte 3D-Geometrie um, bereinigt veraltete Signaturen/TNP-Bindungen und baut das Modell sauber neu auf (verifiziert durch `tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly`).
+- **Architektur-Modularisierung (`crates/hainbuch-core/src/fem_nonlinear.rs`):**
+  - Saubere Extraktion der nichtlinearen J2-Elastoplastizitäts- und Mehrkörper-Kontakt-Solver (~940 LOC) aus `fem_physics.rs` in ein dediziertes Modul `fem_nonlinear.rs` bei 100 % API-Kompatibilität.
+
 ## [v8.2.0] - 2026-12-19
 
 ### Neu in v8.2.0 — Interaktives WYSIWYG-2D-Zeichnungsblatt & Live-3D-MBD-PMI-Viewport-Overlay (Phase 2)

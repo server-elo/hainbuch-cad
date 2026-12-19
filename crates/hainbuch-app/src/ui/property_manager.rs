@@ -681,6 +681,59 @@ pub fn draw_property_manager_contents(
 
         let mesh_arc = ctrl.mesh.clone();
         let last_heal = ctrl.last_heal_report.clone();
+
+        // Interactive TNP Broken-Reference Repair Wizard banner
+        let broken_tnp_msg: Option<String> = ctrl
+            .diagnostics
+            .iter()
+            .find(|d| {
+                d.feature_id == fid
+                    && matches!(
+                        d.code,
+                        hainbuch_core::DiagCode::MissingReference
+                            | hainbuch_core::DiagCode::AmbiguousReference
+                            | hainbuch_core::DiagCode::ReferenceUncertain
+                    )
+            })
+            .map(|d| d.message.clone());
+        if let Some(ref bmsg) = broken_tnp_msg {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(255, 246, 230))
+                .stroke(Stroke::new(1.2_f32, HAINBUCH_RED))
+                .corner_radius(4.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        HAINBUCH_RED,
+                        RichText::new("TNP Referenz-Reparatur-Assistent").strong(),
+                    );
+                    ui.label(RichText::new(bmsg).small());
+                    let can_repair = !selection.selected_faces.is_empty()
+                        || !selection.selected_edges.is_empty();
+                    if ui
+                        .add_enabled(
+                            can_repair,
+                            egui::Button::new("3D-Auswahl uebernehmen & TNP reparieren"),
+                        )
+                        .on_disabled_hover_text(
+                            "Bitte Ersatz-Flaeche(n) oder Ersatz-Kante(n) im 3D-Viewport anklicken",
+                        )
+                        .clicked()
+                        && ctrl
+                            .doc
+                            .repair_broken_reference(
+                                fid,
+                                &selection.selected_faces,
+                                &selection.selected_edges,
+                            )
+                            .is_ok()
+                    {
+                        mutated = true;
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("existing_prop_scroll")
             .show(ui, |ui| {
