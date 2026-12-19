@@ -1382,3 +1382,197 @@ fn bench19_nafems_le_cantilever_elasticity_and_fv_modal_benchmark() {
         modal_err * 100.0
     );
 }
+
+/// Benchmark 20 (v7.0.0 — Full Industrial Formats & Drawing 2.1 End-to-End):
+///
+/// Verifies 3MF OPC ZIP export, ROS/MuJoCo URDF robotics export with revolute/prismatic joints +
+/// SI mass/inertia + companion STL meshes, STEP AP242 (`AP242DIS`) + ISO 16792 `.pmi.json` sidecar,
+/// and 2D Drawing Offset Sections (`STUFENSCHNITT`) + Broken Views (`BRUCHANSICHT`).
+#[test]
+fn bench20_v7_full_industrial_formats_3mf_urdf_ap242_pmi_and_drawing_views() {
+    use hainbuch_core::assembly::{AssemblyDocument, MateAxis, MateKind};
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi, generate_drawing, BrokenViewSpec, DrawingDocument, GdtCallout,
+        GdtSymbol, OffsetSectionSpec,
+    };
+    use hainbuch_core::export_3mf::export_mesh_3mf;
+
+    let tmp_dir = std::env::temp_dir().join(format!("hainbuch_bench20_v7_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. 3MF Export of Hainbuch Clamping Flange
+    let flange = PartDocument::sample_hainbuch_flange();
+    let fl_out = flange.rebuild(0.3);
+    let fl_solid = fl_out.solid.as_ref().expect("valid flange solid");
+    let p_3mf = tmp_dir.join("flange.3mf");
+    let rep_3mf = export_mesh_3mf(&fl_out.mesh, flange.material, &flange.name, &p_3mf)
+        .expect("3MF export must succeed");
+    assert!(rep_3mf.triangle_count > 100 && p_3mf.exists());
+
+    // 2. Offset Section + Broken View + STEP AP242 with ISO 16792 PMI Sidecar
+    let mut drw_cfg = DrawingDocument {
+        title: "Spannflansch_v7".into(),
+        ..Default::default()
+    };
+    drw_cfg.gdt_callouts.push(GdtCallout {
+        symbol: GdtSymbol::Runout,
+        tolerance_mm: 0.015,
+        datum: "A".into(),
+        note: "Planlauf Stirnflaeche".into(),
+    });
+    drw_cfg.offset_sections.push(OffsetSectionSpec {
+        label: "A".into(),
+        step_offsets_mm: vec![-6.0, 6.0],
+        axis: "Z".into(),
+    });
+    drw_cfg.broken_views.push(BrokenViewSpec {
+        view_name: "front".into(),
+        axis: "X".into(),
+        break_start_mm: -20.0,
+        break_end_mm: 20.0,
+        visual_gap_mm: 6.0,
+    });
+    let drw = generate_drawing(
+        &flange,
+        fl_solid,
+        &fl_out.mesh,
+        &fl_out.mass_props,
+        fl_out.mass_grams,
+        &drw_cfg,
+    );
+    assert!(drw.svg.contains("STUFENSCHNITT A-A"));
+    assert!(drw.svg.contains("BRUCHANSICHT"));
+
+    let p_ap242 = tmp_dir.join("flange_v7_ap242.step");
+    export_step_ap242_with_pmi(fl_solid, &drw, &p_ap242).expect("AP242 PMI export");
+    let step_txt = std::fs::read_to_string(&p_ap242).unwrap();
+    assert!(step_txt.contains("AP242") || step_txt.contains("MANAGED_MODEL_BASED_3D_ENGINEERING"));
+    assert!(p_ap242.with_extension("pmi.json").exists());
+
+    // 3. URDF Robotics Assembly with Revolute & Prismatic Joints
+    let mut base = PartDocument::empty("RobotBase");
+    let mut sk1 = Sketch2D::new();
+    sk1.add_circle(0.0, 0.0, 40.0, false);
+    let s1 = base.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk1,
+        },
+    );
+    base.push_feature(
+        "BaseExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s1,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let mut arm = PartDocument::empty("SwingArm");
+    let mut sk2 = Sketch2D::new();
+    sk2.add_rectangle(0.0, 0.0, 120.0, 20.0, false);
+    let s2 = arm.push_feature(
+        "ArmSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk2,
+        },
+    );
+    arm.push_feature(
+        "ArmExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s2,
+            depth_mm: 15.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let mut slider = PartDocument::empty("LinearCarriage");
+    let mut sk3 = Sketch2D::new();
+    sk3.add_rectangle(0.0, 0.0, 25.0, 25.0, false);
+    let s3 = slider.push_feature(
+        "SlideSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk3,
+        },
+    );
+    slider.push_feature(
+        "SlideExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s3,
+            depth_mm: 18.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let mut asm = AssemblyDocument::empty("Hainbuch_2DOF_Robot");
+    let id_base = asm.add_part_component(
+        "BaseLink",
+        "RB-001",
+        base,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.5, 0.55, 0.6],
+    );
+    let id_arm = asm.add_part_component(
+        "SwingArm",
+        "RB-002",
+        arm,
+        [0.0, 22.0, 0.0],
+        [0.0, 0.0, 0.0],
+        false,
+        [0.8, 0.15, 0.18],
+    );
+    let id_slide = asm.add_part_component(
+        "Carriage",
+        "RB-003",
+        slider,
+        [45.0, 40.0, 0.0],
+        [0.0, 0.0, 0.0],
+        false,
+        [0.2, 0.55, 0.85],
+    );
+    asm.add_mate(
+        "TurretRevolute",
+        id_base,
+        id_arm,
+        MateKind::Revolute {
+            axis: MateAxis::Y,
+            axial_offset_mm: 22.0,
+        },
+    );
+    asm.add_mate(
+        "LinearRail",
+        id_arm,
+        id_slide,
+        MateKind::Slider {
+            axis: MateAxis::X,
+            angle_deg: 0.0,
+        },
+    );
+
+    let asm_out = asm.solve_and_build(0.35);
+    let p_urdf = tmp_dir.join("hainbuch_2dof.urdf");
+    let urdf_rep = asm_out
+        .export_urdf(&asm, &p_urdf)
+        .expect("URDF export must succeed");
+    assert_eq!(urdf_rep.link_count, 3);
+    assert_eq!(urdf_rep.joint_count, 2);
+    let urdf_xml = std::fs::read_to_string(&p_urdf).unwrap();
+    assert!(urdf_xml.contains("type=\"revolute\""));
+    assert!(urdf_xml.contains("type=\"prismatic\""));
+    assert!(urdf_xml.contains("<axis xyz=\"0.000000 1.000000 0.000000\"/>"));
+    assert!(urdf_xml.contains("<axis xyz=\"1.000000 0.000000 0.000000\"/>"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

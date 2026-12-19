@@ -271,3 +271,18 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - Exakte B-Rep-Bounding-Boxes via `BRepBndLib::AddOptimal` in `compute_mass_properties` (eliminiert Kontrollpolygon-/Triangulations-Drift bei B-Splines und STEP-Roundtrips).
   - Deterministische Engineering-Verifikations- & Planungs-Engine (`verify.rs`) plus **15 End-to-End-Maschinenbau-Benchmarks** (`engineering_benchmarks.rs`).
   - Neue KI-Engineering-Werkzeuge **`cad_plan_engineering_design`** und **`cad_verify_engineering`** (**33 MCP-Tools**) + `hainbuch-cli verify`, Modul-Extraktion (`eval_profiles.rs`, `hainbuch-web/src/security.rs`) sowie automatischer CI-Doku-/Versions-Konsistenztest (`docs_consistency.rs`).
+
+---
+
+## Releases 6.3.0 – 7.0.0 – Industrieller Maschinenbau & AI-Native Spitzenklasse *(Umgesetzt)*
+
+- **Release 6.3.0 – Industrielle B-Rep-Features (Variable Verrundungen & Multi-Thickness-Schale):**
+  - `BrepSolid::variable_fillet` (`R1 -> R2` entlang B-Rep-Kanten) und `BrepSolid::multi_thickness_shell` (`BRepOffset_MakeOffset::SetOffsetOnFace` mit `GeomAbs_Arc -> GeomAbs_Intersection` + `ShapeFix_Shape`-Recovery) inklusive vollständiger OCCT-`BRepTools_History`-TNP-Aufzeichnung in Kernel, Core, PropertyManager, MCP und `bench16`.
+- **Release 6.4.0 – Große Baugruppen: Live-GPU-Instancing & Top-Down In-Context-Referenzen:**
+  - Live-Hardware-GPU-Instancing (`vs_instanced` + `InstanceRaw` + `draw_indexed(0..idx, 0, 0..N)`) mit inhaltsadressierter Geometrie-Deduplizierung (`geometry_key` + geteiltes `Arc<RenderMesh>`) und Live-Draw-Call-Telemetrie im Baugruppen-Viewport.
+  - Parametrische Top-Down-In-Context-Baugruppen-Referenzen (`InContextLink` / `InContextSource`) mit topologischer Kahn-Auflösung & Zykluserkennung in `AssemblyDocument::solve_and_build`, `cad_assembly_run` und `bench17`.
+- **Release 6.5.0 – Gekoppelte 3D-Thermo-Mechanik-FEM & offizielle NAFEMS-Verifikations-Benchmarks:**
+  - Einseitig gekoppelter 3D-Thermo-Mechanik-Solver (`solve_coupled_thermomechanical` & `run_thermomechanical_analysis`: 3D-Temperaturfeld -> Wärmedehnung $\varepsilon_{\text{th}} = \alpha \Delta T$ -> Sparse-$LDL^T$-Verschiebung & exakte Cauchy-/von-Mises-Spannung $\sigma = D (B u - \varepsilon_{\text{th}})$) plus Werkstoff-$\alpha$/$k$-Datenbank und MCP `cad_run_fem` (`analysis_type: "thermomechanical"`).
+  - Offizielle NAFEMS-Verifikations-Benchmarks (`bench18` Thermik/Robin-Konvektion/Thermo-Mechanik & `bench19` `Tet10`-Timoshenko-Kragträger + Euler-Bernoulli-Modalanalyse).
+- **Release 7.0.0 – Live-AI-Bridge (`--connect`), 3MF, URDF-Robotik, Stufenschnitte/Bruchansichten & STEP AP242 PMI:**
+  - `hainbuch-mcp --connect [PATH]` für unmittelbare Echtzeit-Kopplung mit der Desktop-App, normkonformer **3MF**-OPC-ZIP-Export, ROS/MuJoCo/Isaac-**URDF**-Export aus gelösten 6-DOF-Baugruppen, **Stufenschnitte (`STUFENSCHNITT`)** & **Bruchansichten (`BRUCHANSICHT`)** in SVG/PDF/DXF sowie echter **STEP-AP242 (`AP242DIS`) + ISO-16792-PMI**-Export (`bench20`).

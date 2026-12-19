@@ -390,6 +390,7 @@ struct AssemblyStepBuilder {
 };
 
 void export_step_file(const ShapeHandle& shape, rust::Str path);
+void export_step_ap242_file(const ShapeHandle& shape, rust::Str path);
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name);
 void add_assembly_step_part(
     AssemblyStepBuilder& builder,

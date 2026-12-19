@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v7.0.0] - 2026-12-19
+
+### Neu in v7.0.0 — Live AI Bridge (`--connect`), 3MF, URDF-Robotik, Stufenschnitte/Bruchansichten & STEP AP242 PMI
+
+- **Live-MCP-Bridge (`hainbuch-mcp --connect [PATH]`):**
+  - Neuer ergonomischer `--connect` / `--connect=<PATH>`-CLI-Schalter verbindet KI-Agenten unmittelbar mit der laufenden `Hainbuch CAD.app` über den atomaren `live_sync`-Kanal für Echtzeit-3D-Viewport-Updates.
+- **3MF-Export für Additive Fertigung (`crates/hainbuch-core/src/export_3mf.rs`):**
+  - Normkonformer **3MF Core 1.2.3** OPC-ZIP-Exporter (`[Content_Types].xml`, `_rels/.rels`, `3D/3dmodel.model` mit `unit="millimeter"`, `<basematerials>`-sRGB-Materialfarbe, `<vertices>`, `<triangles>`, `<build>`), angebunden in Desktop (`Datei -> Exportieren -> 3MF`), `cad_export(format: "3mf")` und `hainbuch-cli export *.3mf`.
+- **URDF-Robotik-Export (`crates/hainbuch-core/src/assembly.rs`, `cad_assembly_run`):**
+  - Exportiert gelöste 6-DOF-Baugruppen direkt als gültige ROS/MuJoCo/Isaac-**URDF-XML** (SI-Einheiten Meter & Kilogramm) inklusive exakter OCCT-Masse, Schwerpunkt, Trägheitstensor, Begleit-STL-Meshes (`scale="0.001 0.001 0.001"`) und zyklenfreiem kinematischem Joint-Baum (`revolute`, `prismatic`, `fixed` direkt aus `AssemblyMate`).
+- **Zeichnungen 2.1 — Stufenschnitte (`STUFENSCHNITT`) & Bruchansichten (`BRUCHANSICHT`) (`crates/hainbuch-core/src/drawing.rs`):**
+  - `OffsetSectionSpec` schneidet den OCCT-B-Rep-Körper über mehrere parallele Schnittebenen zu einer kombinierten Stufenschnitt-Ansicht; `BrokenViewSpec` komprimiert lange Wellen/Profile geometrisch mit normgerechten ISO-128-Zickzack-Bruchlinien — konsistent in SVG, PDF, DXF und `cad_drawing_annotate`.
+- **STEP AP242 (`AP242DIS`) + ISO-16792-PMI-Export (`crates/hainbuch-kernel`, `drawing.rs`, `hainbuch-app`, `hainbuch-agent`):**
+  - Neuer OCCT-AP242-Writer (`BrepSolid::export_step_ap242` mit `write.step.schema = AP242DIS`) plus eingebetteter ISO-16792-PMI-Block und strukturierte `.pmi.json`-Sidecar-Datei (GD&T-Rahmen, Bezüge, ISO-286-Passungen, Gewinde) in Desktop, `cad_export(format: "step_ap242")` und `hainbuch-cli export --ap242`.
+- **Verifikation:** Neue End-to-End-Benchmark `bench20_v7_full_industrial_formats_3mf_urdf_ap242_pmi_and_drawing_views` sowie Unit-Tests für `--connect`, `3MF`, `URDF`, `AP242DIS` und Stufenschnitt/Bruchansicht.
+
 ## [v6.5.0] - 2026-12-19
 
 ### Neu in v6.5.0 — Industrial FEM: Gekoppelte Thermo-Mechanik & NAFEMS-Verifikations-Benchmarks

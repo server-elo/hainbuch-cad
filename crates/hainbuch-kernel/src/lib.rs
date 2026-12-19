@@ -722,6 +722,7 @@ mod ffi {
         type AssemblyStepBuilder;
 
         fn export_step_file(shape: &ShapeHandle, path: &str) -> Result<()>;
+        fn export_step_ap242_file(shape: &ShapeHandle, path: &str) -> Result<()>;
         fn new_assembly_step_builder(assembly_name: &str)
             -> Result<UniquePtr<AssemblyStepBuilder>>;
         fn add_assembly_step_part(
@@ -2152,6 +2153,13 @@ impl BrepSolid {
     pub fn export_step(&self, path: &Path) -> Result<(), KernelError> {
         let s = path.to_string_lossy();
         ffi::export_step_file(&self.inner, &s)?;
+        Ok(())
+    }
+
+    /// Exports this B-Rep solid using the **STEP AP242 (`AP242DIS`)** schema in millimeter units.
+    pub fn export_step_ap242(&self, path: &Path) -> Result<(), KernelError> {
+        let s = path.to_string_lossy();
+        ffi::export_step_ap242_file(&self.inner, &s)?;
         Ok(())
     }
 
@@ -4441,6 +4449,24 @@ mod tests {
         assert!(!text.contains("Open CASCADE STEP translator"));
         let stem = format!("01_trochoid_rotor_housing_{}", std::process::id());
         assert!(text.contains(&format!("PRODUCT('{stem}'")));
+    }
+
+    #[test]
+    fn export_step_ap242_sets_ap242_schema_and_roundtrips() {
+        let cyl =
+            BrepSolid::make_cylinder(18.0, 35.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).expect("cyl");
+        let vol_orig = cyl.mass_properties().volume_mm3;
+        let tmp = std::env::temp_dir().join(format!("hainbuch_ap242_{}.step", std::process::id()));
+        cyl.export_step_ap242(&tmp).expect("export step ap242");
+        let text = std::fs::read_to_string(&tmp).expect("read ap242 step");
+        assert!(
+            text.contains("AP242") || text.contains("MANAGED_MODEL_BASED_3D_ENGINEERING"),
+            "Expected AP242 schema header in exported STEP"
+        );
+        let imported = BrepSolid::import_step(&tmp).expect("re-import AP242 STEP");
+        let _ = std::fs::remove_file(&tmp);
+        let vol_rt = imported.mass_properties().volume_mm3;
+        assert!((vol_rt - vol_orig).abs() / vol_orig < 1e-4);
     }
 
     #[test]

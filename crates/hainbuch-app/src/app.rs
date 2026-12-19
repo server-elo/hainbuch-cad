@@ -2129,6 +2129,59 @@ impl HainbuchCadApp {
                     }
                 }
             }
+            RibbonAction::Export3mf => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}.3mf", self.ctrl.doc.name))
+                        .add_filter("3MF 3D-Druck", &["3mf"])
+                        .save_file(),
+                ) {
+                    let mesh = solid.tessellate(0.10, 0.25);
+                    match hainbuch_core::export_3mf::export_mesh_3mf(
+                        &mesh,
+                        self.ctrl.doc.material,
+                        &self.ctrl.doc.name,
+                        &p,
+                    ) {
+                        Ok(rep) => {
+                            self.status_toast = format!(
+                                "3MF exportiert ({} Dreiecke): {}",
+                                rep.triangle_count,
+                                p.display()
+                            )
+                        }
+                        Err(e) => self.status_toast = format!("3MF-Export fehlgeschlagen: {e}"),
+                    }
+                }
+            }
+            RibbonAction::ExportStepAp242 => {
+                if let (Some(solid), Some(p)) = (
+                    &self.ctrl.solid,
+                    rfd::FileDialog::new()
+                        .set_file_name(format!("{}_ap242.step", self.ctrl.doc.name))
+                        .add_filter("STEP AP242 + PMI", &["step", "stp"])
+                        .save_file(),
+                ) {
+                    let drw = hainbuch_core::drawing::generate_drawing(
+                        &self.ctrl.doc,
+                        solid,
+                        &self.ctrl.mesh,
+                        &self.ctrl.mass_props,
+                        self.ctrl.mass_grams,
+                        &self.workspaces.drawing.drawing_cfg,
+                    );
+                    match hainbuch_core::drawing::export_step_ap242_with_pmi(solid, &drw, &p) {
+                        Ok(()) => {
+                            self.status_toast =
+                                format!("STEP AP242 + PMI exportiert: {}", p.display())
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("STEP-AP242-Export fehlgeschlagen: {e}")
+                        }
+                    }
+                }
+            }
             RibbonAction::ExportFlatPatternDxf => {
                 self.export_sheet_metal_flat_pattern(None, false);
             }

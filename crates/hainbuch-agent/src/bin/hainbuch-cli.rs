@@ -262,13 +262,17 @@ fn main() -> ExitCode {
         }
         "export" => {
             let (Some(path), Some(out_file)) = (args.get(1), args.get(2)) else {
-                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>");
+                eprintln!("Usage: hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242]");
                 return ExitCode::FAILURE;
             };
+            let is_ap242 = args.iter().any(|a| a == "--ap242");
+            let exp_args = if is_ap242 {
+                json!({ "output_path": out_file, "format": "step_ap242" })
+            } else {
+                json!({ "output_path": out_file })
+            };
             match open_session(path) {
-                Ok(mut s) => {
-                    print_result(&s.call_tool("cad_export", &json!({ "output_path": out_file })))
-                }
+                Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
                 Err(e) => print_result(&e),
             }
         }

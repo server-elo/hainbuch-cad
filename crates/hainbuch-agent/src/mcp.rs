@@ -873,7 +873,8 @@ pub fn tool_definitions() -> Value {
                     "exploded_factor": { "type": "number", "default": 0.0 },
                     "deflection": { "type": "number", "default": 0.28 },
                     "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },
-                    "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" }
+                    "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" },
+                    "export_urdf_path": { "type": "string", "description": "Optional path to export ROS/MuJoCo/Isaac URDF XML + companion STL link meshes (SI m/kg)" }
                 }
             }
         }),
@@ -936,6 +937,34 @@ pub fn tool_definitions() -> Value {
                             "properties": {
                                 "label": { "type": "string" },
                                 "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    },
+                    "offset_sections": {
+                        "type": "array",
+                        "description": "Stepped Offset Section views (STUFENSCHNITT) sliced across multiple parallel cutting-plane offsets",
+                        "items": {
+                            "type": "object",
+                            "required": ["step_offsets_mm"],
+                            "properties": {
+                                "label": { "type": "string" },
+                                "axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "Z" },
+                                "step_offsets_mm": { "type": "array", "items": { "type": "number" }, "minItems": 1 }
+                            }
+                        }
+                    },
+                    "broken_views": {
+                        "type": "array",
+                        "description": "Broken Views (BRUCHANSICHT) compressing long spans with ISO 128 zig-zag break lines",
+                        "items": {
+                            "type": "object",
+                            "required": ["break_start_mm", "break_end_mm"],
+                            "properties": {
+                                "view_name": { "type": "string", "default": "front" },
+                                "axis": { "type": "string", "enum": ["X", "Y"], "default": "X" },
+                                "break_start_mm": { "type": "number" },
+                                "break_end_mm": { "type": "number" },
+                                "visual_gap_mm": { "type": "number", "default": 6.0 }
                             }
                         }
                     },
@@ -1041,12 +1070,12 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_export",
-            "description": "Export the active 3D B-Rep solid to STEP (ISO 10303), IGES, STL mesh, native OpenCASCADE BREP, Wavefront OBJ, or self-contained glTF 2.0 along with its SHA-256 geometry fingerprint.",
+            "description": "Export the active 3D B-Rep solid to STEP AP214, STEP AP242 with ISO 16792 PMI sidecar ('step_ap242'), IGES, STL, standards-compliant 3MF ('3mf'), native OpenCASCADE BREP, Wavefront OBJ, or self-contained glTF 2.0 along with its SHA-256 geometry fingerprint.",
             "inputSchema": {
                 "type": "object",
                 "required": ["output_path"],
                 "properties": {
-                    "format": { "type": "string", "enum": ["step", "iges", "stl", "brep", "obj", "gltf"] },
+                    "format": { "type": "string", "enum": ["step", "step_ap242", "iges", "stl", "3mf", "brep", "obj", "gltf"] },
                     "output_path": { "type": "string" },
                     "deflection": { "type": "number", "default": 0.1 }
                 }

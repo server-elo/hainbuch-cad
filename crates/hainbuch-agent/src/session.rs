@@ -4309,6 +4309,21 @@ impl AgentSession {
             None
         };
 
+        let urdf_export = if let Some(up) = args.get("export_urdf_path").and_then(|v| v.as_str()) {
+            let p = match self.resolve_sandboxed_path(up) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, json!({ "export_urdf_path": up })),
+            };
+            match build.export_urdf(&asm, &p) {
+                Ok(rep) => Some(rep),
+                Err(e) => {
+                    return ToolResult::err(format!("Failed to export URDF: {e}"), json!({}));
+                }
+            }
+        } else {
+            None
+        };
+
         let comps_json: Vec<Value> = build
             .components
             .iter()
@@ -4382,6 +4397,7 @@ impl AgentSession {
             "has_compound_solid": build.compound_solid.is_some(),
             "saved_hcasm_path": saved_hcasm_path,
             "exported_step_path": exported_step_path,
+            "urdf_export": urdf_export,
             "diagnostics": build.diagnostics,
             "elapsed_ms": build.elapsed_ms,
         });
@@ -4579,6 +4595,8 @@ impl AgentSession {
             drw.gdt_callouts.clear();
             drw.detail_views.clear();
             drw.auxiliary_views.clear();
+            drw.offset_sections.clear();
+            drw.broken_views.clear();
         }
 
         if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
@@ -4629,6 +4647,74 @@ impl AgentSession {
                     drw.auxiliary_views.extend(parsed);
                 }
                 Err(e) => return ToolResult::err(e, json!({})),
+            }
+        }
+        if let Some(os_arr) = args.get("offset_sections").and_then(|v| v.as_array()) {
+            for (idx, item) in os_arr.iter().enumerate() {
+                let label = item
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("S{}", idx + 1));
+                let axis = item
+                    .get("axis")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Z")
+                    .to_string();
+                let step_offsets_mm: Vec<f64> = item
+                    .get("step_offsets_mm")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_default();
+                if step_offsets_mm.is_empty() {
+                    return ToolResult::err(
+                        format!("offset_sections[{idx}] requires non-empty 'step_offsets_mm'"),
+                        json!({}),
+                    );
+                }
+                drw.offset_sections
+                    .push(hainbuch_core::drawing::OffsetSectionSpec {
+                        label,
+                        step_offsets_mm,
+                        axis,
+                    });
+            }
+        }
+        if let Some(bv_arr) = args.get("broken_views").and_then(|v| v.as_array()) {
+            for (idx, item) in bv_arr.iter().enumerate() {
+                let view_name = item
+                    .get("view_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("front")
+                    .to_string();
+                let axis = item
+                    .get("axis")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("X")
+                    .to_string();
+                let (Some(start), Some(end)) = (
+                    item.get("break_start_mm").and_then(|v| v.as_f64()),
+                    item.get("break_end_mm").and_then(|v| v.as_f64()),
+                ) else {
+                    return ToolResult::err(
+                        format!(
+                            "broken_views[{idx}] requires numeric 'break_start_mm' and 'break_end_mm'"
+                        ),
+                        json!({}),
+                    );
+                };
+                let visual_gap_mm = item
+                    .get("visual_gap_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(6.0);
+                drw.broken_views
+                    .push(hainbuch_core::drawing::BrokenViewSpec {
+                        view_name,
+                        axis,
+                        break_start_mm: start,
+                        break_end_mm: end,
+                        visual_gap_mm,
+                    });
             }
         }
 
@@ -4886,6 +4972,70 @@ impl AgentSession {
             return ToolResult::err("No valid 3D solid available to export", json!({}));
         };
 
+        if format == "3mf" {
+            let defl = args
+                .get("deflection")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.1)
+                .clamp(0.005, 5.0);
+            let mesh_3mf = solid.tessellate(defl, 0.25);
+            return match hainbuch_core::export_3mf::export_mesh_3mf(
+                &mesh_3mf,
+                self.doc.material,
+                &self.doc.name,
+                &p,
+            ) {
+                Ok(rep) => ToolResult::ok(json!({
+                    "ok": true,
+                    "format": "3mf",
+                    "output_path": rep.path,
+                    "bytes_written": rep.archive_bytes,
+                    "vertex_count": rep.vertex_count,
+                    "triangle_count": rep.triangle_count,
+                    "material_name": rep.material_name,
+                    "color_hex": rep.color_hex,
+                    "model_fingerprint_sha256": self.model_fingerprint(),
+                    "mass_properties": Self::mass_props_json(&self.last_build),
+                })),
+                Err(e) => ToolResult::err(format!("3MF export failed: {e}"), json!({})),
+            };
+        }
+
+        if format == "step_ap242" || format == "ap242" {
+            let drw_cfg = self
+                .last_drawing
+                .clone()
+                .unwrap_or_else(|| DrawingDocument {
+                    title: self.doc.name.clone(),
+                    ..Default::default()
+                });
+            let drw_out = generate_drawing(
+                &self.doc,
+                solid,
+                &self.last_build.mesh,
+                &self.last_build.mass_props,
+                self.last_build.mass_grams,
+                &drw_cfg,
+            );
+            return match hainbuch_core::drawing::export_step_ap242_with_pmi(solid, &drw_out, &p) {
+                Ok(()) => {
+                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let pmi_json_path = p.with_extension("pmi.json");
+                    ToolResult::ok(json!({
+                        "ok": true,
+                        "format": "step_ap242",
+                        "schema": "AP242DIS",
+                        "output_path": p.to_string_lossy(),
+                        "pmi_sidecar_path": pmi_json_path.to_string_lossy(),
+                        "bytes_written": size,
+                        "model_fingerprint_sha256": self.model_fingerprint(),
+                        "mass_properties": Self::mass_props_json(&self.last_build),
+                    }))
+                }
+                Err(e) => ToolResult::err(format!("STEP AP242 PMI export failed: {e}"), json!({})),
+            };
+        }
+
         let res = match format.as_str() {
             "step" | "stp" => solid.export_step(&p),
             "stl" => {
@@ -4902,7 +5052,7 @@ impl AgentSession {
             "gltf" => solid.export_gltf(&p),
             other => {
                 return ToolResult::err(
-                    format!("Unsupported export format '{other}' (step|iges|stl|brep|obj|gltf)"),
+                    format!("Unsupported export format '{other}' (step|step_ap242|iges|stl|3mf|brep|obj|gltf)"),
                     json!({}),
                 );
             }
@@ -8382,5 +8532,63 @@ mod tests {
             res.payload["instancing"]["draw_calls_saved"].as_u64(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn mcp_v7_exports_3mf_step_ap242_pmi_and_urdf() {
+        let mut sess = AgentSession::new_sample_flange();
+        let tmp_dir = std::env::temp_dir().join(format!("hainbuch_mcp_v7_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. 3MF Export
+        let p_3mf = tmp_dir.join("flange.3mf");
+        let r_3mf = sess.call_tool(
+            "cad_export",
+            &json!({ "format": "3mf", "output_path": p_3mf.to_string_lossy() }),
+        );
+        assert!(!r_3mf.is_error, "3MF failed: {}", r_3mf.payload);
+        assert!(p_3mf.exists() && r_3mf.payload["triangle_count"].as_u64().unwrap() > 50);
+
+        // 2. Annotate drawing with Offset Section + Broken View + GD&T, then export STEP AP242 + PMI
+        let r_ann = sess.call_tool(
+            "cad_drawing_annotate",
+            &json!({
+                "title": "Flansch_AP242",
+                "gdt_callouts": [{ "symbol": "flatness", "tolerance_mm": 0.02, "datum": "A" }],
+                "offset_sections": [{ "label": "C", "step_offsets_mm": [-4.0, 4.0], "axis": "Z" }],
+                "broken_views": [{ "view_name": "front", "axis": "X", "break_start_mm": -15.0, "break_end_mm": 15.0, "visual_gap_mm": 6.0 }]
+            }),
+        );
+        assert!(!r_ann.is_error, "annotate failed: {}", r_ann.payload);
+
+        let p_ap242 = tmp_dir.join("flange_ap242.step");
+        let r_ap = sess.call_tool(
+            "cad_export",
+            &json!({ "format": "step_ap242", "output_path": p_ap242.to_string_lossy() }),
+        );
+        assert!(!r_ap.is_error, "AP242 failed: {}", r_ap.payload);
+        assert_eq!(r_ap.payload["schema"].as_str(), Some("AP242DIS"));
+        assert!(p_ap242.exists() && p_ap242.with_extension("pmi.json").exists());
+
+        // 3. URDF Robotics Assembly Export
+        let p_urdf = tmp_dir.join("chuck_system.urdf");
+        let r_urdf = sess.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "sample_chuck",
+                "export_urdf_path": p_urdf.to_string_lossy()
+            }),
+        );
+        assert!(!r_urdf.is_error, "URDF failed: {}", r_urdf.payload);
+        assert!(p_urdf.exists());
+        assert!(
+            r_urdf.payload["urdf_export"]["link_count"]
+                .as_u64()
+                .unwrap()
+                >= 3
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

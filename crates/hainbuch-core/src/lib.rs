@@ -11,6 +11,7 @@ pub mod document;
 pub mod drawing;
 pub mod eval;
 pub(crate) mod eval_profiles;
+pub mod export_3mf;
 pub mod featureworks;
 pub mod fem;
 pub mod fem_direct;

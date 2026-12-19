@@ -186,6 +186,8 @@ pub enum RibbonAction {
     ExportBrep,
     ExportObj,
     ExportGltf,
+    Export3mf,
+    ExportStepAp242,
     ExportFlatPatternDxf,
     ExportFlatPatternSvg,
     RestoreAutosave,
@@ -368,6 +370,20 @@ pub fn draw_command_ribbon(
                             .clicked()
                         {
                             action = RibbonAction::ExportGltf;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("3MF 3D-Druck (.3mf)..."))
+                            .clicked()
+                        {
+                            action = RibbonAction::Export3mf;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(ctrl.solid.is_some(), egui::Button::new("STEP AP242 + PMI (.step)..."))
+                            .clicked()
+                        {
+                            action = RibbonAction::ExportStepAp242;
                             ui.close_menu();
                         }
                     });

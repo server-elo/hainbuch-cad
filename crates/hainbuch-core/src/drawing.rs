@@ -128,6 +128,49 @@ pub struct AuxiliaryViewSpec {
     pub direction: [f64; 3],
 }
 
+fn default_section_axis() -> String {
+    "Z".to_string()
+}
+
+fn default_break_view_name() -> String {
+    "front".to_string()
+}
+
+fn default_break_axis() -> String {
+    "X".to_string()
+}
+
+fn default_visual_gap_mm() -> f64 {
+    6.0
+}
+
+/// Stepped Offset Section view specification (`STUFENSCHNITT A-A`): slices the 3D B-Rep solid
+/// along multiple parallel offset cutting planes (`step_offsets_mm`) and composes their
+/// cross-section contours into a single composite technical drawing view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OffsetSectionSpec {
+    pub label: String,
+    /// Cutting-plane offsets in mm along `axis` (`"Z"`, `"X"`, or `"Y"`).
+    pub step_offsets_mm: Vec<f64>,
+    #[serde(default = "default_section_axis")]
+    pub axis: String,
+}
+
+/// Broken View specification (`BRUCHANSICHT`) for long shafts/profiles: removes the interior
+/// span `[break_start_mm, break_end_mm]` along `axis` (`"X"` or `"Y"`), shifts the far end
+/// inward to leave `visual_gap_mm`, and draws ISO 128 zig-zag break lines on both edges.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokenViewSpec {
+    #[serde(default = "default_break_view_name")]
+    pub view_name: String,
+    #[serde(default = "default_break_axis")]
+    pub axis: String,
+    pub break_start_mm: f64,
+    pub break_end_mm: f64,
+    #[serde(default = "default_visual_gap_mm")]
+    pub visual_gap_mm: f64,
+}
+
 /// Automatic DIN-style hole coordinate table entry (`BOHRUNGSTABELLE`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoleTableEntry {
@@ -357,11 +400,12 @@ pub fn export_step_ap242_with_pmi(
     path: &std::path::Path,
 ) -> Result<(), String> {
     solid
-        .export_step(path)
+        .export_step_ap242(path)
         .map_err(|e| format!("STEP AP242 Export fehlgeschlagen: {e}"))?;
     let mut step_txt = std::fs::read_to_string(path)
         .map_err(|e| format!("STEP-Datei konnte für PMI-Anreicherung nicht gelesen werden: {e}"))?;
     let mut pmi = String::from("\n/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN\n");
+    let _ = writeln!(pmi, "SCHEMA: AP242DIS (ISO 10303-242 / ISO 16792)");
     let _ = writeln!(pmi, "PART: {}", drw.config.title);
     let _ = writeln!(pmi, "PART_NUMBER: {}", drw.config.part_number);
     let _ = writeln!(pmi, "REVISION: {}", drw.config.revision);
@@ -390,7 +434,34 @@ pub fn export_step_ap242_with_pmi(
     } else {
         step_txt.push_str(&pmi);
     }
-    std::fs::write(path, step_txt).map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))
+    std::fs::write(path, step_txt).map_err(|e| format!("STEP AP242 PMI-Schreibfehler: {e}"))?;
+
+    // Write structured ISO 16792 JSON PMI sidecar alongside the AP242 STEP file
+    let pmi_json_path = path.with_extension("pmi.json");
+    let sidecar = serde_json::json!({
+        "schema": "AP242DIS",
+        "pmi_standard": "ISO 16792",
+        "part_title": drw.config.title,
+        "part_number": drw.config.part_number,
+        "revision": drw.config.revision,
+        "material": drw.material_name,
+        "general_tolerance": drw.config.general_tolerance,
+        "surface_finish": drw.config.surface_finish,
+        "datum_tags": drw.config.datum_tags,
+        "gdt_callouts": drw.config.gdt_callouts,
+        "dimensions": drw.config.manual_dimensions.iter().map(|m| m.formatted_label()).collect::<Vec<_>>(),
+        "threads": drw.detected_threads.iter().map(|t| serde_json::json!({
+            "designation": t.designation,
+            "nominal_dia_mm": t.nominal_dia_mm,
+            "pitch_mm": t.pitch_mm,
+            "length_mm": t.length_mm,
+            "is_internal": t.is_internal,
+        })).collect::<Vec<_>>(),
+    });
+    if let Ok(json_str) = serde_json::to_string_pretty(&sidecar) {
+        let _ = std::fs::write(pmi_json_path, json_str);
+    }
+    Ok(())
 }
 
 /// ISO datum feature triangle marker (Bezugsbuchstabe A, B, C...) on the 2D drawing sheet.
@@ -904,6 +975,10 @@ pub struct DrawingDocument {
     #[serde(default)]
     pub auxiliary_views: Vec<AuxiliaryViewSpec>,
     #[serde(default)]
+    pub offset_sections: Vec<OffsetSectionSpec>,
+    #[serde(default)]
+    pub broken_views: Vec<BrokenViewSpec>,
+    #[serde(default)]
     pub show_hole_table: bool,
     #[serde(default = "default_show_hidden")]
     pub show_hidden_lines: bool,
@@ -975,6 +1050,8 @@ impl Default for DrawingDocument {
             sheets: Vec::new(),
             detail_views: Vec::new(),
             auxiliary_views: Vec::new(),
+            offset_sections: Vec::new(),
+            broken_views: Vec::new(),
             show_hole_table: false,
             show_hidden_lines: true,
             include_section_view: true,
@@ -1284,6 +1361,147 @@ pub struct DrawingOutput {
     pub svg: String,
 }
 
+fn apply_broken_view_to_hlr(hlr: &mut HlrView2D, spec: &BrokenViewSpec) -> bool {
+    let lo = spec.break_start_mm.min(spec.break_end_mm);
+    let hi = spec.break_start_mm.max(spec.break_end_mm);
+    let gap = spec.visual_gap_mm.clamp(1.0, 20.0);
+    let removed = hi - lo;
+    if removed <= gap + 0.5 {
+        return false;
+    }
+    let shift = removed - gap;
+    let vertical_break = spec.axis.trim().eq_ignore_ascii_case("Y");
+
+    let transform_segs = |segs: &[[f32; 4]]| -> Vec<[f32; 4]> {
+        let mut out = Vec::with_capacity(segs.len());
+        for &s in segs {
+            let p0 = [s[0] as f64, s[1] as f64];
+            let p1 = [s[2] as f64, s[3] as f64];
+            let (c0, c1) = if vertical_break {
+                (p0[1], p1[1])
+            } else {
+                (p0[0], p1[0])
+            };
+            if c0 <= lo && c1 <= lo {
+                out.push(s);
+                continue;
+            }
+            if c0 >= hi && c1 >= hi {
+                let q0 = if vertical_break {
+                    [p0[0], p0[1] - shift]
+                } else {
+                    [p0[0] - shift, p0[1]]
+                };
+                let q1 = if vertical_break {
+                    [p1[0], p1[1] - shift]
+                } else {
+                    [p1[0] - shift, p1[1]]
+                };
+                out.push([q0[0] as f32, q0[1] as f32, q1[0] as f32, q1[1] as f32]);
+                continue;
+            }
+            let dc = c1 - c0;
+            if dc.abs() < 1e-9 {
+                continue;
+            }
+            let interp = |c_val: f64| -> [f64; 2] {
+                let t = ((c_val - c0) / dc).clamp(0.0, 1.0);
+                [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])]
+            };
+            let (a, b, ca, cb) = if c0 <= c1 {
+                (p0, p1, c0, c1)
+            } else {
+                (p1, p0, c1, c0)
+            };
+            if ca < lo {
+                let p_lo = interp(lo);
+                out.push([a[0] as f32, a[1] as f32, p_lo[0] as f32, p_lo[1] as f32]);
+            }
+            if cb > hi {
+                let p_hi = interp(hi);
+                let q_hi = if vertical_break {
+                    [p_hi[0], p_hi[1] - shift]
+                } else {
+                    [p_hi[0] - shift, p_hi[1]]
+                };
+                let q_b = if vertical_break {
+                    [b[0], b[1] - shift]
+                } else {
+                    [b[0] - shift, b[1]]
+                };
+                out.push([q_hi[0] as f32, q_hi[1] as f32, q_b[0] as f32, q_b[1] as f32]);
+            }
+        }
+        out
+    };
+
+    hlr.visible = transform_segs(&hlr.visible);
+    hlr.hidden = transform_segs(&hlr.hidden);
+
+    // Add ISO 128 zig-zag break lines along both edges of the visual gap
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in hlr.visible.iter().chain(hlr.hidden.iter()) {
+        for (x, y) in [(s[0] as f64, s[1] as f64), (s[2] as f64, s[3] as f64)] {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+        let zig = (gap * 0.28).clamp(0.8, 3.0);
+        let push_poly = |dst: &mut Vec<[f32; 4]>, pts: &[[f64; 2]]| {
+            for w in pts.windows(2) {
+                dst.push([
+                    w[0][0] as f32,
+                    w[0][1] as f32,
+                    w[1][0] as f32,
+                    w[1][1] as f32,
+                ]);
+            }
+        };
+        for edge_pos in [lo, lo + gap] {
+            if vertical_break {
+                let mid_x = 0.5 * (min_x + max_x);
+                let qx = (max_x - min_x) * 0.14;
+                push_poly(
+                    &mut hlr.visible,
+                    &[
+                        [min_x - zig, edge_pos],
+                        [mid_x - qx, edge_pos],
+                        [mid_x - qx * 0.3, edge_pos + zig],
+                        [mid_x + qx * 0.3, edge_pos - zig],
+                        [mid_x + qx, edge_pos],
+                        [max_x + zig, edge_pos],
+                    ],
+                );
+            } else {
+                let mid_y = 0.5 * (min_y + max_y);
+                let qy = (max_y - min_y) * 0.14;
+                push_poly(
+                    &mut hlr.visible,
+                    &[
+                        [edge_pos, min_y - zig],
+                        [edge_pos, mid_y - qy],
+                        [edge_pos + zig, mid_y - qy * 0.3],
+                        [edge_pos - zig, mid_y + qy * 0.3],
+                        [edge_pos, mid_y + qy],
+                        [edge_pos, max_y + zig],
+                    ],
+                );
+            }
+        }
+        hlr.min_x = min_x;
+        hlr.max_x = max_x;
+        hlr.min_y = min_y;
+        hlr.max_y = max_y;
+    }
+    true
+}
+
 fn pick_iso_scale(raw_scale: f64) -> (f64, String) {
     // ISO 5455 standard scales; strictly requires raw_scale >= s so views never overflow borders.
     let standards: &[(f64, &str)] = &[
@@ -1477,6 +1695,109 @@ pub fn generate_drawing(
             scale: aux_scale,
             hlr: aux_hlr,
         });
+    }
+
+    // Optional Stepped Offset Section Views (`STUFENSCHNITT A-A`): slice B-Rep at each step offset
+    // and combine cross-section bands into a composite section projection.
+    for (idx, osec) in config.offset_sections.iter().enumerate() {
+        let valid_offsets: Vec<f64> = osec
+            .step_offsets_mm
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        if valid_offsets.is_empty() {
+            continue;
+        }
+        let base_frame = match osec.axis.trim().to_ascii_uppercase().as_str() {
+            "X" => PlaneFrame::right(),
+            "Y" => PlaneFrame::top(),
+            _ => PlaneFrame::front(),
+        };
+        let mut combined_visible: Vec<[f32; 4]> = Vec::new();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let n_steps = valid_offsets.len();
+        let u_lo = match osec.axis.trim().to_ascii_uppercase().as_str() {
+            "X" => mass_props.bbox_min[2],
+            _ => mass_props.bbox_min[0],
+        };
+        let u_hi = match osec.axis.trim().to_ascii_uppercase().as_str() {
+            "X" => mass_props.bbox_max[2],
+            _ => mass_props.bbox_max[0],
+        };
+        let u_span = (u_hi - u_lo).max(1e-3);
+
+        for (si, &off) in valid_offsets.iter().enumerate() {
+            let slice = solid.section_slice_2d(base_frame.offset(off), 0.25);
+            let band_lo = u_lo + (si as f64 / n_steps as f64) * u_span - 1e-3;
+            let band_hi = u_lo + ((si + 1) as f64 / n_steps as f64) * u_span + 1e-3;
+            for seg in slice.visible {
+                let mid_u = 0.5 * (seg[0] as f64 + seg[2] as f64);
+                let in_band = n_steps == 1 || (mid_u >= band_lo && mid_u <= band_hi);
+                if in_band {
+                    min_x = min_x.min(seg[0] as f64).min(seg[2] as f64);
+                    max_x = max_x.max(seg[0] as f64).max(seg[2] as f64);
+                    min_y = min_y.min(seg[1] as f64).min(seg[3] as f64);
+                    max_y = max_y.max(seg[1] as f64).max(seg[3] as f64);
+                    combined_visible.push(seg);
+                }
+            }
+            // Add stepped transition indicator line between adjacent offset bands
+            if si + 1 < n_steps && min_y.is_finite() && max_y.is_finite() {
+                let split_x = (u_lo + ((si + 1) as f64 / n_steps as f64) * u_span) as f32;
+                combined_visible.push([split_x, min_y as f32, split_x, max_y as f32]);
+            }
+        }
+        if !combined_visible.is_empty() && min_x.is_finite() && max_x.is_finite() {
+            let lbl = if osec.label.trim().is_empty() {
+                format!("S{}", idx + 1)
+            } else {
+                osec.label.trim().to_string()
+            };
+            let view_name = format!("offset_section_{}", lbl.to_ascii_lowercase());
+            let osec_hlr = HlrView2D {
+                visible: combined_visible,
+                hidden: Vec::new(),
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            };
+            let osec_span = (max_x - min_x).max(max_y - min_y).max(1.0);
+            let max_box = (sw * 0.24).min(sh * 0.28).max(26.0);
+            let osec_scale = scale.min(max_box / osec_span);
+            let base_x = (sw * 0.50 + (idx as f64) * 20.0).clamp(36.0, sw - 36.0);
+            let base_y = (sh * 0.72 - (idx as f64) * 18.0).clamp(30.0, sh - 46.0);
+            views.push(DrawingViewSheet {
+                name: view_name.clone(),
+                label: format!("STUFENSCHNITT {lbl}-{lbl}"),
+                center_mm: shift_view(&view_name, [base_x, base_y]),
+                scale: osec_scale,
+                hlr: osec_hlr,
+            });
+        }
+    }
+
+    // Optional Broken Views (`BRUCHANSICHT`): geometrically compress long spans and add ISO zig-zag break lines
+    for bspec in &config.broken_views {
+        if !bspec.break_start_mm.is_finite()
+            || !bspec.break_end_mm.is_finite()
+            || !bspec.visual_gap_mm.is_finite()
+        {
+            continue;
+        }
+        let target_name = bspec.view_name.trim().to_ascii_lowercase();
+        for v in &mut views {
+            if v.name.to_ascii_lowercase() == target_name
+                && apply_broken_view_to_hlr(&mut v.hlr, bspec)
+                && !v.label.contains("BRUCHANSICHT")
+            {
+                v.label.push_str(" (BRUCHANSICHT)");
+            }
+        }
     }
 
     // Extract automatic ISO reference dimensions — explicitly marked as (REF) / non-binding
@@ -6051,12 +6372,99 @@ mod tests {
         assert!(Iso128HatchStyle::for_material_name("POM Kunststoff").cross_hatch);
         assert!(Iso128HatchStyle::for_material_name("Messing CuZn39Pb3").double_line);
 
-        // STEP AP242 PMI export embeds GD&T & ISO 286 dimensions
+        // STEP AP242 PMI export embeds GD&T & ISO 286 dimensions + AP242 schema + .pmi.json sidecar
         let pmi_path = std::env::temp_dir().join("hainbuch_phase3_pmi_test.step");
         export_step_ap242_with_pmi(solid, &drw, &pmi_path).expect("export AP242 PMI");
         let step_txt = std::fs::read_to_string(&pmi_path).expect("read step");
+        assert!(
+            step_txt.contains("AP242") || step_txt.contains("MANAGED_MODEL_BASED_3D_ENGINEERING")
+        );
         assert!(step_txt.contains("HAINBUCH_CAD_STEP_AP242_PMI_BEGIN"));
         assert!(step_txt.contains("+0.021/+0.000"));
+        let sidecar_path = pmi_path.with_extension("pmi.json");
+        assert!(
+            sidecar_path.exists(),
+            "AP242 PMI JSON sidecar must be created"
+        );
+        let sidecar_txt = std::fs::read_to_string(&sidecar_path).expect("read pmi.json");
+        assert!(sidecar_txt.contains("\"AP242DIS\"") && sidecar_txt.contains("+0.021/+0.000"));
         let _ = std::fs::remove_file(&pmi_path);
+        let _ = std::fs::remove_file(&sidecar_path);
+    }
+
+    #[test]
+    fn offset_section_and_broken_view_render_across_svg_pdf_and_dxf() {
+        use crate::{BasePlane, FeatureKind, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let mut doc = PartDocument::empty("LongSteppedShaft");
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, 240.0, 24.0, false);
+        let sid = doc.push_feature(
+            "ShaftSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Front, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "ShaftExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 24.0,
+                symmetric: true,
+                reverse: false,
+            },
+        );
+        let out = doc.rebuild(0.3);
+        let solid = out.solid.as_ref().expect("valid shaft");
+
+        let mut cfg = DrawingDocument::default();
+        cfg.offset_sections.push(OffsetSectionSpec {
+            label: "B".into(),
+            step_offsets_mm: vec![-5.0, 5.0],
+            axis: "Z".into(),
+        });
+        cfg.broken_views.push(BrokenViewSpec {
+            view_name: "front".into(),
+            axis: "X".into(),
+            break_start_mm: -40.0,
+            break_end_mm: 40.0,
+            visual_gap_mm: 8.0,
+        });
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+
+        // Verify Offset Section view generated
+        let osec = drw
+            .views
+            .iter()
+            .find(|v| v.name == "offset_section_b")
+            .expect("offset_section_b view must exist");
+        assert_eq!(osec.label, "STUFENSCHNITT B-B");
+        assert!(!osec.hlr.visible.is_empty());
+
+        // Verify Broken View shortened front view span from 240 mm to ~(240 - 80 + 8) = 168 mm
+        let front = drw.views.iter().find(|v| v.name == "front").unwrap();
+        assert!(front.label.contains("BRUCHANSICHT"));
+        let compressed_span = front.hlr.max_x - front.hlr.min_x;
+        assert!(
+            compressed_span < 185.0 && compressed_span > 150.0,
+            "Expected broken view span ~168 mm, got {compressed_span:.1} mm"
+        );
+
+        // Verify SVG, PDF, and DXF all include both labels
+        assert!(drw.svg.contains("STUFENSCHNITT B-B") && drw.svg.contains("BRUCHANSICHT"));
+        let pdf = String::from_utf8_lossy(&export_drawing_pdf(&drw)).into_owned();
+        assert!(pdf.contains("STUFENSCHNITT B-B") && pdf.contains("BRUCHANSICHT"));
+        let dxf = export_drawing_dxf(&drw);
+        assert!(dxf.contains("STUFENSCHNITT B-B") && dxf.contains("BRUCHANSICHT"));
     }
 }

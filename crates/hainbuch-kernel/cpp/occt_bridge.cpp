@@ -4559,7 +4559,10 @@ static std::string stem_from_path(const std::string& path, const std::string& fa
     return sanitize_step_name(base, fallback);
 }
 
-void export_step_file(const ShapeHandle& shape, rust::Str path) {
+static void export_step_file_with_schema(
+    const ShapeHandle& shape,
+    rust::Str path,
+    const char* schema_name) {
     std::lock_guard<std::recursive_mutex> kernel_lock(g_occt_kernel_mutex);
     if (shape.shape.IsNull()) {
         throw std::runtime_error("E_NULL_SHAPE|Cannot export empty shape to STEP");
@@ -4571,7 +4574,7 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
 
         std::string p = to_std_string(path);
         std::string prod_name = stem_from_path(p, "Hainbuch_Part");
-        Interface_Static::SetCVal("write.step.schema", "AP214");
+        Interface_Static::SetCVal("write.step.schema", schema_name);
         Interface_Static::SetCVal("write.step.unit", "MM");
         Interface_Static::SetCVal("write.step.product.name", prod_name.c_str());
 
@@ -4607,7 +4610,7 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
             throw std::runtime_error("E_IO|OCCT XCAF ShapeTool is null");
         }
         // makeAssembly = Standard_False keeps single or multi-body flat compounds as a single
-        // clean named part (zero anonymous nested sub-assemblies in SolidWorks).
+        // clean named part (zero anonymous nested sub-assemblies).
         TDF_Label part_label = shape_tool->AddShape(flat, Standard_False);
         if (part_label.IsNull()) {
             throw std::runtime_error("E_IO|OCCT XCAF AddShape returned null label");
@@ -4625,9 +4628,19 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
         if (writer.Write(p.c_str()) != IFSelect_RetDone) {
             throw std::runtime_error("E_IO|OCCT STEP write failed: " + p);
         }
+        Interface_Static::SetCVal("write.step.schema", "AP214IS");
     } catch (const Standard_Failure& ex) {
+        Interface_Static::SetCVal("write.step.schema", "AP214IS");
         throw std::runtime_error(std::string("E_IO|OCCT STEP export error: ") + occt_err_msg(ex));
     }
+}
+
+void export_step_file(const ShapeHandle& shape, rust::Str path) {
+    export_step_file_with_schema(shape, path, "AP214IS");
+}
+
+void export_step_ap242_file(const ShapeHandle& shape, rust::Str path) {
+    export_step_file_with_schema(shape, path, "AP242DIS");
 }
 
 std::unique_ptr<AssemblyStepBuilder> new_assembly_step_builder(rust::Str assembly_name) {
@@ -4769,7 +4782,7 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
 
         shape_tool->UpdateAssemblies();
 
-        Interface_Static::SetCVal("write.step.schema", "AP214");
+        Interface_Static::SetCVal("write.step.schema", "AP214IS");
         Interface_Static::SetCVal("write.step.unit", "MM");
         Interface_Static::SetCVal("write.step.product.name", root_name.c_str());
 

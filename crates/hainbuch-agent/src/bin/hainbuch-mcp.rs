@@ -4,6 +4,7 @@
 //!   hainbuch-mcp                             # starts with empty part
 //!   hainbuch-mcp --sample                    # starts with Hainbuch clamping flange template
 //!   hainbuch-mcp --open part.hcad            # preloads an existing .hcad or .hcproj file
+//!   hainbuch-mcp --connect [PATH]            # attaches live to running Hainbuch CAD.app (real-time 3D sync)
 //!   hainbuch-mcp --workspace-root <DIR>      # sandboxes all file tools inside <DIR> (or HAINBUCH_WORKSPACE_ROOT)
 //!
 //! Protocol notes:
@@ -86,6 +87,20 @@ fn parse_mcp_cli_args(args: &[String]) -> Result<McpCliConfig, String> {
             cfg.workspace_root = Some(PathBuf::from(val));
         } else if arg == "--no-live-sync" {
             cfg.enable_live_sync = false;
+        } else if arg == "--connect" {
+            cfg.enable_live_sync = true;
+            if let Some(next) = args.get(i + 1) {
+                if !next.is_empty() && !next.starts_with('-') {
+                    cfg.custom_live_sync_path = Some(PathBuf::from(next));
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--connect=") {
+            if val.is_empty() {
+                return Err("Missing value for '--connect='".to_string());
+            }
+            cfg.custom_live_sync_path = Some(PathBuf::from(val));
+            cfg.enable_live_sync = true;
         } else if arg == "--live-sync" {
             let val = require_flag_value(args, &mut i, "--live-sync")?;
             cfg.custom_live_sync_path = Some(PathBuf::from(val));
@@ -131,6 +146,7 @@ fn main() {
                --sample                 Start with Hainbuch sample flange\n  \
                --open <FILE>            Preload .hcad or .hcproj file\n  \
                --workspace-root <DIR>   Restrict file tools to <DIR> (env: HAINBUCH_WORKSPACE_ROOT)\n  \
+               --connect [PATH]         Attach live to running Hainbuch CAD desktop viewport (default live-sync channel or custom PATH)\n  \
                --live-sync <PATH>       Use a custom live GUI sync bridge path\n  \
                --no-live-sync           Disable live sync with Hainbuch CAD desktop GUI\n  \
                --version                Print version\n",
@@ -368,5 +384,30 @@ mod tests {
         let err_live = parse_mcp_cli_args(&to_args(&["--live-sync"]))
             .expect_err("missing --live-sync value must be rejected");
         assert!(err_live.contains("--live-sync"));
+    }
+
+    #[test]
+    fn parse_mcp_cli_args_supports_live_connect_flag() {
+        let bare = parse_mcp_cli_args(&to_args(&["--connect"]))
+            .expect("--connect without path should attach to default live-sync channel");
+        assert!(bare.enable_live_sync);
+        assert_eq!(bare.custom_live_sync_path, None);
+
+        let with_path = parse_mcp_cli_args(&to_args(&["--connect", "/tmp/live_gui.json"]))
+            .expect("--connect <PATH> should parse custom live-sync path");
+        assert!(with_path.enable_live_sync);
+        assert_eq!(
+            with_path.custom_live_sync_path,
+            Some(PathBuf::from("/tmp/live_gui.json"))
+        );
+
+        let with_eq = parse_mcp_cli_args(&to_args(&["--connect=/tmp/eq_gui.json", "--sample"]))
+            .expect("--connect=<PATH> should parse cleanly");
+        assert!(with_eq.enable_live_sync);
+        assert!(with_eq.use_sample);
+        assert_eq!(
+            with_eq.custom_live_sync_path,
+            Some(PathBuf::from("/tmp/eq_gui.json"))
+        );
     }
 }
