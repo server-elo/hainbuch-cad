@@ -1748,3 +1748,128 @@ fn bench21_associative_drawing_dims_centerlines_and_iso2553_welds() {
         dxf.contains("CENTERLINES") && dxf.contains("WELDS") && dxf.contains("FILLET a4.0 (135)")
     );
 }
+
+/// Benchmark 22 (v7.2.0 — 3D Assembly Face-Picked Smart Mates & Assembly Configurations):
+///
+/// 1. Picks a cylindrical bore face on Part A and cylindrical shaft face on Part B -> infers
+///    exact `MateKind::Concentric` + local `MateAnchor`s -> solves 6-DOF assembly to align axes.
+/// 2. Snapshots `"Vollstaendig"` and `"Nur_Huelse"` configurations (with component suppression &
+///    exploded overrides) and verifies switching restores exact component counts & mass.
+#[test]
+fn bench22_assembly_configurations_and_3d_mate_anchor_picking() {
+    use hainbuch_core::assembly::{infer_mate_from_picked_faces, AssemblyDocument, MateKind};
+
+    let mut sleeve = PartDocument::empty("Sleeve");
+    let mut sk1 = Sketch2D::new();
+    sk1.add_circle(0.0, 0.0, 30.0, false);
+    sk1.add_circle(0.0, 0.0, 15.0, false);
+    let s1 = sleeve.push_feature(
+        "SleeveSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk1,
+        },
+    );
+    sleeve.push_feature(
+        "SleeveExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s1,
+            depth_mm: 25.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let mut shaft = PartDocument::empty("Shaft");
+    let mut sk2 = Sketch2D::new();
+    sk2.add_circle(0.0, 0.0, 14.5, false);
+    let s2 = shaft.push_feature(
+        "ShaftSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk2,
+        },
+    );
+    shaft.push_feature(
+        "ShaftExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s2,
+            depth_mm: 50.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let mut asm = AssemblyDocument::empty("Bench22_FacePick_Config");
+    let id_a = asm.add_part_component(
+        "Sleeve",
+        "SL-30",
+        sleeve,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.6, 0.65, 0.7],
+    );
+    let id_b = asm.add_part_component(
+        "Shaft",
+        "SH-14",
+        shaft,
+        [35.0, 30.0, -18.0],
+        [0.0, 0.0, 0.0],
+        false,
+        [0.8, 0.3, 0.25],
+    );
+
+    let out0 = asm.solve_and_build(0.35);
+    let comp_a = out0.components.iter().find(|c| c.id == id_a).unwrap();
+    let comp_b = out0.components.iter().find(|c| c.id == id_b).unwrap();
+    let cyl_a = comp_a
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical)
+        .expect("Sleeve cylindrical face");
+    let cyl_b = comp_b
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_cylindrical)
+        .expect("Shaft cylindrical face");
+
+    let (kind, anc_a, anc_b, lbl) =
+        infer_mate_from_picked_faces(comp_a, cyl_a.id, comp_b, cyl_b.id)
+            .expect("infer concentric mate from 2 cylindrical faces");
+    assert!(matches!(kind, MateKind::Concentric { .. }));
+    asm.add_geometric_mate(lbl, id_a, id_b, kind, Some(anc_a), Some(anc_b));
+
+    let out_mated = asm.solve_and_build(0.35);
+    let shaft_solved = out_mated.components.iter().find(|c| c.id == id_b).unwrap();
+    let radial_err = shaft_solved.translation_mm[0].hypot(shaft_solved.translation_mm[2]);
+    assert!(
+        radial_err < 0.05,
+        "Inferred Concentric mate must align shaft axis to origin, radial err={radial_err:.4} mm"
+    );
+
+    asm.save_configuration("Vollstaendig", "Beide Teile aktiv");
+    let full_mass = out_mated.total_mass_grams;
+    asm.components
+        .iter_mut()
+        .find(|c| c.id == id_b)
+        .unwrap()
+        .suppressed = true;
+    asm.exploded_factor = 0.8;
+    asm.save_configuration("Nur_Huelse", "Welle unterdrueckt");
+
+    let out_sleeve_only = asm.solve_and_build(0.35);
+    assert_eq!(out_sleeve_only.components.len(), 1);
+    assert!(out_sleeve_only.total_mass_grams < full_mass * 0.85);
+
+    asm.activate_configuration("Vollstaendig")
+        .expect("restore Vollstaendig config");
+    assert!((asm.exploded_factor - 0.0).abs() < 1e-9);
+    let out_restored = asm.solve_and_build(0.35);
+    assert_eq!(out_restored.components.len(), 2);
+    assert!((out_restored.total_mass_grams - full_mass).abs() < 0.5);
+}

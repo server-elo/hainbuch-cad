@@ -657,6 +657,23 @@ pub struct InContextResolvedLink {
     pub error: Option<String>,
 }
 
+/// Named assembly configuration snapshotting component/mate suppression states, mate numeric
+/// overrides (e.g. open/closed jaw stroke or angle), and exploded display factor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyConfiguration {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub suppressed_components: Vec<ComponentId>,
+    #[serde(default)]
+    pub suppressed_mates: Vec<MateId>,
+    #[serde(default)]
+    pub mate_value_overrides: std::collections::BTreeMap<MateId, f64>,
+    #[serde(default)]
+    pub exploded_factor: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssemblyDocument {
     #[serde(default = "default_asm_version")]
@@ -671,6 +688,10 @@ pub struct AssemblyDocument {
     pub assembly_features: Vec<AssemblyFeature>,
     #[serde(default)]
     pub in_context_links: Vec<InContextLink>,
+    #[serde(default)]
+    pub configurations: Vec<AssemblyConfiguration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_configuration: Option<String>,
     #[serde(default)]
     pub exploded_factor: f64,
     #[serde(default = "default_next_id")]
@@ -1075,12 +1096,120 @@ impl AssemblyDocument {
             patterns: Vec::new(),
             assembly_features: Vec::new(),
             in_context_links: Vec::new(),
+            configurations: Vec::new(),
+            active_configuration: None,
             exploded_factor: 0.0,
             next_comp_id: 1,
             next_mate_id: 1,
             next_pattern_id: 1,
             next_link_id: 1,
         }
+    }
+
+    /// Snapshots the current assembly suppression states, mate values, and exploded factor
+    /// into a named `AssemblyConfiguration` (overwriting if a configuration with `name` exists).
+    pub fn save_configuration(&mut self, name: impl Into<String>, description: impl Into<String>) {
+        let name = name.into();
+        let suppressed_components: Vec<ComponentId> = self
+            .components
+            .iter()
+            .filter(|c| c.suppressed)
+            .map(|c| c.id)
+            .collect();
+        let suppressed_mates: Vec<MateId> = self
+            .mates
+            .iter()
+            .filter(|m| m.suppressed)
+            .map(|m| m.id)
+            .collect();
+        let mut mate_value_overrides = std::collections::BTreeMap::new();
+        for m in &self.mates {
+            let val_opt = match m.kind {
+                MateKind::Distance { distance_mm, .. } => Some(distance_mm),
+                MateKind::Coincident { offset_mm, .. } => Some(offset_mm),
+                MateKind::Angle { angle_deg, .. } => Some(angle_deg),
+                MateKind::Revolute {
+                    axial_offset_mm, ..
+                } => Some(axial_offset_mm),
+                MateKind::Slider { angle_deg, .. } => Some(angle_deg),
+                _ => None,
+            };
+            if let Some(v) = val_opt {
+                mate_value_overrides.insert(m.id, v);
+            }
+        }
+        let cfg = AssemblyConfiguration {
+            name: name.clone(),
+            description: description.into(),
+            suppressed_components,
+            suppressed_mates,
+            mate_value_overrides,
+            exploded_factor: Some(self.exploded_factor),
+        };
+        if let Some(existing) = self.configurations.iter_mut().find(|c| c.name == name) {
+            *existing = cfg;
+        } else {
+            self.configurations.push(cfg);
+        }
+        self.active_configuration = Some(name);
+    }
+
+    /// Activates a saved `AssemblyConfiguration` by name, applying component/mate suppressions,
+    /// mate numeric overrides, and exploded display factor.
+    pub fn activate_configuration(&mut self, name: &str) -> Result<(), String> {
+        let Some(cfg) = self
+            .configurations
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return Err(format!("Baugruppen-Konfiguration '{name}' nicht gefunden"));
+        };
+        let sup_c: std::collections::HashSet<ComponentId> =
+            cfg.suppressed_components.iter().copied().collect();
+        let sup_m: std::collections::HashSet<MateId> =
+            cfg.suppressed_mates.iter().copied().collect();
+        for c in &mut self.components {
+            c.suppressed = sup_c.contains(&c.id);
+        }
+        for m in &mut self.mates {
+            m.suppressed = sup_m.contains(&m.id);
+            if let Some(&v) = cfg.mate_value_overrides.get(&m.id) {
+                if v.is_finite() {
+                    match &mut m.kind {
+                        MateKind::Distance { distance_mm, .. } => *distance_mm = v,
+                        MateKind::Coincident { offset_mm, .. } => *offset_mm = v,
+                        MateKind::Angle { angle_deg, .. } => *angle_deg = v,
+                        MateKind::Revolute {
+                            axial_offset_mm, ..
+                        } => *axial_offset_mm = v,
+                        MateKind::Slider { angle_deg, .. } => *angle_deg = v,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(ef) = cfg.exploded_factor {
+            if ef.is_finite() {
+                self.exploded_factor = ef.clamp(0.0, 2.5);
+            }
+        }
+        self.active_configuration = Some(cfg.name);
+        Ok(())
+    }
+
+    pub fn delete_configuration(&mut self, name: &str) -> bool {
+        let before = self.configurations.len();
+        self.configurations
+            .retain(|c| !c.name.eq_ignore_ascii_case(name));
+        if self
+            .active_configuration
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name))
+        {
+            self.active_configuration = None;
+        }
+        self.configurations.len() != before
     }
 
     /// Registers a Top-Down In-Context cross-part reference link (`source_comp -> target_comp.target_param`).
@@ -3444,6 +3573,25 @@ fn transform_render_mesh_pose(
             [v[0] as f32, v[1] as f32, v[2] as f32]
         })
         .collect();
+    let faces = local
+        .faces
+        .iter()
+        .map(|f| {
+            let mut nf = f.clone();
+            let c = v3_add(
+                translation_mm,
+                q.rot_vec([
+                    f.centroid[0] as f64,
+                    f.centroid[1] as f64,
+                    f.centroid[2] as f64,
+                ]),
+            );
+            let n = q.rot_vec([f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64]);
+            nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+            nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+            nf
+        })
+        .collect();
     RenderMesh {
         positions,
         normals,
@@ -3451,8 +3599,103 @@ fn transform_render_mesh_pose(
         indices: local.indices.clone(),
         edge_positions,
         edge_segment_ids: local.edge_segment_ids.clone(),
-        faces: Vec::new(),
+        faces,
         edges: Vec::new(),
+    }
+}
+
+/// Infers an exact geometric `MateKind` and local-frame `MateAnchor`s from two 3D faces picked
+/// on two distinct assembly components (`Cylinder+Cylinder -> Concentric`, `Plane+Plane -> Coincident`,
+/// `Cylinder+Plane -> Perpendicular`).
+pub fn infer_mate_from_picked_faces(
+    comp_a: &ComponentRenderData,
+    face_a_id: u32,
+    comp_b: &ComponentRenderData,
+    face_b_id: u32,
+) -> Result<(MateKind, MateAnchor, MateAnchor, String), String> {
+    if comp_a.id == comp_b.id {
+        return Err(
+            "Bitte zwei unterschiedliche Komponenten fuer eine Verknuepfung waehlen".into(),
+        );
+    }
+    let fa = comp_a
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == face_a_id)
+        .ok_or_else(|| format!("Flaeche #{face_a_id} auf '{}' nicht gefunden", comp_a.name))?;
+    let fb = comp_b
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.id == face_b_id)
+        .ok_or_else(|| format!("Flaeche #{face_b_id} auf '{}' nicht gefunden", comp_b.name))?;
+
+    let to_local_anchor =
+        |comp: &ComponentRenderData, world_pt: [f32; 3], world_dir: [f32; 3]| -> MateAnchor {
+            let q_inv = Quat::from_euler_xyz_deg(comp.rotation_deg).conjugate();
+            let rel = v3_sub(
+                [world_pt[0] as f64, world_pt[1] as f64, world_pt[2] as f64],
+                comp.translation_mm,
+            );
+            let loc_pt = q_inv.rot_vec(rel);
+            let loc_ax = q_inv.rot_vec([
+                world_dir[0] as f64,
+                world_dir[1] as f64,
+                world_dir[2] as f64,
+            ]);
+            MateAnchor::new(loc_pt, loc_ax)
+        };
+
+    let anchor_a = to_local_anchor(comp_a, fa.centroid, fa.normal);
+    let anchor_b = to_local_anchor(comp_b, fb.centroid, fb.normal);
+
+    let dominant_axis = |n: [f32; 3]| -> MateAxis {
+        let (ax, ay, az) = (n[0].abs(), n[1].abs(), n[2].abs());
+        if ax >= ay && ax >= az {
+            MateAxis::X
+        } else if ay >= az {
+            MateAxis::Y
+        } else {
+            MateAxis::Z
+        }
+    };
+    let axis = dominant_axis(fa.normal);
+
+    if fa.is_cylindrical && fb.is_cylindrical {
+        Ok((
+            MateKind::Concentric { axis },
+            anchor_a,
+            anchor_b,
+            format!("Konzentrisch F{face_a_id}-F{face_b_id}"),
+        ))
+    } else if fa.is_planar && fb.is_planar {
+        Ok((
+            MateKind::Coincident {
+                axis,
+                offset_mm: 0.0,
+            },
+            anchor_a,
+            anchor_b,
+            format!("Deckungsgleich F{face_a_id}-F{face_b_id}"),
+        ))
+    } else if (fa.is_cylindrical && fb.is_planar) || (fa.is_planar && fb.is_cylindrical) {
+        Ok((
+            MateKind::Perpendicular { axis },
+            anchor_a,
+            anchor_b,
+            format!("Senkrecht F{face_a_id}-F{face_b_id}"),
+        ))
+    } else {
+        Ok((
+            MateKind::Coincident {
+                axis,
+                offset_mm: 0.0,
+            },
+            anchor_a,
+            anchor_b,
+            format!("Verknuepfung F{face_a_id}-F{face_b_id}"),
+        ))
     }
 }
 

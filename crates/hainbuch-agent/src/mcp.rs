@@ -871,6 +871,18 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "exploded_factor": { "type": "number", "default": 0.0 },
+                    "save_configuration": { "type": "string", "description": "Optional name to snapshot current assembly suppression/mate/exploded state" },
+                    "activate_configuration": { "type": "string", "description": "Optional saved assembly configuration name to activate before solving" },
+                    "pick_mate_faces": {
+                        "type": "object",
+                        "description": "Infer and add a geometric mate directly from two picked 3D B-Rep faces on two components",
+                        "properties": {
+                            "comp_a": { "type": "integer" },
+                            "face_a_id": { "type": "integer" },
+                            "comp_b": { "type": "integer" },
+                            "face_b_id": { "type": "integer" }
+                        }
+                    },
                     "deflection": { "type": "number", "default": 0.28 },
                     "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },
                     "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" },

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v7.2.0] - 2026-12-19
+
+### Neu in v7.2.0 — Interaktives 3D-Baugruppen-Mate-Picking & Baugruppen-Konfigurationen
+
+- **Interaktives 3D-Flächen-Mate-Picking (`crates/hainbuch-core/src/assembly.rs`, `hainbuch-app/src/workspaces/assembly.rs`):**
+  - Exaktes Möller-Trumbore-Ray-Triangle-Picking (`pick_assembly_face_ray`) direkt im Hardware-3D-Baugruppen-Viewport mit 3D-projiziertem `A`-Marker und automatischer geometrischer Mate-Ableitung (`infer_mate_from_picked_faces`: `Zylinder+Zylinder -> Konzentrisch`, `Ebene+Ebene -> Deckungsgleich`, `Zylinder+Ebene -> Senkrecht` inkl. lokaler `MateAnchor`-Transformation).
+  - Vollständig über Desktop-Toggle `3D-Mate-Picking` und MCP `cad_assembly_run(pick_mate_faces)` steuerbar.
+- **Baugruppen-Konfigurationen (`AssemblyConfiguration`):**
+  - Snapshot, Umschaltung und Löschen benannter Baugruppen-Varianten (Komponenten-/Mate-Unterdrückung, Mate-Werte & Explosionsfaktor) direkt im Desktop-Baugruppen-Header und via MCP (`save_configuration` / `activate_configuration`).
+- **Verifikation:** Neue Engineering-Benchmark `bench22_assembly_configurations_and_3d_mate_anchor_picking` sowie Ray-Picking-Unit-Test `assembly_ray_pick_and_smart_mate_inference`.
+
 ## [v7.1.0] - 2026-12-19
 
 ### Neu in v7.1.0 — 3D-Assoziative Zeichnungsmaße, Automatische Mittellinien/Lochkreise & ISO-2553-Schweißsymbole

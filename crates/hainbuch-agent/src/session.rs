@@ -4263,13 +4263,54 @@ impl AgentSession {
         if let Some(exp) = args.get("exploded_factor").and_then(|v| v.as_f64()) {
             asm.exploded_factor = exp.clamp(0.0, 3.0);
         }
+        if let Some(cfg_name) = args.get("save_configuration").and_then(|v| v.as_str()) {
+            let desc = args
+                .get("configuration_description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            asm.save_configuration(cfg_name, desc);
+        }
+        if let Some(act_name) = args.get("activate_configuration").and_then(|v| v.as_str()) {
+            if let Err(e) = asm.activate_configuration(act_name) {
+                return ToolResult::err(e, json!({ "activate_configuration": act_name }));
+            }
+        }
 
         let defl = args
             .get("deflection")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.28)
             .clamp(0.05, 2.0);
-        let build = asm.solve_and_build(defl);
+        let mut build = asm.solve_and_build(defl);
+
+        if let Some(pm) = args.get("pick_mate_faces").and_then(|v| v.as_object()) {
+            let ca_id = pm.get("comp_a").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let fa_id = pm.get("face_a_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let cb_id = pm.get("comp_b").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let fb_id = pm.get("face_b_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let ca = build.components.iter().find(|c| c.id == ca_id);
+            let cb = build.components.iter().find(|c| c.id == cb_id);
+            let (Some(comp_a), Some(comp_b)) = (ca, cb) else {
+                return ToolResult::err(
+                    format!("pick_mate_faces: component #{ca_id} or #{cb_id} not found"),
+                    json!({}),
+                );
+            };
+            match hainbuch_core::infer_mate_from_picked_faces(comp_a, fa_id, comp_b, fb_id) {
+                Ok((kind, anchor_a, anchor_b, label)) => {
+                    asm.add_geometric_mate(
+                        label,
+                        ca_id,
+                        cb_id,
+                        kind,
+                        Some(anchor_a),
+                        Some(anchor_b),
+                    );
+                    build = asm.solve_and_build(defl);
+                }
+                Err(e) => return ToolResult::err(e, json!({})),
+            }
+        }
 
         let saved_hcasm_path = if let Some(sp) = args.get("save_path").and_then(|v| v.as_str()) {
             let p = match self.resolve_sandboxed_path(sp) {
@@ -4369,11 +4410,15 @@ impl AgentSession {
         let unique_meshes = unique_geom_keys.len();
 
         let asm_name = asm.name.clone();
+        let active_configuration = asm.active_configuration.clone();
+        let config_names: Vec<String> = asm.configurations.iter().map(|c| c.name.clone()).collect();
         self.last_assembly = Some(asm);
 
         let payload = json!({
             "ok": true,
             "assembly_name": asm_name,
+            "active_configuration": active_configuration,
+            "configurations": config_names,
             "solve_status": format!("{:?}", build.solve_status),
             "total_remaining_dof": build.total_remaining_dof,
             "mate_residual_mm": build.mate_residual_mm,

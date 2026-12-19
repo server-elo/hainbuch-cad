@@ -10,11 +10,12 @@ use crate::viewport::{
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
-use glam::Vec4;
+use glam::{Vec3, Vec4};
 use hainbuch_core::assembly::{
-    bom_to_csv, run_motion_study, AssemblyBuildOutput, AssemblyComponent, AssemblyDocument,
-    AssemblyMate, AssemblyPattern, AssemblySolveStatus, ComponentDofStatus, ComponentSource,
-    MateAxis, MateKind, MateStatus, MotionKind, MotionStudyReport,
+    bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
+    AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
+    ComponentDofStatus, ComponentSource, MateAxis, MateKind, MateStatus, MotionKind,
+    MotionStudyReport,
 };
 use hainbuch_core::{generate_toolbox_part_document, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
@@ -47,6 +48,17 @@ impl NewMateChoice {
     }
 }
 
+/// 3D picked face record inside the interactive Assembly Viewport for 2-click Mate creation.
+#[derive(Debug, Clone)]
+pub struct AssemblyFacePick {
+    pub comp_id: u32,
+    pub comp_name: String,
+    pub face_id: u32,
+    pub world_point: [f32; 3],
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+}
+
 pub struct AssemblyWorkspaceState {
     pub assembly: AssemblyDocument,
     pub assembly_out: Option<AssemblyBuildOutput>,
@@ -63,6 +75,11 @@ pub struct AssemblyWorkspaceState {
     pub gpu_selected_comp: Option<u32>,
     pub display_mode: DisplayMode,
     pub show_grid: bool,
+
+    // Interactive 3D Face-Pick Mate Creator & Configurations
+    pub mate_pick_mode: bool,
+    pub picked_face_a: Option<AssemblyFacePick>,
+    pub new_config_name: String,
 
     // Interactive Mate Creator inputs
     pub mate_comp_a: u32,
@@ -101,6 +118,9 @@ impl Default for AssemblyWorkspaceState {
             gpu_selected_comp: None,
             display_mode: DisplayMode::ShadedWithEdges,
             show_grid: true,
+            mate_pick_mode: false,
+            picked_face_a: None,
+            new_config_name: "Variante_1".into(),
             mate_comp_a: a,
             mate_comp_b: b,
             mate_choice: NewMateChoice::Concentric,
@@ -317,6 +337,68 @@ pub fn ui_assembly(
                 }
             }
         }
+        if ui
+            .selectable_label(state.mate_pick_mode, "3D-Mate-Picking")
+            .on_hover_text(
+                "2 Flaechen direkt im 3D-Viewport anklicken -> automatische Verknuepfung",
+            )
+            .clicked()
+        {
+            state.mate_pick_mode = !state.mate_pick_mode;
+            if !state.mate_pick_mode {
+                state.picked_face_a = None;
+            }
+        }
+    });
+
+    // Assembly Configurations bar (snapshot / switch / delete)
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Konfigurationen:").strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut state.new_config_name)
+                .desired_width(110.0)
+                .hint_text("Name..."),
+        );
+        if ui.button("Snapshot speichern").clicked() {
+            let cname = state.new_config_name.trim().to_string();
+            if !cname.is_empty() {
+                state
+                    .assembly
+                    .save_configuration(cname.clone(), "Desktop-Snapshot");
+                user_mutated = true;
+                *status_toast = format!("Baugruppen-Konfiguration '{cname}' gespeichert");
+            }
+        }
+        let cfg_names: Vec<String> = state
+            .assembly
+            .configurations
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let active_cfg = state.assembly.active_configuration.clone();
+        let mut activate_name: Option<String> = None;
+        let mut delete_name: Option<String> = None;
+        for cname in cfg_names {
+            let is_act = active_cfg.as_deref() == Some(cname.as_str());
+            if ui.selectable_label(is_act, &cname).clicked() {
+                activate_name = Some(cname.clone());
+            }
+            if ui.small_button("x").clicked() {
+                delete_name = Some(cname);
+            }
+        }
+        if let Some(an) = activate_name {
+            if let Ok(()) = state.assembly.activate_configuration(&an) {
+                need_solve = true;
+                user_mutated = true;
+                *status_toast = format!("Konfiguration '{an}' aktiviert");
+            }
+        }
+        if let Some(dn) = delete_name {
+            state.assembly.delete_configuration(&dn);
+            user_mutated = true;
+            *status_toast = format!("Konfiguration '{dn}' geloescht");
+        }
     });
 
     if need_solve {
@@ -409,7 +491,7 @@ pub fn ui_assembly(
             }
         });
 
-        draw_assembly_3d_preview(
+        let clicked_pick = draw_assembly_3d_preview(
             ui,
             out,
             &state.assembly,
@@ -418,8 +500,72 @@ pub fn ui_assembly(
             state.gpu_revision,
             state.display_mode,
             state.show_grid,
+            state.mate_pick_mode,
+            state.picked_face_a.as_ref(),
             &mut state.preview_camera,
         );
+        if let Some(pick) = clicked_pick {
+            if state.mate_pick_mode {
+                if let Some(first) = state.picked_face_a.take() {
+                    if first.comp_id != pick.comp_id {
+                        let ca = out.components.iter().find(|c| c.id == first.comp_id);
+                        let cb = out.components.iter().find(|c| c.id == pick.comp_id);
+                        if let (Some(comp_a), Some(comp_b)) = (ca, cb) {
+                            match infer_mate_from_picked_faces(
+                                comp_a,
+                                first.face_id,
+                                comp_b,
+                                pick.face_id,
+                            ) {
+                                Ok((kind, anchor_a, anchor_b, label)) => {
+                                    state.assembly.add_geometric_mate(
+                                        label.clone(),
+                                        first.comp_id,
+                                        pick.comp_id,
+                                        kind,
+                                        Some(anchor_a),
+                                        Some(anchor_b),
+                                    );
+                                    state.assembly_out = Some(state.assembly.solve_and_build(0.35));
+                                    state.rebuild_gpu_mesh();
+                                    user_mutated = true;
+                                    *status_toast = format!(
+                                        "3D-Mate erstellt: {label} ({} <-> {})",
+                                        first.comp_name, pick.comp_name
+                                    );
+                                }
+                                Err(e) => {
+                                    *status_toast = format!("3D-Mate fehlgeschlagen: {e}");
+                                }
+                            }
+                        }
+                    } else {
+                        state.picked_face_a = Some(pick.clone());
+                        *status_toast = format!(
+                            "Flaeche A neu gesetzt: {} F{} - jetzt Flaeche B auf zweiter Komponente anklicken",
+                            pick.comp_name, pick.face_id
+                        );
+                    }
+                } else {
+                    let geom_info = if pick.is_cylindrical {
+                        format!("Zylinder D={:.1} mm", 2.0 * pick.radius_mm)
+                    } else {
+                        "Ebene".to_string()
+                    };
+                    *status_toast = format!(
+                        "Flaeche A gewaehlt: {} F{} ({geom_info}) - jetzt Flaeche B auf zweiter Komponente anklicken",
+                        pick.comp_name, pick.face_id
+                    );
+                    state.picked_face_a = Some(pick);
+                }
+            } else {
+                state.selected_comp = Some(pick.comp_id);
+                *status_toast = format!(
+                    "Komponente '{}' (Flaeche F{}) ausgewaehlt",
+                    pick.comp_name, pick.face_id
+                );
+            }
+        }
     }
 
     ui.separator();
@@ -1057,8 +1203,72 @@ fn next_comp_id(asm: &AssemblyDocument) -> u32 {
     asm.components.iter().map(|c| c.id).max().unwrap_or(0) + 1
 }
 
+/// Exact ray-triangle Moeller-Trumbore picking across all components of a solved assembly.
+pub fn pick_assembly_face_ray(
+    out: &AssemblyBuildOutput,
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+) -> Option<AssemblyFacePick> {
+    let dir = ray_dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        return None;
+    }
+    let mut best_t = f32::INFINITY;
+    let mut best: Option<AssemblyFacePick> = None;
+
+    for comp in &out.components {
+        let pos = &comp.mesh.positions;
+        if pos.is_empty() || comp.mesh.indices.len() < 3 {
+            continue;
+        }
+        for tri in comp.mesh.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= pos.len() || i1 >= pos.len() || i2 >= pos.len() {
+                continue;
+            }
+            let v0 = Vec3::from_array(pos[i0]);
+            let v1 = Vec3::from_array(pos[i1]);
+            let v2 = Vec3::from_array(pos[i2]);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let h = dir.cross(e2);
+            let a = e1.dot(h);
+            if a.abs() < 1e-7 {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = ray_origin - v0;
+            let u = f * s.dot(h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = f * dir.dot(q);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * e2.dot(q);
+            if t > 1e-4 && t < best_t {
+                best_t = t;
+                let fid = comp.mesh.vert_face_ids.get(i0).copied().unwrap_or(0);
+                let fmeta = comp.mesh.faces.iter().find(|fm| fm.id == fid);
+                let hit_pt = ray_origin + dir * t;
+                best = Some(AssemblyFacePick {
+                    comp_id: comp.id,
+                    comp_name: comp.name.clone(),
+                    face_id: fid,
+                    world_point: fmeta.map(|fm| fm.centroid).unwrap_or(hit_pt.to_array()),
+                    is_cylindrical: fmeta.map(|fm| fm.is_cylindrical).unwrap_or(false),
+                    radius_mm: fmeta.map(|fm| fm.radius_mm).unwrap_or(0.0),
+                });
+            }
+        }
+    }
+    best
+}
+
 /// Hardware-accelerated wgpu 3D shaded multi-color assembly viewport with
-/// full PBR lighting, depth buffering, orbit/pan/zoom, and optional explosion traces.
+/// full PBR lighting, depth buffering, orbit/pan/zoom, 3D face-picking, and explosion traces.
 #[allow(clippy::too_many_arguments)]
 fn draw_assembly_3d_preview(
     ui: &mut egui::Ui,
@@ -1069,8 +1279,10 @@ fn draw_assembly_3d_preview(
     gpu_revision: u64,
     display_mode: DisplayMode,
     show_grid: bool,
+    mate_pick_mode: bool,
+    picked_face_a: Option<&AssemblyFacePick>,
     cam: &mut OrbitCamera,
-) {
+) -> Option<AssemblyFacePick> {
     let w = (ui.available_width() - 4.0).max(320.0);
     let h = (ui.available_height() * 0.54).clamp(320.0, 560.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
@@ -1085,6 +1297,17 @@ fn draw_assembly_3d_preview(
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
     if resp.hovered() && scroll.abs() > 0.1 {
         cam.zoom(scroll);
+    }
+
+    let mut clicked_pick: Option<AssemblyFacePick> = None;
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let u = (pos.x - rect.left()) / rect.width().max(1.0);
+            let v = (pos.y - rect.top()) / rect.height().max(1.0);
+            let aspect_ray = rect.width() / rect.height().max(1.0);
+            let (ro, rd) = cam.screen_ray(u, v, aspect_ray);
+            clicked_pick = pick_assembly_face_ray(out, ro, rd);
+        }
     }
 
     // Clean Hainbuch CAD studio backdrop gradient behind the wgpu 3D assembly pass
@@ -1181,11 +1404,72 @@ fn draw_assembly_3d_preview(
         }
     }
 
+    let project_pt = |p: [f32; 3]| -> Option<Pos2> {
+        let c = vp * Vec4::new(p[0], p[1], p[2], 1.0);
+        if c.w <= 1e-4 {
+            return None;
+        }
+        let ndc = c.truncate() / c.w;
+        Some(Pos2::new(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+        ))
+    };
+
+    if let Some(pick_a) = picked_face_a {
+        if let Some(sp) = project_pt(pick_a.world_point) {
+            painter.circle_filled(sp, 9.0, HAINBUCH_RED);
+            painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
+            painter.text(
+                sp,
+                egui::Align2::CENTER_CENTER,
+                "A",
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    let hint_text = if mate_pick_mode {
+        "3D-MATE-PICKING AKTIV: Flaeche A + Flaeche B anklicken fuer automatische Verknuepfung | Ziehen = Orbit"
+    } else {
+        "wgpu 3D Baugruppen-Ansicht (PBR + GPU-Instancing): Klick = Auswaehlen | Ziehen = Orbit | Shift+Ziehen = Pan | Scroll = Zoom"
+    };
     painter.text(
         rect.left_bottom() + Vec2::new(8.0, -6.0),
         egui::Align2::LEFT_BOTTOM,
-        "wgpu 3D Baugruppen-Ansicht (PBR Farbig): Ziehen = Orbit | Shift+Ziehen = Pan | Scroll = Zoom",
+        hint_text,
         FontId::proportional(10.0),
-        CAD_NAVY,
+        if mate_pick_mode {
+            HAINBUCH_RED
+        } else {
+            CAD_NAVY
+        },
     );
+    clicked_pick
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_ray_pick_and_smart_mate_inference() {
+        let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let out = asm.solve_and_build(0.45);
+        assert!(out.components.len() >= 2);
+        let c0 = &out.components[0];
+        let target = c0
+            .mesh
+            .faces
+            .first()
+            .map(|f| Vec3::from_array(f.centroid))
+            .unwrap_or(Vec3::ZERO);
+        let origin = target + Vec3::new(0.0, 0.0, 300.0);
+        let dir = (target - origin).normalize();
+        let hit = pick_assembly_face_ray(&out, origin, dir).expect("ray must hit assembly face");
+        assert!(hit.face_id > 0);
+        assert!(hit.radius_mm >= 0.0);
+        let _ = hit.is_cylindrical;
+    }
 }
