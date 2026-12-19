@@ -5673,6 +5673,170 @@ pub fn run_thermomechanical_analysis(
     })
 }
 
+/// Runs live 3D nonlinear elastoplastic FEM (`J2 von Mises` radial-return plasticity with bilinear
+/// isotropic hardening and incremental Newton-Raphson + Sparse $LDL^T$ tangent solves) on a B-Rep
+/// solid using Gmsh conformal `Tet4` meshing.
+pub fn run_elastoplastic_analysis(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    tangent_modulus_mpa: f64,
+    num_load_steps: usize,
+) -> Result<crate::fem_physics::ElastoplasticResult, String> {
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("Elastoplastic force_n components must all be finite".into());
+    }
+    let force_mag =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    if force_mag < 1e-12 {
+        return Err("Elastoplastic force_n magnitude must be non-zero".into());
+    }
+    if !tangent_modulus_mpa.is_finite() || tangent_modulus_mpa <= 0.0 {
+        return Err("tangent_modulus_mpa must be finite and > 0".into());
+    }
+
+    let (nodes, tets, clmax) =
+        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+    let fixed_nodes = select_multiphysics_bc_nodes(
+        &nodes,
+        mesh,
+        &config.fixed_face_ids,
+        config.fixed_side,
+        clmax,
+    );
+    let mut load_nodes =
+        select_multiphysics_bc_nodes(&nodes, mesh, &config.load_face_ids, config.load_side, clmax);
+    if fixed_nodes.is_empty() {
+        return Err("Elastoplastic fixed boundary side/face has no mesh nodes".into());
+    }
+    let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+    load_nodes.retain(|nid| !fixed_set.contains(nid));
+    if load_nodes.is_empty() {
+        return Err(
+            "Elastoplastic load boundary has no free nodes after excluding fixed support nodes"
+                .into(),
+        );
+    }
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.force_n[0] * inv_n,
+                    config.force_n[1] * inv_n,
+                    config.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+
+    crate::fem_physics::solve_elastoplastic_fem(&crate::fem_physics::ElastoplasticInput {
+        nodes_mm: nodes,
+        tets,
+        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
+        poissons_ratio: config.material.poissons_ratio(),
+        yield_strength_mpa: config.material.yield_strength_mpa(),
+        tangent_modulus_mpa,
+        fixed_nodes,
+        fixed_dofs: vec![],
+        nodal_forces_n,
+        num_load_steps: num_load_steps.clamp(1, 20),
+    })
+}
+
+/// Runs live 3D multi-body assembly contact FEM (`Bonded` or active-set `FrictionlessCompressionOnly`
+/// with optional bolt pretension clamping force) across two mating B-Rep solids (`solid_a` clamped
+/// on `config.fixed_side`, `solid_b` loaded on `config.load_side`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_multibody_contact_analysis(
+    solid_a: &BrepSolid,
+    mesh_a: &RenderMesh,
+    mass_props_a: &MassProperties,
+    material_a: MaterialKind,
+    solid_b: &BrepSolid,
+    mesh_b: &RenderMesh,
+    mass_props_b: &MassProperties,
+    material_b: MaterialKind,
+    config: &FemConfig,
+    contact_mode: crate::fem_physics::ContactMode,
+    contact_normal_a_to_b: [f64; 3],
+    contact_tolerance_mm: f64,
+    bolt_pretension_n: f64,
+) -> Result<crate::fem_physics::MultiBodyContactResult, String> {
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("Multi-body contact force_n components must all be finite".into());
+    }
+    if !bolt_pretension_n.is_finite() || bolt_pretension_n < 0.0 {
+        return Err("bolt_pretension_n must be finite and >= 0".into());
+    }
+    let (nodes_a, tets_a, clmax_a) =
+        build_conformal_tet4_for_multiphysics(solid_a, mass_props_a, config.grid_resolution)?;
+    let (nodes_b, tets_b, clmax_b) =
+        build_conformal_tet4_for_multiphysics(solid_b, mass_props_b, config.grid_resolution)?;
+    let fixed_nodes_a = select_multiphysics_bc_nodes(
+        &nodes_a,
+        mesh_a,
+        &config.fixed_face_ids,
+        config.fixed_side,
+        clmax_a,
+    );
+    let load_nodes_b = select_multiphysics_bc_nodes(
+        &nodes_b,
+        mesh_b,
+        &config.load_face_ids,
+        config.load_side,
+        clmax_b,
+    );
+    if fixed_nodes_a.is_empty() || load_nodes_b.is_empty() {
+        return Err("Multi-body contact fixed or load boundary has no mesh nodes".into());
+    }
+    let inv_n = 1.0 / (load_nodes_b.len() as f64);
+    let nodal_forces_b_n: Vec<(usize, [f64; 3])> = load_nodes_b
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.force_n[0] * inv_n,
+                    config.force_n[1] * inv_n,
+                    config.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    let tol_eff = contact_tolerance_mm.max(clmax_a.max(clmax_b) * 0.75);
+    crate::fem_physics::solve_multibody_contact_fem(&crate::fem_physics::MultiBodyContactInput {
+        body_a: crate::fem_physics::ContactBodyMesh {
+            name: "BodyA".into(),
+            nodes_mm: nodes_a,
+            tets: tets_a,
+            youngs_modulus_mpa: material_a.youngs_modulus_mpa(),
+            poissons_ratio: material_a.poissons_ratio(),
+            yield_strength_mpa: material_a.yield_strength_mpa(),
+        },
+        body_b: crate::fem_physics::ContactBodyMesh {
+            name: "BodyB".into(),
+            nodes_mm: nodes_b,
+            tets: tets_b,
+            youngs_modulus_mpa: material_b.youngs_modulus_mpa(),
+            poissons_ratio: material_b.poissons_ratio(),
+            yield_strength_mpa: material_b.yield_strength_mpa(),
+        },
+        contact_mode,
+        contact_normal_a_to_b,
+        contact_tolerance_mm: tol_eff,
+        contact_area_mm2: 0.0,
+        bolt_pretension_n,
+        fixed_nodes_a,
+        fixed_dofs_a: vec![],
+        fixed_dofs_b: vec![],
+        nodal_forces_b_n,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

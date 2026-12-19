@@ -1873,3 +1873,88 @@ fn bench22_assembly_configurations_and_3d_mate_anchor_picking() {
     assert_eq!(out_restored.components.len(), 2);
     assert!((out_restored.total_mass_grams - full_mass).abs() < 0.5);
 }
+
+#[test]
+fn bench23_elastoplastic_j2_and_multibody_contact_fem() {
+    use hainbuch_core::fem::{
+        run_elastoplastic_analysis, run_multibody_contact_analysis, BoundarySide, FemConfig,
+        FemMesherKind,
+    };
+    use hainbuch_core::fem_physics::ContactMode;
+    use hainbuch_kernel::BrepSolid;
+
+    // 1. Nonlinear J2 von Mises Elastoplasticity on a 20x40x20 mm Aluminum 6061-T6 bar
+    //    (A = 400 mm^2, yield = 276 MPa, E = 69,000 MPa). Load F = +140,000 N -> nominal sigma = 350 MPa > 276 MPa!
+    let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+    let mesh = bar.tessellate(0.5, 0.3);
+    let mp = bar.mass_properties();
+    let cfg = FemConfig {
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, 140_000.0, 0.0],
+        material: MaterialKind::Aluminum6061,
+        mesher: FemMesherKind::ConformalTet4Gmsh,
+        ..Default::default()
+    };
+    let ep = run_elastoplastic_analysis(&bar, &mesh, &mp, &cfg, 3_450.0, 6)
+        .expect("B-Rep elastoplastic FEM must succeed");
+    assert!(ep.converged, "Newton-Raphson load steps must converge");
+    assert_eq!(ep.load_disp_curve.len(), 6);
+    assert!(
+        ep.yielded_element_count > 0 && ep.max_equiv_plastic_strain > 1e-4,
+        "Expected active yielding past 276 MPa: yielded={}, eps_p={:.6}",
+        ep.yielded_element_count,
+        ep.max_equiv_plastic_strain
+    );
+    // Nonlinear softening check: final displacement exceeds 6x the initial elastic step-1 displacement
+    let step1_u = ep.load_disp_curve[0].1;
+    let step6_u = ep.load_disp_curve[5].1;
+    assert!(
+        step6_u > step1_u * 6.5,
+        "Expected post-yield nonlinear softening (u_6={step6_u:.5} > 6.5*u_1={:.5})",
+        step1_u * 6.5
+    );
+
+    // 2. Multi-Body Assembly Contact FEM: two stacked B-Rep steel blocks (Body A: y in [0,30], Body B: y in [30,60])
+    //    under -40,000 N compression + 15,000 N bolt pretension -> transmitted normal force ~ 55,000 N!
+    let block_a = BrepSolid::make_box([30.0, 30.0, 30.0], [0.0, 0.0, 0.0]).unwrap();
+    let mesh_a = block_a.tessellate(0.5, 0.3);
+    let mp_a = block_a.mass_properties();
+    let block_b = BrepSolid::make_box([30.0, 30.0, 30.0], [0.0, 30.0, 0.0]).unwrap();
+    let mesh_b = block_b.tessellate(0.5, 0.3);
+    let mp_b = block_b.mass_properties();
+    let contact_cfg = FemConfig {
+        grid_resolution: 5,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [0.0, -40_000.0, 0.0],
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet4Gmsh,
+        ..Default::default()
+    };
+    let contact = run_multibody_contact_analysis(
+        &block_a,
+        &mesh_a,
+        &mp_a,
+        MaterialKind::AlloySteel42CrMo4,
+        &block_b,
+        &mesh_b,
+        &mp_b,
+        MaterialKind::AlloySteel42CrMo4,
+        &contact_cfg,
+        ContactMode::Bonded,
+        [0.0, 1.0, 0.0],
+        0.5,
+        15_000.0,
+    )
+    .expect("B-Rep multi-body contact FEM must succeed");
+    assert!(contact.converged);
+    assert!(contact.active_contact_pairs >= 4);
+    assert!(
+        contact.transmitted_normal_force_n > 35_000.0,
+        "Expected substantial compressive transfer across interface, got {:.1} N",
+        contact.transmitted_normal_force_n
+    );
+    assert!(contact.mean_contact_pressure_mpa > 20.0);
+}

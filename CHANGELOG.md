@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v7.3.0] - 2026-12-19
+
+### Neu in v7.3.0 — Nichtlineare J2-Elastoplastizität & Mehrkörper-Baugruppen-Kontakt-FEM
+
+- **Nichtlineare J2-von-Mises-Elastoplastizität (`crates/hainbuch-core/src/fem_physics.rs`, `fem.rs`, `hainbuch-agent`):**
+  - Vollständiger 3D-Elastoplastizitäts-Solver (`solve_elastoplastic_fem`, `run_elastoplastic_analysis`) mit bilinearem isotropem Verfestigungsgesetz ($E_t$, $H = E_t E / (E - E_t)$), exaktem Simo-Hughes-Radial-Return-Mapping (`j2_radial_return`) mit konsistenter algorithmischer Tangentensteifigkeit $D_{\text{alg}}$, inkrementellem Load-Stepping (`load_disp_curve`) und Newton-Raphson-Iterationen über direkten Sparse-$LDL^T$-Solver.
+  - Direkt über MCP `cad_run_fem(analysis_type: "elastoplastic", tangent_modulus_ratio, num_load_steps)` abrufbar.
+- **Mehrkörper-Baugruppen-Kontakt-FEM (`solve_multibody_contact_fem`, `run_multibody_contact_analysis`):**
+  - 3D-Mehrkörper-Kontakt-FEM über zwei gepaarte B-Rep-Volumenkörper mit `ContactMode::Bonded` (voll gekoppelt) und `ContactMode::FrictionlessCompressionOnly` (Active-Set-Druckkontakt, der unter Zug vollständig abhebt) inklusive Schrauben-Vorspannkraft (`bolt_pretension_n`), übertragener Normalkraft und mittlerer Flächenpressung (MPa).
+- **Verifikation:** Analytische Unit-Tests (`elastoplastic_j2_uniaxial_bar_matches_exact_bilinear_hardening`, `multibody_contact_transfers_compression_and_releases_tension`), Engineering-Benchmark `bench23_elastoplastic_j2_and_multibody_contact_fem` sowie MCP-Schema-/Laufzeit-Test.
+
 ## [v7.2.0] - 2026-12-19
 
 ### Neu in v7.2.0 — Interaktives 3D-Baugruppen-Mate-Picking & Baugruppen-Konfigurationen

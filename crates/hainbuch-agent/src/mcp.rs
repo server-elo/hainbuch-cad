@@ -819,11 +819,11 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_run_fem",
-            "description": "Run 3D Finite Element Analysis: linear-static (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8), steady-state 3D thermal conduction (analysis_type='thermal'), coupled 3D thermo-mechanical thermal expansion & thermal stress (analysis_type='thermomechanical'), or linear eigenvalue buckling (analysis_type='buckling'), with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids).",
+            "description": "Run 3D Finite Element Analysis: linear-static (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8), steady-state 3D thermal conduction (analysis_type='thermal'), coupled 3D thermo-mechanical thermal expansion & thermal stress (analysis_type='thermomechanical'), nonlinear J2 von Mises elastoplasticity with Newton-Raphson (analysis_type='elastoplastic'), or linear eigenvalue buckling (analysis_type='buckling'), with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "thermomechanical", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), 'thermomechanical' (coupled 3D thermal field -> thermal expansion & stress), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
+                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "thermomechanical", "elastoplastic", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), 'thermomechanical' (coupled 3D thermal field -> thermal expansion & stress), 'elastoplastic' (nonlinear J2 von Mises radial-return plasticity with Newton-Raphson), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
                     "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 10 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
@@ -836,6 +836,9 @@ pub fn tool_definitions() -> Value {
                     "ref_temp_c": { "type": "number", "default": 20.0, "description": "Stress-free reference temperature in degC (analysis_type='thermomechanical')" },
                     "conductivity_w_mk": { "type": "number", "description": "Isotropic thermal conductivity in W/(m*K); defaults to active material conductivity" },
                     "alpha_per_k": { "type": "number", "description": "Isotropic linear thermal expansion coefficient in 1/K (analysis_type='thermomechanical'); defaults to active material alpha" },
+                    "tangent_modulus_ratio": { "type": "number", "default": 0.05, "description": "Post-yield bilinear tangent modulus ratio E_t / E (analysis_type='elastoplastic', default 0.05)" },
+                    "tangent_modulus_mpa": { "type": "number", "description": "Optional explicit post-yield tangent modulus E_t in MPa (overrides tangent_modulus_ratio)" },
+                    "num_load_steps": { "type": "integer", "default": 6, "minimum": 1, "maximum": 20, "description": "Number of incremental Newton-Raphson load steps (analysis_type='elastoplastic')" },
                     "num_modes": { "type": "integer", "default": 2, "minimum": 1, "maximum": 6, "description": "Number of buckling eigenmodes to extract (analysis_type='buckling')" }
                 }
             }

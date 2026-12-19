@@ -3277,6 +3277,44 @@ impl AgentSession {
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermomechanical" })),
                 };
             }
+            "elastoplastic" | "nonlinear" | "plasticity" => {
+                let et_ratio = args
+                    .get("tangent_modulus_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.05)
+                    .clamp(0.001, 0.95);
+                let tangent_modulus_mpa = args
+                    .get("tangent_modulus_mpa")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| self.doc.material.youngs_modulus_mpa() * et_ratio);
+                let num_load_steps = args
+                    .get("num_load_steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(6) as usize;
+                return match hainbuch_core::fem::run_elastoplastic_analysis(
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    &cfg,
+                    tangent_modulus_mpa,
+                    num_load_steps,
+                ) {
+                    Ok(ep) => ToolResult::ok(json!({
+                        "ok": ep.converged,
+                        "analysis_type": "elastoplastic",
+                        "converged": ep.converged,
+                        "dof_count": ep.dof_count,
+                        "max_displacement_mm": ep.max_displacement_mm,
+                        "max_von_mises_mpa": ep.max_von_mises_mpa,
+                        "max_equiv_plastic_strain": ep.max_equiv_plastic_strain,
+                        "yielded_element_count": ep.yielded_element_count,
+                        "total_element_count": ep.total_element_count,
+                        "total_newton_iterations": ep.total_newton_iterations,
+                        "load_disp_curve": ep.load_disp_curve,
+                    })),
+                    Err(e) => ToolResult::err(e, json!({ "analysis_type": "elastoplastic" })),
+                };
+            }
             "buckling" => {
                 let num_modes =
                     args.get("num_modes").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
@@ -3302,7 +3340,7 @@ impl AgentSession {
             other => {
                 return ToolResult::err(
                     format!(
-                        "Unknown analysis_type '{other}': expected 'static', 'thermal', 'thermomechanical', or 'buckling'"
+                        "Unknown analysis_type '{other}': expected 'static', 'thermal', 'thermomechanical', 'elastoplastic', or 'buckling'"
                     ),
                     json!({ "analysis_type": other }),
                 );
@@ -8438,6 +8476,9 @@ mod tests {
             "ref_temp_c",
             "conductivity_w_mk",
             "alpha_per_k",
+            "tangent_modulus_ratio",
+            "tangent_modulus_mpa",
+            "num_load_steps",
             "num_modes",
         ] {
             assert!(
@@ -8476,6 +8517,44 @@ mod tests {
         );
         assert!(tm.payload["max_displacement_mm"].as_f64().unwrap() > 1e-4);
         assert!(tm.payload["max_von_mises_mpa"].as_f64().unwrap() > 1.0);
+
+        // 4. Verify live nonlinear J2 elastoplastic FEM execution via cad_run_fem on a clean 20x40x20 bar
+        let mut bar_sess = AgentSession::new_empty("EpBar");
+        let sk_bar = bar_sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "plane": "top",
+                "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 20.0, "height": 20.0 }]
+            }),
+        );
+        assert!(!sk_bar.is_error, "bar sketch failed: {}", sk_bar.payload);
+        let sk_id = sk_bar.payload["feature_id"].as_u64().unwrap();
+        let ext_bar = bar_sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "extrude_boss",
+                "sketch_id": sk_id,
+                "depth_mm": 40.0
+            }),
+        );
+        assert!(!ext_bar.is_error, "bar extrude failed: {}", ext_bar.payload);
+        let ep = bar_sess.call_tool(
+            "cad_run_fem",
+            &json!({
+                "analysis_type": "elastoplastic",
+                "grid_resolution": 5,
+                "fixed_side": "bottom",
+                "load_side": "top",
+                "force_n": [0.0, 320000.0, 0.0],
+                "tangent_modulus_ratio": 0.05,
+                "num_load_steps": 4
+            }),
+        );
+        assert!(!ep.is_error, "elastoplastic FEM failed: {}", ep.payload);
+        assert_eq!(ep.payload["analysis_type"].as_str(), Some("elastoplastic"));
+        assert_eq!(ep.payload["converged"].as_bool(), Some(true));
+        assert!(ep.payload["yielded_element_count"].as_u64().unwrap() > 0);
+        assert!(ep.payload["max_equiv_plastic_strain"].as_f64().unwrap() > 0.0);
     }
 
     #[test]
