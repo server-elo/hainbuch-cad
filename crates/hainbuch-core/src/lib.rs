@@ -595,6 +595,40 @@ impl MaterialKind {
             MaterialKind::RubberMotorsport => 25.0,
         }
     }
+
+    /// Isotropic linear coefficient of thermal expansion α in 1/K (mm / (mm * K)).
+    pub fn thermal_expansion_per_k(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 11.5e-6,
+            MaterialKind::Aluminum6061 => 23.6e-6,
+            MaterialKind::Stainless304 => 17.3e-6,
+            MaterialKind::TitaniumTi6Al4V => 8.6e-6,
+            MaterialKind::BrassCuZn39Pb3 => 20.5e-6,
+            MaterialKind::PomDelrin => 110.0e-6,
+            MaterialKind::CarbonFiberCFRP => 2.0e-6,
+            MaterialKind::Inconel718 => 13.0e-6,
+            MaterialKind::MagnesiumAZ91D => 26.0e-6,
+            MaterialKind::CarbonCeramicCCMR => 2.5e-6,
+            MaterialKind::RubberMotorsport => 150.0e-6,
+        }
+    }
+
+    /// Isotropic thermal conductivity k in W / (m * K).
+    pub fn thermal_conductivity_w_mk(self) -> f64 {
+        match self {
+            MaterialKind::AlloySteel42CrMo4 => 42.0,
+            MaterialKind::Aluminum6061 => 167.0,
+            MaterialKind::Stainless304 => 16.2,
+            MaterialKind::TitaniumTi6Al4V => 6.7,
+            MaterialKind::BrassCuZn39Pb3 => 120.0,
+            MaterialKind::PomDelrin => 0.31,
+            MaterialKind::CarbonFiberCFRP => 7.0,
+            MaterialKind::Inconel718 => 11.4,
+            MaterialKind::MagnesiumAZ91D => 72.0,
+            MaterialKind::CarbonCeramicCCMR => 40.0,
+            MaterialKind::RubberMotorsport => 0.18,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5560,6 +5560,119 @@ pub fn run_buckling_analysis(
     })
 }
 
+/// Runs live 3D coupled thermo-mechanical FEM (`T(x,y,z) -> eps_th = alpha*(T - T_ref) ->
+/// thermal displacement & Cauchy/von Mises stress`) on a B-Rep solid using Gmsh conformal `Tet4`
+/// meshing and [`crate::fem_physics::solve_coupled_thermomechanical`].
+///
+/// The `fixed_face_ids` / `fixed_side` boundary is clamped structurally (`ux=uy=uz=0`) and held
+/// at `cold_temp_c`, while `load_face_ids` / `load_side` is held at `hot_temp_c` (plus optional
+/// superimposed mechanical `config.force_n`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_thermomechanical_analysis(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    hot_temp_c: f64,
+    cold_temp_c: f64,
+    ref_temp_c: f64,
+    conductivity_w_mk: f64,
+    alpha_per_k: f64,
+) -> Result<crate::fem_physics::ThermoMechanicalResult, String> {
+    if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() || !ref_temp_c.is_finite() {
+        return Err("Thermo-mechanical temperatures must be finite".into());
+    }
+    if !conductivity_w_mk.is_finite() || conductivity_w_mk <= 0.0 {
+        return Err("Thermal conductivity must be finite and strictly positive".into());
+    }
+    if !alpha_per_k.is_finite() || alpha_per_k < 0.0 {
+        return Err("Thermal expansion coefficient alpha_per_k must be finite and >= 0".into());
+    }
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("Thermo-mechanical force_n components must be finite".into());
+    }
+    if config.fixed_face_ids.is_empty()
+        && config.load_face_ids.is_empty()
+        && config.fixed_side == config.load_side
+    {
+        return Err(
+            "Thermo-mechanical cold/fixed boundary and hot boundary must be distinct".into(),
+        );
+    }
+
+    let (nodes, tets, clmax) =
+        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+    let cold_fixed_nodes = select_multiphysics_bc_nodes(
+        &nodes,
+        mesh,
+        &config.fixed_face_ids,
+        config.fixed_side,
+        clmax,
+    );
+    let mut hot_load_nodes =
+        select_multiphysics_bc_nodes(&nodes, mesh, &config.load_face_ids, config.load_side, clmax);
+    if cold_fixed_nodes.is_empty() || hot_load_nodes.is_empty() {
+        return Err("Thermo-mechanical boundary sides/faces have no mesh nodes".into());
+    }
+    let cold_set: HashSet<usize> = cold_fixed_nodes.iter().copied().collect();
+    hot_load_nodes.retain(|nid| !cold_set.contains(nid));
+    if hot_load_nodes.is_empty() {
+        return Err(
+            "Thermo-mechanical hot boundary completely overlaps cold/fixed boundary".into(),
+        );
+    }
+
+    let force_mag =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    let nodal_forces_n = if force_mag > 1e-12 {
+        let inv_n = 1.0 / (hot_load_nodes.len() as f64);
+        hot_load_nodes
+            .iter()
+            .map(|&nid| {
+                (
+                    nid,
+                    [
+                        config.force_n[0] * inv_n,
+                        config.force_n[1] * inv_n,
+                        config.force_n[2] * inv_n,
+                    ],
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    crate::fem_physics::solve_coupled_thermomechanical(&crate::fem_physics::ThermoMechanicalInput {
+        thermal: crate::fem_physics::ThermalAnalysisInput {
+            nodes_mm: nodes,
+            tets,
+            conductivity_w_mk,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: vec![
+                crate::fem_physics::ThermalDirichletBc {
+                    node_indices: cold_fixed_nodes.clone(),
+                    temperature_c: cold_temp_c,
+                },
+                crate::fem_physics::ThermalDirichletBc {
+                    node_indices: hot_load_nodes,
+                    temperature_c: hot_temp_c,
+                },
+            ],
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        },
+        ref_temp_c,
+        alpha_per_k,
+        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
+        poissons_ratio: config.material.poissons_ratio(),
+        yield_strength_mpa: config.material.yield_strength_mpa(),
+        fixed_nodes: cold_fixed_nodes,
+        fixed_dofs: vec![],
+        nodal_forces_n,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

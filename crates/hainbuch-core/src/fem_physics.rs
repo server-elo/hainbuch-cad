@@ -4,6 +4,10 @@
 //! 2. **3D Linear Eigenvalue Buckling** ($K \phi = -\lambda K_G \phi$) using exact `Tet4` geometric
 //!    (initial-stress) stiffness $K_G = \int_\Omega G^T (I_3 \otimes \sigma_0) G \, dV$ and
 //!    inverse-iteration subspace extraction with pre-factored Sparse $LDL^T$.
+//! 3. **Coupled 3D Thermo-Mechanical Elasticity** (steady-state 3D temperature field $T(x,y,z)$
+//!    coupled into isotropic thermal expansion $\varepsilon_{\text{th}} = \alpha (T - T_{\text{ref}}) I$,
+//!    equivalent nodal load $f_{\text{th}} = \int B^T D \varepsilon_{\text{th}}\,dV$, Sparse $LDL^T$
+//!    displacement solve, and exact elastic stress recovery $\sigma = D (B u - \varepsilon_{\text{th}})$).
 
 use crate::fem_direct::{solve_sparse_ldlt_spd, SparseLdltFactor, SparseSymCsc};
 use serde::{Deserialize, Serialize};
@@ -877,6 +881,307 @@ pub fn solve_linear_buckling(
     })
 }
 
+// ============================================================================
+// 3. COUPLED 3D THERMO-MECHANICAL ANALYSIS (THERMAL FIELD -> THERMAL STRESS)
+// ============================================================================
+
+/// Input for one-way coupled 3D steady-state thermo-mechanical analysis on a `Tet4` mesh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermoMechanicalInput {
+    /// 3D steady-state thermal problem defining the mesh (`nodes_mm`, `tets`) and thermal BCs.
+    pub thermal: ThermalAnalysisInput,
+    /// Stress-free reference temperature `T_ref` in degC (typically 20 degC).
+    pub ref_temp_c: f64,
+    /// Linear coefficient of thermal expansion `alpha` in `1/K` (e.g. `11.5e-6` for steel).
+    pub alpha_per_k: f64,
+    /// Young's modulus `E` in MPa (`N / mm^2`).
+    pub youngs_modulus_mpa: f64,
+    /// Poisson's ratio `nu` (`0 < nu < 0.495`).
+    pub poissons_ratio: f64,
+    /// Material yield strength `Rp0.2` in MPa for safety-factor evaluation.
+    pub yield_strength_mpa: f64,
+    /// Clamped structural nodes (`ux = uy = uz = 0`).
+    pub fixed_nodes: Vec<usize>,
+    /// Optional per-axis roller Dirichlet constraints `(node_index, axis)` with `axis in 0..=2`.
+    #[serde(default)]
+    pub fixed_dofs: Vec<(usize, usize)>,
+    /// Optional superimposed mechanical nodal forces `(node_index, [fx, fy, fz] in N)`.
+    #[serde(default)]
+    pub nodal_forces_n: Vec<(usize, [f64; 3])>,
+}
+
+/// Output of coupled 3D thermo-mechanical analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermoMechanicalResult {
+    pub thermal: ThermalAnalysisResult,
+    /// Nodal 3D displacements `[ux, uy, uz]` in mm.
+    pub displacements_mm: Vec<[f64; 3]>,
+    pub max_displacement_mm: f64,
+    /// Per-element Cauchy stress in Voigt order `[sxx, syy, szz, txy, tyz, txz]` (MPa).
+    pub element_stress_voigt_mpa: Vec<[f64; 6]>,
+    /// Per-element von Mises equivalent stress (MPa).
+    pub element_von_mises_mpa: Vec<f64>,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+    pub relative_residual: f64,
+    pub dof_count: usize,
+    pub ref_temp_c: f64,
+    pub alpha_per_k: f64,
+}
+
+/// Solves coupled 3D thermo-mechanical elasticity on a `Tet4` mesh:
+/// 1. Solves 3D steady-state thermal conduction `K_th * T = Q` via Direct Sparse $LDL^T$.
+/// 2. Assembles elastic stiffness `K` and consistent thermal equivalent load vector
+///    `f_th = sum_e V_e * B_e^T * (D * eps_th)` with `eps_th = alpha * (T_e - T_ref) * [1,1,1,0,0,0]^T`.
+/// 3. Solves `K * u = f_mech + f_th` via Direct Sparse $LDL^T$ with exact Dirichlet elimination.
+/// 4. Recovers true mechanical stress `sigma_e = D * (B_e * u_e - eps_th)` and von Mises stress.
+pub fn solve_coupled_thermomechanical(
+    input: &ThermoMechanicalInput,
+) -> Result<ThermoMechanicalResult, String> {
+    if !input.ref_temp_c.is_finite() {
+        return Err("Reference temperature ref_temp_c must be finite".into());
+    }
+    if !input.alpha_per_k.is_finite() || input.alpha_per_k < 0.0 {
+        return Err("Thermal expansion coefficient alpha_per_k must be finite and >= 0".into());
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio <= 0.0
+        || input.poissons_ratio >= 0.495
+    {
+        return Err("Invalid Young's modulus or Poisson's ratio for thermo-mechanical FEM".into());
+    }
+    let n_nodes = input.thermal.nodes_mm.len();
+    let n_dof = n_nodes * 3;
+    if input.fixed_nodes.is_empty() && input.fixed_dofs.is_empty() {
+        return Err(
+            "Thermo-mechanical FEM requires at least one fixed support node or fixed DOF".into(),
+        );
+    }
+
+    // 1. Solve 3D steady-state temperature field
+    let thermal = solve_steady_state_thermal(&input.thermal)?;
+
+    // 2. Collect fixed structural DOFs
+    let mut fixed_dof_set: HashSet<usize> = HashSet::new();
+    for &nid in &input.fixed_nodes {
+        if nid < n_nodes {
+            fixed_dof_set.insert(3 * nid);
+            fixed_dof_set.insert(3 * nid + 1);
+            fixed_dof_set.insert(3 * nid + 2);
+        }
+    }
+    for &(nid, axis) in &input.fixed_dofs {
+        if nid < n_nodes && axis < 3 {
+            fixed_dof_set.insert(3 * nid + axis);
+        }
+    }
+    if fixed_dof_set.len() < 6 {
+        return Err(
+            "Thermo-mechanical FEM requires at least 6 constrained DOFs to prevent rigid-body motion"
+                .into(),
+        );
+    }
+
+    let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio);
+    // Volumetric isotropic thermal stress multiplier: E / (1 - 2*nu) = d11 + 2*d12
+    let bulk3_mpa = input.youngs_modulus_mpa / (1.0 - 2.0 * input.poissons_ratio);
+
+    let mut k_triplets: Vec<(usize, usize, f64)> =
+        Vec::with_capacity(input.thermal.tets.len() * 78 + fixed_dof_set.len());
+    let mut f_vec = vec![0.0_f64; n_dof];
+
+    struct TmElem {
+        tet: [usize; 4],
+        b: [[f64; 12]; 6],
+        eps_th: f64,
+    }
+    let mut elems: Vec<TmElem> = Vec::with_capacity(input.thermal.tets.len());
+
+    for &tet in &input.thermal.tets {
+        let pts = [
+            input.thermal.nodes_mm[tet[0]],
+            input.thermal.nodes_mm[tet[1]],
+            input.thermal.nodes_mm[tet[2]],
+            input.thermal.nodes_mm[tet[3]],
+        ];
+        let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
+            continue;
+        };
+        let b = tet4_b_matrix(&grads);
+
+        // Compute DB = D * B (6x12)
+        let mut db = [[0.0_f64; 12]; 6];
+        for i in 0..6 {
+            for j in 0..12 {
+                let mut s = 0.0;
+                for m in 0..6 {
+                    s += d_mat[i][m] * b[m][j];
+                }
+                db[i][j] = s;
+            }
+        }
+
+        let dofs: [usize; 12] = [
+            3 * tet[0],
+            3 * tet[0] + 1,
+            3 * tet[0] + 2,
+            3 * tet[1],
+            3 * tet[1] + 1,
+            3 * tet[1] + 2,
+            3 * tet[2],
+            3 * tet[2] + 1,
+            3 * tet[2] + 2,
+            3 * tet[3],
+            3 * tet[3] + 1,
+            3 * tet[3] + 2,
+        ];
+
+        // Assemble upper-triangle elastic stiffness K with exact Dirichlet elimination
+        for i in 0..12 {
+            if fixed_dof_set.contains(&dofs[i]) {
+                continue;
+            }
+            for j in i..12 {
+                if fixed_dof_set.contains(&dofs[j]) {
+                    continue;
+                }
+                let mut ke = 0.0;
+                for m in 0..6 {
+                    ke += b[m][i] * db[m][j];
+                }
+                ke *= vol;
+                if ke.abs() > 0.0 {
+                    k_triplets.push((dofs[i], dofs[j], ke));
+                }
+            }
+        }
+
+        // Element mean temperature -> isotropic thermal strain eps_th = alpha * (T_e - T_ref)
+        let t_mean = 0.25
+            * (thermal.temperatures_c[tet[0]]
+                + thermal.temperatures_c[tet[1]]
+                + thermal.temperatures_c[tet[2]]
+                + thermal.temperatures_c[tet[3]]);
+        let eps_th = input.alpha_per_k * (t_mean - input.ref_temp_c);
+        // D * eps_th = bulk3_mpa * eps_th * [1, 1, 1, 0, 0, 0]^T
+        // f_th_i = vol * (B[0][i] + B[1][i] + B[2][i]) * bulk3_mpa * eps_th
+        let coeff = vol * bulk3_mpa * eps_th;
+        for i in 0..12 {
+            if !fixed_dof_set.contains(&dofs[i]) {
+                let div_i = b[0][i] + b[1][i] + b[2][i];
+                f_vec[dofs[i]] += coeff * div_i;
+            }
+        }
+
+        elems.push(TmElem { tet, b, eps_th });
+    }
+    if elems.is_empty() {
+        return Err("All Tet4 elements are degenerate in thermo-mechanical FEM".into());
+    }
+
+    // Add optional external mechanical nodal loads
+    for &(nid, force) in &input.nodal_forces_n {
+        if nid < n_nodes {
+            for (axis, &fc) in force.iter().enumerate() {
+                let d = 3 * nid + axis;
+                if !fixed_dof_set.contains(&d) && fc.is_finite() {
+                    f_vec[d] += fc;
+                }
+            }
+        }
+    }
+    for &fd in &fixed_dof_set {
+        k_triplets.push((fd, fd, 1.0));
+        f_vec[fd] = 0.0;
+    }
+
+    let k_mat = SparseSymCsc::from_triplets(n_dof, &k_triplets);
+    let (u_vec, rel_res, _nnz) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+
+    let mut displacements_mm = Vec::with_capacity(n_nodes);
+    let mut max_disp = 0.0_f64;
+    for i in 0..n_nodes {
+        let u = [u_vec[3 * i], u_vec[3 * i + 1], u_vec[3 * i + 2]];
+        let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        max_disp = max_disp.max(mag);
+        displacements_mm.push(u);
+    }
+
+    // 4. Recover true mechanical Cauchy stress: sigma = D * (B * u_e - eps_th * [1,1,1,0,0,0])
+    let mut elem_stress_voigt = Vec::with_capacity(elems.len());
+    let mut elem_vm = Vec::with_capacity(elems.len());
+    let mut max_vm = 0.0_f64;
+    for el in &elems {
+        let ue = [
+            u_vec[3 * el.tet[0]],
+            u_vec[3 * el.tet[0] + 1],
+            u_vec[3 * el.tet[0] + 2],
+            u_vec[3 * el.tet[1]],
+            u_vec[3 * el.tet[1] + 1],
+            u_vec[3 * el.tet[1] + 2],
+            u_vec[3 * el.tet[2]],
+            u_vec[3 * el.tet[2] + 1],
+            u_vec[3 * el.tet[2] + 2],
+            u_vec[3 * el.tet[3]],
+            u_vec[3 * el.tet[3] + 1],
+            u_vec[3 * el.tet[3] + 2],
+        ];
+        let mut eps_mech = [0.0_f64; 6];
+        for i in 0..6 {
+            let mut s = 0.0;
+            for j in 0..12 {
+                s += el.b[i][j] * ue[j];
+            }
+            if i < 3 {
+                s -= el.eps_th;
+            }
+            eps_mech[i] = s;
+        }
+        let mut sig = [0.0_f64; 6];
+        for i in 0..6 {
+            let mut s = 0.0;
+            for j in 0..6 {
+                s += d_mat[i][j] * eps_mech[j];
+            }
+            sig[i] = s;
+        }
+        let d01 = sig[0] - sig[1];
+        let d12 = sig[1] - sig[2];
+        let d20 = sig[2] - sig[0];
+        let vm = (0.5
+            * (d01 * d01
+                + d12 * d12
+                + d20 * d20
+                + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
+            .sqrt();
+        max_vm = max_vm.max(vm);
+        elem_stress_voigt.push(sig);
+        elem_vm.push(vm);
+    }
+
+    let min_sf = if max_vm > 1e-9 && input.yield_strength_mpa > 0.0 {
+        (input.yield_strength_mpa / max_vm).min(999.0)
+    } else {
+        999.0
+    };
+
+    Ok(ThermoMechanicalResult {
+        thermal,
+        displacements_mm,
+        max_displacement_mm: max_disp,
+        element_stress_voigt_mpa: elem_stress_voigt,
+        element_von_mises_mpa: elem_vm,
+        max_von_mises_mpa: max_vm,
+        min_safety_factor: min_sf,
+        relative_residual: rel_res,
+        dof_count: n_dof,
+        ref_temp_c: input.ref_temp_c,
+        alpha_per_k: input.alpha_per_k,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1516,138 @@ mod tests {
         .expect("indefinite bending buckling must find positive mode");
         assert!(res.critical_load_factor.is_finite() && res.critical_load_factor > 0.0);
         assert!(!res.modes.is_empty());
+    }
+
+    #[test]
+    fn coupled_thermomechanical_free_expansion_matches_exact_alpha_dt_l_with_zero_stress() {
+        // Uniformly heated 100x20x20 mm steel bar with kinematic roller constraints
+        // (ux=0 at x=0, uy=0 at y=0, uz=0 at z=0) must expand freely with ZERO stress!
+        let (nodes, tets) = make_box_tet4_mesh(100.0, 20.0, 20.0, 5, 2, 2);
+        let all_nodes: Vec<usize> = (0..nodes.len()).collect();
+        let mut fixed_dofs = Vec::new();
+        for (i, p) in nodes.iter().enumerate() {
+            if p[0] < 1e-6 {
+                fixed_dofs.push((i, 0));
+            }
+            if p[1] < 1e-6 {
+                fixed_dofs.push((i, 1));
+            }
+            if p[2] < 1e-6 {
+                fixed_dofs.push((i, 2));
+            }
+        }
+        let alpha = 11.5e-6;
+        let dt = 100.0; // 120 degC - 20 degC
+        let res = solve_coupled_thermomechanical(&ThermoMechanicalInput {
+            thermal: ThermalAnalysisInput {
+                nodes_mm: nodes.clone(),
+                tets,
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: vec![ThermalDirichletBc {
+                    node_indices: all_nodes,
+                    temperature_c: 120.0,
+                }],
+                convection_bcs: vec![],
+                heat_flux_bcs: vec![],
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: alpha,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.29,
+            yield_strength_mpa: 650.0,
+            fixed_nodes: vec![],
+            fixed_dofs,
+            nodal_forces_n: vec![],
+        })
+        .expect("free thermal expansion must solve cleanly");
+
+        // Exact tip expansion: dL = alpha * dT * L = 11.5e-6 * 100 * 100 = 0.115 mm
+        let expected_dx = alpha * dt * 100.0;
+        let expected_dy = alpha * dt * 20.0;
+        let corner_idx = nodes
+            .iter()
+            .position(|p| {
+                (p[0] - 100.0).abs() < 1e-6
+                    && (p[1] - 20.0).abs() < 1e-6
+                    && (p[2] - 20.0).abs() < 1e-6
+            })
+            .unwrap();
+        let u_corner = res.displacements_mm[corner_idx];
+        assert!(
+            (u_corner[0] - expected_dx).abs() < 1e-9,
+            "Free expansion ux mismatch: got {}, expected {}",
+            u_corner[0],
+            expected_dx
+        );
+        assert!(
+            (u_corner[1] - expected_dy).abs() < 1e-9,
+            "Free expansion uy mismatch: got {}, expected {}",
+            u_corner[1],
+            expected_dy
+        );
+        assert!(
+            res.max_von_mises_mpa < 1e-6,
+            "Free unconstrained thermal expansion must produce ~0 MPa stress, got {} MPa",
+            res.max_von_mises_mpa
+        );
+    }
+
+    #[test]
+    fn coupled_thermomechanical_uniaxial_restrained_bar_matches_exact_e_alpha_dt() {
+        // 100x20x20 mm steel bar restrained axially at x=0 and x=100 (ux=0), free laterally
+        // (uy=0 on y=0, uz=0 on z=0) -> exact analytical uniaxial compressive stress:
+        // sigma_xx = -E * alpha * dT, sigma_yy = sigma_zz = 0, sigma_vM = E * alpha * dT.
+        let (nodes, tets) = make_box_tet4_mesh(100.0, 20.0, 20.0, 5, 2, 2);
+        let all_nodes: Vec<usize> = (0..nodes.len()).collect();
+        let mut fixed_dofs = Vec::new();
+        for (i, p) in nodes.iter().enumerate() {
+            if p[0] < 1e-6 || (p[0] - 100.0).abs() < 1e-6 {
+                fixed_dofs.push((i, 0));
+            }
+            if p[1] < 1e-6 {
+                fixed_dofs.push((i, 1));
+            }
+            if p[2] < 1e-6 {
+                fixed_dofs.push((i, 2));
+            }
+        }
+        let e_mpa = 210_000.0;
+        let alpha = 11.5e-6;
+        let dt = 100.0;
+        let expected_sxx = -e_mpa * alpha * dt; // -241.5 MPa
+        let res = solve_coupled_thermomechanical(&ThermoMechanicalInput {
+            thermal: ThermalAnalysisInput {
+                nodes_mm: nodes,
+                tets,
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: vec![ThermalDirichletBc {
+                    node_indices: all_nodes,
+                    temperature_c: 120.0,
+                }],
+                convection_bcs: vec![],
+                heat_flux_bcs: vec![],
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: alpha,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: 0.29,
+            yield_strength_mpa: 650.0,
+            fixed_nodes: vec![],
+            fixed_dofs,
+            nodal_forces_n: vec![],
+        })
+        .expect("uniaxially restrained thermo-mechanical solve must succeed");
+
+        for sig in &res.element_stress_voigt_mpa {
+            assert!(
+                (sig[0] - expected_sxx).abs() < 1e-4,
+                "Expected sigma_xx={expected_sxx:.4} MPa, got {:.4} MPa",
+                sig[0]
+            );
+            assert!(sig[1].abs() < 1e-4 && sig[2].abs() < 1e-4);
+        }
+        assert!((res.max_von_mises_mpa - expected_sxx.abs()).abs() < 1e-4);
     }
 }

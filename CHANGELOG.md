@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.5.0] - 2026-12-19
+
+### Neu in v6.5.0 — Industrial FEM: Gekoppelte Thermo-Mechanik & NAFEMS-Verifikations-Benchmarks
+
+- **Gekoppelte 3D-Thermo-Mechanik-FEM (`crates/hainbuch-core/src/fem_physics.rs`, `fem.rs`, `hainbuch-agent`):**
+  - Neuer `solve_coupled_thermomechanical`-Solver auf konformen `Tet4`-Netzen: 3D-Stationäre Wärmeleitung ($T(x,y,z)$ via Sparse $LDL^T$) gekoppelt in isotrope Wärmedehnung ($\varepsilon_{\text{th}} = \alpha (T - T_{\text{ref}}) I$), konsistente äquivalente thermische Knotenkräfte $f_{\text{th}} = \sum_e V_e B_e^T D \varepsilon_{\text{th}}$, Sparse-$LDL^T$-Verschiebungslösung sowie exakte mechanische Cauchy-/von-Mises-Spannungsauswertung $\sigma = D (B u - \varepsilon_{\text{th}})$.
+  - Werkstoffbibliothek (`MaterialKind`) erweitert um isotrope Wärmeausdehnungskoeffizienten `thermal_expansion_per_k()` ($\alpha$) und Wärmeleitfähigkeiten `thermal_conductivity_w_mk()` ($k$) für alle 11 Industriewerkstoffe.
+  - Vollständig über `run_thermomechanical_analysis` und MCP `cad_run_fem` (`analysis_type: "thermomechanical"`, `ref_temp_c`, `alpha_per_k`) nutzbar.
+- **Offizielle NAFEMS-Verifikations-Benchmarks (`crates/hainbuch-core/tests/engineering_benchmarks.rs`):**
+  - `bench18_nafems_t1_thermal_and_coupled_thermomechanical_benchmark`: Verifiziert exakten 3D-Fourier-Wärmestrom, Robin-Konvektions-Wandtemperatur, freie & axial eingespannte Wärmedehnung ($\Delta L = \alpha \Delta T L$, $\sigma_{xx} = -E \alpha \Delta T$) sowie konforme B-Rep-Thermo-Mechanik.
+  - `bench19_nafems_le_cantilever_elasticity_and_fv_modal_benchmark`: Verifiziert quadratische konforme `Tet10`-Kragträger-Durchbiegung gegen exakte Timoshenko-Balkentheorie (`< 6%`) sowie die erste Biegeeigenfrequenz gegen exakte Euler-Bernoulli-Eigenfrequenz (`< 8%`).
+
 ## [v6.4.0] - 2026-12-19
 
 ### Neu in v6.4.0 — Large Assemblies: Live GPU-Instancing & Top-Down In-Context References

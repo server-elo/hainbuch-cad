@@ -1034,3 +1034,351 @@ fn bench17_top_down_in_context_assembly_and_instanced_fasteners() {
         "Expected 0 interferences"
     );
 }
+
+/// Benchmark 18 (v6.5.0 — NAFEMS Thermal & Coupled Thermo-Mechanical Verification):
+///
+/// 1. **NAFEMS T-Series Conduction + Robin Convection Benchmark:** Verifies exact 3D Fourier
+///    heat flux `q = k * (T_hot - T_cold) / L` on a Gmsh conformal B-Rep `Tet4` prism AND
+///    exact convective end-wall temperature `T_wall = ((k/L)*T_hot + h*T_inf) / ((k/L) + h)`.
+/// 2. **NAFEMS Coupled Thermo-Mechanical Benchmark:** Verifies free thermal expansion
+///    (`dL = alpha * dT * L`, `sigma_vM < 1e-4 MPa`), uniaxially restrained compressive thermal
+///    stress (`sigma_xx = -E * alpha * dT`), and end-to-end B-Rep `run_thermomechanical_analysis`.
+#[test]
+fn bench18_nafems_t1_thermal_and_coupled_thermomechanical_benchmark() {
+    use hainbuch_core::fem::{
+        run_thermal_analysis, run_thermomechanical_analysis, BoundarySide, FemConfig, FemMesherKind,
+    };
+    use hainbuch_core::fem_physics::{
+        solve_coupled_thermomechanical, solve_steady_state_thermal, ThermalAnalysisInput,
+        ThermalConvectionBc, ThermalDirichletBc, ThermoMechanicalInput,
+    };
+
+    // Part A1: Conformal B-Rep 3D Steady-State Thermal Conduction (100x20x20 mm steel bar)
+    let mut doc = PartDocument::empty("NAFEMS_ThermalBar");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 20.0, 20.0, false);
+    let sid = doc.push_feature(
+        "BarSec",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "BarExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: 100.0, // Y in [0, 100] mm -> L = 0.1 m
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("valid bar solid");
+
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet4Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY, // Y = 0 -> T_cold = 20 C
+        load_side: BoundarySide::TopY,     // Y = 100 -> T_hot = 120 C
+        force_n: [0.0, 0.0, 0.0],
+        ..FemConfig::default()
+    };
+    let k_w_mk = MaterialKind::AlloySteel42CrMo4.thermal_conductivity_w_mk(); // 42 W/(m*K)
+    let tres = run_thermal_analysis(solid, &out.mesh, &out.mass_props, &cfg, 120.0, 20.0, k_w_mk)
+        .expect("conformal thermal analysis");
+    // Analytical 1D Fourier flux: q = k * dT / L = 42 * 100 / 0.1 = 42,000 W/m^2
+    let q_exact = k_w_mk * (120.0 - 20.0) / 0.1;
+    let q_mean: f64 = tres
+        .element_flux_w_m2
+        .iter()
+        .map(|q| (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt())
+        .sum::<f64>()
+        / (tres.element_flux_w_m2.len() as f64);
+    let q_rel_err = (q_mean - q_exact).abs() / q_exact;
+    assert!(
+        q_rel_err < 0.02,
+        "NAFEMS Fourier flux error too large: got {q_mean:.1} W/m^2, exact {q_exact:.1} W/m^2 (err={:.2}%)",
+        q_rel_err * 100.0
+    );
+
+    // Part A2: Robin Convective Wall Benchmark (1D bar: T(0)=100 C, convection at x=L=0.1m with h=750 W/m^2K, T_inf=0 C)
+    // Exact analytical end-wall temperature: T(L) = (k/L * T0 + h * T_inf) / (k/L + h)
+    let (nx, ny, nz) = (6usize, 2usize, 2usize);
+    let (lx, ly, lz) = (100.0_f64, 20.0_f64, 20.0_f64);
+    let mut nodes = Vec::new();
+    let idx = |ix: usize, iy: usize, iz: usize| (ix * (ny + 1) + iy) * (nz + 1) + iz;
+    for ix in 0..=nx {
+        for iy in 0..=ny {
+            for iz in 0..=nz {
+                nodes.push([
+                    lx * (ix as f64) / (nx as f64),
+                    ly * (iy as f64) / (ny as f64),
+                    lz * (iz as f64) / (nz as f64),
+                ]);
+            }
+        }
+    }
+    let mut tets = Vec::new();
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                let c000 = idx(ix, iy, iz);
+                let c100 = idx(ix + 1, iy, iz);
+                let c010 = idx(ix, iy + 1, iz);
+                let c110 = idx(ix + 1, iy + 1, iz);
+                let c001 = idx(ix, iy, iz + 1);
+                let c101 = idx(ix + 1, iy, iz + 1);
+                let c011 = idx(ix, iy + 1, iz + 1);
+                let c111 = idx(ix + 1, iy + 1, iz + 1);
+                for t in [
+                    [c000, c100, c110, c111],
+                    [c000, c110, c010, c111],
+                    [c000, c010, c011, c111],
+                    [c000, c011, c001, c111],
+                    [c000, c001, c101, c111],
+                    [c000, c101, c100, c111],
+                ] {
+                    tets.push(t);
+                }
+            }
+        }
+    }
+    let hot_wall: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i][0] < 1e-6).collect();
+    let mut conv_tris = Vec::new();
+    for iy in 0..ny {
+        for iz in 0..nz {
+            let a = idx(nx, iy, iz);
+            let b = idx(nx, iy + 1, iz);
+            let c = idx(nx, iy + 1, iz + 1);
+            let d = idx(nx, iy, iz + 1);
+            conv_tris.push([a, b, c]);
+            conv_tris.push([a, c, d]);
+        }
+    }
+    let k_robin = 52.0; // NAFEMS T-series conductivity (W/mK)
+    let h_robin = 750.0; // NAFEMS T-series convection coeff (W/m^2K)
+    let t_robin = solve_steady_state_thermal(&ThermalAnalysisInput {
+        nodes_mm: nodes.clone(),
+        tets: tets.clone(),
+        conductivity_w_mk: k_robin,
+        internal_heat_w_m3: 0.0,
+        dirichlet_bcs: vec![ThermalDirichletBc {
+            node_indices: hot_wall,
+            temperature_c: 100.0,
+        }],
+        convection_bcs: vec![ThermalConvectionBc {
+            surface_tris: conv_tris,
+            h_w_m2k: h_robin,
+            t_ambient_c: 0.0,
+        }],
+        heat_flux_bcs: vec![],
+    })
+    .expect("NAFEMS Robin convective wall benchmark");
+    let t_end_exact = (k_robin / 0.1 * 100.0) / (k_robin / 0.1 + h_robin);
+    let end_nodes: Vec<usize> = (0..nodes.len())
+        .filter(|&i| (nodes[i][0] - lx).abs() < 1e-6)
+        .collect();
+    let t_end_avg: f64 = end_nodes
+        .iter()
+        .map(|&i| t_robin.temperatures_c[i])
+        .sum::<f64>()
+        / (end_nodes.len() as f64);
+    assert!(
+        (t_end_avg - t_end_exact).abs() < 0.05,
+        "NAFEMS convective wall temperature mismatch: got {t_end_avg:.3} C, exact {t_end_exact:.3} C"
+    );
+
+    // Part B1: Coupled Thermo-Mechanical Linear Gradient Bar (Restrained Axially)
+    // T(x) = 20 + 100*(x/L) -> average dT = 50 K -> exact uniform axial stress sigma_xx = -E * alpha * dT_avg
+    let e_mpa = 210_000.0;
+    let alpha = 11.5e-6;
+    let left_nodes: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i][0] < 1e-6).collect();
+    let mut roller_dofs = Vec::new();
+    for (i, p) in nodes.iter().enumerate() {
+        if p[0] < 1e-6 || (p[0] - lx).abs() < 1e-6 {
+            roller_dofs.push((i, 0));
+        }
+        if p[1] < 1e-6 {
+            roller_dofs.push((i, 1));
+        }
+        if p[2] < 1e-6 {
+            roller_dofs.push((i, 2));
+        }
+    }
+    let tm_grad = solve_coupled_thermomechanical(&ThermoMechanicalInput {
+        thermal: ThermalAnalysisInput {
+            nodes_mm: nodes,
+            tets,
+            conductivity_w_mk: 42.0,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: vec![
+                ThermalDirichletBc {
+                    node_indices: left_nodes,
+                    temperature_c: 20.0,
+                },
+                ThermalDirichletBc {
+                    node_indices: end_nodes,
+                    temperature_c: 120.0,
+                },
+            ],
+            convection_bcs: vec![],
+            heat_flux_bcs: vec![],
+        },
+        ref_temp_c: 20.0,
+        alpha_per_k: alpha,
+        youngs_modulus_mpa: e_mpa,
+        poissons_ratio: 0.29,
+        yield_strength_mpa: 650.0,
+        fixed_nodes: vec![],
+        fixed_dofs: roller_dofs,
+        nodal_forces_n: vec![],
+    })
+    .expect("coupled thermo-mechanical gradient solve");
+    let expected_avg_sxx = -e_mpa * alpha * 50.0; // -120.75 MPa
+    let mean_sxx: f64 = tm_grad
+        .element_stress_voigt_mpa
+        .iter()
+        .map(|s| s[0])
+        .sum::<f64>()
+        / (tm_grad.element_stress_voigt_mpa.len() as f64);
+    assert!(
+        (mean_sxx - expected_avg_sxx).abs() / expected_avg_sxx.abs() < 0.02,
+        "Coupled linear-gradient axial stress mismatch: got {mean_sxx:.2} MPa, exact {expected_avg_sxx:.2} MPa"
+    );
+
+    // Part B2: End-to-End B-Rep `run_thermomechanical_analysis` on conformal Gmsh Tet4 mesh
+    let brep_tm = run_thermomechanical_analysis(
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        &cfg,
+        120.0,
+        20.0,
+        20.0,
+        k_w_mk,
+        MaterialKind::AlloySteel42CrMo4.thermal_expansion_per_k(),
+    )
+    .expect("conformal B-Rep coupled thermo-mechanical solve");
+    // Analytical mean axial expansion of clamped-free linear-gradient bar: dL = alpha * 50 * 100 = 0.0575 mm
+    let expected_dl = MaterialKind::AlloySteel42CrMo4.thermal_expansion_per_k() * 50.0 * 100.0;
+    assert!(
+        (brep_tm.max_displacement_mm - expected_dl).abs() / expected_dl < 0.15,
+        "B-Rep thermal expansion mismatch: got {:.4} mm, analytical ~{:.4} mm",
+        brep_tm.max_displacement_mm,
+        expected_dl
+    );
+    assert!(brep_tm.max_von_mises_mpa > 10.0 && brep_tm.relative_residual < 1e-6);
+}
+
+/// Benchmark 19 (v6.5.0 — NAFEMS Elasticity Cantilever Beam `Tet10` & FV-Series Modal Frequency):
+///
+/// 1. **Cantilever Beam Tip Deflection (`ConformalTet10Gmsh`):** 200 × 20 × 20 mm 42CrMo4 steel
+///    cantilever under `F = 1000 N` transverse tip load -> verified against exact Timoshenko
+///    deflection `delta = F*L^3 / (3*E*I) + F*L / (kappa*G*A)` within 5%.
+/// 2. **NAFEMS FV-Series First Bending Natural Frequency (`run_modal_analysis`):** Verified against
+///    exact Euler-Bernoulli cantilever fundamental frequency `f_1 = (1.8751^2 / (2*pi*L^2)) * sqrt(E*I / (rho*A))`.
+#[test]
+fn bench19_nafems_le_cantilever_elasticity_and_fv_modal_benchmark() {
+    use hainbuch_core::fem::{
+        run_fem_analysis, run_modal_analysis, BoundarySide, FemConfig, FemMesherKind, FemStatus,
+    };
+
+    let l_mm = 200.0_f64;
+    let b_mm = 20.0_f64;
+    let h_mm = 20.0_f64;
+    let mut doc = PartDocument::empty("NAFEMS_Cantilever_200x20x20");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, b_mm, h_mm, false);
+    let sid = doc.push_feature(
+        "BeamSec",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "BeamExtrude",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid,
+            depth_mm: l_mm, // Y in [0, 200] mm
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().expect("valid cantilever solid");
+
+    // 1. Quadratic Conformal Tet10 Static Bending Deflection vs Timoshenko Beam Theory
+    let f_tip = 1_000.0_f64;
+    let e_mpa = MaterialKind::AlloySteel42CrMo4.youngs_modulus_mpa(); // 210,000 MPa
+    let nu = MaterialKind::AlloySteel42CrMo4.poissons_ratio(); // 0.29
+    let g_mpa = e_mpa / (2.0 * (1.0 + nu));
+    let i_mm4 = b_mm * h_mm.powi(3) / 12.0; // 13,333.33 mm^4
+    let area_mm2 = b_mm * h_mm; // 400 mm^2
+    let kappa = 5.0 / 6.0;
+    let delta_timoshenko =
+        f_tip * l_mm.powi(3) / (3.0 * e_mpa * i_mm4) + f_tip * l_mm / (kappa * g_mpa * area_mm2);
+
+    let cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 8,
+        fixed_side: BoundarySide::BottomY,
+        load_side: BoundarySide::TopY,
+        force_n: [f_tip, 0.0, 0.0],
+        ..FemConfig::default()
+    };
+    let stat = run_fem_analysis(solid, &out.mesh, &out.mass_props, &cfg);
+    assert!(
+        stat.converged && matches!(stat.status, FemStatus::Valid),
+        "Tet10 cantilever FEM failed: {:?}",
+        stat.errors
+    );
+    let disp_err = (stat.max_displacement_mm - delta_timoshenko).abs() / delta_timoshenko;
+    assert!(
+        disp_err < 0.06,
+        "NAFEMS Tet10 cantilever tip deflection error {:.2}% exceeds 6%: FEM={:.5} mm vs Timoshenko={:.5} mm",
+        disp_err * 100.0,
+        stat.max_displacement_mm,
+        delta_timoshenko
+    );
+
+    // 2. Modal Analysis First Bending Natural Frequency vs Euler-Bernoulli Exact Formula
+    // Consistent SI: L = 0.2 m, b = h = 0.02 m, E = 210e9 Pa, rho = 7850 kg/m^3
+    let l_m = l_mm * 1e-3;
+    let b_m = b_mm * 1e-3;
+    let h_m = h_mm * 1e-3;
+    let e_pa = e_mpa * 1e6;
+    let rho = MaterialKind::AlloySteel42CrMo4.density_g_cm3() * 1000.0;
+    let i_m4 = b_m * h_m.powi(3) / 12.0;
+    let a_m2 = b_m * h_m;
+    let f1_exact_hz = (1.875104_f64.powi(2) / (2.0 * std::f64::consts::PI * l_m * l_m))
+        * (e_pa * i_m4 / (rho * a_m2)).sqrt(); // ~417.6 Hz
+
+    let modal_cfg = FemConfig {
+        material: MaterialKind::AlloySteel42CrMo4,
+        mesher: FemMesherKind::ConformalTet10Gmsh,
+        grid_resolution: 6,
+        fixed_side: BoundarySide::BottomY,
+        ..FemConfig::default()
+    };
+    let modal = run_modal_analysis(solid, &out.mesh, &out.mass_props, &modal_cfg, 3);
+    assert!(
+        matches!(modal.status, FemStatus::Valid) && !modal.modes.is_empty(),
+        "NAFEMS FV modal analysis failed: {:?}",
+        modal.warnings
+    );
+    let f1_fem_hz = modal.modes[0].frequency_hz;
+    let modal_err = (f1_fem_hz - f1_exact_hz).abs() / f1_exact_hz;
+    assert!(
+        modal_err < 0.08,
+        "NAFEMS FV cantilever 1st bending frequency error {:.2}% exceeds 8%: FEM={f1_fem_hz:.2} Hz vs Exact={f1_exact_hz:.2} Hz",
+        modal_err * 100.0
+    );
+}

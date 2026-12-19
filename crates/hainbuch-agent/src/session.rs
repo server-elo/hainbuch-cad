@@ -3203,7 +3203,7 @@ impl AgentSession {
                 let k_cond = args
                     .get("conductivity_w_mk")
                     .and_then(|v| v.as_f64())
-                    .unwrap_or(42.0);
+                    .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
                 return match hainbuch_core::fem::run_thermal_analysis(
                     solid,
                     &self.last_build.mesh,
@@ -3223,6 +3223,58 @@ impl AgentSession {
                         "relative_residual": tres.relative_residual,
                     })),
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermal" })),
+                };
+            }
+            "thermomechanical" | "thermo_mechanical" => {
+                let hot_c = args
+                    .get("hot_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(120.0);
+                let cold_c = args
+                    .get("cold_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(20.0);
+                let ref_c = args
+                    .get("ref_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(cold_c);
+                let k_cond = args
+                    .get("conductivity_w_mk")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| self.doc.material.thermal_conductivity_w_mk());
+                let alpha = args
+                    .get("alpha_per_k")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| self.doc.material.thermal_expansion_per_k());
+                if args.get("force_n").is_none() {
+                    cfg.force_n = [0.0, 0.0, 0.0];
+                }
+                return match hainbuch_core::fem::run_thermomechanical_analysis(
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    &cfg,
+                    hot_c,
+                    cold_c,
+                    ref_c,
+                    k_cond,
+                    alpha,
+                ) {
+                    Ok(tm) => ToolResult::ok(json!({
+                        "ok": true,
+                        "analysis_type": "thermomechanical",
+                        "dof_count": tm.dof_count,
+                        "min_temp_c": tm.thermal.min_temp_c,
+                        "max_temp_c": tm.thermal.max_temp_c,
+                        "ref_temp_c": tm.ref_temp_c,
+                        "alpha_per_k": tm.alpha_per_k,
+                        "max_heat_flux_w_m2": tm.thermal.max_heat_flux_w_m2,
+                        "max_displacement_mm": tm.max_displacement_mm,
+                        "max_von_mises_mpa": tm.max_von_mises_mpa,
+                        "min_safety_factor": tm.min_safety_factor,
+                        "relative_residual": tm.relative_residual,
+                    })),
+                    Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermomechanical" })),
                 };
             }
             "buckling" => {
@@ -3250,7 +3302,7 @@ impl AgentSession {
             other => {
                 return ToolResult::err(
                     format!(
-                        "Unknown analysis_type '{other}': expected 'static', 'thermal', or 'buckling'"
+                        "Unknown analysis_type '{other}': expected 'static', 'thermal', 'thermomechanical', or 'buckling'"
                     ),
                     json!({ "analysis_type": other }),
                 );
@@ -8065,7 +8117,9 @@ mod tests {
             "analysis_type",
             "hot_temp_c",
             "cold_temp_c",
+            "ref_temp_c",
             "conductivity_w_mk",
+            "alpha_per_k",
             "num_modes",
         ] {
             assert!(
@@ -8083,6 +8137,27 @@ mod tests {
             "Unexpected error payload: {}",
             bad.payload
         );
+
+        // 3. Verify live coupled thermo-mechanical FEM execution via cad_run_fem
+        let tm = sess.call_tool(
+            "cad_run_fem",
+            &json!({
+                "analysis_type": "thermomechanical",
+                "grid_resolution": 6,
+                "fixed_side": "bottom",
+                "load_side": "top",
+                "cold_temp_c": 20.0,
+                "hot_temp_c": 120.0,
+                "ref_temp_c": 20.0
+            }),
+        );
+        assert!(!tm.is_error, "thermomechanical FEM failed: {}", tm.payload);
+        assert_eq!(
+            tm.payload["analysis_type"].as_str(),
+            Some("thermomechanical")
+        );
+        assert!(tm.payload["max_displacement_mm"].as_f64().unwrap() > 1e-4);
+        assert!(tm.payload["max_von_mises_mpa"].as_f64().unwrap() > 1.0);
     }
 
     #[test]
