@@ -225,6 +225,74 @@ fn is_allowed_local_origin(origin: &str, port: u16) -> bool {
         || trimmed.eq_ignore_ascii_case(&format!("http://[::1]:{port}"))
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_host_token(host: &str) -> bool {
+    let h = host.trim();
+    !h.is_empty()
+        && h.len() <= 253
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
+fn is_same_host_origin(origin: &str, host: &str) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"));
+    match rest {
+        Some(orig_host) => orig_host.eq_ignore_ascii_case(host.trim()),
+        None => false,
+    }
+}
+
+fn extract_query_token(raw_path: &str) -> Option<&str> {
+    let (_, query) = raw_path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn extract_cookie_token(cookie_hdr: &str) -> Option<&str> {
+    for part in cookie_hdr.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == "hb_auth" && !v.trim().is_empty() {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token(auth_hdr: &str) -> Option<&str> {
+    let trimmed = auth_hdr.trim();
+    let rest = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))?;
+    let tok = rest.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
 fn sanitize_fem_config(cfg: &mut FemConfig) -> Result<(), &'static str> {
     cfg.grid_resolution = cfg.grid_resolution.clamp(4, 24);
     if !cfg.force_n.iter().all(|v| v.is_finite()) {
@@ -1218,16 +1286,36 @@ fn handle_client(
     state: Arc<Mutex<ServerState>>,
     port: u16,
     conn_guard: ConnGuard,
+    remote_token: Option<Arc<String>>,
 ) {
-    handle_client_with_timeout(stream, state, port, conn_guard, REQUEST_READ_TIMEOUT);
+    handle_client_with_timeout_and_token(
+        stream,
+        state,
+        port,
+        conn_guard,
+        REQUEST_READ_TIMEOUT,
+        remote_token.as_deref().map(String::as_str),
+    );
 }
 
+#[cfg(test)]
 fn handle_client_with_timeout(
+    stream: TcpStream,
+    state: Arc<Mutex<ServerState>>,
+    port: u16,
+    conn_guard: ConnGuard,
+    read_timeout: Duration,
+) {
+    handle_client_with_timeout_and_token(stream, state, port, conn_guard, read_timeout, None);
+}
+
+fn handle_client_with_timeout_and_token(
     mut stream: TcpStream,
     state: Arc<Mutex<ServerState>>,
     port: u16,
     _conn_guard: ConnGuard,
     read_timeout: Duration,
+    remote_token: Option<&str>,
 ) {
     let deadline = Instant::now() + read_timeout;
     let _ = stream.set_read_timeout(Some(read_timeout));
@@ -1279,6 +1367,8 @@ fn handle_client_with_timeout(
     let mut duplicate_host = false;
     let mut req_content_type: Option<String> = None;
     let mut req_x_filename: Option<String> = None;
+    let mut req_cookie: Option<String> = None;
+    let mut req_authorization: Option<String> = None;
     let mut header_count: usize = 0;
     loop {
         let mut line = String::new();
@@ -1364,39 +1454,100 @@ fn handle_client_with_timeout(
                 req_content_type = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("X-Filename") {
                 req_x_filename = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("Cookie") {
+                req_cookie = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("Authorization") {
+                req_authorization = Some(v.trim().to_string());
             }
         }
     }
 
-    // DNS-rebinding protection: require a single valid loopback Host header
-    if duplicate_host || !req_host.as_deref().is_some_and(is_allowed_local_host) {
-        json_error(
-            &mut stream,
-            "",
-            "403 Forbidden",
-            "forbidden_host",
-            "Ungültiger Host-Header (nur localhost, 127.0.0.1 oder [::1] erlaubt)",
-        );
-        return;
-    }
-
-    // Enforce strict localhost-only CORS: reject cross-origin POST / preflight from non-local origins
-    let cors_origin = match req_origin.as_deref() {
-        Some(orig) if is_allowed_local_origin(orig, port) => orig.to_string(),
-        Some(_) => {
-            if method == "POST" || method == "OPTIONS" {
-                json_error(
-                    &mut stream,
-                    "",
-                    "403 Forbidden",
-                    "forbidden_origin",
-                    "Cross-Origin-Anfragen sind nur von localhost erlaubt",
-                );
-                return;
-            }
-            String::new()
+    let mut set_auth_cookie_header = String::new();
+    let cors_origin = if let Some(expected_tok) = remote_token {
+        if duplicate_host || !req_host.as_deref().is_some_and(is_valid_host_token) {
+            json_error(
+                &mut stream,
+                "",
+                "403 Forbidden",
+                "forbidden_host",
+                "Ungueltiger Host-Header",
+            );
+            return;
         }
-        None => default_origin.clone(),
+        let query_tok = extract_query_token(&raw_path);
+        let cookie_tok = req_cookie.as_deref().and_then(extract_cookie_token);
+        let bearer_tok = req_authorization.as_deref().and_then(extract_bearer_token);
+        let exp_bytes = expected_tok.as_bytes();
+        let query_ok = query_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+        let cookie_ok = cookie_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+        let bearer_ok = bearer_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), exp_bytes));
+        if !(query_ok || cookie_ok || bearer_ok) {
+            json_error(
+                &mut stream,
+                "",
+                "401 Unauthorized",
+                "unauthorized",
+                "Gueltiger Zugangs-Token erforderlich (?token=...)",
+            );
+            return;
+        }
+        if query_ok {
+            set_auth_cookie_header =
+                format!("Set-Cookie: hb_auth={expected_tok}; Path=/; HttpOnly; SameSite=Lax\r\n");
+        }
+        let host_str = req_host.as_deref().unwrap_or("");
+        match req_origin.as_deref() {
+            Some(orig)
+                if is_allowed_local_origin(orig, port) || is_same_host_origin(orig, host_str) =>
+            {
+                orig.to_string()
+            }
+            Some(_) => {
+                if method == "POST" || method == "OPTIONS" {
+                    json_error(
+                        &mut stream,
+                        "",
+                        "403 Forbidden",
+                        "forbidden_origin",
+                        "Cross-Origin-Anfrage abgelehnt",
+                    );
+                    return;
+                }
+                String::new()
+            }
+            None => String::new(),
+        }
+    } else {
+        // DNS-rebinding protection: require a single valid loopback Host header
+        if duplicate_host || !req_host.as_deref().is_some_and(is_allowed_local_host) {
+            json_error(
+                &mut stream,
+                "",
+                "403 Forbidden",
+                "forbidden_host",
+                "Ungültiger Host-Header (nur localhost, 127.0.0.1 oder [::1] erlaubt)",
+            );
+            return;
+        }
+
+        // Enforce strict localhost-only CORS: reject cross-origin POST / preflight from non-local origins
+        match req_origin.as_deref() {
+            Some(orig) if is_allowed_local_origin(orig, port) => orig.to_string(),
+            Some(_) => {
+                if method == "POST" || method == "OPTIONS" {
+                    json_error(
+                        &mut stream,
+                        "",
+                        "403 Forbidden",
+                        "forbidden_origin",
+                        "Cross-Origin-Anfragen sind nur von localhost erlaubt",
+                    );
+                    return;
+                }
+                String::new()
+            }
+            None => default_origin.clone(),
+        }
     };
 
     if is_chunked {
@@ -1457,7 +1608,7 @@ fn handle_client_with_timeout(
                 co,
                 "200 OK",
                 "text/html; charset=utf-8",
-                "",
+                &set_auth_cookie_header,
                 INDEX_HTML.as_bytes(),
             );
         }
@@ -2346,7 +2497,17 @@ fn handle_client_with_timeout(
 }
 
 fn build_initial_state() -> ServerState {
-    let doc = PartDocument::sample_hainbuch_flange();
+    let doc = std::env::var("HAINBUCH_INITIAL_DOC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|p| match PartDocument::load_from_file(Path::new(&p)) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("Warnung: Konnte HAINBUCH_INITIAL_DOC '{p}' nicht laden: {e}");
+                None
+            }
+        })
+        .unwrap_or_else(PartDocument::sample_hainbuch_flange);
     let mut cache = RebuildCache::default();
     let last_build = doc.rebuild_incremental(&mut cache, 0.18);
     ServerState {
@@ -2376,10 +2537,22 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8095);
     let addr = format!("127.0.0.1:{port}");
+    let remote_token = std::env::var("HAINBUCH_REMOTE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            assert!(
+                tok.len() >= 16 && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "HAINBUCH_REMOTE_TOKEN muss mindestens 16 ASCII-Zeichen (A-Z, a-z, 0-9, -, _) lang sein"
+            );
+            Arc::new(tok)
+        });
 
     let initial = build_initial_state();
     println!(
-        "Hainbuch CAD v{VERSION} Web Server ready on http://{addr} (initial rebuild {:.1} ms, {} faces, {:.3} kg)",
+        "Hainbuch CAD v{VERSION} Web Server ready on http://{addr} (remote_token={}, initial rebuild {:.1} ms, {} faces, {:.3} kg)",
+        remote_token.is_some(),
         initial.last_build.elapsed_ms,
         initial.last_build.mass_props.num_faces,
         initial.last_build.mass_grams / 1000.0
@@ -2400,7 +2573,8 @@ fn main() {
             continue;
         };
         let st = Arc::clone(&state);
-        thread::spawn(move || handle_client(conn, st, port, guard));
+        let tok = remote_token.clone();
+        thread::spawn(move || handle_client(conn, st, port, guard, tok));
     }
 }
 
@@ -2434,7 +2608,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let (conn, _) = listener.accept().expect("accept test connection");
             let guard = ConnGuard::try_enter().expect("test connection guard");
-            handle_client(conn, st, port, guard);
+            handle_client(conn, st, port, guard, None);
         });
 
         let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect test server");
@@ -3426,5 +3600,86 @@ mod tests {
             "asm.patterns DoS cap breach must return 400, body={}",
             String::from_utf8_lossy(&asm_resp.body)
         );
+    }
+
+    #[test]
+    fn remote_token_mode_enforces_401_cookie_auth_and_csrf_same_origin() {
+        let state = shared_test_state();
+        let secret = "hb_secret_token_9f8e7d6c5b4a3210";
+
+        let send_remote = |method: &str, path: &str, host: &str, extra: &str| -> TestHttpResponse {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+            let port = listener.local_addr().expect("local_addr").port();
+            let st = Arc::clone(&state);
+            let tok = Some(Arc::new(secret.to_string()));
+            let handle = thread::spawn(move || {
+                let (conn, _) = listener.accept().expect("accept");
+                let guard = ConnGuard::try_enter().expect("guard");
+                handle_client(conn, st, port, guard, tok);
+            });
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
+            client.write_all(req.as_bytes()).expect("write");
+            client.flush().expect("flush");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = client.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            handle.join().expect("join");
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head_str = String::from_utf8_lossy(&raw[..split]);
+            let mut lines = head_str.split("\r\n");
+            let status_line = lines.next().unwrap_or_default().to_string();
+            let mut headers = HashMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            TestHttpResponse {
+                status_line,
+                headers,
+                body: raw[split + 4..].to_vec(),
+            }
+        };
+
+        // 1. Unauthenticated request on remote tunnel host -> 401
+        let unauth = send_remote("GET", "/api/state", "demo-cad.trycloudflare.com", "");
+        assert_eq!(unauth.status_line, "HTTP/1.1 401 Unauthorized");
+
+        // 2. Query token on GET / -> 200 OK + HttpOnly session cookie
+        let login = send_remote(
+            "GET",
+            &format!("/?token={secret}"),
+            "demo-cad.trycloudflare.com",
+            "",
+        );
+        assert_eq!(login.status_line, "HTTP/1.1 200 OK");
+        assert!(login
+            .headers
+            .get("set-cookie")
+            .is_some_and(|c| c.contains(&format!("hb_auth={secret}")) && c.contains("HttpOnly")));
+
+        // 3. Subsequent API fetch with session cookie -> 200 OK
+        let authed = send_remote(
+            "GET",
+            "/api/health",
+            "demo-cad.trycloudflare.com",
+            &format!("Cookie: hb_auth={secret}\r\n"),
+        );
+        assert_eq!(authed.status_line, "HTTP/1.1 200 OK");
+
+        // 4. Cross-site CSRF POST from foreign Origin even with cookie -> 403 Forbidden
+        let csrf = send_remote(
+            "POST",
+            "/api/doc",
+            "demo-cad.trycloudflare.com",
+            &format!("Cookie: hb_auth={secret}\r\nOrigin: https://evil.example.com\r\nContent-Length: 2\r\n"),
+        );
+        assert_eq!(csrf.status_line, "HTTP/1.1 403 Forbidden");
     }
 }
