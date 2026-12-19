@@ -324,7 +324,7 @@ pub fn resolve_face_tnp_or_signature(
         }
     }
     if let Some(sig) = signature {
-        let res = crate::resolve_faces(mesh, &[], std::slice::from_ref(sig));
+        let res = crate::naming::resolve_faces(mesh, &[], std::slice::from_ref(sig));
         if !res.ids.is_empty() {
             return res.ids;
         }

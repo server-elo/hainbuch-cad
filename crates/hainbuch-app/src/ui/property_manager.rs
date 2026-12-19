@@ -759,28 +759,34 @@ pub fn draw_property_manager_contents(
 
 fn draw_section_controls(ui: &mut egui::Ui, section: &mut SectionViewManager) {
     ui.horizontal(|ui| {
-        ui.checkbox(&mut section.plane1.enabled, "Ebene 1:");
+        ui.checkbox(&mut section.plane1.enabled, t("Ebene 1:", "Plane 1:"));
         for ax in [SectionAxis::ZFront, SectionAxis::XRight, SectionAxis::YTop] {
             ui.selectable_value(&mut section.plane1.axis, ax, ax.label_de());
         }
     });
     if section.plane1.enabled {
         ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut section.plane1.offset_mm, -120.0..=120.0).suffix(" mm"));
-            ui.checkbox(&mut section.plane1.flip, "Umkehren");
+            let mut off = section.plane1.offset_mm as f64;
+            if crate::ui::i18n::drag_length_mm(ui, &mut off, 0.5, -120.0..=120.0).changed() {
+                section.plane1.offset_mm = off as f32;
+            }
+            ui.checkbox(&mut section.plane1.flip, t("Umkehren", "Flip"));
         });
     }
 
     ui.horizontal(|ui| {
-        ui.checkbox(&mut section.plane2.enabled, "Ebene 2:");
+        ui.checkbox(&mut section.plane2.enabled, t("Ebene 2:", "Plane 2:"));
         for ax in [SectionAxis::XRight, SectionAxis::ZFront, SectionAxis::YTop] {
             ui.selectable_value(&mut section.plane2.axis, ax, ax.label_de());
         }
     });
     if section.plane2.enabled {
         ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut section.plane2.offset_mm, -120.0..=120.0).suffix(" mm"));
-            ui.checkbox(&mut section.plane2.flip, "Umkehren");
+            let mut off = section.plane2.offset_mm as f64;
+            if crate::ui::i18n::drag_length_mm(ui, &mut off, 0.5, -120.0..=120.0).changed() {
+                section.plane2.offset_mm = off as f32;
+            }
+            ui.checkbox(&mut section.plane2.flip, t("Umkehren", "Flip"));
         });
     }
 
@@ -826,15 +832,11 @@ pub fn draw_plane_editor(ui: &mut egui::Ui, plane: &mut PlaneRef) -> bool {
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Offset:");
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut plane.offset_mm)
-                    .speed(0.5)
-                    .suffix(" mm"),
-            )
-            .changed();
-        ui.label("Winkel:");
+        ui.label(t("Versatz:", "Offset:"));
+        changed |=
+            crate::ui::i18n::drag_length_mm(ui, &mut plane.offset_mm, 0.5, -10000.0..=10000.0)
+                .changed();
+        ui.label(t("Winkel:", "Angle:"));
         changed |= ui
             .add(
                 egui::DragValue::new(&mut plane.angle_deg)
@@ -998,15 +1000,14 @@ fn draw_feature_kind_editor(
                         ui.horizontal(|ui| {
                             ui.label(format!("Kreis #{id}:"));
                             let mut dia = *radius * 2.0;
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut dia)
-                                        .speed(0.5)
-                                        .range(0.5..=1000.0)
-                                        .prefix("Ø ")
-                                        .suffix(" mm"),
-                                )
-                                .changed()
+                            if crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                &mut dia,
+                                "Ø ",
+                                0.5,
+                                0.5..=1000.0,
+                            )
+                            .changed()
                             {
                                 *radius = (dia * 0.5).max(0.25);
                                 changed = true;
@@ -1023,32 +1024,40 @@ fn draw_feature_kind_editor(
                     } => {
                         ui.label(RichText::new(format!("Rechteck #{id}")).strong());
                         ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(width)
-                                        .prefix("B ")
-                                        .suffix(" mm")
-                                        .speed(0.5)
-                                        .range(0.5..=1000.0),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(height)
-                                        .prefix("H ")
-                                        .suffix(" mm")
-                                        .speed(0.5)
-                                        .range(0.5..=1000.0),
-                                )
-                                .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                width,
+                                t("B ", "W "),
+                                0.5,
+                                0.5..=1000.0,
+                            )
+                            .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                height,
+                                "H ",
+                                0.5,
+                                0.5..=1000.0,
+                            )
+                            .changed();
                         });
                         ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::DragValue::new(cx).prefix("X ").speed(0.5))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(cy).prefix("Y ").speed(0.5))
-                                .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                cx,
+                                "X ",
+                                0.5,
+                                -10000.0..=10000.0,
+                            )
+                            .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                cy,
+                                "Y ",
+                                0.5,
+                                -10000.0..=10000.0,
+                            )
+                            .changed();
                         });
                     }
                     SketchEntity::Ellipse {
@@ -1060,24 +1069,22 @@ fn draw_feature_kind_editor(
                     } => {
                         ui.label(RichText::new(format!("Ellipse #{id}")).strong());
                         ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(rx)
-                                        .prefix("a ")
-                                        .suffix(" mm")
-                                        .speed(0.5)
-                                        .range(0.25..=1000.0),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(ry)
-                                        .prefix("b ")
-                                        .suffix(" mm")
-                                        .speed(0.5)
-                                        .range(0.25..=1000.0),
-                                )
-                                .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                rx,
+                                "a ",
+                                0.5,
+                                0.25..=1000.0,
+                            )
+                            .changed();
+                            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                                ui,
+                                ry,
+                                "b ",
+                                0.5,
+                                0.25..=1000.0,
+                            )
+                            .changed();
                             let mut rot_deg = rotation_rad.to_degrees();
                             if ui
                                 .add(
@@ -1491,39 +1498,47 @@ fn draw_feature_kind_editor(
             ruled,
         } => {
             changed |= draw_plane_editor(ui, plane);
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                bottom_dia_mm,
+                t("Unten Ø ", "Bottom Ø "),
+                0.5,
+                0.5..=2000.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                mid_dia_mm,
+                t("Mitte Ø ", "Mid Ø "),
+                0.5,
+                0.5..=2000.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                top_dia_mm,
+                t("Oben Ø ", "Top Ø "),
+                0.5,
+                0.5..=2000.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                height_mm,
+                t("Hoehe ", "Height "),
+                0.5,
+                0.5..=2000.0,
+            )
+            .changed();
             changed |= ui
-                .add(
-                    egui::DragValue::new(bottom_dia_mm)
-                        .prefix("Unten Ø ")
-                        .suffix(" mm"),
-                )
+                .checkbox(ruled, t("Regelflaeche (gerade)", "Ruled surface"))
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(mid_dia_mm)
-                        .prefix("Mitte Ø ")
-                        .suffix(" mm"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(top_dia_mm)
-                        .prefix("Oben Ø ")
-                        .suffix(" mm"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(height_mm)
-                        .prefix("Hoehe ")
-                        .suffix(" mm"),
-                )
-                .changed();
-            changed |= ui.checkbox(ruled, "Regelflaeche (gerade)").changed();
         }
         FeatureKind::MirrorBody { plane, fuse } => {
             changed |= draw_plane_editor(ui, plane);
-            changed |= ui.checkbox(fuse, "Mit Original verschmelzen").changed();
+            changed |= ui
+                .checkbox(fuse, t("Mit Original verschmelzen", "Merge with original"))
+                .changed();
         }
         FeatureKind::SweepPipe {
             spine_points,
@@ -1534,25 +1549,25 @@ fn draw_feature_kind_editor(
         } => {
             changed |=
                 draw_sketch_3d_selector(ui, "sweep_pipe_3d_cb", spine_sketch_3d_id, sketches_3d);
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                outer_dia_mm,
+                t("Aussen-Ø ", "Outer-Ø "),
+                0.5,
+                1.0..=500.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                wall_mm,
+                t("Wand ", "Wall "),
+                0.2,
+                0.0..=200.0,
+            )
+            .changed();
             changed |= ui
-                .add(
-                    egui::DragValue::new(outer_dia_mm)
-                        .prefix("Aussen-Ø ")
-                        .suffix(" mm")
-                        .speed(0.5)
-                        .range(1.0..=500.0),
-                )
+                .checkbox(cut, t("Als Kanal ausschneiden", "Cut as channel"))
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(wall_mm)
-                        .prefix("Wand ")
-                        .suffix(" mm")
-                        .speed(0.2)
-                        .range(0.0..=200.0),
-                )
-                .changed();
-            changed |= ui.checkbox(cut, "Als Kanal ausschneiden").changed();
             if let Some(s3d_id) = spine_sketch_3d_id {
                 ui.colored_label(
                     CAD_GREEN,
@@ -1621,13 +1636,14 @@ fn draw_feature_kind_editor(
                         .range(1..=10),
                 )
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(spacing_x_mm)
-                        .prefix("dX ")
-                        .suffix(" mm"),
-                )
-                .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                spacing_x_mm,
+                "dX ",
+                0.5,
+                -5000.0..=5000.0,
+            )
+            .changed();
             changed |= ui
                 .add(
                     egui::DragValue::new(count_z)
@@ -1635,13 +1651,14 @@ fn draw_feature_kind_editor(
                         .range(1..=10),
                 )
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(spacing_z_mm)
-                        .prefix("dZ ")
-                        .suffix(" mm"),
-                )
-                .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                spacing_z_mm,
+                "dZ ",
+                0.5,
+                -5000.0..=5000.0,
+            )
+            .changed();
         }
         FeatureKind::CircularBodyPattern {
             count,
@@ -1654,7 +1671,7 @@ fn draw_feature_kind_editor(
             changed |= ui
                 .add(
                     egui::DragValue::new(total_angle_deg)
-                        .prefix("Winkel ")
+                        .prefix(t("Winkel ", "Angle "))
                         .suffix("°"),
                 )
                 .changed();
@@ -1664,20 +1681,22 @@ fn draw_feature_kind_editor(
             height_mm,
             ..
         } => {
-            changed |= ui
-                .add(
-                    egui::DragValue::new(thickness_mm)
-                        .prefix("Dicke ")
-                        .suffix(" mm"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(height_mm)
-                        .prefix("Hoehe ")
-                        .suffix(" mm"),
-                )
-                .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                thickness_mm,
+                t("Dicke ", "Thickness "),
+                0.2,
+                0.2..=500.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                height_mm,
+                t("Hoehe ", "Height "),
+                0.5,
+                0.5..=1000.0,
+            )
+            .changed();
         }
         FeatureKind::MultiSketchLoft { ruled, .. } => {
             changed |= ui.checkbox(ruled, "Regelflaeche").changed();
@@ -1850,9 +1869,8 @@ fn draw_feature_kind_editor(
                             });
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Versatz:");
-                        if ui
-                            .add(egui::DragValue::new(offset_mm).speed(0.5).suffix(" mm"))
+                        ui.label(t("Versatz:", "Offset:"));
+                        if crate::ui::i18n::drag_length_mm(ui, offset_mm, 0.5, -10000.0..=10000.0)
                             .changed()
                         {
                             plane.offset_mm = *offset_mm;
@@ -1917,9 +1935,8 @@ fn draw_feature_kind_editor(
                         );
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Abstand:");
-                        if ui
-                            .add(egui::DragValue::new(offset_mm).speed(0.5).suffix(" mm"))
+                        ui.label(t("Abstand:", "Distance:"));
+                        if crate::ui::i18n::drag_length_mm(ui, offset_mm, 0.5, -10000.0..=10000.0)
                             .changed()
                         {
                             plane.offset_mm = *offset_mm;
@@ -2136,16 +2153,17 @@ fn draw_feature_kind_editor(
                     .selectable_value(op, BooleanOp::Common, "Schnittmenge")
                     .changed();
             });
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                depth_mm,
+                t("Tiefe ", "Depth "),
+                0.5,
+                0.5..=500.0,
+            )
+            .changed();
             changed |= ui
-                .add(
-                    egui::DragValue::new(depth_mm)
-                        .prefix("Tiefe ")
-                        .suffix(" mm")
-                        .range(0.5..=500.0)
-                        .speed(0.5),
-                )
+                .checkbox(symmetric, t("Symmetrisch", "Symmetric"))
                 .changed();
-            changed |= ui.checkbox(symmetric, "Symmetrisch").changed();
         }
         FeatureKind::Thread {
             face_id,
@@ -2251,60 +2269,65 @@ fn draw_feature_kind_editor(
                     .changed();
             });
 
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                nominal_dia_mm,
+                t("Nenn-Ø ", "Nom-Ø "),
+                0.2,
+                1.0..=200.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                pitch_mm,
+                t("Steigung P ", "Pitch P "),
+                0.05,
+                0.2..=10.0,
+            )
+            .changed();
             changed |= ui
-                .add(
-                    egui::DragValue::new(nominal_dia_mm)
-                        .prefix("Nenn-Ø ")
-                        .suffix(" mm")
-                        .range(1.0..=200.0)
-                        .speed(0.2),
-                )
+                .checkbox(through_all, t("Durchgehend", "Through all"))
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(pitch_mm)
-                        .prefix("Steigung P ")
-                        .suffix(" mm")
-                        .range(0.2..=10.0)
-                        .speed(0.05),
-                )
-                .changed();
-            changed |= ui.checkbox(through_all, "Durchgehend").changed();
             if !*through_all {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(length_mm)
-                            .prefix("Laenge ")
-                            .suffix(" mm")
-                            .range(1.0..=500.0)
-                            .speed(0.5),
-                    )
-                    .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    length_mm,
+                    t("Laenge ", "Length "),
+                    0.5,
+                    1.0..=500.0,
+                )
+                .changed();
             }
-            changed |= ui.checkbox(left_hand, "Linksgewinde (LH)").changed();
-            changed |= ui.checkbox(modeled_3d, "3D-Helix modellieren").changed();
-            changed |= ui.checkbox(add_chamfer_lead, "Einfuehrfase").changed();
+            changed |= ui
+                .checkbox(left_hand, t("Linksgewinde (LH)", "Left-hand (LH)"))
+                .changed();
+            changed |= ui
+                .checkbox(modeled_3d, t("3D-Helix modellieren", "Model 3D helix"))
+                .changed();
+            changed |= ui
+                .checkbox(add_chamfer_lead, t("Einfuehrfase", "Lead-in chamfer"))
+                .changed();
 
             if *face_id == 0 {
                 ui.separator();
                 changed |= draw_plane_editor(ui, plane);
                 ui.horizontal(|ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(x_mm)
-                                .prefix("X ")
-                                .suffix(" mm")
-                                .speed(0.5),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(y_mm)
-                                .prefix("Y ")
-                                .suffix(" mm")
-                                .speed(0.5),
-                        )
-                        .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        x_mm,
+                        "X ",
+                        0.5,
+                        -5000.0..=5000.0,
+                    )
+                    .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        y_mm,
+                        "Y ",
+                        0.5,
+                        -5000.0..=5000.0,
+                    )
+                    .changed();
                 });
             }
         }
@@ -2389,32 +2412,30 @@ fn draw_feature_kind_editor(
                     }
                 }
             });
-            changed |= ui
-                .add(
-                    egui::DragValue::new(length_mm)
-                        .prefix("Laenge ")
-                        .suffix(" mm")
-                        .range(1.0..=500.0)
-                        .speed(0.5),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(offset_mm)
-                        .prefix("Versatz ")
-                        .suffix(" mm")
-                        .speed(0.5),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(depth_mm)
-                        .prefix("Tiefe ")
-                        .suffix(" mm")
-                        .range(0.05..=2.0)
-                        .speed(0.05),
-                )
-                .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                length_mm,
+                t("Laenge ", "Length "),
+                0.5,
+                1.0..=500.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                offset_mm,
+                t("Versatz ", "Offset "),
+                0.5,
+                -5000.0..=5000.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                depth_mm,
+                t("Tiefe ", "Depth "),
+                0.05,
+                0.05..=2.0,
+            )
+            .changed();
             changed |= ui.checkbox(modeled_3d, "3D modellieren (OCCT)").changed();
             if *face_id == 0 {
                 ui.separator();
@@ -2464,32 +2485,30 @@ fn draw_feature_kind_editor(
                     .selectable_value(is_internal, true, "Innen-Nut")
                     .changed();
             });
-            changed |= ui
-                .add(
-                    egui::DragValue::new(width_mm)
-                        .prefix("Breite ")
-                        .suffix(" mm")
-                        .range(0.2..=100.0)
-                        .speed(0.1),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(depth_mm)
-                        .prefix("Tiefe ")
-                        .suffix(" mm")
-                        .range(0.1..=50.0)
-                        .speed(0.1),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(offset_mm)
-                        .prefix("Versatz ")
-                        .suffix(" mm")
-                        .speed(0.5),
-                )
-                .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                width_mm,
+                t("Breite ", "Width "),
+                0.1,
+                0.2..=100.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                depth_mm,
+                t("Tiefe ", "Depth "),
+                0.1,
+                0.1..=50.0,
+            )
+            .changed();
+            changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                offset_mm,
+                t("Versatz ", "Offset "),
+                0.5,
+                -5000.0..=5000.0,
+            )
+            .changed();
             if *face_id == 0 {
                 ui.separator();
                 changed |= draw_plane_editor(ui, plane);
@@ -2619,15 +2638,14 @@ fn draw_feature_kind_editor(
             }
             ui.separator();
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(offset_mm)
-                            .prefix("Versatz ")
-                            .suffix(" mm")
-                            .range(-500.0..=500.0)
-                            .speed(0.5),
-                    )
-                    .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    offset_mm,
+                    t("Versatz ", "Offset "),
+                    0.5,
+                    -500.0..=500.0,
+                )
+                .changed();
                 if ui
                     .small_button("+/-")
                     .on_hover_text("Richtung umkehren (Vorzeichen wechseln)")
@@ -2788,44 +2806,40 @@ fn draw_feature_kind_editor(
                     .color(CAD_NAVY),
             );
             ui.horizontal(|ui| {
-                ui.label("Breite X:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut part.base_width_mm)
-                            .speed(1.0)
-                            .range(10.0..=5000.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
-                ui.label("Tiefe Z:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut part.base_depth_mm)
-                            .speed(1.0)
-                            .range(10.0..=5000.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Breite X:", "Width X:"));
+                changed |= crate::ui::i18n::drag_length_mm(
+                    ui,
+                    &mut part.base_width_mm,
+                    1.0,
+                    10.0..=5000.0,
+                )
+                .changed();
+                ui.label(t("Tiefe Z:", "Depth Z:"));
+                changed |= crate::ui::i18n::drag_length_mm(
+                    ui,
+                    &mut part.base_depth_mm,
+                    1.0,
+                    10.0..=5000.0,
+                )
+                .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Dicke t:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut part.params.thickness_mm)
-                            .speed(0.1)
-                            .range(0.2..=30.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
-                ui.label("Radius R:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut part.params.bend_radius_mm)
-                            .speed(0.1)
-                            .range(0.2..=50.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Dicke t:", "Thickness t:"));
+                changed |= crate::ui::i18n::drag_length_mm(
+                    ui,
+                    &mut part.params.thickness_mm,
+                    0.1,
+                    0.2..=30.0,
+                )
+                .changed();
+                ui.label(t("Radius R:", "Radius R:"));
+                changed |= crate::ui::i18n::drag_length_mm(
+                    ui,
+                    &mut part.params.bend_radius_mm,
+                    0.1,
+                    0.2..=50.0,
+                )
+                .changed();
             });
             ui.horizontal(|ui| {
                 ui.label("K-Faktor:");
@@ -2891,15 +2905,14 @@ fn draw_feature_kind_editor(
             for (idx, fl) in part.flanges.iter_mut().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(fl.edge.label_de()).small().strong());
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut fl.length_mm)
-                                .prefix("L=")
-                                .speed(0.5)
-                                .range(5.0..=500.0)
-                                .suffix(" mm"),
-                        )
-                        .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut fl.length_mm,
+                        "L=",
+                        0.5,
+                        5.0..=500.0,
+                    )
+                    .changed();
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut fl.angle_deg)
@@ -3010,35 +3023,17 @@ fn draw_feature_kind_editor(
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Hoehe:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(height_mm)
-                            .speed(0.5)
-                            .range(1.0..=500.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
-                ui.label("Tiefe:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(depth_mm)
-                            .speed(0.1)
-                            .range(0.05..=50.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Hoehe:", "Height:"));
+                changed |=
+                    crate::ui::i18n::drag_length_mm(ui, height_mm, 0.5, 1.0..=500.0).changed();
+                ui.label(t("Tiefe:", "Depth:"));
+                changed |=
+                    crate::ui::i18n::drag_length_mm(ui, depth_mm, 0.1, 0.05..=50.0).changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Zeichenabstand:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(spacing_mm)
-                            .speed(0.1)
-                            .range(0.0..=50.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Zeichenabstand:", "Spacing:"));
+                changed |=
+                    crate::ui::i18n::drag_length_mm(ui, spacing_mm, 0.1, 0.0..=50.0).changed();
             });
             ui.separator();
             if let Some(fid) = *face_id {
@@ -3100,18 +3095,18 @@ fn draw_feature_kind_editor(
                 }
             }
             ui.horizontal(|ui| {
-                ui.label("Wanddicke:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(thickness_mm)
-                            .speed(0.2)
-                            .range(0.1..=500.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
+                ui.label(t("Wanddicke:", "Thickness:"));
+                changed |=
+                    crate::ui::i18n::drag_length_mm(ui, thickness_mm, 0.2, 0.1..=500.0).changed();
             });
             changed |= ui
-                .checkbox(both_sides, "Beidseitig symmetrisch aufdicken")
+                .checkbox(
+                    both_sides,
+                    t(
+                        "Beidseitig symmetrisch aufdicken",
+                        "Thicken symmetrically both sides",
+                    ),
+                )
                 .changed();
         }
         FeatureKind::FillPatch {
@@ -3431,24 +3426,22 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
                         )
                         .changed();
                 });
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(radius_mm)
-                            .prefix("Radius R ")
-                            .suffix(" mm")
-                            .speed(0.5)
-                            .range(0.5..=500.0),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(pitch_mm)
-                            .prefix("Steigung P ")
-                            .suffix(" mm")
-                            .speed(0.5)
-                            .range(0.5..=500.0),
-                    )
-                    .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    radius_mm,
+                    "Radius R ",
+                    0.5,
+                    0.5..=500.0,
+                )
+                .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    pitch_mm,
+                    t("Steigung P ", "Pitch P "),
+                    0.5,
+                    0.5..=500.0,
+                )
+                .changed();
                 changed |= ui
                     .add(
                         egui::DragValue::new(turns)

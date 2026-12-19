@@ -558,21 +558,21 @@ pub fn ui_sketch_canvas(
                 ui.horizontal(|ui| {
                     if let Some(ref mut p) = state.dim_prompt {
                         ui.strong(&p.title);
-                        ui.add(
-                            egui::DragValue::new(&mut p.value_mm)
-                                .speed(0.5)
-                                .range(0.1..=2000.0)
-                                .suffix(" mm"),
-                        );
+                        crate::ui::i18n::drag_length_mm(ui, &mut p.value_mm, 0.5, 0.1..=2000.0);
                     }
                     if ui
-                        .button(RichText::new("[OK] Uebernehmen").color(CAD_GREEN))
+                        .button(
+                            RichText::new(crate::ui::i18n::t("[OK] Uebernehmen", "[OK] Apply"))
+                                .color(CAD_GREEN),
+                        )
                         .clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         commit_dim = true;
                     }
-                    if ui.button("Abbrechen").clicked()
+                    if ui
+                        .button(crate::ui::i18n::t("Abbrechen", "Cancel"))
+                        .clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
                         cancel_dim = true;

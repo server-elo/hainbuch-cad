@@ -511,23 +511,13 @@ fn draw_toolbox_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAct
                             ui.selectable_value(&mut state.toolbox_metric_size, m, format!("M{m}"));
                         }
                     });
-                ui.label(RichText::new("L:").small().strong());
-                ui.add(
-                    egui::DragValue::new(&mut state.toolbox_length_mm)
-                        .speed(1.0)
-                        .range(4.0..=300.0)
-                        .suffix(" mm"),
-                );
+                ui.label(RichText::new(t("L:", "L:")).small().strong());
+                crate::ui::i18n::drag_length_mm(ui, &mut state.toolbox_length_mm, 1.0, 4.0..=300.0);
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Stift-D:").small().strong());
-                ui.add(
-                    egui::DragValue::new(&mut state.toolbox_pin_dia_mm)
-                        .speed(0.5)
-                        .range(2.0..=50.0)
-                        .suffix(" mm"),
-                );
-                ui.label(RichText::new("Lager:").small().strong());
+                ui.label(RichText::new(t("Stift-D:", "Pin-D:")).small().strong());
+                crate::ui::i18n::drag_length_mm(ui, &mut state.toolbox_pin_dia_mm, 0.5, 2.0..=50.0);
+                ui.label(RichText::new(t("Lager:", "Bearing:")).small().strong());
                 egui::ComboBox::from_id_salt("tb_bearing_code_cb")
                     .selected_text(&state.toolbox_bearing_code)
                     .width(68.0)

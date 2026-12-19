@@ -1047,15 +1047,9 @@ pub fn draw_dimxpert_manager_contents(
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Tol.:").small());
-                    ui.add(
-                        egui::DragValue::new(&mut state.new_tol_mm)
-                            .speed(0.005)
-                            .range(0.001..=5.0)
-                            .fixed_decimals(3)
-                            .suffix(" mm"),
-                    );
+                    crate::ui::i18n::drag_length_mm(ui, &mut state.new_tol_mm, 0.005, 0.001..=5.0);
                     if !matches!(state.new_symbol, GdtSymbol::Flatness) {
-                        ui.label(RichText::new("Bezug:").small());
+                        ui.label(RichText::new(crate::ui::i18n::t("Bezug:", "Datum:")).small());
                         ui.add(
                             egui::TextEdit::singleline(&mut state.new_datum_ref)
                                 .desired_width(42.0)

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.0.0] - 2026-12-19
+
+### Added
+- **100 % Live OCCT `BRepTools_History` Topological Naming (Kernel + Core + Desktop App + MCP):**
+  - Extended `crates/hainbuch-kernel/cpp/occt_bridge.cpp` so **all** remaining B-Rep operations emit exact `BRepTools_History` / provenance records: `make_box`, `make_cylinder`, `delete_faces_shape`, `split_face_shape` (`BOPAlgo_Splitter::History()`), `thicken_face_shape`, `make_loft_circles`, `make_loft_polygons`, `mirror_shape` (both standalone & fused), `linear_pattern_shape`, `circular_pattern_shape`, plus history preservation inside `copy_shape`.
+  - Added `PartDocument::auto_bind_tnp_for_feature()` and wired TNP-first resolution across `RefPlaneDef::ParallelToFace`, `MidplaneBetweenFaces`, and `TangentToCylinder` in addition to `Fillet`, `Chamfer`, `AsymmetricChamfer`, `Shell`, `SketchOnFace`, `DeleteFace`, `MoveFace`, `SplitFace`, and `ThickenSurface`.
+  - Wired **automatic TNP binding on every feature creation** in Desktop App (`DocumentController::tnp_registry`, `PendingFeatureCmd::commit()`, `app.rs` SketchOnFace) and `hainbuch-agent` (`CadSession::run_transactional()` for all MCP/CLI tools).
+  - Expanded **TNP Edit-Sequence Regression Suite** (`crates/hainbuch-core/tests/tnp_edit_sequences.rs`) to **8 end-to-end tests** covering 3.5× resizes, upstream slot face-splits, suppress/unsuppress + `RebuildCache`, `ParallelToFace` reorder + 2.75× resize, `MirrorBody` & `LinearPattern` history propagation, `SplitFace` + `MoveFace` chains, and multi-configuration switching.
+- **Complete Bidirectional Unit Parser & Desktop i18n (`MMGS <-> IPS` & `DE / EN`):**
+  - Added `parse_length_to_mm()` in `crates/hainbuch-app/src/ui/i18n.rs` accepting `"10 in"`, `"1.5\""`, `"3/8 in"`, `"1-1/2 in"`, `"25,4 mm"`, `"2.5 cm"`, and `"0.1 m"` directly inside every length control (`drag_length_mm` / `drag_length_mm_prefixed`).
+  - Replaced **all 46 remaining hardcoded `suffix(" mm")` controls** across `property_manager.rs`, `sketch_2d.rs` (Smart Dimension), `task_pane.rs`, `manager_tabs.rs`, `drawing.rs`, and `cam.rs` — **0 hardcoded mm length inputs remain**.
+- **Modular `hainbuch-core` Architecture (Monolith Split):**
+  - Decomposed the 11,340-line `crates/hainbuch-core/src/lib.rs` monolith into clean, focused modules: `lib.rs` (596 lines facade + re-exports), `document.rs` (`PartDocument`, `FeatureKind`, `.hcad` persistence), `eval.rs` (`EvalState`, `RebuildCache`, geometry evaluation), `naming.rs` (`EdgeSignature`/`FaceSignature` fallback), `history.rs` (`UndoHistory`), and `lib_tests.rs` — with **100 % public API backward compatibility**.
+- **Multiphysics FEM (`crates/hainbuch-core/src/fem_physics.rs`) & Industry Verification Frameworks:**
+  - **3D Steady-State Thermal Solver** (`solve_steady_state_thermal`, `Tet4` conduction, exact symmetric Dirichlet elimination, Robin convection, Neumann heat flux, internal heat generation) verified against exact 1D conduction, Robin wall, and parabolic heat-generation analytical solutions.
+  - **3D Linear Eigenvalue Buckling Solver** (`solve_linear_buckling`, $K\phi = -\lambda K_G \phi$ via exact `Tet4` geometric stiffness $K_G$ and pre-factored Sparse $LDL^T$ subspace iteration) verified for exact $1/P$ load-factor scaling and Rayleigh-Ritz mesh convergence toward Euler buckling.
+  - Integrated **`proptest`** shrinking property-based suites (`crates/hainbuch-sketch/tests/proptest_constraints.rs`, `crates/hainbuch-core/tests/proptest_core.rs`) and **`criterion`** statistical benchmarks (`crates/hainbuch-core/benches/cad_benchmarks.rs`).
+
+---
+
 ## [v5.2.0] - 2026-12-19
 
 ### Added

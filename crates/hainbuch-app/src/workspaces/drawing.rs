@@ -386,22 +386,22 @@ pub fn ui_drawing(
                     );
                 }
             });
-        ui.add(
-            egui::DragValue::new(&mut state.new_gdt_tol)
-                .range(0.001..=5.0)
-                .speed(0.005)
-                .prefix("t=")
-                .suffix(" mm"),
+        crate::ui::i18n::drag_length_mm_prefixed(
+            ui,
+            &mut state.new_gdt_tol,
+            "t=",
+            0.005,
+            0.001..=5.0,
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.new_gdt_datum)
                 .desired_width(28.0)
-                .hint_text("Bezug"),
+                .hint_text(crate::ui::i18n::t("Bezug", "Datum")),
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.new_gdt_note)
                 .desired_width(95.0)
-                .hint_text("Hinweis"),
+                .hint_text(crate::ui::i18n::t("Hinweis", "Note")),
         );
         if ui.small_button("+ GD&T").clicked() {
             state.drawing_cfg.gdt_callouts.push(GdtCallout {

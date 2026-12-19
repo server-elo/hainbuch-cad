@@ -45,6 +45,7 @@ pub struct DocumentController {
     pub geometry_audit: Option<GeometryAuditReport>,
     pub last_heal_report: Option<DeepHealReport>,
     pub dag: DependencyGraph,
+    pub tnp_registry: hainbuch_core::tnp::TnpRegistry,
     pub rebuild_ms: f64,
 }
 
@@ -74,6 +75,7 @@ impl DocumentController {
             geometry_audit: None,
             last_heal_report: None,
             dag: DependencyGraph::default(),
+            tnp_registry: hainbuch_core::tnp::TnpRegistry::new(),
             rebuild_ms: 0.0,
         };
         ctrl.rebuild_no_autosave();
@@ -352,6 +354,7 @@ impl DocumentController {
         self.geometry_audit = out.geometry_audit;
         self.last_heal_report = out.last_heal_report;
         self.dag = out.dag;
+        self.tnp_registry = out.tnp_registry;
         self.rebuild_ms = out.elapsed_ms;
     }
 

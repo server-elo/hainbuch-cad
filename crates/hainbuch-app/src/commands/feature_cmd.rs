@@ -1669,6 +1669,7 @@ impl PendingFeatureCmd {
                 .add_fill_patch(self.name, boundary_3d, thickness_mm),
             other => ctrl.doc.push_feature(self.name, other),
         };
+        ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);
         ctrl.rebuild();
         Ok(fid)
     }

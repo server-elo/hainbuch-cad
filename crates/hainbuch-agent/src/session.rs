@@ -750,6 +750,9 @@ impl AgentSession {
                 return Err(ToolResult::err(msg, json!({ "rolled_back": true })));
             }
         };
+        if let Some(fid) = created_id {
+            working.auto_bind_tnp_for_feature(fid, &self.last_build.tnp_registry);
+        }
         if let Err(msg) = self.canonicalize_part_paths_in_place(
             &mut working,
             self.hcproj_temp_dir.as_ref().map(|d| d.path()),

@@ -155,12 +155,91 @@ pub fn t(de: &'static str, en: &'static str) -> &'static str {
     tr(active_language(), de, en)
 }
 
+/// Parses a user-typed length string into canonical millimeters.
+///
+/// Supports explicit unit suffixes regardless of active unit system:
+/// - `"10 in"`, `"10in"`, `"10\""`, `"3/8 in"`, `"1-1/2 in"` -> inches (`* 25.4`)
+/// - `"25.4 mm"`, `"25,4mm"` -> millimeters (`* 1.0`)
+/// - `"2.5 cm"` -> centimeters (`* 10.0`)
+/// - `"0.1 m"` -> meters (`* 1000.0`)
+/// - Plain numbers (with `.` or German `,`) -> interpreted in `default_unit`.
+pub fn parse_length_to_mm(raw: &str, default_unit: UnitSystem) -> Option<f64> {
+    let s = raw.trim().replace(',', ".");
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (num_part, factor_to_mm) = if let Some(p) = lower.strip_suffix("mm") {
+        (p.trim(), 1.0)
+    } else if let Some(p) = lower.strip_suffix("cm") {
+        (p.trim(), 10.0)
+    } else if let Some(p) = lower.strip_suffix("in") {
+        (p.trim(), 25.4)
+    } else if let Some(p) = lower.strip_suffix('"') {
+        (p.trim(), 25.4)
+    } else if let Some(p) = lower.strip_suffix('m') {
+        (p.trim(), 1000.0)
+    } else {
+        (lower.as_str(), default_unit.to_mm(1.0))
+    };
+
+    let val = parse_number_or_fraction(num_part)?;
+    let mm = val * factor_to_mm;
+    if mm.is_finite() {
+        Some(mm)
+    } else {
+        None
+    }
+}
+
+fn parse_number_or_fraction(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Mixed imperial fraction like "1-1/2" or "-1-3/8"
+    if let Some(slash) = s.find('/') {
+        let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
+        let body = s.trim_start_matches(['+', '-']).trim();
+        let slash_rel = body.find('/')?;
+        let left = body[..slash_rel].trim();
+        let den: f64 = body[slash_rel + 1..].trim().parse().ok()?;
+        if !den.is_finite() || den.abs() < 1e-12 {
+            return None;
+        }
+        if let Some(sep) = left.rfind(['-', ' ']) {
+            let whole: f64 = left[..sep].trim().parse().ok()?;
+            let num: f64 = left[sep + 1..].trim().parse().ok()?;
+            let v = sign * (whole + num / den);
+            return v.is_finite().then_some(v);
+        }
+        let num: f64 = left.parse().ok()?;
+        let _ = slash;
+        let v = sign * (num / den);
+        return v.is_finite().then_some(v);
+    }
+    let v: f64 = s.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
 /// Bidirectional unit-aware length `egui::DragValue`:
 /// - Displays and accepts numeric input in `mm` (MMGS) or `in` (IPS)
+/// - Parses explicit suffixes (`"10 in"`, `"3/8 in"`, `"25.4 mm"`, `"2 cm"`) in ANY unit mode
 /// - Converts user input back to canonical millimeters automatically!
 pub fn drag_length_mm(
     ui: &mut egui::Ui,
     mm: &mut f64,
+    speed_mm: f64,
+    range_mm: RangeInclusive<f64>,
+) -> egui::Response {
+    drag_length_mm_prefixed(ui, mm, "", speed_mm, range_mm)
+}
+
+/// Bidirectional unit-aware length `egui::DragValue` with an optional prefix (e.g. `"B "`, `"X "`).
+pub fn drag_length_mm_prefixed(
+    ui: &mut egui::Ui,
+    mm: &mut f64,
+    prefix: &str,
     speed_mm: f64,
     range_mm: RangeInclusive<f64>,
 ) -> egui::Response {
@@ -178,13 +257,26 @@ pub fn drag_length_mm(
         UnitSystem::Mm => 2,
         UnitSystem::Inch => 3,
     };
-    let resp = ui.add(
-        egui::DragValue::new(&mut disp)
-            .speed(speed_d)
-            .range(min_d..=max_d)
-            .fixed_decimals(decimals)
-            .suffix(suffix),
-    );
+    let prefix_owned = prefix.trim().to_string();
+    let mut dv = egui::DragValue::new(&mut disp)
+        .speed(speed_d)
+        .range(min_d..=max_d)
+        .fixed_decimals(decimals)
+        .suffix(suffix)
+        .custom_parser(move |text| {
+            let cleaned = if !prefix_owned.is_empty() {
+                text.trim()
+                    .strip_prefix(prefix_owned.as_str())
+                    .unwrap_or(text)
+            } else {
+                text
+            };
+            parse_length_to_mm(cleaned, unit).map(|parsed_mm| unit.display_from_mm(parsed_mm))
+        });
+    if !prefix.is_empty() {
+        dv = dv.prefix(prefix);
+    }
+    let resp = ui.add(dv);
     if resp.changed() {
         *mm = unit.to_mm(disp);
     }
@@ -194,6 +286,20 @@ pub fn drag_length_mm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_length_handles_explicit_units_and_imperial_fractions() {
+        assert!((parse_length_to_mm("10 in", UnitSystem::Mm).unwrap() - 254.0).abs() < 1e-9);
+        assert!((parse_length_to_mm("1.5\"", UnitSystem::Mm).unwrap() - 38.1).abs() < 1e-9);
+        assert!((parse_length_to_mm("3/8 in", UnitSystem::Mm).unwrap() - 9.525).abs() < 1e-9);
+        assert!((parse_length_to_mm("1-1/2 in", UnitSystem::Mm).unwrap() - 38.1).abs() < 1e-9);
+        assert!((parse_length_to_mm("25,4 mm", UnitSystem::Inch).unwrap() - 25.4).abs() < 1e-9);
+        assert!((parse_length_to_mm("2.5 cm", UnitSystem::Mm).unwrap() - 25.0).abs() < 1e-9);
+        assert!((parse_length_to_mm("0.1 m", UnitSystem::Mm).unwrap() - 100.0).abs() < 1e-9);
+        assert!((parse_length_to_mm("2.0", UnitSystem::Inch).unwrap() - 50.8).abs() < 1e-9);
+        assert!((parse_length_to_mm("2.0", UnitSystem::Mm).unwrap() - 2.0).abs() < 1e-9);
+        assert!(parse_length_to_mm("1/0 in", UnitSystem::Mm).is_none());
+    }
 
     #[test]
     fn unit_system_exact_mm_inch_conversion_and_bidirectional_roundtrip() {

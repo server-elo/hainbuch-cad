@@ -161,32 +161,47 @@ pub fn ui_cam(
                     ui.selectable_value(&mut state.cam_cfg.post_processor, p, p.label());
                 }
             });
-        ui.add(
-            egui::DragValue::new(&mut state.cam_cfg.stock_allowance_mm)
-                .prefix("Rohteil +")
-                .suffix(" mm")
-                .speed(0.2)
-                .range(0.0..=50.0),
+        crate::ui::i18n::drag_length_mm_prefixed(
+            ui,
+            &mut state.cam_cfg.stock_allowance_mm,
+            crate::ui::i18n::t("Rohteil +", "Stock +"),
+            0.2,
+            0.0..=50.0,
         );
-        ui.add(
-            egui::DragValue::new(&mut state.cam_cfg.stepdown_mm)
-                .prefix("ap ")
-                .suffix(" mm")
-                .speed(0.5)
-                .range(0.5..=30.0),
+        crate::ui::i18n::drag_length_mm_prefixed(
+            ui,
+            &mut state.cam_cfg.stepdown_mm,
+            "ap ",
+            0.5,
+            0.5..=30.0,
         );
-        ui.add(
-            egui::DragValue::new(&mut state.cam_cfg.safe_z_mm)
-                .prefix("Sicherheits-Z ")
-                .suffix(" mm")
-                .speed(1.0)
-                .range(2.0..=100.0),
+        crate::ui::i18n::drag_length_mm_prefixed(
+            ui,
+            &mut state.cam_cfg.safe_z_mm,
+            crate::ui::i18n::t("Sicherheits-Z ", "Safe-Z "),
+            1.0,
+            2.0..=100.0,
         );
-        ui.checkbox(&mut state.cam_cfg.enable_facing, "Planen");
-        ui.checkbox(&mut state.cam_cfg.enable_contour_25d, "2.5D Kontur");
-        ui.checkbox(&mut state.cam_cfg.enable_drilling, "Bohren");
-        ui.checkbox(&mut state.cam_cfg.enable_3axis_surface, "3-Achs");
-        ui.checkbox(&mut state.cam_cfg.enable_5axis_indexed, "5-Achs 3+2");
+        ui.checkbox(
+            &mut state.cam_cfg.enable_facing,
+            crate::ui::i18n::t("Planen", "Facing"),
+        );
+        ui.checkbox(
+            &mut state.cam_cfg.enable_contour_25d,
+            crate::ui::i18n::t("2.5D Kontur", "2.5D Contour"),
+        );
+        ui.checkbox(
+            &mut state.cam_cfg.enable_drilling,
+            crate::ui::i18n::t("Bohren", "Drilling"),
+        );
+        ui.checkbox(
+            &mut state.cam_cfg.enable_3axis_surface,
+            crate::ui::i18n::t("3-Achs", "3-Axis"),
+        );
+        ui.checkbox(
+            &mut state.cam_cfg.enable_5axis_indexed,
+            crate::ui::i18n::t("5-Achs 3+2", "5-Axis 3+2"),
+        );
 
         if ui.button("NC-Programm & Vorschau erzeugen").clicked() {
             state.cam_out = Some(generate_cam_program(doc, mesh, mass_props, &state.cam_cfg));

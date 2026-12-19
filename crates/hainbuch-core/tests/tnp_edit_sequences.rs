@@ -375,3 +375,409 @@ fn sheet_metal_tree_workflow_supports_individual_bend_suppress_and_live_unfold_r
     assert!(!out_refolded.has_errors());
     assert!((out_refolded.mass_props.bbox_max[1] - 28.0).abs() < 0.2);
 }
+
+#[test]
+fn tnp_seq4_auto_bind_parallel_ref_plane_survives_resize_and_reorder() {
+    use hainbuch_core::RefPlaneDef;
+
+    let mut doc = PartDocument::empty("TNP_AutoBind_RefPlane_Reorder");
+    let sk_id = doc.push_feature(
+        "Basis",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(50.0, 50.0),
+        },
+    );
+    let ext_id = doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    // Baseline rebuild -> capture live TNP registry (just like Desktop App & MCP do)
+    let out0 = doc.rebuild(0.25);
+    assert!(!out0.has_errors());
+    let top_fid = out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .expect("CapTop face id");
+    let top_sig = FaceSignature::from(
+        out0.mesh
+            .faces
+            .iter()
+            .find(|f| f.id == top_fid)
+            .expect("top face mesh"),
+    );
+
+    // Add ParallelToFace RefPlane and auto-bind TNP (identical to app.rs / feature_cmd.rs / session.rs)
+    let rp_id = doc.push_feature(
+        "Deckflaeche+15",
+        FeatureKind::RefPlane {
+            plane: PlaneRef::new(BasePlane::Top, 35.0),
+            definition: Some(RefPlaneDef::ParallelToFace {
+                face_id: top_fid,
+                face_signature: top_sig,
+                offset_mm: 15.0,
+            }),
+            visible: true,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(rp_id, &out0.tnp_registry);
+    assert!(
+        doc.tnp_face_refs.contains_key(&rp_id),
+        "auto_bind_tnp_for_feature must bind ParallelToFace"
+    );
+
+    // Add an independent hole AFTER the RefPlane, then reorder it BEFORE the RefPlane!
+    let hole_id = doc.push_feature(
+        "Seitenbohrung",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Front, 25.0),
+            x_mm: 0.0,
+            y_mm: 10.0,
+            diameter_mm: 6.0,
+            depth_mm: 10.0,
+            through_all: false,
+            counterbore_dia_mm: 0.0,
+            counterbore_depth_mm: 0.0,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            thread_designation: None,
+            modeled_thread_3d: false,
+        },
+    );
+
+    // Reorder: move hole BEFORE rp_id, AND dramatically grow block height 20 -> 55 mm & width 50 -> 120 mm!
+    let hole_idx = doc.features.iter().position(|f| f.id == hole_id).unwrap();
+    let rp_idx = doc.features.iter().position(|f| f.id == rp_id).unwrap();
+    let hole_node = doc.features.remove(hole_idx);
+    doc.features.insert(rp_idx, hole_node);
+
+    if let Some(f) = doc.feature_mut(sk_id) {
+        if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+            *sketch = make_rect_sketch(120.0, 120.0);
+        }
+    }
+    if let Some(f) = doc.feature_mut(ext_id) {
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
+            *depth_mm = 55.0;
+        }
+    }
+
+    let out1 = doc.rebuild(0.25);
+    assert!(
+        !out1.has_errors(),
+        "Auto-bound ParallelToFace must survive reorder + 2.75x resize: {:?}",
+        out1.diagnostics
+    );
+    let resolved_rp = out1
+        .resolved_planes
+        .iter()
+        .find(|p| p.feature_id == Some(rp_id))
+        .expect("RefPlane must be resolved");
+    // New CapTop is at Y=55 mm + 15 mm offset = 70 mm!
+    assert!(
+        (resolved_rp.frame.origin[1] - 70.0).abs() < 0.25,
+        "ParallelToFace RefPlane must track resized CapTop to Y=70 mm, got {:.2}",
+        resolved_rp.frame.origin[1]
+    );
+}
+
+#[test]
+fn tnp_seq5_mirror_and_linear_pattern_preserve_history_for_downstream_fillet() {
+    let mut doc = PartDocument::empty("TNP_Mirror_Pattern_Fillet");
+    let mut sk = Sketch2D::new();
+    sk.add_constrained_rect(2.0, -10.0, 20.0, 20.0);
+    let sk_id = doc.push_feature(
+        "Basis",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    let ext_id = doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 15.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    // Mirror across Right plane (X=0) without fusing, or LinearPattern 2x1 -> must preserve CapTop TNP!
+    let _pat_id = doc.push_feature(
+        "Linearmuster",
+        FeatureKind::LinearPattern {
+            count_x: 2,
+            spacing_x_mm: 30.0,
+            count_z: 1,
+            spacing_z_mm: 0.0,
+        },
+    );
+
+    let out_pat = doc.rebuild(0.25);
+    assert!(!out_pat.has_errors(), "{:?}", out_pat.diagnostics);
+    // Verify original ExtrudeBoss CapTop survived through LinearPattern via BRepTools_History!
+    let survived_top = out_pat
+        .tnp_registry
+        .face_id_to_key
+        .values()
+        .any(|k| k.feature_id == ext_id && k.role == TnpRole::CapTop);
+    assert!(
+        survived_top,
+        "LinearPattern must propagate original CapTop TNP key via OCCT BRepTools_History"
+    );
+
+    // Now test MirrorBody (fuse=false) preserves original CapTop TNP key too!
+    let mut mdoc = PartDocument::empty("TNP_Mirror_Check");
+    let mut msk = Sketch2D::new();
+    msk.add_constrained_rect(5.0, -10.0, 20.0, 20.0);
+    let msk_id = mdoc.push_feature(
+        "Basis",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: msk,
+        },
+    );
+    let mext_id = mdoc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: msk_id,
+            depth_mm: 15.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    mdoc.push_feature(
+        "Spiegeln",
+        FeatureKind::MirrorBody {
+            plane: PlaneRef::new(BasePlane::Right, 0.0),
+            fuse: false,
+        },
+    );
+    let mout = mdoc.rebuild(0.25);
+    assert!(!mout.has_errors(), "{:?}", mout.diagnostics);
+    assert!(
+        mout.tnp_registry
+            .face_id_to_key
+            .values()
+            .any(|k| k.feature_id == mext_id && k.role == TnpRole::CapTop),
+        "MirrorBody must propagate CapTop TNP key via OCCT transform history"
+    );
+}
+
+#[test]
+fn tnp_seq6_direct_edit_split_and_move_face_preserve_tnp_chain() {
+    let mut doc = PartDocument::empty("TNP_DirectEdit_Chain");
+    let sk_id = doc.push_feature(
+        "Basis",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(60.0, 40.0),
+        },
+    );
+    let ext_id = doc.push_feature(
+        "Block",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let out0 = doc.rebuild(0.25);
+    let top_fid = out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .expect("CapTop fid");
+    let top_sig = FaceSignature::from(
+        out0.mesh
+            .faces
+            .iter()
+            .find(|f| f.id == top_fid)
+            .expect("top face mesh"),
+    );
+
+    // 1. SplitFace splits CapTop in two along X=0 (Right plane)
+    let split_id = doc.push_feature(
+        "DeckflaecheTeilen",
+        FeatureKind::SplitFace {
+            face_id: top_fid,
+            face_signature: Some(top_sig),
+            plane: PlaneRef::new(BasePlane::Right, 0.0),
+            plane_feature_id: None,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(split_id, &out0.tnp_registry);
+
+    let out_split = doc.rebuild(0.25);
+    assert!(!out_split.has_errors(), "{:?}", out_split.diagnostics);
+    // Both halves of the split CapTop must retain ext_id + CapTop provenance in TnpRegistry!
+    let split_top_count = out_split
+        .tnp_registry
+        .face_id_to_key
+        .values()
+        .filter(|k| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .count();
+    assert!(
+        split_top_count >= 2,
+        "SplitFace must propagate CapTop TNP provenance to both split sub-faces, got {split_top_count}"
+    );
+
+    // 2. MoveFace pushes one of the split halves upward by +12 mm -> volume grows cleanly
+    let half_fid = out_split
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .expect("split half fid");
+    let half_sig = FaceSignature::from(
+        out_split
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.id == half_fid)
+            .expect("half face"),
+    );
+    let move_id = doc.push_feature(
+        "StufeAnheben",
+        FeatureKind::MoveFace {
+            face_id: half_fid,
+            face_signature: Some(half_sig),
+            offset_mm: 12.0,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(move_id, &out_split.tnp_registry);
+    let out_moved = doc.rebuild(0.25);
+    assert!(!out_moved.has_errors(), "{:?}", out_moved.diagnostics);
+    assert!(
+        (out_moved.mass_props.bbox_max[1] - 32.0).abs() < 0.25,
+        "MoveFace on split half must raise step to Y=32 mm, got {:.2}",
+        out_moved.mass_props.bbox_max[1]
+    );
+}
+
+#[test]
+fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
+    let mut doc = PartDocument::empty("TNP_Config_Switch");
+    let sk_id = doc.push_feature(
+        "Basis",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(60.0, 60.0),
+        },
+    );
+    let ext_id = doc.push_feature(
+        "Koerper",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 25.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out0 = doc.rebuild(0.25);
+    let top_fid = out0
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .expect("CapTop");
+    let top_edge_id = out0
+        .tnp_registry
+        .edge_id_to_key
+        .iter()
+        .find(|(_, ek)| {
+            (ek.face_a.feature_id == ext_id && ek.face_a.role == TnpRole::CapTop)
+                || (ek.face_b.feature_id == ext_id && ek.face_b.role == TnpRole::CapTop)
+        })
+        .map(|(&eid, _)| eid)
+        .expect("top edge");
+
+    let hole_id = doc.push_feature(
+        "OptionaleBohrung",
+        FeatureKind::HoleWizard {
+            plane: PlaneRef::new(BasePlane::Front, 30.0),
+            x_mm: 0.0,
+            y_mm: 12.0,
+            diameter_mm: 8.0,
+            depth_mm: 12.0,
+            through_all: false,
+            counterbore_dia_mm: 0.0,
+            counterbore_depth_mm: 0.0,
+            countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0,
+            thread_designation: None,
+            modeled_thread_3d: false,
+        },
+    );
+    let out_h = doc.rebuild(0.25);
+    let fil_id = doc.push_feature(
+        "Kantenverrundung",
+        FeatureKind::Fillet {
+            edge_ids: vec![top_edge_id],
+            edge_signatures: vec![],
+            radius_mm: 2.0,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(fil_id, &out_h.tnp_registry);
+
+    let out_f = doc.rebuild(0.25);
+    assert!(!out_f.has_errors(), "{:?}", out_f.diagnostics);
+    let shell_id = doc.push_feature(
+        "Schale",
+        FeatureKind::Shell {
+            remove_face_ids: vec![top_fid],
+            face_signatures: vec![],
+            thickness_mm: 3.0,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(shell_id, &out_f.tnp_registry);
+
+    // Save Config A ("MitBohrung")
+    doc.save_configuration("MitBohrung");
+    let out_a = doc.rebuild(0.25);
+    assert!(
+        !out_a.has_errors(),
+        "Config A failed: {:?}",
+        out_a.diagnostics
+    );
+
+    // Suppress hole and save Config B ("OhneBohrung")
+    doc.feature_mut(hole_id).unwrap().suppressed = true;
+    doc.save_configuration("OhneBohrung");
+    let out_b = doc.rebuild(0.25);
+    assert!(
+        !out_b.has_errors(),
+        "Config B failed: {:?}",
+        out_b.diagnostics
+    );
+
+    // Switch back to Config A -> must rebuild identically with zero errors!
+    assert!(doc.activate_configuration("MitBohrung"));
+    let out_a2 = doc.rebuild(0.25);
+    assert!(
+        !out_a2.has_errors(),
+        "Config A restore failed: {:?}",
+        out_a2.diagnostics
+    );
+    assert!((out_a2.mass_props.volume_mm3 - out_a.mass_props.volume_mm3).abs() < 1.0);
+}

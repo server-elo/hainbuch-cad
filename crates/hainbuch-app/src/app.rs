@@ -958,6 +958,9 @@ impl HainbuchCadApp {
                 sketch: Sketch2D::new(),
             },
         );
+        self.ctrl
+            .doc
+            .auto_bind_tnp_for_feature(id, &self.ctrl.tnp_registry);
         self.tree_state.selected_feature = Some(id);
         self.selected_plane = None;
         self.pending_cmd = None;
