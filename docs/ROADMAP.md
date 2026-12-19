@@ -256,3 +256,18 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - Live-Umschaltung des Einheitensystems (**MMGS (mm) / IPS (Inch)**), Live-Sprachumschaltung (**DE / EN**) in der Desktop-UI und **101** gestochen scharfe HiDPI-Vektor-CAD-Icons (`CadIcon`).
 - **KI-Agenten-Plattform 5.0 — 28 MCP-Tools (`hainbuch-agent`):**
   - Ausbau auf **28 typisierte MCP-Werkzeuge** mit `cad_sheet_metal` und `cad_toolbox` sowie voller Schema-Unterstützung für Blöcke 1–5 (`ellipse`/`spline`, `sketch_3d`, `text_engrave`, `thicken_surface`, `fill_patch`, Zeichnungen 2.0).
+
+---
+
+## Releases 6.0.0 – 6.2.0 – OCCT-History-TNP, Multiphysik-FEM, Engineering-Benchmark-Suite & AI-Verifikation *(Umgesetzt)*
+
+- **Release 6.0.0 – OCCT `BRepTools_History` TNP, Core-Modularisierung, ISO 286 & Multiphysik-FEM:**
+  - Durchgängige OCCT-`BRepTools_History`-Verfolgung in `occt_bridge.cpp` + `tnp.rs` über Primitives, Extrusionen, Booleans, Fillets, Chamfers, Shells, Lofts, Sweeps, Patterns und Direct-Editing inkl. 8 TNP-Edit-Sequenz-Tests (`tnp_edit_sequences.rs`).
+  - Aufteilung des `hainbuch-core`-Monolithen (`document.rs`, `eval.rs`, `naming.rs`, `history.rs`, `iso286.rs`, `diff.rs`, `fem_direct.rs`, `fem_physics.rs`), bidirektionaler Einheiten-Parser (`mm`/`cm`/`m`/`in`/Brüche), `proptest` + `criterion`-Benchmarks sowie neue MCP-Tools `cad_iso286_fit`, `cad_diff_models` und `cad_convert_sheet_metal` (31 MCP-Tools).
+- **Releases 6.0.1 – 6.1.1 – Tiefen-Audit, Live-Thermik-/Beul-FEM, Ebenen-Auto-Hide & Dead-Code-Bereinigung:**
+  - Live-Verdrahtung von 3D-Wärmeleitung (`run_thermal_analysis`) und linearem Eigenwert-Beulen (`run_buckling_analysis`) mit strenger SPD-Prüfung, Krylov-Rayleigh-Ritz-Filterung, Orphan-Node-Kompaktierung und expliziten `fixed_face_ids`/`load_face_ids` in `fem.rs` & `cad_run_fem`.
+  - Entfernung aller 5 dateiweiten `#![allow(dead_code)]`-Pragmas, Bereinigung toter Module (`feature_meta.rs`), erweiterte Web-DoS-Grenzen, deterministischer Non-Finite-Cache-Hash (`cache.rs`), XCAF-Schutzprüfungen, Ebenen-Auto-Hide-UX mit sauberem Undo/Cycling sowie Linux-OCCT-7.6-Kompatibilität.
+- **Release 6.2.0 – Industrielle Engineering-Benchmark-Suite, Sub-Mikron-`AddOptimal`-BBoxes & AI-Engineering-Verifikation (33 MCP-Tools):**
+  - Exakte B-Rep-Bounding-Boxes via `BRepBndLib::AddOptimal` in `compute_mass_properties` (eliminiert Kontrollpolygon-/Triangulations-Drift bei B-Splines und STEP-Roundtrips).
+  - Deterministische Engineering-Verifikations- & Planungs-Engine (`verify.rs`) plus **15 End-to-End-Maschinenbau-Benchmarks** (`engineering_benchmarks.rs`).
+  - Neue KI-Engineering-Werkzeuge **`cad_plan_engineering_design`** und **`cad_verify_engineering`** (**33 MCP-Tools**) + `hainbuch-cli verify`, Modul-Extraktion (`eval_profiles.rs`, `hainbuch-web/src/security.rs`) sowie automatischer CI-Doku-/Versions-Konsistenztest (`docs_consistency.rs`).

@@ -4137,7 +4137,12 @@ MassPropsResult compute_mass_props(const ShapeHandle& shape) {
         out.surface_area_mm2 = std::isfinite(sprops.Mass()) ? std::abs(sprops.Mass()) : 0.0;
 
         Bnd_Box bbox;
-        BRepBndLib::Add(shape.shape, bbox);
+        // Use exact tight B-Rep extrema (AddOptimal, ignoring stale triangulation & control-polygon hulls)
+        // so mass_properties bounding boxes are accurate to sub-micron precision before & after STEP round-trips.
+        BRepBndLib::AddOptimal(shape.shape, bbox, Standard_False, Standard_False);
+        if (bbox.IsVoid()) {
+            BRepBndLib::Add(shape.shape, bbox);
+        }
         if (!bbox.IsVoid()) {
             bbox.Get(
                 out.bbox_min_x, out.bbox_min_y, out.bbox_min_z,

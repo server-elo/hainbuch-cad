@@ -2,9 +2,11 @@
 //!
 //! Exposes:
 //! - `render`: Zero-GPU pure-Rust 3D CAD software renderer + compressed PNG/Base64 encoder (Iso, Quad, Section, SSAA, Face ID badges).
-//! - `session`: Stateful transactional CAD session implementing 21 typed agent tools with
-//!   topological query, sketch editing, 3D measurement, DFM audit, assembly solver, CAM G-code,
-//!   drawing annotations, dry-run preview, auto-rollback on error, FEM, Drawing, and STEP/IGES/STL/BREP/OBJ/glTF export.
+//! - `session`: Stateful transactional CAD session implementing 33 typed agent tools with
+//!   topological query, sketch editing, 3D measurement, DFM audit, deterministic engineering
+//!   planning & independent verification (`cad_plan_engineering_design`, `cad_verify_engineering`),
+//!   ISO 286 fits, model diffing, assembly solver, CAM G-code, drawing annotations, dry-run preview,
+//!   auto-rollback on error, Static/Thermal/Buckling/Modal FEM, Drawing, and STEP/IGES/STL/BREP/OBJ/glTF export.
 //! - `mcp`: Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over `stdio`
 //!   returning structured JSON + inline `image/png` visual feedback.
 

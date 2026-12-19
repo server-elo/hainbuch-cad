@@ -1241,6 +1241,58 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "cad_plan_engineering_design",
+            "description": "Deterministic mechanical engineering planner: validates design requirements (flange, shaft, bracket, housing, enclosure, or custom), flags missing or conflicting specifications, computes DIN/ISO engineering parameters (bolt circles, ISO 286 fits, DIN 6935 bend defaults, estimated mass/volume), and emits an ordered modeling plan plus a ready-to-use EngineeringSpec for cad_verify_engineering.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["part_name", "part_type"],
+                "properties": {
+                    "part_name": { "type": "string" },
+                    "part_type": { "type": "string", "enum": ["flange", "shaft", "bracket", "housing", "enclosure", "custom"] },
+                    "material": { "type": "string", "description": "Optional material alias (e.g. '42CrMo4', '6061', '304', 'Ti6Al4V')" },
+                    "outer_dia_mm": { "type": "number" },
+                    "bore_dia_mm": { "type": "number" },
+                    "length_or_thickness_mm": { "type": "number" },
+                    "width_mm": { "type": "number" },
+                    "depth_mm": { "type": "number" },
+                    "wall_thickness_mm": { "type": "number" },
+                    "bolt_count": { "type": "integer" },
+                    "bolt_circle_dia_mm": { "type": "number" },
+                    "bolt_hole_dia_mm": { "type": "number" },
+                    "fit_hole_zone": { "type": "string", "description": "Optional ISO 286 hole tolerance zone (e.g. 'H7')" },
+                    "fit_shaft_zone": { "type": "string", "description": "Optional ISO 286 shaft tolerance zone (e.g. 'g6')" },
+                    "max_mass_kg": { "type": "number" },
+                    "axial_load_n": { "type": "number" },
+                    "target_safety_factor": { "type": "number", "default": 1.5 }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_verify_engineering",
+            "description": "Independent, deterministic engineering verification audit of the active PartDocument: rebuilds from scratch, computes SHA-256 content fingerprint, validates B-Rep topology & watertightness (zero slivers), checks volume/mass/bounding-box tolerances, DFM wall/hole rules, optional STEP AP214 round-trip fidelity, ISO 286 fits, and optional static/thermal/buckling FEM acceptance criteria. Returns a PASS/WARN/FAIL certificate with remediation hints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "object", "description": "Optional full EngineeringSpec JSON object (e.g. directly from cad_plan_engineering_design.verification_spec)" },
+                    "target_volume_mm3": { "type": "number" },
+                    "volume_tolerance_pct": { "type": "number", "default": 1.0 },
+                    "min_volume_mm3": { "type": "number" },
+                    "max_volume_mm3": { "type": "number" },
+                    "min_mass_kg": { "type": "number" },
+                    "max_mass_kg": { "type": "number" },
+                    "expected_bbox_size_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "bbox_tolerance_mm": { "type": "number", "default": 0.5 },
+                    "min_wall_thickness_mm": { "type": "number", "default": 1.0 },
+                    "verify_step_roundtrip": { "type": "boolean", "default": false },
+                    "step_volume_tolerance_pct": { "type": "number", "default": 0.5 },
+                    "iso286_fit": { "type": "object", "description": "{ nominal_dia_mm, hole_zone, shaft_zone, expected_fit_kind? }" },
+                    "fem_static": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_safety_factor?, max_displacement_mm?, grid_resolution? }" },
+                    "fem_thermal": { "type": "object", "description": "{ cold_side?, hot_side?, cold_temp_c, hot_temp_c, conductivity_w_mk?, max_allowed_heat_flux_w_m2?, grid_resolution? }" },
+                    "fem_buckling": { "type": "object", "description": "{ fixed_side?, load_side?, force_n, min_critical_load_factor?, num_modes?, grid_resolution? }" }
+                }
+            }
+        }),
     ])
 }
 
@@ -1271,7 +1323,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 31);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 33);
 
         // 2. Create new empty part
         let r = srv
@@ -1505,10 +1557,10 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 33);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 31, "all 31 tool names must be unique");
+        assert_eq!(names.len(), 33, "all 33 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -2583,7 +2635,7 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 33);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
@@ -2593,6 +2645,8 @@ mod tests {
             "cad_iso286_fit",
             "cad_diff_models",
             "cad_convert_sheet_metal",
+            "cad_plan_engineering_design",
+            "cad_verify_engineering",
         ] {
             assert!(
                 tools.iter().any(|t| t["name"] == req_name),
@@ -2900,7 +2954,7 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 33);
         assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
 
         // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
@@ -3534,15 +3588,17 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 33);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 33);
         assert!(names.contains("cad_sheet_metal"));
         assert!(names.contains("cad_toolbox"));
         assert!(names.contains("cad_iso286_fit"));
         assert!(names.contains("cad_diff_models"));
         assert!(names.contains("cad_convert_sheet_metal"));
+        assert!(names.contains("cad_plan_engineering_design"));
+        assert!(names.contains("cad_verify_engineering"));
 
         // 2. cad_sheet_metal with 2 flanges, 2 holes, and Laser-DXF export inside workspace sandbox
         let dxf_path = tmp_dir.join("bracket_flat.dxf");

@@ -346,7 +346,7 @@ impl AgentSession {
         self.workspace_root = root;
     }
 
-    /// Returns `true` if `name` is one of the 28 official Hainbuch CAD agent tools.
+    /// Returns `true` if `name` is one of the 33 official Hainbuch CAD agent tools.
     pub fn is_known_tool(name: &str) -> bool {
         matches!(
             name,
@@ -366,6 +366,8 @@ impl AgentSession {
                 | "cad_toolbox"
                 | "cad_iso286_fit"
                 | "cad_diff_models"
+                | "cad_plan_engineering_design"
+                | "cad_verify_engineering"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
                 | "cad_measure"
@@ -518,7 +520,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 28 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 33 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -537,6 +539,8 @@ impl AgentSession {
             "cad_toolbox" => self.tool_toolbox(args),
             "cad_iso286_fit" => self.tool_iso286_fit(args),
             "cad_diff_models" => self.tool_diff_models(args),
+            "cad_plan_engineering_design" => self.tool_plan_engineering_design(args),
+            "cad_verify_engineering" => self.tool_verify_engineering(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -5999,6 +6003,75 @@ impl AgentSession {
     }
 
     // -------------------------------------------------------------------------
+    // Tool 32: cad_plan_engineering_design
+    // -------------------------------------------------------------------------
+    fn tool_plan_engineering_design(&self, args: &Value) -> ToolResult {
+        let mut req_val = args.clone();
+        if let Some(mat_str) = args.get("material").and_then(|v| v.as_str()) {
+            let Some(mat) = MaterialKind::from_str_alias(mat_str) else {
+                return ToolResult::err(
+                    format!("Unknown material alias '{mat_str}'"),
+                    json!({ "material": mat_str }),
+                );
+            };
+            if let Some(obj) = req_val.as_object_mut() {
+                obj.insert(
+                    "material".into(),
+                    serde_json::to_value(mat).unwrap_or_default(),
+                );
+            }
+        }
+        let req: hainbuch_core::verify::DesignRequirements = match serde_json::from_value(req_val) {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolResult::err(
+                    format!("Invalid design requirements payload: {e}"),
+                    json!({}),
+                );
+            }
+        };
+        let plan = hainbuch_core::verify::plan_engineering_design(&req);
+        ToolResult::ok(serde_json::to_value(&plan).unwrap_or_default())
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 33: cad_verify_engineering
+    // -------------------------------------------------------------------------
+    fn tool_verify_engineering(&self, args: &Value) -> ToolResult {
+        let spec: hainbuch_core::verify::EngineeringSpec = if let Some(spec_val) = args.get("spec")
+        {
+            match serde_json::from_value(spec_val.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ToolResult::err(format!("Invalid EngineeringSpec JSON: {e}"), json!({}))
+                }
+            }
+        } else {
+            match serde_json::from_value(args.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ToolResult::err(
+                        format!("Invalid verification parameters: {e}"),
+                        json!({}),
+                    )
+                }
+            }
+        };
+        let report =
+            hainbuch_core::verify::verify_part_engineering(&self.doc, &spec, self.deflection);
+        let passed = report.verdict != hainbuch_core::verify::CheckStatus::Fail;
+        let mut payload = serde_json::to_value(&report).unwrap_or_default();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ok".into(), json!(passed));
+        }
+        ToolResult {
+            payload,
+            image_png_base64: None,
+            is_error: false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Tool 28: cad_toolbox
     // -------------------------------------------------------------------------
     fn tool_toolbox(&mut self, args: &Value) -> ToolResult {
@@ -7854,5 +7927,82 @@ mod tests {
             "Unexpected error payload: {}",
             bad.payload
         );
+    }
+
+    #[test]
+    fn mcp_closed_loop_plan_and_independent_verify_engineering() {
+        let mut sess = AgentSession::new_empty("AI_Flange");
+        // 1. Plan engineering requirements deterministically
+        let plan_res = sess.call_tool(
+            "cad_plan_engineering_design",
+            &json!({
+                "part_name": "AI_Flange_DN100",
+                "part_type": "flange",
+                "material": "42CrMo4",
+                "outer_dia_mm": 100.0,
+                "bore_dia_mm": 36.0,
+                "length_or_thickness_mm": 16.0,
+                "bolt_count": 6,
+                "bolt_circle_dia_mm": 74.0,
+                "bolt_hole_dia_mm": 9.0,
+                "fit_hole_zone": "H7",
+                "fit_shaft_zone": "g6",
+                "max_mass_kg": 1.2
+            }),
+        );
+        assert!(!plan_res.is_error, "{}", plan_res.payload);
+        assert_eq!(plan_res.payload["ready_to_model"], true);
+        let verification_spec = plan_res.payload["verification_spec"].clone();
+
+        // 2. Model the flange using the planned parameters
+        let sk = sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "name": "FlangeProfile",
+                "plane": "top",
+                "entities": [
+                    { "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 50.0 },
+                    { "type": "circle", "cx": 0.0, "cy": 0.0, "radius": 18.0 }
+                ]
+            }),
+        );
+        assert!(!sk.is_error, "{}", sk.payload);
+        let sk_id = sk.payload["feature_id"].as_u64().unwrap();
+
+        let ext = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "extrude_boss",
+                "name": "FlangeDisc",
+                "sketch_id": sk_id,
+                "depth_mm": 16.0
+            }),
+        );
+        assert!(!ext.is_error, "{}", ext.payload);
+
+        let pat = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "circular_hole_pattern",
+                "name": "Bolts6xM8",
+                "plane": "top",
+                "offset_mm": 16.0,
+                "bolt_circle_dia_mm": 74.0,
+                "hole_dia_mm": 9.0,
+                "count": 6,
+                "depth_mm": 18.0,
+                "through_all": true
+            }),
+        );
+        assert!(!pat.is_error, "{}", pat.payload);
+
+        // 3. Independently verify the built model against the plan's EngineeringSpec
+        let ver = sess.call_tool(
+            "cad_verify_engineering",
+            &json!({ "spec": verification_spec }),
+        );
+        assert!(!ver.is_error, "{}", ver.payload);
+        assert_eq!(ver.payload["verdict"], "PASS", "{}", ver.payload);
+        assert_eq!(ver.payload["failed_count"], 0);
     }
 }

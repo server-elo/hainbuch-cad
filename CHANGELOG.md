@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.2.0] - 2026-12-19
+
+### Added
+- **Deterministic Engineering Verification & Design Planning Engine (`crates/hainbuch-core/src/verify.rs`):**
+  - Added `verify_part_engineering(doc, spec, deflection)` performing independent, from-scratch verification of rebuild health, B-Rep topology & watertightness (zero slivers), volume/mass/bounding-box tolerances, DFM wall/hole rules, closed-loop STEP AP214 round-trip fidelity, ISO 286-1:2010 fits, and optional Static / Thermal / Buckling FEM acceptance criteria, returning a SHA-256-fingerprinted `PASS`/`WARN`/`FAIL` report with actionable remediation hints.
+  - Added `plan_engineering_design(req)` for deterministic requirements validation (conflict & missing-spec detection, DIN/ISO parameter computation, modeling steps, and auto-generated `EngineeringSpec`).
+- **Industrial CAD Engineering Benchmark Corpus (`crates/hainbuch-core/tests/engineering_benchmarks.rs`):**
+  - Added 15 end-to-end mechanical engineering verification benchmarks covering DIN Flange DN110 (analytical volume + STEP round-trip), Stepped Transmission Shaft (analytical volume + CoG symmetry), Thin-Walled Shelled Enclosure, DIN 6935 Sheet-Metal Bracket + Laser-DXF, 3D B-Spline Swept Hydraulic Pipe, Conic Transition Nozzle, all 6 DIN/ISO Toolbox standards, BREP/IGES/STEP/glTF fidelity, Nested-Contour TNP Stress Resize, Analytical Multiphysics FEM (Static + Thermal + Buckling), ISO 286-1:2010 fit tables, 6-DOF Assembly + XCAF STEP, ISO 216 Drawing HLR + SHA-256 approval invalidation, closed-loop Plan->Model->Verify, and negative out-of-spec rejection.
+- **AI-Native Engineering MCP Tools & CLI (`crates/hainbuch-agent`, now 33 MCP tools):**
+  - Added `cad_plan_engineering_design` (Tool 32) and `cad_verify_engineering` (Tool 33) to `hainbuch-mcp`, plus `hainbuch-cli verify` for CI/CD and shell pipelines.
+- **Automated Release Metadata & Docs Consistency CI Guard (`crates/hainbuch-agent/tests/docs_consistency.rs`):**
+  - Enforces a single version & tool-count source of truth across `Cargo.toml`, `installer/hainbuch-cad.nsi`, `CHANGELOG.md`, `README.md`, `AGENTS.md`, `docs/AI_AGENT_GUIDE.md`, `crates/hainbuch-agent/src/lib.rs`, and `mcp::tool_definitions()`.
+
+### Fixed
+- **Sub-Micron Analytical Bounding Boxes in OpenCASCADE Kernel (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`):**
+  - Replaced loose `BRepBndLib::Add` with exact `BRepBndLib::AddOptimal(..., Standard_False, Standard_False)` in `compute_mass_properties`, eliminating control-polygon and triangulation bounding-box inflation (e.g., 5.76 mm drift on 3D B-Spline pipes and 0.21 mm on flanges reduced to `0.0000 mm` across STEP round-trips).
+
+### Refactored
+- **Targeted Codebase Modularization:**
+  - Extracted Web API DoS caps & path sandboxing from `crates/hainbuch-web/src/main.rs` into `crates/hainbuch-web/src/security.rs` with dedicated unit tests.
+  - Extracted 2D profile polygonization, even-odd containment nesting, TNP-preserving nested extrusion, and sweep spine extension from `crates/hainbuch-core/src/eval.rs` into `crates/hainbuch-core/src/eval_profiles.rs`.
+
+---
+
 ## [v6.1.1] - 2026-12-19
 
 ### Fixed

@@ -10,6 +10,7 @@ pub mod diff;
 pub mod document;
 pub mod drawing;
 pub mod eval;
+pub(crate) mod eval_profiles;
 pub mod featureworks;
 pub mod fem;
 pub mod fem_direct;
@@ -26,6 +27,7 @@ pub mod surfacing;
 pub mod threads;
 pub mod tnp;
 pub mod toolbox;
+pub mod verify;
 
 pub use document::{
     import_cad_file, BooleanOp, FeatureKind, FeatureNode, PartConfiguration, PartDocument,

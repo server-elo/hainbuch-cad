@@ -7,6 +7,7 @@
 //!   hainbuch-cli render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
+//!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
@@ -61,6 +62,7 @@ fn print_usage() {
            render <file.hcad|.hcproj> <out.png> [--preset quad|iso|front|top|right|section_z|section_x] [--width 960] [--height 720] [--annotate-ids] [--no-ssaa]\n  \
            export <file.hcad|.hcproj> <out.step|.iges|.stl|.brep|.obj|.gltf>\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
+           verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
@@ -458,6 +460,43 @@ fn main() -> ExitCode {
                 is_error: any_err,
             };
             print_result(&summary)
+        }
+        "verify" => {
+            let Some(file) = args.get(1) else {
+                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--max-mass-kg KG]");
+                return ExitCode::FAILURE;
+            };
+            let mut sess = match open_session(file) {
+                Ok(s) => s,
+                Err(e) => return print_result(&e),
+            };
+            let mut v_args = json!({
+                "verify_step_roundtrip": has_flag(&args, "--step-roundtrip"),
+            });
+            if let Some(mw) = flag_val(&args, "--min-wall").and_then(|s| s.parse::<f64>().ok()) {
+                v_args["min_wall_thickness_mm"] = json!(mw);
+            }
+            if let Some(tv) = flag_val(&args, "--target-vol").and_then(|s| s.parse::<f64>().ok()) {
+                v_args["target_volume_mm3"] = json!(tv);
+            }
+            if let Some(vt) = flag_val(&args, "--vol-tol-pct").and_then(|s| s.parse::<f64>().ok()) {
+                v_args["volume_tolerance_pct"] = json!(vt);
+            }
+            if let Some(mm) = flag_val(&args, "--max-mass-kg").and_then(|s| s.parse::<f64>().ok()) {
+                v_args["max_mass_kg"] = json!(mm);
+            }
+            let res = sess.call_tool("cad_verify_engineering", &v_args);
+            let exit_fail =
+                res.is_error || res.payload.get("ok").and_then(|v| v.as_bool()) == Some(false);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res.payload).unwrap_or_else(|_| "{}".into())
+            );
+            if exit_fail {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         other => {
             eprintln!("Unknown subcommand '{other}'. Run `hainbuch-cli --help`.");

@@ -1,7 +1,14 @@
+mod security;
+use security::{
+    collect_assembly_external_paths, collect_part_external_paths, validate_assembly_dos_caps,
+    validate_assembly_external_paths, validate_part_dos_caps, validate_part_external_paths,
+    validate_sketch2d_dos_caps,
+};
+
 use hainbuch_core::{
     assembly::{
         bom_to_csv, AssemblyBuildOutput, AssemblyCollision, AssemblyDocument, BomItem,
-        ComponentRenderData, ComponentSource,
+        ComponentRenderData,
     },
     cam::{generate_cam_program, CamConfig, CamResult},
     drawing::{
@@ -284,200 +291,6 @@ struct ServerState {
     last_drawing: Option<DrawingOutput>,
     last_cam: Option<CamResult>,
     import_temp_dirs: Vec<PrivateTempDir>,
-}
-
-fn collect_part_external_paths(doc: &PartDocument, out: &mut HashSet<PathBuf>) {
-    for feat in &doc.features {
-        if let FeatureKind::ImportedStep { path } = &feat.kind {
-            out.insert(path.clone());
-        }
-    }
-}
-
-fn collect_assembly_external_paths(asm: &AssemblyDocument, out: &mut HashSet<PathBuf>) {
-    for comp in &asm.components {
-        match &comp.source {
-            ComponentSource::StepFile { path } => {
-                out.insert(path.clone());
-            }
-            ComponentSource::EmbeddedPart(part) => {
-                collect_part_external_paths(part, out);
-            }
-            ComponentSource::SubAssembly(sub) => {
-                collect_assembly_external_paths(sub, out);
-            }
-        }
-    }
-}
-
-fn is_external_cad_path_allowed(
-    candidate: &Path,
-    existing_allowed: &HashSet<PathBuf>,
-    import_temp_dirs: &[PrivateTempDir],
-) -> bool {
-    if existing_allowed.contains(candidate) {
-        return true;
-    }
-    if candidate.as_os_str().is_empty() {
-        return false;
-    }
-    let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
-        return false;
-    };
-    if !canon_candidate.is_file() {
-        return false;
-    }
-    import_temp_dirs.iter().any(|dir| {
-        std::fs::canonicalize(dir.path()).is_ok_and(|canon_dir| {
-            canon_candidate.starts_with(&canon_dir) && canon_candidate != canon_dir
-        })
-    })
-}
-
-fn validate_sketch2d_dos_caps(sketch: &Sketch2D) -> Result<(), String> {
-    if sketch.entities.len() > 512 {
-        return Err("Sketch exceeds maximum entity count (512)".into());
-    }
-    if sketch.constraints.len() > 1024 {
-        return Err("Sketch exceeds maximum constraint count (1024)".into());
-    }
-    for ent in &sketch.entities {
-        if let hainbuch_sketch::SketchEntity::Spline { control_points, .. } = ent {
-            if control_points.len() > 512 {
-                return Err("Spline exceeds maximum control point limit (512)".into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
-    if doc.features.len() > 256 {
-        return Err("PartDocument exceeds maximum allowed feature count (256)".into());
-    }
-    for feat in &doc.features {
-        match &feat.kind {
-            FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
-                validate_sketch2d_dos_caps(sketch)?;
-            }
-            FeatureKind::Sketch3D { sketch } => {
-                if sketch.entities.len() > 256 {
-                    return Err("Sketch3D exceeds maximum entity count (256)".into());
-                }
-                for ent in &sketch.entities {
-                    if let hainbuch_sketch::Sketch3DEntity::Spline3D { points, .. } = ent {
-                        if points.len() > 512 {
-                            return Err(
-                                "Sketch3D Spline3D exceeds maximum point limit (512)".into()
-                            );
-                        }
-                    }
-                }
-            }
-            FeatureKind::SweepProfile { spine_points, .. }
-            | FeatureKind::SweepPipe { spine_points, .. }
-                if spine_points.len() > 512 =>
-            {
-                return Err("Sweep spine exceeds maximum point limit (512)".into());
-            }
-            FeatureKind::LinearPattern {
-                count_x, count_z, ..
-            } if *count_x > 64 || *count_z > 64 || (*count_x as u64) * (*count_z as u64) > 256 => {
-                return Err(
-                    "LinearPattern exceeds maximum instance limit (64 per axis, 256 total)".into(),
-                );
-            }
-            FeatureKind::CircularBodyPattern { count, .. }
-            | FeatureKind::CircularHolePattern { count, .. }
-                if *count > 128 =>
-            {
-                return Err("Circular pattern exceeds maximum count (128)".into());
-            }
-            FeatureKind::SheetMetal { part } => {
-                if part.holes.len() > 512 {
-                    return Err("SheetMetal exceeds maximum hole count (512)".into());
-                }
-                if part.flanges.len() > 64 {
-                    return Err("SheetMetal exceeds maximum flange count (64)".into());
-                }
-            }
-            FeatureKind::FillPatch { boundary_3d, .. } if boundary_3d.len() > 512 => {
-                return Err("FillPatch exceeds maximum boundary point limit (512)".into());
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), String> {
-    if asm.components.len() > 128 {
-        return Err("Assembly exceeds maximum component count (128)".into());
-    }
-    if asm.mates.len() > 256 {
-        return Err("Assembly exceeds maximum mate count (256)".into());
-    }
-    for c in &asm.components {
-        match &c.source {
-            ComponentSource::EmbeddedPart(doc) => validate_part_dos_caps(doc)?,
-            ComponentSource::SubAssembly(sub) => validate_assembly_dos_caps(sub)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn validate_part_external_paths(doc: &PartDocument, st: &ServerState) -> Result<(), PathBuf> {
-    let mut existing = HashSet::new();
-    collect_part_external_paths(&st.doc, &mut existing);
-    for feat in &doc.features {
-        if let FeatureKind::ImportedStep { path } = &feat.kind {
-            if !is_external_cad_path_allowed(path, &existing, &st.import_temp_dirs) {
-                return Err(path.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_assembly_external_paths(
-    asm: &AssemblyDocument,
-    st: &ServerState,
-) -> Result<(), PathBuf> {
-    let mut existing = HashSet::new();
-    collect_assembly_external_paths(&st.assembly, &mut existing);
-    collect_part_external_paths(&st.doc, &mut existing);
-
-    fn check_asm(
-        asm: &AssemblyDocument,
-        existing: &HashSet<PathBuf>,
-        temp_dirs: &[PrivateTempDir],
-    ) -> Result<(), PathBuf> {
-        for comp in &asm.components {
-            match &comp.source {
-                ComponentSource::StepFile { path } => {
-                    if !is_external_cad_path_allowed(path, existing, temp_dirs) {
-                        return Err(path.clone());
-                    }
-                }
-                ComponentSource::EmbeddedPart(part) => {
-                    for feat in &part.features {
-                        if let FeatureKind::ImportedStep { path } = &feat.kind {
-                            if !is_external_cad_path_allowed(path, existing, temp_dirs) {
-                                return Err(path.clone());
-                            }
-                        }
-                    }
-                }
-                ComponentSource::SubAssembly(sub) => {
-                    check_asm(sub, existing, temp_dirs)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    check_asm(asm, &existing, &st.import_temp_dirs)
 }
 
 fn send_forbidden_step_path(stream: &mut TcpStream, cors_origin: &str) {

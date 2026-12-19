@@ -1,11 +1,11 @@
 # Hainbuch CAD — AI-Agent Integration Guide (`hainbuch-mcp` & `hainbuch-cli`)
 
-Ab **Version 5.0.0** ist Hainbuch CAD vollständig für KI-Agenten (Antigravity, Claude Code / Claude Desktop, Cursor, OpenCode, Codex und eigene Automations-Pipelines) optimiert — inklusive **Skizzierer 2.0** (analytische 2D-Ellipsen, offene/geschlossene 2D-B-Splines, `Sketch3D` & $C^2$-3D-B-Spline-Sweeps), **DIN-6935-Blechkonstruktion** mit exakter 2D-Abwicklung & mehrlagigem Laser-DXF (`cad_sheet_metal`), **Technischen Zeichnungen 2.0** (ISO 216 `A4`–`A0` Quer-/Hochformat, Einzelheits- & Hilfsansichten, automatische Bohrungstabelle & alle **12 ISO-GPS/GD&T-Symbole**), **Baugruppen 2.0 & DIN/ISO-Normteil-Toolbox** (`DIN 912`, `DIN 933`, `DIN 934`, `DIN 125`, `DIN 7`, `DIN 625` via `cad_toolbox`), **3D-Textgravur/-prägung** (`text_engrave`), **Flächen-Tools** (`thicken_surface`, `fill_patch`), OpenCASCADE Boolean Engine 2.0 mit 4-stufiger Selbstheilung, industrieller Direktbearbeitung (`DeleteFace` / `MoveFace` / `SplitFace` / `DeepHeal`), STEP/IGES/STL/BREP-Import & STEP/IGES/STL/BREP/OBJ/glTF-2.0-Export, automatischer B-Rep-Feature-Erkennung, CSV-Konfigurationstabellen, DIN/ISO-Norm-Konstruktionsbibliothek, Skizzen-Diagnose Auto-Repair, 3D-Kantenübernahme (Convert Entities), FEM-Modalanalyse (Eigenfrequenzen in Hz) und Mehrframe-Kinematik-Bewegungsstudien.
+Ab **Version v6.2.0** ist Hainbuch CAD vollständig für KI-Agenten (Antigravity, Claude Code / Claude Desktop, Cursor, OpenCode, Codex und eigene Automations-Pipelines) optimiert — inklusive OCCT-`BRepTools_History`-Topological-Naming, exakter `BRepBndLib::AddOptimal`-Geometrie-Bounding-Boxes, deterministischer Engineering-Planung & -Verifikation (`cad_plan_engineering_design`, `cad_verify_engineering`), **Skizzierer 2.0** (analytische 2D-Ellipsen, offene/geschlossene 2D-B-Splines, `Sketch3D` & $C^2$-3D-B-Spline-Sweeps), **DIN-6935-Blechkonstruktion** & B-Rep-zu-Blech-Konverter (`cad_sheet_metal`, `cad_convert_sheet_metal`), **ISO-286-1:2010-Passungsrechner** (`cad_iso286_fit`), Modell-Revisionsvergleich (`cad_diff_models`), **Technischen Zeichnungen 2.0** (ISO 216 `A4`–`A0`, Einzelheits-/Hilfsansichten, Bohrungstabelle & alle **12 ISO-GPS/GD&T-Symbole**), **Baugruppen 2.0 & DIN/ISO-Normteil-Toolbox** (`cad_toolbox`), Live-3D-Thermik-/Beul-/Statik-/Modal-FEM, Direktbearbeitung (`DeleteFace` / `MoveFace` / `SplitFace` / `DeepHeal`) und STEP/IGES/STL/BREP/OBJ/glTF-2.0-I/O.
 
 Statt UI-Klicks zu simulieren, steuern KI-Agenten direkt den nativen **OpenCASCADE B-Rep-Kern** über:
 
-1. **`hainbuch-mcp`** — Offizieller **Model Context Protocol (MCP `2024-11-05`)** JSON-RPC-2.0-Server über `stdio` mit **28 typisierten CAD-Werkzeugen**, Topologie-Abfrage, DIN-6935-Blechkonstruktion & Laser-DXF-Abwicklung, parametrischer DIN/ISO-Normteil-Toolbox, Direktbearbeitung & Deep-Healing, B-Rep-Feature-Erkennung & Geometrieprüfung, CSV-Design-Tables, exakter B-Rep-Messung, DFM-Prüfung, Baugruppen-/Kinematik-/CAM-/FEM-Statik-&-Modalanalyse-Pipeline, Multi-Format-Export (`step|iges|stl|brep|obj|gltf`), Dry-Run/Auto-Rollback-Schutz und **eingebettetem Zero-GPU 3D-PNG-Renderer** (`image/png` mit DEFLATE-Kompression, 2× SSAA und `F<id>`-Flächen-Badges).
-2. **`hainbuch-cli`** — Headless `--json`-Kommandozeile (`new`, `inspect`, `topology`, `render`, `export`, `dfm`, `featureworks`, `cam`, `fem`, `modal`, `drawing`, `heal`, `direct-edit`, `batch`) für Shell-Agenten, Batch-Skripte und CI/CD-Pipelines.
+1. **`hainbuch-mcp`** — Offizieller **Model Context Protocol (MCP `2024-11-05`)** JSON-RPC-2.0-Server über `stdio` mit **33 typisierten CAD-Werkzeugen**, deterministischer Engineering-Planung & unabhängiger Verifikation, Topologie-Abfrage, DIN-6935-Blechkonstruktion, ISO-286-Passungen, Modell-Diff, parametrischer DIN/ISO-Normteil-Toolbox, Direktbearbeitung & Deep-Healing, B-Rep-Feature-Erkennung, CSV-Design-Tables, exakter B-Rep-Messung, DFM-Prüfung, Baugruppen-/Kinematik-/CAM-/FEM-Statik-/Thermik-/Beul-/Modal-Pipeline, Multi-Format-Export (`step|iges|stl|brep|obj|gltf`), Dry-Run/Auto-Rollback-Schutz und **eingebettetem Zero-GPU 3D-PNG-Renderer** (`image/png` mit DEFLATE-Kompression, 2× SSAA und `F<id>`-Flächen-Badges).
+2. **`hainbuch-cli`** — Headless `--json`-Kommandozeile (`new`, `inspect`, `topology`, `render`, `export`, `dfm`, `verify`, `featureworks`, `cam`, `fem`, `modal`, `drawing`, `heal`, `direct-edit`, `batch`) für Shell-Agenten, Batch-Skripte und CI/CD-Pipelines.
 
 ---
 
@@ -49,7 +49,7 @@ Optionale Startparameter für `hainbuch-mcp`:
 
 ---
 
-## 2. Alle 28 MCP-Werkzeuge
+## 2. Alle 33 MCP-Werkzeuge
 
 | Tool | Zweck |
 | --- | --- |
@@ -73,7 +73,7 @@ Optionale Startparameter für `hainbuch-mcp`:
 | `cad_dfm_check` | Automatisierte Fertigungsprüfung (DFM): Rohteil-Bounding-Box, Buy-to-Fly-Verhältnis, Zerspanungsanteil, interne Bohrungen/Radien, `detected_threads` & `detected_knurls`, Dünnwand-/Tiefloch-/Kleinradius-Risiken, DFM-Score & Handlungsempfehlungen |
 | `cad_featureworks` | Automatische STEP/B-Rep-Feature-Erkennung (Bohrungen, Gewinde, Verrundungen, Fasen, Taschen/Nuten) kombiniert mit detaillierter OCCT-Geometrieprüfung (`validate_geometry_report`: offene Schalen, kurze Kanten `< 0,05 mm`, Sliver-Flächen `< 0,05 mm²`) |
 | `cad_design_table` | CSV-Konfigurationstabellen (`export_csv`, `import_csv`, `activate`, `list`) inkl. Parameter-Overrides, `$MATERIAL` und `$SUPPRESS:<FeatureName>` |
-| `cad_run_fem` | Linear-statische 3D-FEM (`auto`, `tet4`, `tet10` quadratische 10-Knoten-Tetraeder via Gmsh, `hex8`) mit optionalen B-Rep-Flächen-Randbedingungen (`fixed_face_ids`, `load_face_ids`), Spannungstensor-Mittelung, Gleichgewichtsprüfung & Sicherheitsfaktor |
+| `cad_run_fem` | 3D-FEM-Multiphysik (`analysis_type: "static" | "thermal" | "buckling"`, `mesher: auto|tet4|tet10|hex8`) mit optionalen B-Rep-Flächen-Randbedingungen (`fixed_face_ids`, `load_face_ids`), Direct Sparse $LDL^T$ SPD-Solver, 3D-Wärmeleitung (`hot_temp_c`, `cold_temp_c`, `conductivity_w_mk`) und linearem Eigenwert-Beulen (`num_modes`) |
 | `cad_modal_analysis` | Linear-elastische 3D-Modalanalyse (`K u = ω² M u`, `num_modes: 1..6`, `tet10`/`tet4`/`hex8`) zur Berechnung geordneter Eigenfrequenzen (`frequency_hz`, `omega_rad_s`) |
 | `cad_assembly_run` | 6-DOF-Baugruppen-Solver (`sample_chuck`, `custom`, `open`, `inspect`) mit globaler Nullraum-DOF-Prüfung, `mate_diagnostics` (Ursache & Lösungsvorschlag), AABB-Broadphase + OCCT-Kollisionsprüfung, rekursiver Stückliste (BOM), Gesamtmasse/Schwerpunkt, `.hcasm`-Export & unexplodiertem Compound-STEP |
 | `cad_motion_study` | Mehrframe-Kinematik-Bewegungsstudie (`rotate_deg` / `translate_mm` entlang beliebiger 3D-Achse) mit exakter OCCT-Kollisions- & Mindestabstandsprüfung pro Frame |
@@ -81,6 +81,11 @@ Optionale Startparameter für `hainbuch-mcp`:
 | `cad_drawing_annotate` | ISO-216-Blattformat (`sheet_size: A4|A3|A2|A1|A0`, `orientation: landscape|portrait`), automatische Bohrungstabelle (`show_hole_table`), Einzelheitsansichten (`detail_views`), Hilfsansichten (`auxiliary_views`), manuelle Fertigungsmaße (`manual_dimensions`), Bezugsbuchstaben (`datum_tags`) und alle **12 ISO-GPS-/GD&T-Symbole** (`straightness`, `flatness`, `circularity`, `cylindricity`, `profile_line`, `profile_surface`, `parallelism`, `perpendicularity`, `angularity`, `position`, `concentricity`, `runout`) auf dem aktiven `DrawingDocument` anlegen (inkl. SHA-256-Fingerabdruck-Status) |
 | `cad_generate_drawing` | Technische 2D-Zeichnung mit OpenCASCADE-HLR, ISO-216-Formaten (`A4`–`A0`, `orientation: landscape|portrait`), Einzelheitsansichten (`detail_views`), Hilfsansichten (`auxiliary_views`), automatischer Bohrungstabelle (`show_hole_table`), DIN-ISO-6410-1-3/4-Gewindekreisen, DIN-82-Rändel-Callouts, skalierungsunabhängigem Halbschnitt & 45°-Schraffur sowie voller Parität für Maße/Datums/alle 12 GD&T-Symbole/BOM/Ballons als `svg`, `pdf` oder `dxf` |
 | `cad_export` | Multi-Format-Export als `step` (ISO 10303), `iges`, `stl`, `brep`, `obj` (Wavefront Mesh) oder `gltf` (eigenständiges glTF 2.0 inkl. eingebettetem Base64-Binärpuffer & PBR-Material) mit SHA-256-Geometrie-Fingerabdruck |
+| `cad_iso286_fit` | Exakte ISO-286-1:2010-Passungsberechnung (`nominal_dia_mm`, `hole_zone`, `shaft_zone`) mit Spiel-/Übergangs-/Übermaßpassung und Zeichnungs-Callout |
+| `cad_diff_models` | Parametrischer & geometrischer Revisionsvergleich gegen `compare_path` (`.hcad`) oder inline `compare_doc` (Volumen-, Masse-, Bounding-Box-, Feature- & Topologie-Delta) |
+| `cad_convert_sheet_metal` | Konvertiert einen aktiven 3D-B-Rep-Körper (inkl. importierter STEP-/IGES-Bleche) automatisch in ein parametrisches DIN-6935-`SheetMetalPart` mit optionalem Laser-DXF-Export |
+| `cad_plan_engineering_design` | Deterministischer Engineering-Planer: prüft Anforderungen (`flange`, `shaft`, `bracket`, `housing`, `enclosure`, `custom`), meldet fehlende oder widersprüchliche Maße, berechnet DIN/ISO-Standardwerte und erzeugt ein fertiges `EngineeringSpec` |
+| `cad_verify_engineering` | Unabhängige deterministische Engineering-Verifikation des aktiven Modells (Rebuild, B-Rep-Prüfung, Volumen/Masse/Bounding-Box, DFM, optionaler STEP-Roundtrip, ISO 286 & Statik-/Thermik-/Beul-FEM) mit SHA-256-Fingerabdruck, `PASS`/`WARN`/`FAIL`-Urteil und Korrekturhinweisen |
 
 ---
 
@@ -110,8 +115,9 @@ hainbuch-cli render flansch.hcad preview_quad.png --preset quad --width 960 --he
 hainbuch-cli render flansch.hcad preview_fast.png --preset iso --no-ssaa
 hainbuch-cli render flansch.hcad preview_section.png --preset section_z
 
-# Automatisierte DFM-Fertigungsprüfung & B-Rep-Feature-Erkennung (JSON)
+# Automatisierte DFM-Fertigungsprüfung, Engineering-Verifikation & B-Rep-Feature-Erkennung (JSON)
 hainbuch-cli dfm flansch.hcad
+hainbuch-cli verify flansch.hcad --step-roundtrip
 hainbuch-cli featureworks flansch.hcad
 
 # B-Rep-Tiefenheilung & industrielle Direktbearbeitung

@@ -1,0 +1,780 @@
+//! Industrial CAD Engineering Benchmark & Verification Suite for Hainbuch CAD.
+//!
+//! Each benchmark validates a real mechanical engineering component or workflow against
+//! analytical formulas, B-Rep topology validity, STEP/BREP/IGES/glTF round-trip fidelity,
+//! TNP edit stability, DIN 6935 sheet-metal unfolding, ISO 286 fits, analytical FEM,
+//! 6-DOF assembly solving, or ISO 216 drawing approval integrity.
+
+use hainbuch_core::assembly::AssemblyDocument;
+use hainbuch_core::drawing::{
+    compute_part_model_fingerprint, generate_drawing, render_drawing_svg, DrawingDocument,
+};
+use hainbuch_core::fem::{BoundarySide, FemConfig, FemStatus};
+use hainbuch_core::iso286::{evaluate_fit_pair, FitType};
+use hainbuch_core::sheet_metal::{
+    compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, SheetMetalPart,
+};
+use hainbuch_core::tnp::TnpRole;
+use hainbuch_core::toolbox::{generate_toolbox_part_document, ToolboxSpec};
+use hainbuch_core::verify::{
+    plan_engineering_design, verify_part_engineering, CheckStatus, DesignRequirements,
+    EngineeringSpec, FemBucklingRequirement, FemStaticRequirement, FemThermalRequirement,
+    Iso286FitRequirement,
+};
+use hainbuch_core::{BasePlane, FeatureKind, MaterialKind, PartDocument, PlaneRef};
+use hainbuch_kernel::BrepSolid;
+use hainbuch_sketch::{Sketch2D, Sketch3D, Sketch3DEntity};
+use std::f64::consts::FRAC_PI_4;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BENCH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_bench_file(ext: &str) -> std::path::PathBuf {
+    let seq = BENCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "hainbuch_eng_bench_{}_{}.{}",
+        std::process::id(),
+        seq,
+        ext
+    ))
+}
+
+/// Benchmark 1: DIN Flange DN110 (8 mounting bolts + central bore + chamfers) vs analytical volume.
+#[test]
+fn bench01_din_flange_dn110_analytical_volume_and_step_roundtrip() {
+    let od = 110.0_f64;
+    let id = 42.0_f64;
+    let t = 18.0_f64;
+    let bcd = 84.0_f64;
+    let bolt_d = 9.0_f64;
+    let n_bolts = 8_u32;
+
+    let mut doc = PartDocument::empty("Bench_Flange_DN110");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_circle(0.0, 0.0, od * 0.5, false);
+    sk.add_circle(0.0, 0.0, id * 0.5, false);
+    let sk_id = doc.push_feature(
+        "FlangeProfile",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "FlangeDisc",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: t,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    doc.push_feature(
+        "BoltCircle8xM8",
+        FeatureKind::CircularHolePattern {
+            plane: PlaneRef::new(BasePlane::Top, t),
+            bolt_circle_dia_mm: bcd,
+            hole_dia_mm: bolt_d,
+            count: n_bolts,
+            start_angle_deg: 0.0,
+            depth_mm: t + 2.0,
+            through_all: true,
+        },
+    );
+
+    let analytical_vol =
+        FRAC_PI_4 * (od * od - id * id) * t - (n_bolts as f64) * FRAC_PI_4 * bolt_d * bolt_d * t;
+    let spec = EngineeringSpec {
+        target_volume_mm3: Some(analytical_vol),
+        volume_tolerance_pct: 0.25,
+        expected_bbox_size_mm: Some([od, t, od]),
+        bbox_tolerance_mm: 0.25,
+        min_faces: Some(12),
+        verify_step_roundtrip: true,
+        iso286_fit: Some(Iso286FitRequirement {
+            nominal_dia_mm: id,
+            hole_zone: "H7".into(),
+            shaft_zone: "g6".into(),
+            expected_fit_kind: Some("clearance".into()),
+        }),
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 2: Stepped Transmission Shaft (3-step revolve + shoulder fillet) vs analytical volume.
+#[test]
+fn bench02_stepped_transmission_shaft_analytical_volume_and_symmetry() {
+    // 3 coaxial steps along Y:
+    // Step 1: r=15 mm, y in [0, 30]
+    // Step 2: r=22 mm, y in [30, 80]
+    // Step 3: r=12 mm, y in [80, 120]
+    let mut doc = PartDocument::empty("Bench_SteppedShaft");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    let pts = [
+        (0.0, 0.0),
+        (15.0, 0.0),
+        (15.0, 30.0),
+        (22.0, 30.0),
+        (22.0, 80.0),
+        (12.0, 80.0),
+        (12.0, 120.0),
+        (0.0, 120.0),
+    ];
+    let pt_ids: Vec<_> = pts
+        .iter()
+        .map(|&(x, y)| sk.add_point(x, y, false))
+        .collect();
+    for i in 0..pt_ids.len() {
+        sk.add_line(pt_ids[i], pt_ids[(i + 1) % pt_ids.len()], false);
+    }
+    let sk_id = doc.push_feature(
+        "ShaftHalfProfile",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Front, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "ShaftRevolve",
+        FeatureKind::RevolveBoss {
+            sketch_id: sk_id,
+            angle_deg: 360.0,
+        },
+    );
+
+    let analytical_vol = std::f64::consts::PI
+        * (15.0_f64.powi(2) * 30.0 + 22.0_f64.powi(2) * 50.0 + 12.0_f64.powi(2) * 40.0);
+    let spec = EngineeringSpec {
+        target_volume_mm3: Some(analytical_vol),
+        volume_tolerance_pct: 0.25,
+        expected_bbox_size_mm: Some([44.0, 120.0, 44.0]),
+        bbox_tolerance_mm: 0.25,
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+
+    // Axisymmetric shaft center of mass must sit on the Y axis (|cx| < 0.05, |cz| < 0.05)
+    let out = doc.rebuild(0.3);
+    assert!(out.mass_props.center_of_mass[0].abs() < 0.05);
+    assert!(out.mass_props.center_of_mass[2].abs() < 0.05);
+}
+
+/// Benchmark 3: Thin-Walled Cast Enclosure (box + vertical fillets + inward Shell + mounting bore).
+#[test]
+fn bench03_thin_walled_enclosure_shell_and_vertical_fillets() {
+    let mut doc = PartDocument::empty("Bench_Enclosure");
+    doc.material = MaterialKind::Aluminum6061;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-50.0, -35.0, 100.0, 70.0, false);
+    let sk_id = doc.push_feature(
+        "BaseFootprint",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    let ext_id = doc.push_feature(
+        "HousingBlock",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 45.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out1 = doc.rebuild(0.3);
+    assert!(!out1.has_errors());
+
+    // Select all 4 vertical Side-Side edges (orthogonal to CapTop -> clean OCCT 7.6 & 7.9 Shell)
+    let mut vert_edges: Vec<u32> = out1
+        .tnp_registry
+        .edge_id_to_key
+        .iter()
+        .filter(|(_, ek)| {
+            ek.face_a.feature_id == ext_id
+                && ek.face_b.feature_id == ext_id
+                && ek.face_a.role == TnpRole::Side
+                && ek.face_b.role == TnpRole::Side
+        })
+        .map(|(&eid, _)| eid)
+        .collect();
+    vert_edges.sort_unstable();
+    assert_eq!(vert_edges.len(), 4);
+
+    let fil_id = doc.push_feature(
+        "CornerFillets",
+        FeatureKind::Fillet {
+            edge_ids: vert_edges,
+            edge_signatures: vec![],
+            radius_mm: 6.0,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(fil_id, &out1.tnp_registry);
+
+    let out2 = doc.rebuild(0.3);
+    assert!(!out2.has_errors(), "{:?}", out2.diagnostics);
+    let mut top_faces: Vec<u32> = out2
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .filter(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .collect();
+    top_faces.sort_unstable();
+    let top_fid = *top_faces.first().expect("CapTop face");
+
+    let sh_id = doc.push_feature(
+        "WallShell3mm",
+        FeatureKind::Shell {
+            remove_face_ids: vec![top_fid],
+            face_signatures: vec![],
+            thickness_mm: 3.0,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(sh_id, &out2.tnp_registry);
+
+    let spec = EngineeringSpec {
+        min_volume_mm3: Some(50_000.0),
+        max_volume_mm3: Some(120_000.0),
+        expected_bbox_size_mm: Some([100.0, 45.0, 70.0]),
+        bbox_tolerance_mm: 0.5,
+        min_wall_thickness_mm: 2.0,
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 4: Bent Sheet-Metal Bracket (DIN 6935 bend allowance + flat-pattern Laser-DXF + 3D solid).
+#[test]
+fn bench04_din6935_sheet_metal_bracket_flat_pattern_and_3d_solid() {
+    let sm = SheetMetalPart::sample_bracket();
+    let fp = compute_flat_pattern(&sm).expect("flat pattern must compute cleanly");
+    assert!(fp.flat_width_mm > sm.base_width_mm);
+    assert!(fp.flat_height_mm >= sm.base_depth_mm);
+    assert!(!fp.bend_lines.is_empty());
+
+    let dxf = export_flat_pattern_dxf(&fp);
+    for layer in [
+        "CUT_OUTER",
+        "CUT_HOLES",
+        "BEND_UP",
+        "BEND_DOWN",
+        "BEND_TEXT",
+    ] {
+        assert!(dxf.contains(layer), "Laser-DXF missing layer {layer}");
+    }
+    let svg = export_flat_pattern_svg(&fp);
+    assert!(svg.contains("<svg") && svg.contains("</svg>"));
+
+    let mut doc = PartDocument::empty("Bench_SheetMetalBracket");
+    doc.add_sheet_metal("Bracket3D", sm);
+    let spec = EngineeringSpec {
+        min_volume_mm3: Some(5_000.0),
+        verify_step_roundtrip: true,
+        min_wall_thickness_mm: 1.0,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 5: 3D Swept Hydraulic Pipe (`Sketch3D` C2 B-Spline + `SweepPipe`).
+#[test]
+fn bench05_3d_bspline_swept_hydraulic_pipe() {
+    let mut doc = PartDocument::empty("Bench_HydraulicPipe");
+    let mut sk3d = Sketch3D::new();
+    sk3d.entities.push(Sketch3DEntity::Spline3D {
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 35.0, 0.0],
+            [25.0, 65.0, 15.0],
+            [60.0, 80.0, 20.0],
+        ],
+        closed: false,
+        construction: false,
+    });
+    let sk3_id = doc.add_sketch_3d("PipeCenterline", sk3d);
+    doc.push_feature(
+        "PipeSweep",
+        FeatureKind::SweepPipe {
+            spine_points: vec![],
+            spine_sketch_3d_id: Some(sk3_id),
+            outer_dia_mm: 16.0,
+            wall_mm: 2.5,
+            cut: false,
+        },
+    );
+    let spec = EngineeringSpec {
+        min_volume_mm3: Some(5_000.0),
+        max_volume_mm3: Some(40_000.0),
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.35);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 6: Conic Transition Nozzle (`LoftConic`).
+#[test]
+fn bench06_conic_transition_duct_loft() {
+    let mut doc = PartDocument::empty("Bench_ConicNozzle");
+    doc.push_feature(
+        "NozzleLoft",
+        FeatureKind::LoftConic {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            bottom_dia_mm: 80.0,
+            mid_dia_mm: 60.0,
+            top_dia_mm: 40.0,
+            height_mm: 70.0,
+            ruled: false,
+        },
+    );
+    // Frustum analytical volume: pi*h/12 * (D1^2 + D1*D2 + D2^2) ~ 205,250 mm^3
+    let spec = EngineeringSpec {
+        min_volume_mm3: Some(150_000.0),
+        max_volume_mm3: Some(260_000.0),
+        expected_bbox_size_mm: Some([80.0, 70.0, 80.0]),
+        bbox_tolerance_mm: 0.5,
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.35);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 7: Parametric DIN/ISO Standard Parts Toolbox Corpus (DIN 912, 933, 934, 125, 7, 625).
+#[test]
+fn bench07_din_iso_toolbox_all_six_standards_valid_brep() {
+    let specs = [
+        ToolboxSpec::Din912SocketScrew {
+            metric_size: 8,
+            length_mm: 30.0,
+        },
+        ToolboxSpec::Din933HexBolt {
+            metric_size: 10,
+            length_mm: 35.0,
+        },
+        ToolboxSpec::Din934HexNut { metric_size: 10 },
+        ToolboxSpec::Din125Washer { metric_size: 10 },
+        ToolboxSpec::Din7DowelPin {
+            diameter_mm: 8.0,
+            length_mm: 24.0,
+        },
+        ToolboxSpec::Din625BallBearing {
+            code: "6204".into(),
+        },
+    ];
+    for tb in &specs {
+        let doc = generate_toolbox_part_document(tb).expect("toolbox part generation");
+        let rep = verify_part_engineering(&doc, &EngineeringSpec::default(), 0.35);
+        assert_eq!(
+            rep.verdict,
+            CheckStatus::Pass,
+            "Toolbox part {:?} failed verification: {:?}",
+            tb,
+            rep.checks
+        );
+    }
+}
+
+/// Benchmark 8: Multi-Format Export & Round-Trip Fidelity (BREP exact, IGES, STEP, glTF 2.0).
+#[test]
+fn bench08_multi_format_brep_iges_step_gltf_fidelity() {
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.3);
+    let solid = out.solid.as_ref().expect("sample flange solid");
+    let v0 = out.mass_props.volume_mm3;
+
+    // 1. BREP exact round-trip (< 1e-4% volume error)
+    let brep_path = temp_bench_file("brep");
+    solid.export_brep(&brep_path).expect("BREP export");
+    let brep_re = BrepSolid::import_brep(&brep_path).expect("BREP import");
+    let _ = std::fs::remove_file(&brep_path);
+    let v_brep = brep_re.mass_properties().volume_mm3;
+    assert!(
+        ((v_brep - v0) / v0).abs() < 1e-4,
+        "BREP round-trip drifted: {v_brep} vs {v0}"
+    );
+    assert!(brep_re.validate_geometry_report().is_valid);
+
+    // 2. IGES round-trip
+    let iges_path = temp_bench_file("igs");
+    solid.export_iges(&iges_path).expect("IGES export");
+    let iges_re = BrepSolid::import_iges(&iges_path).expect("IGES import");
+    let _ = std::fs::remove_file(&iges_path);
+    let v_iges = iges_re.mass_properties().volume_mm3;
+    assert!(
+        ((v_iges - v0) / v0).abs() < 0.02,
+        "IGES round-trip drifted: {v_iges} vs {v0}"
+    );
+
+    // 3. glTF 2.0 structural & accessor min/max compliance
+    let gltf_path = temp_bench_file("gltf");
+    solid.export_gltf(&gltf_path).expect("glTF export");
+    let gltf_txt = std::fs::read_to_string(&gltf_path).expect("read glTF");
+    let _ = std::fs::remove_file(&gltf_path);
+    let g: serde_json::Value = serde_json::from_str(&gltf_txt).expect("valid glTF JSON");
+    assert_eq!(g["asset"]["version"], "2.0");
+    let pos_acc = g["accessors"]
+        .as_array()
+        .expect("accessors array")
+        .iter()
+        .find(|a| a["type"] == "VEC3" && a.get("min").is_some() && a.get("max").is_some())
+        .expect("glTF VEC3 POSITION accessor with min/max bounds");
+    assert_eq!(pos_acc["min"].as_array().unwrap().len(), 3);
+    assert_eq!(pos_acc["max"].as_array().unwrap().len(), 3);
+    for k in 0..3 {
+        let lo = pos_acc["min"][k].as_f64().unwrap();
+        let hi = pos_acc["max"][k].as_f64().unwrap();
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+    }
+}
+
+/// Benchmark 9: Nested Multi-Contour Extrusion + TNP Stability under Dramatic Upstream Resize.
+#[test]
+fn bench09_nested_contour_tnp_stability_under_drastic_upstream_resize() {
+    let mut doc = PartDocument::empty("Bench_NestedTnpResize");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-40.0, -30.0, 80.0, 60.0, false);
+    sk.add_circle(0.0, 0.0, 12.0, false); // inner through-hole inside same sketch!
+    let sk_id = doc.push_feature(
+        "PlateWithBore",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    let ext_id = doc.push_feature(
+        "PlateExtrude",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 16.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let out1 = doc.rebuild(0.3);
+    assert!(!out1.has_errors(), "{:?}", out1.diagnostics);
+    // Verify nested extrusion preserved CapTop TNP role even after inner-hole cut!
+    let mut top_faces: Vec<u32> = out1
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .filter(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .collect();
+    top_faces.sort_unstable();
+    assert!(
+        !top_faces.is_empty(),
+        "Nested extrusion must preserve CapTop TNP key!"
+    );
+    let top_fid = top_faces[0];
+
+    // Add downstream SketchOnFace boss anchored via TNP onto CapTop
+    let mut sk2 = Sketch2D::new();
+    sk2.add_circle(25.0, 0.0, 6.0, false);
+    let sk2_id = doc.push_feature(
+        "BossSketch",
+        FeatureKind::SketchOnFace {
+            face_id: top_fid,
+            face_signature: hainbuch_core::FaceSignature::default(),
+            fallback_plane: PlaneRef::new(BasePlane::Top, 16.0),
+            sketch: sk2,
+        },
+    );
+    doc.auto_bind_tnp_for_feature(sk2_id, &out1.tnp_registry);
+    doc.push_feature(
+        "TopBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk2_id,
+            depth_mm: 10.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let before = doc.rebuild(0.3);
+    assert!(!before.has_errors(), "{:?}", before.diagnostics);
+
+    // Drastically double plate thickness (16 mm -> 36 mm): downstream SketchOnFace must ride up cleanly!
+    if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut doc.feature_mut(ext_id).unwrap().kind {
+        *depth_mm = 36.0;
+    }
+    let after = doc.rebuild(0.3);
+    assert!(!after.has_errors(), "{:?}", after.diagnostics);
+    let total_h = after.mass_props.bbox_max[1] - after.mass_props.bbox_min[1];
+    assert!(
+        (total_h - 46.0).abs() < 0.3,
+        "Downstream boss must follow resized CapTop (expected 36+10=46 mm, got {total_h:.2} mm)"
+    );
+}
+
+/// Benchmark 10: Analytical FEM Verification (Static Hooke + Thermal Fourier + Linear Buckling).
+#[test]
+fn bench10_analytical_multiphysics_fem_verification_suite() {
+    if std::env::var("HAINBUCH_REQUIRE_GMSH").is_err() {
+        // Still run when gmsh is on PATH; skip gracefully only if unavailable
+        if std::process::Command::new("gmsh")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+    }
+    // 14 x 70 x 14 mm steel column: verifiable against static Hooke, 1D Fourier, and Euler buckling
+    let mut doc = PartDocument::empty("Bench_SteelColumn");
+    doc.material = MaterialKind::AlloySteel42CrMo4;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-7.0, -7.0, 14.0, 14.0, false);
+    let sk_id = doc.push_feature(
+        "ColSection",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "ColExtrude",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 70.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let spec = EngineeringSpec {
+        target_volume_mm3: Some(14.0 * 14.0 * 70.0),
+        volume_tolerance_pct: 0.2,
+        fem_static: Some(FemStaticRequirement {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -10_000.0, 0.0], // sigma = 10000 / 196 = 51 MPa vs Sy ~ 650 MPa -> SF > 8
+            min_safety_factor: 5.0,
+            max_displacement_mm: Some(0.1),
+            grid_resolution: 8,
+        }),
+        fem_thermal: Some(FemThermalRequirement {
+            cold_side: BoundarySide::BottomY,
+            hot_side: BoundarySide::TopY,
+            cold_temp_c: 20.0,
+            hot_temp_c: 90.0, // q = 42 * 70 / 0.070 = 42,000 W/m^2
+            conductivity_w_mk: 42.0,
+            max_allowed_heat_flux_w_m2: Some(46_000.0),
+            grid_resolution: 8,
+        }),
+        fem_buckling: Some(FemBucklingRequirement {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -10_000.0, 0.0],
+            min_critical_load_factor: 5.0,
+            num_modes: 2,
+            grid_resolution: 8,
+        }),
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
+}
+
+/// Benchmark 11: ISO 286-1:2010 Clearance, Transition & Interference Fit Verification Table.
+#[test]
+fn bench11_iso286_standard_fit_table_accuracy() {
+    // Ø40 H7/g6 -> Clearance fit: H7 [+0, +25], g6 [-9, -25] => clearance [+9, +50] um
+    let f1 = evaluate_fit_pair(40.0, "H7", "g6").unwrap();
+    assert_eq!(f1.fit_type, FitType::Clearance);
+    assert!((f1.min_clearance_mm * 1000.0 - 9.0).abs() < 0.01);
+    assert!((f1.max_clearance_mm * 1000.0 - 50.0).abs() < 0.01);
+
+    // Ø40 H7/k6 -> Transition fit: H7 [+0, +25], k6 [+2, +18] => [-18, +23] um
+    let f2 = evaluate_fit_pair(40.0, "H7", "k6").unwrap();
+    assert_eq!(f2.fit_type, FitType::Transition);
+    assert!((f2.min_clearance_mm * 1000.0 - (-18.0)).abs() < 0.01);
+    assert!((f2.max_clearance_mm * 1000.0 - 23.0).abs() < 0.01);
+
+    // Ø40 H7/p6 -> Interference fit: H7 [+0, +25], p6 [+26, +42] => [-42, -1] um
+    let f3 = evaluate_fit_pair(40.0, "H7", "p6").unwrap();
+    assert_eq!(f3.fit_type, FitType::Interference);
+    assert!(f3.max_clearance_mm < 0.0);
+}
+
+/// Benchmark 12: 6-DOF Assembly Mate Solver + BOM + XCAF AP214 Compound STEP Export.
+#[test]
+fn bench12_assembly_6dof_solver_bom_and_xcaf_step_export() {
+    let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let out = asm.solve_and_build(0.45);
+    assert!(
+        out.mate_residual_mm < 1e-2,
+        "Assembly mate residual too high: {:.4} mm",
+        out.mate_residual_mm
+    );
+    assert!(out.bom.len() >= 2);
+    assert!(out.total_mass_grams > 10.0);
+
+    let step_path = temp_bench_file("step");
+    let exp = out.export_assembly_step(&step_path, &asm.name);
+    assert!(exp.is_ok(), "XCAF assembly STEP export failed: {:?}", exp);
+    let meta = std::fs::metadata(&step_path).expect("STEP file exists");
+    assert!(
+        meta.len() > 1000,
+        "Exported assembly STEP unexpectedly small"
+    );
+    let _ = std::fs::remove_file(&step_path);
+}
+
+/// Benchmark 13: ISO 216 Technical Drawing HLR + SHA-256 Model Fingerprint Invalidation on Edit.
+#[test]
+fn bench13_drawing_hlr_and_sha256_fingerprint_invalidation() {
+    let mut doc = PartDocument::sample_hainbuch_flange();
+    let out1 = doc.rebuild(0.35);
+    let solid1 = out1.solid.as_ref().expect("solid1");
+
+    let cfg = DrawingDocument::default();
+    let mass_g = out1.mass_props.volume_mm3 * doc.material.density_g_cm3() * 1e-3;
+    let drw = generate_drawing(&doc, solid1, &out1.mesh, &out1.mass_props, mass_g, &cfg);
+    let svg = render_drawing_svg(&drw);
+    assert!(svg.contains("<svg") && svg.len() > 2_000);
+
+    let fp1 = compute_part_model_fingerprint(&doc, Some(solid1), &out1.mass_props, &out1.mesh);
+    // Modify an upstream feature parameter -> SHA-256 fingerprint MUST change
+    for f in &mut doc.features {
+        if let FeatureKind::ExtrudeBoss { depth_mm, .. } = &mut f.kind {
+            *depth_mm += 5.0;
+            break;
+        }
+    }
+    let out2 = doc.rebuild(0.35);
+    let solid2 = out2.solid.as_ref().expect("solid2");
+    let fp2 = compute_part_model_fingerprint(&doc, Some(solid2), &out2.mass_props, &out2.mesh);
+    assert_ne!(
+        fp1, fp2,
+        "Upstream geometry edit must invalidate SHA-256 drawing approval fingerprint"
+    );
+}
+
+/// Benchmark 14: Closed-Loop AI Engineering Planner -> Parametric Model -> Independent Verification.
+#[test]
+fn bench14_closed_loop_plan_model_and_independent_verify() {
+    let req = DesignRequirements {
+        part_name: "Planned_Flange_DN100".into(),
+        part_type: "flange".into(),
+        material: MaterialKind::AlloySteel42CrMo4,
+        outer_dia_mm: Some(100.0),
+        bore_dia_mm: Some(36.0),
+        length_or_thickness_mm: Some(16.0),
+        width_mm: None,
+        depth_mm: None,
+        wall_thickness_mm: None,
+        bolt_count: Some(6),
+        bolt_circle_dia_mm: Some(74.0),
+        bolt_hole_dia_mm: Some(9.0),
+        fit_hole_zone: Some("H7".into()),
+        fit_shaft_zone: Some("g6".into()),
+        max_mass_kg: Some(1.2),
+        axial_load_n: None,
+        target_safety_factor: 2.0,
+    };
+    let plan = plan_engineering_design(&req);
+    assert!(plan.ready_to_model, "{:?}", plan);
+
+    // Build the exact model according to the plan's computed_parameters
+    let od = plan.computed_parameters["outer_dia_mm"];
+    let id = plan.computed_parameters["bore_dia_mm"];
+    let t = plan.computed_parameters["thickness_mm"];
+    let bcd = plan.computed_parameters["bolt_circle_dia_mm"];
+    let bolt_d = plan.computed_parameters["bolt_hole_dia_mm"];
+    let n_bolts = plan.computed_parameters["bolt_count"] as u32;
+
+    let mut doc = PartDocument::empty(&plan.part_name);
+    doc.material = req.material;
+    let mut sk = Sketch2D::new();
+    sk.add_circle(0.0, 0.0, od * 0.5, false);
+    sk.add_circle(0.0, 0.0, id * 0.5, false);
+    let sk_id = doc.push_feature(
+        "BaseSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "Disc",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: t,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    doc.push_feature(
+        "BoltHoles",
+        FeatureKind::CircularHolePattern {
+            plane: PlaneRef::new(BasePlane::Top, t),
+            bolt_circle_dia_mm: bcd,
+            hole_dia_mm: bolt_d,
+            count: n_bolts,
+            start_angle_deg: 0.0,
+            depth_mm: t + 2.0,
+            through_all: true,
+        },
+    );
+
+    let report = verify_part_engineering(&doc, &plan.verification_spec, 0.3);
+    assert_eq!(report.verdict, CheckStatus::Pass, "{:?}", report.checks);
+}
+
+/// Benchmark 15: Negative Verification Guard — Verifier MUST FAIL on Undersized/Defective Design.
+#[test]
+fn bench15_verifier_rejects_out_of_spec_part_and_reports_remediation() {
+    let mut doc = PartDocument::empty("Bench_UndersizedBlock");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 10.0, 10.0, false);
+    let sk_id = doc.push_feature(
+        "TinySk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    doc.push_feature(
+        "TinyExt",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 5.0, // Volume = 500 mm^3
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let strict_spec = EngineeringSpec {
+        target_volume_mm3: Some(10_000.0),
+        volume_tolerance_pct: 1.0,
+        expected_bbox_size_mm: Some([50.0, 20.0, 50.0]),
+        bbox_tolerance_mm: 0.5,
+        ..EngineeringSpec::default()
+    };
+    let report = verify_part_engineering(&doc, &strict_spec, 0.3);
+    assert_eq!(report.verdict, CheckStatus::Fail);
+    assert!(report.failed_count >= 2);
+    assert!(!report.remediation_hints.is_empty());
+
+    // Sanity check unused FemConfig/FemStatus import check
+    let _ = (FemConfig::default(), FemStatus::Valid);
+}
