@@ -8,9 +8,10 @@ use crate::ui::theme::{CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use hainbuch_core::drawing::{
     compute_part_model_fingerprint, export_drawing_dxf, export_drawing_pdf, generate_drawing,
-    AuxiliaryViewSpec, DatumTag, DetailViewSpec, DrawingApprovalChecklist, DrawingDocument,
-    DrawingOutput, DrawingSheetSpec, GdtCallout, GdtSymbol, ManualDimension, ManualDimensionKind,
-    SheetOrientation, SheetSize,
+    AssociativeDimTarget, AuxiliaryViewSpec, BrokenViewSpec, DatumTag, DetailViewSpec,
+    DrawingApprovalChecklist, DrawingDocument, DrawingOutput, DrawingSheetSpec, GdtCallout,
+    GdtSymbol, ManualDimension, ManualDimensionKind, OffsetSectionSpec, SheetOrientation,
+    SheetSize, WeldSymbolCallout, WeldSymbolKind,
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
@@ -50,6 +51,11 @@ pub struct DrawingWorkspaceState {
     pub new_gdt_tol: f64,
     pub new_gdt_datum: String,
     pub new_gdt_note: String,
+    pub new_weld_kind: WeldSymbolKind,
+    pub new_weld_size: f64,
+    pub new_weld_process: String,
+    pub new_weld_all_around: bool,
+    pub new_weld_field: bool,
     pub drw_approver: String,
     pub drw_date_iso: String,
     pub drw_note: String,
@@ -74,6 +80,11 @@ impl Default for DrawingWorkspaceState {
             new_gdt_tol: 0.01,
             new_gdt_datum: "A".into(),
             new_gdt_note: "Planflaeche".into(),
+            new_weld_kind: WeldSymbolKind::Fillet,
+            new_weld_size: 4.0,
+            new_weld_process: "135".into(),
+            new_weld_all_around: false,
+            new_weld_field: false,
             drw_approver: String::new(),
             drw_date_iso: "2026-12-15".into(),
             drw_note: "Erstfreigabe".into(),
@@ -428,6 +439,138 @@ pub fn ui_drawing(
             .small()
             .color(CAD_MUTED),
         );
+    });
+
+    // Row 3b: ISO 2553 Welds, 3D-Associative Dimensions, Offset Section & Broken View
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("ISO 2553 Schweissnaht:");
+        egui::ComboBox::from_id_salt("drw_weld_kind_v81")
+            .selected_text(format!("{:?}", state.new_weld_kind))
+            .width(86.0)
+            .show_ui(ui, |ui| {
+                for wk in [
+                    WeldSymbolKind::Fillet,
+                    WeldSymbolKind::VGroove,
+                    WeldSymbolKind::Bevel,
+                    WeldSymbolKind::UGroove,
+                    WeldSymbolKind::PlugSlot,
+                    WeldSymbolKind::Seam,
+                ] {
+                    ui.selectable_value(&mut state.new_weld_kind, wk, format!("{wk:?}"));
+                }
+            });
+        ui.add(
+            egui::DragValue::new(&mut state.new_weld_size)
+                .prefix("a=")
+                .suffix(" mm")
+                .speed(0.5)
+                .range(1.0..=50.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut state.new_weld_process)
+                .desired_width(34.0)
+                .hint_text("135"),
+        );
+        ui.checkbox(&mut state.new_weld_all_around, "Umlauf");
+        ui.checkbox(&mut state.new_weld_field, "Montage");
+        if ui.small_button("+ Schweissnaht").clicked() {
+            let idx = state.drawing_cfg.weld_symbols.len() as f64;
+            state.drawing_cfg.weld_symbols.push(WeldSymbolCallout {
+                kind: state.new_weld_kind,
+                size_mm: state.new_weld_size,
+                size_prefix: "a".into(),
+                length_mm: None,
+                all_around: state.new_weld_all_around,
+                field_weld: state.new_weld_field,
+                other_side: false,
+                process_iso4063: state.new_weld_process.clone(),
+                arrow_x_mm: 95.0 + idx * 14.0,
+                arrow_y_mm: 82.0,
+                ref_x_mm: 112.0 + idx * 14.0,
+                ref_y_mm: 66.0,
+            });
+            need_regen = true;
+        }
+        if !state.drawing_cfg.weld_symbols.is_empty() && ui.small_button("- Naht").clicked() {
+            state.drawing_cfg.weld_symbols.pop();
+            need_regen = true;
+        }
+        ui.separator();
+        ui.strong("3D-Assoziativ:");
+        for (lbl, axis) in [("+BBox X", "X"), ("+BBox Y", "Y"), ("+BBox Z", "Z")] {
+            if ui.small_button(lbl).clicked() {
+                let next_id = state
+                    .drawing_cfg
+                    .manual_dimensions
+                    .iter()
+                    .map(|d| d.id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                state.drawing_cfg.manual_dimensions.push(ManualDimension {
+                    id: next_id,
+                    kind: ManualDimensionKind::Linear,
+                    x1_mm: 40.0,
+                    y1_mm: 60.0,
+                    x2_mm: 100.0,
+                    y2_mm: 60.0,
+                    text_x_mm: 70.0,
+                    text_y_mm: 52.0,
+                    value_text: "0.0".into(),
+                    tolerance_fit: String::new(),
+                    tnp_face_key: None,
+                    associative: Some(AssociativeDimTarget::BboxSpan {
+                        view_name: "front".into(),
+                        axis: axis.into(),
+                    }),
+                    orphaned: false,
+                });
+                need_regen = true;
+            }
+        }
+        let orphan_cnt = state
+            .drawing_cfg
+            .manual_dimensions
+            .iter()
+            .filter(|d| d.orphaned)
+            .count();
+        if orphan_cnt > 0 {
+            ui.colored_label(
+                Color32::from_rgb(195, 115, 12),
+                RichText::new(format!("[VERWAIST: {orphan_cnt}]")).strong(),
+            );
+        }
+        ui.separator();
+        let has_offset = !state.drawing_cfg.offset_sections.is_empty();
+        if ui.selectable_label(has_offset, "Stufenschnitt").clicked() {
+            if has_offset {
+                state.drawing_cfg.offset_sections.clear();
+            } else {
+                state.drawing_cfg.offset_sections.push(OffsetSectionSpec {
+                    label: "A".into(),
+                    step_offsets_mm: vec![-5.0, 5.0],
+                    axis: "Z".into(),
+                });
+            }
+            need_regen = true;
+        }
+        let has_broken = !state.drawing_cfg.broken_views.is_empty();
+        if ui.selectable_label(has_broken, "Bruchansicht").clicked() {
+            if has_broken {
+                state.drawing_cfg.broken_views.clear();
+            } else {
+                let cx = 0.5 * (mass_props.bbox_min[0] + mass_props.bbox_max[0]);
+                let span = (mass_props.bbox_max[0] - mass_props.bbox_min[0]).max(10.0);
+                state.drawing_cfg.broken_views.push(BrokenViewSpec {
+                    view_name: "front".into(),
+                    axis: "X".into(),
+                    break_start_mm: cx - 0.15 * span,
+                    break_end_mm: cx + 0.15 * span,
+                    visual_gap_mm: 6.0,
+                });
+            }
+            need_regen = true;
+        }
     });
 
     // Row 4: Controlled Auditable SHA-256 Manufacturing Approval Workflow

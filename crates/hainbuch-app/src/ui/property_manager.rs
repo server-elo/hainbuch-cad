@@ -3030,6 +3030,182 @@ fn draw_feature_kind_editor(
                 changed = true;
             }
 
+            // DIN 6935 Material / V-Die Presets (auto-configures Ri & K-factor)
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("DIN 6935 Tabelle:").strong().small());
+                for (mat, lbl) in [
+                    (
+                        hainbuch_core::sheet_metal::SheetMetalMaterial::SteelS235,
+                        "S235",
+                    ),
+                    (
+                        hainbuch_core::sheet_metal::SheetMetalMaterial::Stainless14301,
+                        "1.4301",
+                    ),
+                    (
+                        hainbuch_core::sheet_metal::SheetMetalMaterial::AluminumAlMg3,
+                        "AlMg3",
+                    ),
+                    (
+                        hainbuch_core::sheet_metal::SheetMetalMaterial::BrassCuZn37,
+                        "CuZn37",
+                    ),
+                ] {
+                    if ui.small_button(lbl).clicked() {
+                        let entry = hainbuch_core::sheet_metal::lookup_din6935_bend_table(
+                            mat,
+                            part.params.thickness_mm,
+                        );
+                        part.params.bend_radius_mm = entry.inner_radius_mm;
+                        part.params.k_factor = entry.k_factor;
+                        changed = true;
+                    }
+                }
+            });
+
+            // 180-deg Safety Hems (Umschlaege)
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("180-deg Umschlaege / Hems ({})", part.hems.len()))
+                        .strong()
+                        .small(),
+                );
+                for edge in FlangeEdge::ALL {
+                    let occupied = part.flanges.iter().any(|f| f.edge == edge)
+                        || part.hems.iter().any(|h| h.edge == edge)
+                        || part.jogs.iter().any(|j| j.edge == edge);
+                    if !occupied
+                        && ui
+                            .small_button(format!("+Hem {}", edge.label_de()))
+                            .clicked()
+                    {
+                        part.hems.push(hainbuch_core::sheet_metal::SheetHemSpec {
+                            edge,
+                            leg_length_mm: (part.params.thickness_mm * 5.0).max(8.0),
+                            gap_mm: 0.0,
+                            direction: BendDirection::Up,
+                        });
+                        changed = true;
+                    }
+                }
+            });
+            let mut rm_hem: Option<usize> = None;
+            for (idx, hem) in part.hems.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(hem.edge.label_de()).small().strong());
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut hem.leg_length_mm,
+                        "L=",
+                        0.5,
+                        2.0..=100.0,
+                    )
+                    .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut hem.gap_mm,
+                        "Spalt=",
+                        0.1,
+                        0.0..=20.0,
+                    )
+                    .changed();
+                    let dl = if hem.direction == BendDirection::Up {
+                        "Hoch"
+                    } else {
+                        "Runter"
+                    };
+                    if ui.small_button(dl).clicked() {
+                        hem.direction = if hem.direction == BendDirection::Up {
+                            BendDirection::Down
+                        } else {
+                            BendDirection::Up
+                        };
+                        changed = true;
+                    }
+                    if ui
+                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .clicked()
+                    {
+                        rm_hem = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = rm_hem {
+                part.hems.remove(idx);
+                changed = true;
+            }
+
+            // Z-Step Jogs (Abkroepfungen)
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Z-Abkroepfungen / Jogs ({})", part.jogs.len()))
+                        .strong()
+                        .small(),
+                );
+                for edge in FlangeEdge::ALL {
+                    let occupied = part.flanges.iter().any(|f| f.edge == edge)
+                        || part.hems.iter().any(|h| h.edge == edge)
+                        || part.jogs.iter().any(|j| j.edge == edge);
+                    if !occupied
+                        && ui
+                            .small_button(format!("+Jog {}", edge.label_de()))
+                            .clicked()
+                    {
+                        part.jogs.push(hainbuch_core::sheet_metal::SheetJogSpec {
+                            edge,
+                            offset_mm: 8.0,
+                            run_mm: 18.0,
+                            angle_deg: 45.0,
+                            direction: BendDirection::Up,
+                        });
+                        changed = true;
+                    }
+                }
+            });
+            let mut rm_jog: Option<usize> = None;
+            for (idx, jog) in part.jogs.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(jog.edge.label_de()).small().strong());
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut jog.offset_mm,
+                        "H=",
+                        0.5,
+                        1.0..=150.0,
+                    )
+                    .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut jog.run_mm,
+                        "R=",
+                        0.5,
+                        2.0..=200.0,
+                    )
+                    .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut jog.angle_deg)
+                                .speed(1.0)
+                                .range(20.0..=89.0)
+                                .suffix(" deg"),
+                        )
+                        .changed();
+                    if ui
+                        .small_button(RichText::new("X").color(HAINBUCH_RED))
+                        .clicked()
+                    {
+                        rm_jog = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = rm_jog {
+                part.jogs.remove(idx);
+                changed = true;
+            }
+
             // Laser-Cut Base Holes (Bohrungen)
             ui.separator();
             ui.horizontal(|ui| {

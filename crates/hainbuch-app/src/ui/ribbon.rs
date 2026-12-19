@@ -591,6 +591,8 @@ pub fn draw_command_ribbon(
                             ("3D-Gravur / Praegen", PendingFeatureType::TextEngrave),
                             ("Flaeche aufdicken", PendingFeatureType::ThickenSurface),
                             ("Flaeche fuellen (3D-Patch)", PendingFeatureType::FillPatch),
+                            ("Flaechen zusammenfuegen (Knit)", PendingFeatureType::SurfaceKnit),
+                            ("Regelflaeche (Ruled Surface)", PendingFeatureType::RuledSurface),
                         ] {
                             if ui.button(lbl).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -1306,6 +1308,34 @@ pub fn draw_command_ribbon(
                         {
                             *center_mode = CenterMode::Viewport3D;
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::FillPatch);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::DeepHeal,
+                            "Knit",
+                            ctx_info.has_solid,
+                            false,
+                            "Kein Grundkoerper",
+                            Some("Flaechen mit BRepBuilderAPI_Sewing zu wasserdichtem Koerper naehen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::SurfaceKnit);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::Loft,
+                            "Regelflaeche",
+                            true,
+                            false,
+                            "",
+                            Some("Abwickelbare Regelflaeche zwischen zwei 3D-Profilen erzeugen"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::RuledSurface);
                         }
                         ui.separator();
 

@@ -14,10 +14,12 @@ use glam::{Vec3, Vec4};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
     AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
-    ComponentDofStatus, ComponentSource, MateAxis, MateKind, MateStatus, MotionKind,
-    MotionStudyReport,
+    ComponentDofStatus, ComponentSource, InContextLink, InContextSource, MateAxis, MateKind,
+    MateStatus, MotionKind, MotionStudyReport,
 };
-use hainbuch_core::{generate_toolbox_part_document, PartDocument, ToolboxSpec};
+use hainbuch_core::fem::{run_multibody_contact_analysis, BoundarySide, FemConfig, FemMesherKind};
+use hainbuch_core::fem_physics::{ContactMode, MultiBodyContactResult};
+use hainbuch_core::{generate_toolbox_part_document, MaterialKind, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
 
@@ -95,6 +97,17 @@ pub struct AssemblyWorkspaceState {
     pub motion_end: f64,
     pub motion_steps: usize,
     pub motion_report: Option<MotionStudyReport>,
+
+    // Top-Down In-Context Links & 2-Body Contact FEM
+    pub link_src_comp: u32,
+    pub link_tgt_comp: u32,
+    pub link_target_param: String,
+    pub link_scale: f64,
+    pub link_offset_mm: f64,
+    pub contact_mode: ContactMode,
+    pub contact_force_y_n: f64,
+    pub contact_pretension_n: f64,
+    pub contact_result: Option<Result<MultiBodyContactResult, String>>,
 }
 
 impl Default for AssemblyWorkspaceState {
@@ -132,6 +145,15 @@ impl Default for AssemblyWorkspaceState {
             motion_end: -15.0,
             motion_steps: 6,
             motion_report: None,
+            link_src_comp: a,
+            link_tgt_comp: b,
+            link_target_param: "D_bohrung".into(),
+            link_scale: 1.0,
+            link_offset_mm: 0.0,
+            contact_mode: ContactMode::Bonded,
+            contact_force_y_n: -25_000.0,
+            contact_pretension_n: 10_000.0,
+            contact_result: None,
         }
     }
 }
@@ -1153,6 +1175,237 @@ pub fn ui_assembly(
             comp_changed = true;
         }
     }
+
+    // Top-Down In-Context Links & 2-Body Contact FEM panels
+    ui.add_space(6.0);
+    ui.separator();
+    ui.collapsing(
+        format!(
+            "Top-Down In-Context Links ({}) & 2-Koerper Kontakt-FEM",
+            state.assembly.in_context_links.len()
+        ),
+        |ui| {
+            let comp_choices: Vec<(u32, String)> = state
+                .assembly
+                .components
+                .iter()
+                .map(|c| (c.id, c.name.clone()))
+                .collect();
+            let comp_label = |cid: u32| -> String {
+                comp_choices
+                    .iter()
+                    .find(|(id, _)| *id == cid)
+                    .map(|(_, n)| format!("#{cid} {n}"))
+                    .unwrap_or_else(|| format!("#{cid}"))
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("In-Context Link:");
+                egui::ComboBox::from_id_salt("asm_ic_src_v81")
+                    .selected_text(comp_label(state.link_src_comp))
+                    .show_ui(ui, |ui| {
+                        for (cid, cname) in &comp_choices {
+                            ui.selectable_value(
+                                &mut state.link_src_comp,
+                                *cid,
+                                format!("#{cid} {cname}"),
+                            );
+                        }
+                    });
+                ui.label("BBox-X ->");
+                egui::ComboBox::from_id_salt("asm_ic_tgt_v81")
+                    .selected_text(comp_label(state.link_tgt_comp))
+                    .show_ui(ui, |ui| {
+                        for (cid, cname) in &comp_choices {
+                            ui.selectable_value(
+                                &mut state.link_tgt_comp,
+                                *cid,
+                                format!("#{cid} {cname}"),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.link_target_param)
+                        .desired_width(86.0)
+                        .hint_text("Ziel-Param"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.link_scale)
+                        .prefix("x")
+                        .speed(0.05),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.link_offset_mm)
+                        .prefix("+")
+                        .suffix(" mm")
+                        .speed(0.5),
+                );
+                if ui.small_button("+ Link").clicked()
+                    && state.link_src_comp != state.link_tgt_comp
+                    && !state.link_target_param.trim().is_empty()
+                {
+                    let next_id = state
+                        .assembly
+                        .in_context_links
+                        .iter()
+                        .map(|l| l.id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    state.assembly.in_context_links.push(InContextLink {
+                        id: next_id,
+                        name: format!("Link_{next_id}"),
+                        source_comp_id: state.link_src_comp,
+                        source: InContextSource::BboxSizeX,
+                        target_comp_id: state.link_tgt_comp,
+                        target_param: state.link_target_param.trim().to_string(),
+                        scale: state.link_scale,
+                        offset_mm: state.link_offset_mm,
+                        suppressed: false,
+                    });
+                    comp_changed = true;
+                }
+            });
+            let mut rm_link: Option<usize> = None;
+            for (li, l) in state.assembly.in_context_links.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "#{}: Comp#{} ({:?}) * {:.2} + {:.2} mm -> Comp#{}.{}",
+                            l.id,
+                            l.source_comp_id,
+                            l.source,
+                            l.scale,
+                            l.offset_mm,
+                            l.target_comp_id,
+                            l.target_param
+                        ))
+                        .small(),
+                    );
+                    if ui.small_button(RichText::new("X").color(HAINBUCH_RED)).clicked() {
+                        rm_link = Some(li);
+                    }
+                });
+            }
+            if let Some(li) = rm_link {
+                state.assembly.in_context_links.remove(li);
+                comp_changed = true;
+            }
+
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("2-Koerper Kontakt-FEM (Mate Comp A <-> B):");
+                egui::ComboBox::from_id_salt("asm_contact_mode_v81")
+                    .selected_text(match state.contact_mode {
+                        ContactMode::Bonded => "Gekoppelt (Bonded)",
+                        ContactMode::FrictionlessCompressionOnly => "Druckkontakt (Reibungsfrei)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.contact_mode,
+                            ContactMode::Bonded,
+                            "Gekoppelt (Bonded)",
+                        );
+                        ui.selectable_value(
+                            &mut state.contact_mode,
+                            ContactMode::FrictionlessCompressionOnly,
+                            "Druckkontakt (Reibungsfrei)",
+                        );
+                    });
+                ui.add(
+                    egui::DragValue::new(&mut state.contact_force_y_n)
+                        .prefix("Fy ")
+                        .suffix(" N")
+                        .speed(250.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.contact_pretension_n)
+                        .prefix("Vorspannung ")
+                        .suffix(" N")
+                        .speed(250.0)
+                        .range(0.0..=500_000.0),
+                );
+                if ui.button("Kontakt-FEM berechnen").clicked() {
+                    if let Some(ref out) = state.assembly_out {
+                        let ia = out.components.iter().position(|c| c.id == state.mate_comp_a);
+                        let ib = out.components.iter().position(|c| c.id == state.mate_comp_b);
+                        if let (Some(ia), Some(ib)) = (ia, ib) {
+                            if let (Some(pa), Some(pb)) = (
+                                out.component_parts.get(ia),
+                                out.component_parts.get(ib),
+                            ) {
+                                let ca = &out.components[ia];
+                                let cb = &out.components[ib];
+                                let cfg = FemConfig {
+                                    grid_resolution: 5,
+                                    fixed_side: BoundarySide::BottomY,
+                                    load_side: BoundarySide::TopY,
+                                    force_n: [0.0, state.contact_force_y_n, 0.0],
+                                    material: MaterialKind::AlloySteel42CrMo4,
+                                    mesher: FemMesherKind::ConformalTet4Gmsh,
+                                    ..Default::default()
+                                };
+                                let mp_a = pa.solid.mass_properties();
+                                let mp_b = pb.solid.mass_properties();
+                                let res = run_multibody_contact_analysis(
+                                    &pa.solid,
+                                    &ca.mesh,
+                                    &mp_a,
+                                    MaterialKind::AlloySteel42CrMo4,
+                                    &pb.solid,
+                                    &cb.mesh,
+                                    &mp_b,
+                                    MaterialKind::AlloySteel42CrMo4,
+                                    &cfg,
+                                    state.contact_mode,
+                                    [0.0, 1.0, 0.0],
+                                    2.0,
+                                    state.contact_pretension_n,
+                                );
+                                *status_toast = match &res {
+                                    Ok(cr) => format!(
+                                        "Kontakt-FEM fertig: {}/{} Paare aktiv | Fn={:.0} N | p={:.1} MPa",
+                                        cr.active_contact_pairs,
+                                        cr.total_candidate_pairs,
+                                        cr.transmitted_normal_force_n,
+                                        cr.mean_contact_pressure_mpa
+                                    ),
+                                    Err(e) => format!("Kontakt-FEM Fehler: {e}"),
+                                };
+                                state.contact_result = Some(res);
+                            }
+                        } else {
+                            *status_toast =
+                                "Kontakt-FEM: bitte 2 verschiedene aktive Komponenten (A & B) waehlen"
+                                    .into();
+                        }
+                    }
+                }
+            });
+            if let Some(ref cres) = state.contact_result {
+                match cres {
+                    Ok(cr) => {
+                        ui.colored_label(
+                            CAD_GREEN,
+                            format!(
+                                "Kontakt-Ergebnis: {}/{} Kontaktpaare aktiv ({} It.) | Fn={:.0} N | p_mittel={:.2} MPa | u_max={:.5} mm | s_vM={:.1} MPa",
+                                cr.active_contact_pairs,
+                                cr.total_candidate_pairs,
+                                cr.active_set_iterations,
+                                cr.transmitted_normal_force_n,
+                                cr.mean_contact_pressure_mpa,
+                                cr.max_displacement_mm,
+                                cr.max_von_mises_mpa
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        ui.colored_label(HAINBUCH_RED, format!("Kontakt-FEM Fehler: {e}"));
+                    }
+                }
+            }
+        },
+    );
     if comp_changed {
         state.assembly_out = Some(state.assembly.solve_and_build(0.35));
         state.rebuild_gpu_mesh();

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v8.1.0] - 2026-12-19
+
+### Neu in v8.1.0 — Vollständige Desktop-GUI-Parität für alle v6.5–v8.0-Engines (Phase 1)
+
+- **Multiphysik-FEM-Workspace & Hintergrund-Worker (`crates/hainbuch-app/src/document/worker.rs`, `workspaces/fem.rs`, `app.rs`):**
+  - Direkte Desktop-GUI-Auswahl und nicht-blockierende Hintergrund-Ausführung aller 5 FEM-Physikmodi: **Linear-Statik**, **3D-Wärmeleitung (Thermik)**, **Gekoppelte 3D-Thermo-Mechanik**, **Nichtlineare J2-Elastoplastizität (Newton-Raphson)** mit interaktivem **Last-Verschiebungs-Diagramm** und **Lineares Eigenwert-Beulen** inkl. Abbrechen-Steuerung.
+- **Blech-PropertyManager-Parität (`crates/hainbuch-app/src/ui/property_manager.rs`):**
+  - Interaktive Editoren für **180°-Umschläge (Hems)**, **Z-Abkröpfungen (Jogs)** und **DIN-6935-Werkstoff-/V-Gesenk-Vorlagen** (`S235`, `1.4301`, `AlMg3`, `CuZn37`).
+- **Flächenmodellierung im Ribbon & Live-Preview (`feature_cmd.rs`, `ribbon.rs`):**
+  - Direkte Ribbon-/Menü-Befehle und Live-Geistervorschau für **`SurfaceKnit`** (`Flaechen-Knit`) und **`RuledSurface`** (`Regelflaeche`).
+- **Zeichnungs- & Baugruppen-GUI-Parität (`workspaces/drawing.rs`, `workspaces/assembly.rs`):**
+  - Interaktive Zeichnungs-Leiste für **ISO-2553-Schweißsymbole**, **3D-assoziative Maße** (inkl. `[VERWAIST]`-Indikator), **Stufenschnitt** & **Bruchansicht** sowie Baugruppen-Panels für **Top-Down `InContextLink`s** und **2-Körper-Kontakt-FEM** (`Bonded` / `Druckkontakt` + Schraubenvorspannkraft).
+
 ## [v8.0.0] - 2026-12-19
 
 ### Neu in v8.0.0 — Natives OCCT XCAF STEP-AP242 Semantic PMI, Surfacing (`SurfaceKnit`/`RuledSurface`), Blech-Umschlag/-Abkröpfung & Live-GPU-Zebra-/Krümmungsanalyse

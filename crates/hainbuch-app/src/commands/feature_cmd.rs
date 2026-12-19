@@ -112,6 +112,8 @@ pub enum PendingFeatureType {
     TextEngrave,
     ThickenSurface,
     FillPatch,
+    SurfaceKnit,
+    RuledSurface,
 }
 
 impl PendingFeatureType {
@@ -151,6 +153,8 @@ impl PendingFeatureType {
             PendingFeatureType::TextEngrave => "3D-TEXT-GRAVUR / PRAEGEN",
             PendingFeatureType::ThickenSurface => "FLAECHE AUFDICKEN",
             PendingFeatureType::FillPatch => "FLAECHE FUELLEN (3D-PATCH)",
+            PendingFeatureType::SurfaceKnit => "FLAECHEN ZUSAMMENFUEGEN (KNIT)",
+            PendingFeatureType::RuledSurface => "REGELFLAECHE (RULED SURFACE)",
         }
     }
 
@@ -752,6 +756,30 @@ impl PendingFeatureCmd {
                         [-25.0, 0.0, 15.0],
                     ],
                     thickness_mm: 3.0,
+                },
+            ),
+            PendingFeatureType::SurfaceKnit => (
+                "Flaechen-Knit".into(),
+                FeatureKind::SurfaceKnit {
+                    tolerance_mm: 0.001,
+                },
+            ),
+            PendingFeatureType::RuledSurface => (
+                "Regelflaeche".into(),
+                FeatureKind::RuledSurface {
+                    loop_a_3d: vec![
+                        [-25.0, 0.0, -20.0],
+                        [25.0, 0.0, -20.0],
+                        [25.0, 0.0, 20.0],
+                        [-25.0, 0.0, 20.0],
+                    ],
+                    loop_b_3d: vec![
+                        [-15.0, 30.0, -12.0],
+                        [15.0, 30.0, -12.0],
+                        [15.0, 30.0, 12.0],
+                        [-15.0, 30.0, 12.0],
+                    ],
+                    thickness_mm: 0.0,
                 },
             ),
         };
@@ -1669,6 +1697,16 @@ impl PendingFeatureCmd {
             } => ctrl
                 .doc
                 .add_fill_patch(self.name, boundary_3d, thickness_mm),
+            FeatureKind::SurfaceKnit { tolerance_mm } => {
+                ctrl.doc.add_surface_knit(self.name, tolerance_mm)
+            }
+            FeatureKind::RuledSurface {
+                loop_a_3d,
+                loop_b_3d,
+                thickness_mm,
+            } => ctrl
+                .doc
+                .add_ruled_surface(self.name, loop_a_3d, loop_b_3d, thickness_mm),
             other => ctrl.doc.push_feature(self.name, other),
         };
         ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);
@@ -2198,5 +2236,32 @@ mod tests {
         ));
         assert!(fp_ctrl.solid.is_some());
         assert!(fp_ctrl.mass_props.volume_mm3 > 100.0);
+
+        // 5. RuledSurface + SurfaceKnit pending command preview & commit
+        let mut rl_ctrl = DocumentController::new(PartDocument::empty("V81RuledKnit"));
+        let mut rl_cmd = PendingFeatureCmd::start(PendingFeatureType::RuledSurface, None, &[], &[]);
+        rl_cmd.update_preview_if_needed(&rl_ctrl.doc, &rl_ctrl.resolved_planes, None, None);
+        assert!(rl_cmd.preview_error.is_none());
+        assert!(rl_cmd.preview_mesh.is_some());
+        let rl_fid = rl_cmd.commit(&mut rl_ctrl).expect("commit RuledSurface");
+        assert!(matches!(
+            rl_ctrl.doc.feature(rl_fid).unwrap().kind,
+            FeatureKind::RuledSurface { .. }
+        ));
+        let mut kn_cmd = PendingFeatureCmd::start(PendingFeatureType::SurfaceKnit, None, &[], &[]);
+        kn_cmd.update_preview_if_needed(
+            &rl_ctrl.doc,
+            &rl_ctrl.resolved_planes,
+            rl_ctrl.solid.as_ref(),
+            Some(&rl_ctrl.mesh),
+        );
+        assert!(kn_cmd.preview_error.is_none());
+        let kn_fid = kn_cmd.commit(&mut rl_ctrl).expect("commit SurfaceKnit");
+        assert!(matches!(
+            rl_ctrl.doc.feature(kn_fid).unwrap().kind,
+            FeatureKind::SurfaceKnit { .. }
+        ));
+        assert!(rl_ctrl.solid.is_some());
+        assert!(rl_ctrl.mass_props.volume_mm3 > 38_000.0);
     }
 }

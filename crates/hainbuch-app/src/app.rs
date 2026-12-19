@@ -4752,6 +4752,78 @@ impl eframe::App for HainbuchCadApp {
                             "Veraltetes Modalanalyse-Ergebnis verworfen (Bauteil geaendert)".into();
                     }
                 }
+                BackgroundResult::FemThermal {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = match &result {
+                            Ok(t) => format!(
+                                "3D-Thermik fertig: {:.1}..{:.1} C | q_max={:.0} W/m2",
+                                t.min_temp_c, t.max_temp_c, t.max_heat_flux_w_m2
+                            ),
+                            Err(e) => format!("Thermik-Fehler: {e}"),
+                        };
+                        self.workspaces.fem.thermal_out = Some(result);
+                    }
+                }
+                BackgroundResult::FemThermoMechanical {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = match &result {
+                            Ok(tm) => format!(
+                                "Thermo-Mechanik fertig: u_max={:.4} mm | s_vM={:.1} MPa | SF={:.2}x",
+                                tm.max_displacement_mm, tm.max_von_mises_mpa, tm.min_safety_factor
+                            ),
+                            Err(e) => format!("Thermo-Mechanik-Fehler: {e}"),
+                        };
+                        self.workspaces.fem.thermomech_out = Some(result);
+                    }
+                }
+                BackgroundResult::FemBuckling {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = match &result {
+                            Ok(b) => format!(
+                                "Beulanalyse fertig: lambda_cr={:.2} ({})",
+                                b.critical_load_factor,
+                                if b.buckling_safe {
+                                    "SICHER"
+                                } else {
+                                    "KRITISCH"
+                                }
+                            ),
+                            Err(e) => format!("Beulanalyse-Fehler: {e}"),
+                        };
+                        self.workspaces.fem.buckling_out = Some(result);
+                    }
+                }
+                BackgroundResult::FemElastoplastic {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = match &result {
+                            Ok(ep) => format!(
+                                "J2-Elastoplastizitaet fertig: u_max={:.4} mm | eps_p={:.5} | {}/{} Elem. plast.",
+                                ep.max_displacement_mm,
+                                ep.max_equiv_plastic_strain,
+                                ep.yielded_element_count,
+                                ep.total_element_count
+                            ),
+                            Err(e) => format!("Elastoplastizitaet-Fehler: {e}"),
+                        };
+                        self.workspaces.fem.elastoplastic_out = Some(result);
+                    }
+                }
             }
         }
         if self.worker.is_busy() {
@@ -5149,6 +5221,104 @@ impl eframe::App for HainbuchCadApp {
                                 Err(e) => self.status_toast = format!("Modal-Startfehler: {e}"),
                             }
                         }
+                    }
+                    FemAction::RunThermal => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
+                            match self.worker.submit_fem_thermal(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                self.workspaces.fem.hot_temp_c,
+                                self.workspaces.fem.cold_temp_c,
+                                k,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "3D-Thermik-FEM im Hintergrund gestartet...".into();
+                                }
+                                Err(e) => self.status_toast = format!("Thermik-Startfehler: {e}"),
+                            }
+                        }
+                    }
+                    FemAction::RunThermoMechanical => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            let k = self.ctrl.doc.material.thermal_conductivity_w_mk();
+                            let alpha = self.ctrl.doc.material.thermal_expansion_per_k();
+                            match self.worker.submit_fem_thermomechanical(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                self.workspaces.fem.hot_temp_c,
+                                self.workspaces.fem.cold_temp_c,
+                                self.workspaces.fem.ref_temp_c,
+                                k,
+                                alpha,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "Thermo-Mechanik-FEM im Hintergrund gestartet...".into();
+                                }
+                                Err(e) => {
+                                    self.status_toast = format!("Thermo-Mechanik-Startfehler: {e}")
+                                }
+                            }
+                        }
+                    }
+                    FemAction::RunElastoplastic => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            let et_mpa = self.ctrl.doc.material.youngs_modulus_mpa()
+                                * self.workspaces.fem.tangent_modulus_ratio;
+                            match self.worker.submit_fem_elastoplastic(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                et_mpa,
+                                self.workspaces.fem.num_load_steps,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "J2-Elastoplastizitaet-FEM im Hintergrund gestartet..."
+                                            .into();
+                                }
+                                Err(e) => {
+                                    self.status_toast =
+                                        format!("Elastoplastizitaet-Startfehler: {e}")
+                                }
+                            }
+                        }
+                    }
+                    FemAction::RunBuckling => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            match self.worker.submit_fem_buckling(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                self.workspaces.fem.buckling_modes,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "Eigenwert-Beulanalyse im Hintergrund gestartet...".into();
+                                }
+                                Err(e) => self.status_toast = format!("Beulen-Startfehler: {e}"),
+                            }
+                        }
+                    }
+                    FemAction::CancelWorker => {
+                        self.worker.cancel_current();
+                        self.status_toast = "Hintergrund-FEM-Auftrag verworfen".into();
                     }
                     FemAction::OpenHeatmapIn3D => {
                         self.section.enabled = false;

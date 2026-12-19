@@ -8,9 +8,34 @@ use hainbuch_core::fem::{
     find_gmsh_binary, BoundarySide, FemConfig, FemMesherKind, FemResult, FemStatus,
     MeshConvergenceReport, ModalAnalysisResult,
 };
+use hainbuch_core::fem_physics::{
+    BucklingAnalysisResult, ElastoplasticResult, ThermalAnalysisResult, ThermoMechanicalResult,
+};
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FemPhysicsMode {
+    #[default]
+    Static,
+    Thermal,
+    ThermoMechanical,
+    Elastoplastic,
+    Buckling,
+}
+
+impl FemPhysicsMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Linear-Statik (Tet10/Tet4/Hex8)",
+            Self::Thermal => "3D-Waermeleitung (Thermik)",
+            Self::ThermoMechanical => "Thermo-Mechanik (gekoppelt)",
+            Self::Elastoplastic => "Elastoplastizitaet (J2 Newton-Raphson)",
+            Self::Buckling => "Lineares Eigenwert-Beulen",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FemAction {
@@ -18,21 +43,64 @@ pub enum FemAction {
     RunAnalysis,
     RunConvergence,
     RunModal,
+    RunThermal,
+    RunThermoMechanical,
+    RunElastoplastic,
+    RunBuckling,
+    CancelWorker,
     OpenHeatmapIn3D,
 }
 
-#[derive(Default)]
 pub struct FemWorkspaceState {
+    pub physics_mode: FemPhysicsMode,
     pub fem_cfg: FemConfig,
     pub fem_out: Option<FemResult>,
     pub fem_conv: Option<MeshConvergenceReport>,
     pub modal_out: Option<ModalAnalysisResult>,
+    pub thermal_out: Option<Result<ThermalAnalysisResult, String>>,
+    pub thermomech_out: Option<Result<ThermoMechanicalResult, String>>,
+    pub buckling_out: Option<Result<BucklingAnalysisResult, String>>,
+    pub elastoplastic_out: Option<Result<ElastoplasticResult, String>>,
+    pub hot_temp_c: f64,
+    pub cold_temp_c: f64,
+    pub ref_temp_c: f64,
+    pub tangent_modulus_ratio: f64,
+    pub num_load_steps: usize,
+    pub buckling_modes: usize,
     pub selected_modal_mode: usize,
     pub show_modal_in_3d: bool,
     pub show_3d_heatmap: bool,
     pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
     pub cached_overlay_max: f32,
     pub overlay_revision: u64,
+}
+
+impl Default for FemWorkspaceState {
+    fn default() -> Self {
+        Self {
+            physics_mode: FemPhysicsMode::Static,
+            fem_cfg: FemConfig::default(),
+            fem_out: None,
+            fem_conv: None,
+            modal_out: None,
+            thermal_out: None,
+            thermomech_out: None,
+            buckling_out: None,
+            elastoplastic_out: None,
+            hot_temp_c: 120.0,
+            cold_temp_c: 20.0,
+            ref_temp_c: 20.0,
+            tangent_modulus_ratio: 0.05,
+            num_load_steps: 6,
+            buckling_modes: 3,
+            selected_modal_mode: 0,
+            show_modal_in_3d: false,
+            show_3d_heatmap: false,
+            cached_vertex_stress: None,
+            cached_overlay_max: 1.0,
+            overlay_revision: 0,
+        }
+    }
 }
 
 impl FemWorkspaceState {
@@ -72,6 +140,10 @@ impl FemWorkspaceState {
         self.fem_out = None;
         self.fem_conv = None;
         self.modal_out = None;
+        self.thermal_out = None;
+        self.thermomech_out = None;
+        self.buckling_out = None;
+        self.elastoplastic_out = None;
         self.selected_modal_mode = 0;
         self.show_modal_in_3d = false;
         self.show_3d_heatmap = false;
@@ -133,13 +205,27 @@ pub fn ui_fem(
 ) -> FemAction {
     let mut action = FemAction::None;
     ui.heading(
-        RichText::new("Struktur-Simulation (3D FEM: Conformal Tet10/Tet4 Gmsh / Voxel Hex8)")
-            .color(HAINBUCH_RED),
+        RichText::new(
+            "Multiphysik 3D-FEM Simulation (Statik / Thermik / Thermo-Mechanik / J2-Plastizitaet / Beulen)",
+        )
+        .color(HAINBUCH_RED),
     );
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Physik-Modus:");
+        for mode in [
+            FemPhysicsMode::Static,
+            FemPhysicsMode::Thermal,
+            FemPhysicsMode::ThermoMechanical,
+            FemPhysicsMode::Elastoplastic,
+            FemPhysicsMode::Buckling,
+        ] {
+            ui.selectable_value(&mut state.physics_mode, mode, mode.label());
+        }
+    });
     ui.colored_label(
         CAD_AMBER,
         RichText::new(
-            "Hinweis (Solver-Grenzen): Linear-elastische Statik (kleine Verformungen, isotrop). Keine nichtlinearen Kontakte oder Schraubenvorspannungen - Ergebnisse vor Sicherheitsfreigabe extern pruefen.",
+            "Hinweis: NAFEMS-verifizierte Sparse-LDL^T & PCG Solver (Tet4/Tet10/Hex8). Fuer sicherheitskritische Bauteile Ergebnisse extern gegenpruefen.",
         )
         .small(),
     );
@@ -302,15 +388,100 @@ pub fn ui_fem(
         );
     });
 
+    // Mode-specific Multiphysics parameters
+    match state.physics_mode {
+        FemPhysicsMode::Thermal | FemPhysicsMode::ThermoMechanical => {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Thermik-Parameter:");
+                ui.add(
+                    egui::DragValue::new(&mut state.hot_temp_c)
+                        .prefix("T_heiss ")
+                        .suffix(" C")
+                        .speed(1.0)
+                        .range(-100.0..=1200.0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.cold_temp_c)
+                        .prefix("T_kalt ")
+                        .suffix(" C")
+                        .speed(1.0)
+                        .range(-100.0..=1200.0),
+                );
+                if state.physics_mode == FemPhysicsMode::ThermoMechanical {
+                    ui.add(
+                        egui::DragValue::new(&mut state.ref_temp_c)
+                            .prefix("T_ref ")
+                            .suffix(" C")
+                            .speed(1.0)
+                            .range(-100.0..=1200.0),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Werkstoff: k={:.1} W/(m*K), alpha={:.2e} 1/K",
+                        doc.material.thermal_conductivity_w_mk(),
+                        doc.material.thermal_expansion_per_k()
+                    ))
+                    .small(),
+                );
+            });
+        }
+        FemPhysicsMode::Elastoplastic => {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("J2-Elastoplastizitaet:");
+                ui.add(
+                    egui::DragValue::new(&mut state.tangent_modulus_ratio)
+                        .prefix("Et/E ")
+                        .speed(0.005)
+                        .range(0.005..=0.50),
+                );
+                ui.label("Lastschritte:");
+                ui.add(egui::Slider::new(&mut state.num_load_steps, 2..=12));
+                ui.label(
+                    RichText::new(format!(
+                        "Streckgrenze Rp0.2 = {:.0} MPa, Et = {:.0} MPa",
+                        doc.material.yield_strength_mpa(),
+                        doc.material.youngs_modulus_mpa() * state.tangent_modulus_ratio
+                    ))
+                    .small(),
+                );
+            });
+        }
+        FemPhysicsMode::Buckling => {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Eigenwert-Beulen:");
+                ui.label("Beulmoden:");
+                ui.add(egui::Slider::new(&mut state.buckling_modes, 1..=6));
+            });
+        }
+        FemPhysicsMode::Static => {}
+    }
+
     ui.horizontal_wrapped(|ui| {
+        let primary_label = match state.physics_mode {
+            FemPhysicsMode::Static => "Statik-FEM starten",
+            FemPhysicsMode::Thermal => "3D-Thermik starten",
+            FemPhysicsMode::ThermoMechanical => "Thermo-Mechanik starten",
+            FemPhysicsMode::Elastoplastic => "J2-Elastoplastizitaet starten",
+            FemPhysicsMode::Buckling => "Beulanalyse starten",
+        };
         if ui
             .add_enabled(
                 has_solid && !worker_busy,
-                egui::Button::new("FEM-Analyse starten"),
+                egui::Button::new(RichText::new(primary_label).strong()),
             )
             .clicked()
         {
-            action = FemAction::RunAnalysis;
+            action = match state.physics_mode {
+                FemPhysicsMode::Static => FemAction::RunAnalysis,
+                FemPhysicsMode::Thermal => FemAction::RunThermal,
+                FemPhysicsMode::ThermoMechanical => FemAction::RunThermoMechanical,
+                FemPhysicsMode::Elastoplastic => FemAction::RunElastoplastic,
+                FemPhysicsMode::Buckling => FemAction::RunBuckling,
+            };
+        }
+        if worker_busy && ui.button("Abbrechen").clicked() {
+            action = FemAction::CancelWorker;
         }
         if ui
             .add_enabled(
@@ -528,6 +699,222 @@ pub fn ui_fem(
                     ui.end_row();
                 }
             });
+    }
+
+    // 3D Thermal Result Card
+    if let Some(ref res) = state.thermal_out {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("3D-Waermeleitung (Stationaer, Direct Sparse LDL^T)").color(CAD_BLUE),
+        );
+        match res {
+            Err(e) => {
+                ui.colored_label(HAINBUCH_RED, format!("Thermik-Fehler: {e}"));
+            }
+            Ok(t) => {
+                egui::Grid::new("fem_thermal_grid_v81")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Temperaturbereich:");
+                        ui.label(format!("{:.2} C .. {:.2} C", t.min_temp_c, t.max_temp_c));
+                        ui.end_row();
+                        ui.strong("Max. Waermestromdichte:");
+                        ui.label(format!("{:.1} W/m2", t.max_heat_flux_w_m2));
+                        ui.end_row();
+                        ui.strong("DOFs / Residuum:");
+                        ui.label(format!(
+                            "{} DOFs | rel. {:.2e}",
+                            t.dof_count, t.relative_residual
+                        ));
+                        ui.end_row();
+                    });
+            }
+        }
+    }
+
+    // Coupled 3D Thermo-Mechanical Result Card
+    if let Some(ref res) = state.thermomech_out {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("Gekoppelte 3D-Thermo-Mechanik (T -> eps_th -> Spannung)")
+                .color(CAD_BLUE),
+        );
+        match res {
+            Err(e) => {
+                ui.colored_label(HAINBUCH_RED, format!("Thermo-Mechanik-Fehler: {e}"));
+            }
+            Ok(tm) => {
+                egui::Grid::new("fem_tm_grid_v81")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Temperaturfeld:");
+                        ui.label(format!(
+                            "{:.1} .. {:.1} C (T_ref = {:.1} C, alpha = {:.2e} 1/K)",
+                            tm.thermal.min_temp_c,
+                            tm.thermal.max_temp_c,
+                            tm.ref_temp_c,
+                            tm.alpha_per_k
+                        ));
+                        ui.end_row();
+                        ui.strong("Max. Waermedehnung / Verformung:");
+                        ui.label(format!("{:.5} mm", tm.max_displacement_mm));
+                        ui.end_row();
+                        ui.strong("Max. Thermische Von-Mises-Spannung:");
+                        ui.label(format!("{:.2} MPa", tm.max_von_mises_mpa));
+                        ui.end_row();
+                        ui.strong("Min. Sicherheitsfaktor:");
+                        let col = if tm.min_safety_factor >= 2.0 {
+                            CAD_GREEN
+                        } else {
+                            HAINBUCH_RED
+                        };
+                        ui.colored_label(col, format!("{:.2}x", tm.min_safety_factor));
+                        ui.end_row();
+                    });
+            }
+        }
+    }
+
+    // Nonlinear J2 Elastoplasticity Result Card + Interactive Load-Displacement Curve
+    if let Some(ref res) = state.elastoplastic_out {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("Nichtlineare J2-Elastoplastizitaet (Simo-Hughes Newton-Raphson)")
+                .color(HAINBUCH_RED),
+        );
+        match res {
+            Err(e) => {
+                ui.colored_label(HAINBUCH_RED, format!("Elastoplastizitaet-Fehler: {e}"));
+            }
+            Ok(ep) => {
+                egui::Grid::new("fem_ep_grid_v81")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Konvergenz / NR-Iterationen:");
+                        let col = if ep.converged { CAD_GREEN } else { CAD_AMBER };
+                        ui.colored_label(
+                            col,
+                            format!(
+                                "{} ({} Iterationen, {} DOFs)",
+                                if ep.converged {
+                                    "KONVERGIERT"
+                                } else {
+                                    "TEILWEISE"
+                                },
+                                ep.total_newton_iterations,
+                                ep.dof_count
+                            ),
+                        );
+                        ui.end_row();
+                        ui.strong("Max. Von-Mises / Verformung:");
+                        ui.label(format!(
+                            "{:.2} MPa | u_max = {:.5} mm",
+                            ep.max_von_mises_mpa, ep.max_displacement_mm
+                        ));
+                        ui.end_row();
+                        ui.strong("Plastische Dehnung (eps_p,eq):");
+                        ui.label(format!(
+                            "{:.5} ({:.3}%) | {}/{} Elemente plastifiziert",
+                            ep.max_equiv_plastic_strain,
+                            ep.max_equiv_plastic_strain * 100.0,
+                            ep.yielded_element_count,
+                            ep.total_element_count
+                        ));
+                        ui.end_row();
+                    });
+
+                // Interactive Kraft-Verschiebungs-Diagramm (Load-Displacement Curve)
+                if ep.load_disp_curve.len() >= 2 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Last-Verschiebungs-Kurve (Lambda vs. u_max [mm]):")
+                            .small()
+                            .strong(),
+                    );
+                    let plot_size = egui::vec2(320.0, 120.0);
+                    let (rect, _) = ui.allocate_exact_size(plot_size, egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(248, 250, 252));
+                    painter.rect_stroke(
+                        rect,
+                        3.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 210, 222)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner = rect.shrink2(egui::vec2(18.0, 14.0));
+                    let max_u = ep
+                        .load_disp_curve
+                        .iter()
+                        .map(|(_, u)| *u)
+                        .fold(1e-9_f64, f64::max);
+                    let mut pts = Vec::with_capacity(ep.load_disp_curve.len() + 1);
+                    pts.push(egui::pos2(inner.left(), inner.bottom()));
+                    for &(lam, u) in &ep.load_disp_curve {
+                        let px =
+                            inner.left() + ((u / max_u) as f32).clamp(0.0, 1.0) * inner.width();
+                        let py = inner.bottom() - (lam as f32).clamp(0.0, 1.0) * inner.height();
+                        pts.push(egui::pos2(px, py));
+                    }
+                    for win in pts.windows(2) {
+                        painter.line_segment(
+                            [win[0], win[1]],
+                            egui::Stroke::new(2.0_f32, HAINBUCH_RED),
+                        );
+                    }
+                    for &p in &pts[1..] {
+                        painter.circle_filled(p, 3.0, CAD_BLUE);
+                    }
+                }
+            }
+        }
+    }
+
+    // Linear Eigenvalue Buckling Result Card
+    if let Some(ref res) = state.buckling_out {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("Lineares Eigenwert-Beulen (K * phi = -lambda * K_G * phi)")
+                .color(CAD_BLUE),
+        );
+        match res {
+            Err(e) => {
+                ui.colored_label(HAINBUCH_RED, format!("Beulanalyse-Fehler: {e}"));
+            }
+            Ok(b) => {
+                let col = if b.buckling_safe {
+                    CAD_GREEN
+                } else {
+                    HAINBUCH_RED
+                };
+                ui.colored_label(
+                    col,
+                    RichText::new(format!(
+                        "Kritischer Lastfaktor lambda_cr = {:.3} -> {} (Vorbeul-u = {:.5} mm, {} DOFs)",
+                        b.critical_load_factor,
+                        if b.buckling_safe { "BEULSICHER (> 1.0)" } else { "BEULGEFAHR (<= 1.0)" },
+                        b.pre_buckling_max_disp_mm,
+                        b.dof_count
+                    ))
+                    .strong(),
+                );
+                egui::Grid::new("fem_buckling_grid_v81")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Beulmode");
+                        ui.strong("Lastfaktor lambda");
+                        ui.end_row();
+                        for (i, m) in b.modes.iter().enumerate() {
+                            ui.label(format!("Mode {}", i + 1));
+                            ui.label(format!("{:.4}", m.load_factor));
+                            ui.end_row();
+                        }
+                    });
+            }
+        }
     }
     action
 }
