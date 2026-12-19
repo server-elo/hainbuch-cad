@@ -9,7 +9,8 @@ use hainbuch_core::fem::{
     MeshConvergenceReport, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
-    BucklingAnalysisResult, ElastoplasticResult, ThermalAnalysisResult, ThermoMechanicalResult,
+    BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
+    ThermoMechanicalResult,
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::RenderMesh;
@@ -22,6 +23,7 @@ pub enum FemPhysicsMode {
     Thermal,
     ThermoMechanical,
     Elastoplastic,
+    Nlgeom,
     Buckling,
 }
 
@@ -32,6 +34,7 @@ impl FemPhysicsMode {
             Self::Thermal => "3D-Waermeleitung (Thermik)",
             Self::ThermoMechanical => "Thermo-Mechanik (gekoppelt)",
             Self::Elastoplastic => "Elastoplastizitaet (J2 Newton-Raphson)",
+            Self::Nlgeom => "Grosse Verformung (NLGEOM Total-Lagrangian)",
             Self::Buckling => "Lineares Eigenwert-Beulen",
         }
     }
@@ -46,6 +49,7 @@ pub enum FemAction {
     RunThermal,
     RunThermoMechanical,
     RunElastoplastic,
+    RunNlgeom,
     RunBuckling,
     CancelWorker,
     OpenHeatmapIn3D,
@@ -61,6 +65,7 @@ pub struct FemWorkspaceState {
     pub thermomech_out: Option<Result<ThermoMechanicalResult, String>>,
     pub buckling_out: Option<Result<BucklingAnalysisResult, String>>,
     pub elastoplastic_out: Option<Result<ElastoplasticResult, String>>,
+    pub nlgeom_out: Option<Result<NlgeomResult, String>>,
     pub hot_temp_c: f64,
     pub cold_temp_c: f64,
     pub ref_temp_c: f64,
@@ -87,6 +92,7 @@ impl Default for FemWorkspaceState {
             thermomech_out: None,
             buckling_out: None,
             elastoplastic_out: None,
+            nlgeom_out: None,
             hot_temp_c: 120.0,
             cold_temp_c: 20.0,
             ref_temp_c: 20.0,
@@ -217,6 +223,7 @@ pub fn ui_fem(
             FemPhysicsMode::Thermal,
             FemPhysicsMode::ThermoMechanical,
             FemPhysicsMode::Elastoplastic,
+            FemPhysicsMode::Nlgeom,
             FemPhysicsMode::Buckling,
         ] {
             ui.selectable_value(&mut state.physics_mode, mode, mode.label());
@@ -447,6 +454,17 @@ pub fn ui_fem(
                 );
             });
         }
+        FemPhysicsMode::Nlgeom => {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("NLGEOM (Green-Lagrange Total-Lagrangian):");
+                ui.label("Lastschritte:");
+                ui.add(egui::Slider::new(&mut state.num_load_steps, 2..=16));
+                ui.label(
+                    RichText::new("Inkl. geometrischer Spannungsversteifung K_T = K_mat + K_geo")
+                        .small(),
+                );
+            });
+        }
         FemPhysicsMode::Buckling => {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Eigenwert-Beulen:");
@@ -463,6 +481,7 @@ pub fn ui_fem(
             FemPhysicsMode::Thermal => "3D-Thermik starten",
             FemPhysicsMode::ThermoMechanical => "Thermo-Mechanik starten",
             FemPhysicsMode::Elastoplastic => "J2-Elastoplastizitaet starten",
+            FemPhysicsMode::Nlgeom => "NLGEOM (Grosse Verformung) starten",
             FemPhysicsMode::Buckling => "Beulanalyse starten",
         };
         if ui
@@ -477,6 +496,7 @@ pub fn ui_fem(
                 FemPhysicsMode::Thermal => FemAction::RunThermal,
                 FemPhysicsMode::ThermoMechanical => FemAction::RunThermoMechanical,
                 FemPhysicsMode::Elastoplastic => FemAction::RunElastoplastic,
+                FemPhysicsMode::Nlgeom => FemAction::RunNlgeom,
                 FemPhysicsMode::Buckling => FemAction::RunBuckling,
             };
         }
@@ -868,6 +888,37 @@ pub fn ui_fem(
                         painter.circle_filled(p, 3.0, CAD_BLUE);
                     }
                 }
+            }
+        }
+    }
+
+    // Geometrically Nonlinear (NLGEOM) Result Card
+    if let Some(ref res) = state.nlgeom_out {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(
+            RichText::new("NLGEOM Grosse Verformung (Total-Lagrangian Green-Lagrange)")
+                .color(CAD_BLUE),
+        );
+        match res {
+            Err(e) => {
+                ui.colored_label(HAINBUCH_RED, format!("NLGEOM-Fehler: {e}"));
+            }
+            Ok(nl) => {
+                let col = if nl.converged { CAD_GREEN } else { CAD_AMBER };
+                ui.colored_label(
+                    col,
+                    format!(
+                        "Konvergiert: {} ({} Newton-It.) | u_NL = {:.4} mm vs. u_lin = {:.4} mm | Versteifungsfaktor = {:.3}x | s_Cauchy = {:.1} MPa ({} DOFs)",
+                        if nl.converged { "JA" } else { "TEILWEISE" },
+                        nl.total_newton_iterations,
+                        nl.max_displacement_mm,
+                        nl.linear_max_displacement_mm,
+                        nl.geometric_stiffening_ratio,
+                        nl.max_cauchy_von_mises_mpa,
+                        nl.dof_count
+                    ),
+                );
             }
         }
     }

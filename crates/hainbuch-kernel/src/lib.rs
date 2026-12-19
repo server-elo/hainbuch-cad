@@ -489,6 +489,29 @@ mod ffi {
         ) -> Result<UniquePtr<ShapeHandle>>;
 
         #[allow(clippy::too_many_arguments)]
+        fn trim_solid_by_plane(
+            shape: &ShapeHandle,
+            ox: f64,
+            oy: f64,
+            oz: f64,
+            nx: f64,
+            ny: f64,
+            nz: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn extend_face_solid(
+            shape: &ShapeHandle,
+            face_id: u32,
+            distance_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn make_g2_boundary_patch(
+            boundary_xyz: &[f64],
+            guide_xyz: &[f64],
+            thickness_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        #[allow(clippy::too_many_arguments)]
         fn make_loft_circles(
             ox: f64,
             oy: f64,
@@ -2295,6 +2318,54 @@ impl BrepSolid {
         }
         Ok(Self {
             inner: ffi::make_ruled_surface_solid(&flat_a, &flat_b, thickness_mm)?,
+        })
+    }
+
+    /// Trims this solid with an oriented plane `(origin_mm, normal)`, retaining the half-space
+    /// `(p - origin) . normal >= 0` while preserving `BRepTools_History`.
+    pub fn trim_by_plane(
+        &self,
+        origin_mm: [f64; 3],
+        normal: [f64; 3],
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::trim_solid_by_plane(
+                &self.inner,
+                origin_mm[0],
+                origin_mm[1],
+                origin_mm[2],
+                normal[0],
+                normal[1],
+                normal[2],
+            )?,
+        })
+    }
+
+    /// Extends a selected B-Rep face (`1`-based `face_id`) outward by `distance_mm` and fuses the
+    /// extension seamlessly into this solid.
+    pub fn extend_face(&self, face_id: u32, distance_mm: f64) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::extend_face_solid(&self.inner, face_id, distance_mm)?,
+        })
+    }
+
+    /// Builds a smooth curvature-guided (`G2`/plate-energy) boundary patch solid spanning
+    /// `boundary_pts` and passing through `interior_guide_pts`, thickened by `thickness_mm`.
+    pub fn make_g2_boundary_patch(
+        boundary_pts: &[[f64; 3]],
+        interior_guide_pts: &[[f64; 3]],
+        thickness_mm: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat_b = Vec::with_capacity(boundary_pts.len() * 3);
+        for p in boundary_pts {
+            flat_b.extend_from_slice(p);
+        }
+        let mut flat_g = Vec::with_capacity(interior_guide_pts.len() * 3);
+        for p in interior_guide_pts {
+            flat_g.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_g2_boundary_patch(&flat_b, &flat_g, thickness_mm)?,
         })
     }
 

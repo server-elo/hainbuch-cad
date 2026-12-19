@@ -330,6 +330,29 @@ pub enum FeatureKind {
         #[serde(default)]
         thickness_mm: f64,
     },
+    /// Surface modeling: trim current solid with an oriented plane (retains half-space `(p-origin).n >= 0`).
+    SurfaceTrim {
+        plane_origin_mm: [f64; 3],
+        plane_normal: [f64; 3],
+    },
+    /// Surface modeling: extend a selected B-Rep face outward by `distance_mm` and fuse cleanly.
+    SurfaceExtend {
+        face_id: u32,
+        #[serde(default)]
+        face_signature: Option<FaceSignature>,
+        distance_mm: f64,
+    },
+    /// Surface modeling: curvature-guided (G2/plate-energy) boundary patch solid with interior guide points.
+    BoundaryPatchG2 {
+        boundary_3d: Vec<[f64; 3]>,
+        #[serde(default)]
+        interior_guides_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    },
+    /// Structural Weldments: DIN/EN steel profile 3D mitered frame with automatic Saw Cut List.
+    WeldmentFrame {
+        spec: crate::weldments::WeldmentFrameSpec,
+    },
     /// Tree-native Sheet Metal base plate feature (starts an editable bend-by-bend FeatureManager workflow).
     SheetBaseFlange {
         base_width_mm: f64,
@@ -389,6 +412,10 @@ impl FeatureKind {
             FeatureKind::FillPatch { .. } => "Flaeche fuellen",
             FeatureKind::SurfaceKnit { .. } => "Flaechen zusammenfuegen (Knit)",
             FeatureKind::RuledSurface { .. } => "Regelflaeche (Ruled)",
+            FeatureKind::SurfaceTrim { .. } => "Flaeche trimmen (Trim)",
+            FeatureKind::SurfaceExtend { .. } => "Flaeche verlaengern (Extend)",
+            FeatureKind::BoundaryPatchG2 { .. } => "G2-Grenzflicken (Boundary Patch)",
+            FeatureKind::WeldmentFrame { .. } => "Schweisskonstruktion (Stahlprofil)",
             FeatureKind::SheetBaseFlange { .. } => "Blech-Basisflansch",
             FeatureKind::SheetEdgeFlange { .. } => "Blech-Kantenlasche",
             FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
@@ -411,6 +438,7 @@ impl FeatureKind {
             | FeatureKind::MoveFace { face_id, .. }
             | FeatureKind::SplitFace { face_id, .. }
             | FeatureKind::ThickenSurface { face_id, .. }
+            | FeatureKind::SurfaceExtend { face_id, .. }
             | FeatureKind::Thread { face_id, .. }
             | FeatureKind::Knurl { face_id, .. }
             | FeatureKind::Groove { face_id, .. } => (vec![*face_id], Vec::new()),
@@ -527,6 +555,10 @@ impl FeatureNode {
             FeatureKind::FillPatch { .. } => "[FP]",
             FeatureKind::SurfaceKnit { .. } => "[KN]",
             FeatureKind::RuledSurface { .. } => "[RL]",
+            FeatureKind::SurfaceTrim { .. } => "[TR]",
+            FeatureKind::SurfaceExtend { .. } => "[EX]",
+            FeatureKind::BoundaryPatchG2 { .. } => "[G2]",
+            FeatureKind::WeldmentFrame { .. } => "[WM]",
             FeatureKind::SheetBaseFlange { .. } => "[BF]",
             FeatureKind::SheetEdgeFlange { .. } => "[EF]",
             FeatureKind::SheetUnfold { .. } => "[UF]",
@@ -670,7 +702,8 @@ impl PartDocument {
             FeatureKind::SketchOnFace { face_id, .. }
             | FeatureKind::MoveFace { face_id, .. }
             | FeatureKind::SplitFace { face_id, .. }
-            | FeatureKind::ThickenSurface { face_id, .. } => {
+            | FeatureKind::ThickenSurface { face_id, .. }
+            | FeatureKind::SurfaceExtend { face_id, .. } => {
                 if let Some(k) = registry.face_id_to_key.get(face_id) {
                     face_keys.push(k.clone());
                 }
@@ -1256,6 +1289,63 @@ impl PartDocument {
         )
     }
 
+    pub fn add_surface_trim(
+        &mut self,
+        name: impl Into<String>,
+        plane_origin_mm: [f64; 3],
+        plane_normal: [f64; 3],
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm,
+                plane_normal,
+            },
+        )
+    }
+
+    pub fn add_surface_extend(
+        &mut self,
+        name: impl Into<String>,
+        face_id: u32,
+        face_signature: Option<FaceSignature>,
+        distance_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                distance_mm,
+            },
+        )
+    }
+
+    pub fn add_boundary_patch_g2(
+        &mut self,
+        name: impl Into<String>,
+        boundary_3d: Vec<[f64; 3]>,
+        interior_guides_3d: Vec<[f64; 3]>,
+        thickness_mm: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                interior_guides_3d,
+                thickness_mm,
+            },
+        )
+    }
+
+    pub fn add_weldment_frame(
+        &mut self,
+        name: impl Into<String>,
+        spec: crate::weldments::WeldmentFrameSpec,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::WeldmentFrame { spec })
+    }
+
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
         self.features.iter().find(|f| f.id == id)
     }
@@ -1583,6 +1673,11 @@ impl PartDocument {
                 ..
             }
             | FeatureKind::ThickenSurface {
+                face_id,
+                face_signature,
+                ..
+            }
+            | FeatureKind::SurfaceExtend {
                 face_id,
                 face_signature,
                 ..
@@ -2039,6 +2134,8 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
         (FeatureKind::FillPatch { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::SurfaceKnit { tolerance_mm }, "tolerance_mm") => *tolerance_mm = val,
         (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::SurfaceExtend { distance_mm, .. }, "distance_mm") => *distance_mm = val,
+        (FeatureKind::BoundaryPatchG2 { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = val
         }

@@ -17,8 +17,11 @@ use hainbuch_core::assembly::{
     ComponentDofStatus, ComponentSource, InContextLink, InContextSource, MateAxis, MateKind,
     MateStatus, MotionKind, MotionStudyReport,
 };
-use hainbuch_core::fem::{run_multibody_contact_analysis, BoundarySide, FemConfig, FemMesherKind};
-use hainbuch_core::fem_physics::{ContactMode, MultiBodyContactResult};
+use hainbuch_core::fem::{
+    run_multibody_contact_analysis, run_nbody_assembly_contact_analysis, BoundarySide, FemConfig,
+    FemMesherKind,
+};
+use hainbuch_core::fem_physics::{ContactMode, MultiBodyContactResult, NBodyContactResult};
 use hainbuch_core::{generate_toolbox_part_document, MaterialKind, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
@@ -108,6 +111,7 @@ pub struct AssemblyWorkspaceState {
     pub contact_force_y_n: f64,
     pub contact_pretension_n: f64,
     pub contact_result: Option<Result<MultiBodyContactResult, String>>,
+    pub nbody_contact_result: Option<Result<NBodyContactResult, String>>,
 }
 
 impl Default for AssemblyWorkspaceState {
@@ -154,6 +158,7 @@ impl Default for AssemblyWorkspaceState {
             contact_force_y_n: -25_000.0,
             contact_pretension_n: 10_000.0,
             contact_result: None,
+            nbody_contact_result: None,
         }
     }
 }
@@ -1294,11 +1299,18 @@ pub fn ui_assembly(
 
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.strong("2-Koerper Kontakt-FEM (Mate Comp A <-> B):");
+                ui.strong("Kontakt-FEM (2-Koerper & N-Koerper Baugruppe):");
                 egui::ComboBox::from_id_salt("asm_contact_mode_v81")
                     .selected_text(match state.contact_mode {
                         ContactMode::Bonded => "Gekoppelt (Bonded)",
                         ContactMode::FrictionlessCompressionOnly => "Druckkontakt (Reibungsfrei)",
+                        ContactMode::FrictionalCompressionOnly { friction_mu } => {
+                            if friction_mu > 0.2 {
+                                "Coulomb-Reibung (mu=0.25)"
+                            } else {
+                                "Coulomb-Reibung (mu=0.15)"
+                            }
+                        }
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -1310,6 +1322,16 @@ pub fn ui_assembly(
                             &mut state.contact_mode,
                             ContactMode::FrictionlessCompressionOnly,
                             "Druckkontakt (Reibungsfrei)",
+                        );
+                        ui.selectable_value(
+                            &mut state.contact_mode,
+                            ContactMode::FrictionalCompressionOnly { friction_mu: 0.15 },
+                            "Coulomb-Reibung (mu=0.15)",
+                        );
+                        ui.selectable_value(
+                            &mut state.contact_mode,
+                            ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+                            "Coulomb-Reibung (mu=0.25)",
                         );
                     });
                 ui.add(
@@ -1381,6 +1403,58 @@ pub fn ui_assembly(
                         }
                     }
                 }
+                if ui
+                    .button("N-Koerper Kontakt-FEM (Alle)")
+                    .on_hover_text("Automatische Kontakterkennung ueber alle Baugruppen-Bauteile")
+                    .clicked()
+                {
+                    if let Some(ref out) = state.assembly_out {
+                        let n = out.component_parts.len();
+                        if n >= 2 {
+                            let fix_i = out
+                                .components
+                                .iter()
+                                .position(|c| c.id == state.mate_comp_a)
+                                .unwrap_or(0);
+                            let load_i = out
+                                .components
+                                .iter()
+                                .position(|c| c.id == state.mate_comp_b)
+                                .unwrap_or(n - 1);
+                            let cfg = FemConfig {
+                                grid_resolution: 5,
+                                fixed_side: BoundarySide::BottomY,
+                                load_side: BoundarySide::TopY,
+                                force_n: [0.0, state.contact_force_y_n, 0.0],
+                                material: MaterialKind::AlloySteel42CrMo4,
+                                mesher: FemMesherKind::ConformalTet4Gmsh,
+                                ..Default::default()
+                            };
+                            let mats = vec![MaterialKind::AlloySteel42CrMo4; n];
+                            let res = run_nbody_assembly_contact_analysis(
+                                out,
+                                &mats,
+                                fix_i,
+                                load_i,
+                                &cfg,
+                                state.contact_mode,
+                                2.0,
+                                state.contact_pretension_n,
+                            );
+                            *status_toast = match &res {
+                                Ok(nr) => format!(
+                                    "N-Koerper Kontakt-FEM: {} Koerper, {} Interfaces | Fn={:.0} N | Ft={:.0} N",
+                                    nr.body_count,
+                                    nr.interface_count,
+                                    nr.total_transmitted_normal_force_n,
+                                    nr.total_transmitted_tangential_force_n
+                                ),
+                                Err(e) => format!("N-Koerper Kontakt-FEM Fehler: {e}"),
+                            };
+                            state.nbody_contact_result = Some(res);
+                        }
+                    }
+                }
             });
             if let Some(ref cres) = state.contact_result {
                 match cres {
@@ -1388,11 +1462,13 @@ pub fn ui_assembly(
                         ui.colored_label(
                             CAD_GREEN,
                             format!(
-                                "Kontakt-Ergebnis: {}/{} Kontaktpaare aktiv ({} It.) | Fn={:.0} N | p_mittel={:.2} MPa | u_max={:.5} mm | s_vM={:.1} MPa",
+                                "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} It.) | Fn={:.0} N | Ft={:.0} N | p={:.2} MPa | u_max={:.5} mm | s_vM={:.1} MPa",
                                 cr.active_contact_pairs,
                                 cr.total_candidate_pairs,
+                                cr.sliding_contact_pairs,
                                 cr.active_set_iterations,
                                 cr.transmitted_normal_force_n,
+                                cr.transmitted_tangential_force_n,
                                 cr.mean_contact_pressure_mpa,
                                 cr.max_displacement_mm,
                                 cr.max_von_mises_mpa
@@ -1401,6 +1477,29 @@ pub fn ui_assembly(
                     }
                     Err(e) => {
                         ui.colored_label(HAINBUCH_RED, format!("Kontakt-FEM Fehler: {e}"));
+                    }
+                }
+            }
+            if let Some(ref nres) = state.nbody_contact_result {
+                match nres {
+                    Ok(nr) => {
+                        ui.colored_label(
+                            CAD_BLUE,
+                            format!(
+                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit.) | Fn={:.0} N | Ft={:.0} N | s_vM={:.1} MPa",
+                                nr.body_count,
+                                nr.interface_count,
+                                nr.dof_count,
+                                nr.total_active_pairs,
+                                nr.total_sliding_pairs,
+                                nr.total_transmitted_normal_force_n,
+                                nr.total_transmitted_tangential_force_n,
+                                nr.max_von_mises_mpa
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        ui.colored_label(HAINBUCH_RED, format!("N-Koerper Kontakt-FEM Fehler: {e}"));
                     }
                 }
             }

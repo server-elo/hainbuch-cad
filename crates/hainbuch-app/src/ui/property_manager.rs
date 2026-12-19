@@ -3455,6 +3455,126 @@ fn draw_feature_kind_editor(
                 .color(CAD_MUTED),
             );
         }
+        FeatureKind::SurfaceTrim {
+            plane_origin_mm,
+            plane_normal,
+        } => {
+            ui.label(RichText::new("Schnittebene (Behalten: (p-O).n >= 0):").small());
+            ui.horizontal(|ui| {
+                ui.label("O:");
+                for v in plane_origin_mm.iter_mut() {
+                    changed |= ui
+                        .add(egui::DragValue::new(v).speed(0.5).fixed_decimals(1))
+                        .changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("n:");
+                for v in plane_normal.iter_mut() {
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(v)
+                                .speed(0.05)
+                                .range(-1.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                }
+            });
+        }
+        FeatureKind::SurfaceExtend {
+            face_id,
+            face_signature,
+            distance_mm,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(format!("Ziel-Flaeche: F{}", *face_id));
+                if !selected_faces.is_empty() && ui.small_button("Auswahl uebernehmen").clicked() {
+                    *face_id = selected_faces[0];
+                    *face_signature = None;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Verlaengerung:", "Extension:"));
+                changed |= drag_length_mm(ui, distance_mm, 0.5, 0.1..=2000.0).changed();
+            });
+        }
+        FeatureKind::BoundaryPatchG2 {
+            boundary_3d,
+            interior_guides_3d,
+            thickness_mm,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Patch-Dicke:", "Patch Thickness:"));
+                changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=200.0).changed();
+            });
+            if let Some(first_guide) = interior_guides_3d.first_mut() {
+                ui.horizontal(|ui| {
+                    ui.label("G2-Kuppelhoehe Y:");
+                    changed |=
+                        drag_length_mm(ui, &mut first_guide[1], 0.5, -200.0..=200.0).changed();
+                });
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Randpunkte: {} | G2-Leitpunkte: {}",
+                    boundary_3d.len(),
+                    interior_guides_3d.len()
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
+        FeatureKind::WeldmentFrame { spec } => {
+            use hainbuch_core::weldments::{compute_weldment_cut_list, WeldmentProfileKind};
+            ui.horizontal(|ui| {
+                ui.label("DIN/EN Profil:");
+                egui::ComboBox::from_id_salt("weldment_profile_combo")
+                    .selected_text(spec.profile.label())
+                    .show_ui(ui, |ui| {
+                        for &p in WeldmentProfileKind::ALL {
+                            if ui
+                                .selectable_value(&mut spec.profile, p, p.label())
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(
+                    &mut spec.miter_corners,
+                    "45-Grad Gehrungsschnitt (Miter Corners)",
+                )
+                .changed();
+            let cut_list = compute_weldment_cut_list(spec, 7850.0);
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Zuschnittliste ({} Profile | {:.0} mm | {:.2} kg):",
+                    cut_list.total_member_count, cut_list.total_length_mm, cut_list.total_mass_kg
+                ))
+                .strong()
+                .small(),
+            );
+            for item in &cut_list.items {
+                ui.label(
+                    RichText::new(format!(
+                        "Pos. {}: {}x {:.1} mm ({:.0}/{:.0} deg) = {:.2} kg",
+                        item.item_no,
+                        item.quantity,
+                        item.length_mm,
+                        item.start_cut_deg,
+                        item.end_cut_deg,
+                        item.total_mass_kg
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
+            }
+        }
         FeatureKind::FillPatch {
             boundary_3d,
             thickness_mm,

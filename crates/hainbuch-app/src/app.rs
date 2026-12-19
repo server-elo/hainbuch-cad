@@ -4842,6 +4842,24 @@ impl eframe::App for HainbuchCadApp {
                         self.workspaces.fem.elastoplastic_out = Some(result);
                     }
                 }
+                BackgroundResult::FemNlgeom {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        self.status_toast = match &result {
+                            Ok(nl) => format!(
+                                "NLGEOM fertig: u_NL={:.4} mm vs u_lin={:.4} mm (Faktor {:.3}x)",
+                                nl.max_displacement_mm,
+                                nl.linear_max_displacement_mm,
+                                nl.geometric_stiffening_ratio
+                            ),
+                            Err(e) => format!("NLGEOM-Fehler: {e}"),
+                        };
+                        self.workspaces.fem.nlgeom_out = Some(result);
+                    }
+                }
                 BackgroundResult::DrawingGeneration {
                     doc_name,
                     mesh_revision,
@@ -5365,6 +5383,26 @@ impl eframe::App for HainbuchCadApp {
                                     self.status_toast =
                                         format!("Elastoplastizitaet-Startfehler: {e}")
                                 }
+                            }
+                        }
+                    }
+                    FemAction::RunNlgeom => {
+                        if let Some(ref solid) = self.ctrl.solid {
+                            match self.worker.submit_fem_nlgeom(
+                                self.ctrl.doc.name.clone(),
+                                self.ctrl.mesh_revision,
+                                solid,
+                                self.ctrl.mesh.clone(),
+                                self.ctrl.mass_props,
+                                self.workspaces.fem.fem_cfg.clone(),
+                                self.workspaces.fem.num_load_steps,
+                            ) {
+                                Ok(()) => {
+                                    self.status_toast =
+                                        "NLGEOM (Grosse Verformung) im Hintergrund gestartet..."
+                                            .into();
+                                }
+                                Err(e) => self.status_toast = format!("NLGEOM-Startfehler: {e}"),
                             }
                         }
                     }

@@ -5837,6 +5837,165 @@ pub fn run_multibody_contact_analysis(
     })
 }
 
+/// Runs live 3D large-deformation geometrically nonlinear (`NLGEOM`, Total-Lagrangian Green-Lagrange
+/// finite strain + stress-stiffening tangent) FEM on a B-Rep solid using Gmsh conformal `Tet4` meshing.
+pub fn run_nlgeom_analysis(
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    num_load_steps: usize,
+) -> Result<crate::fem_physics::NlgeomResult, String> {
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("NLGEOM force_n components must all be finite".into());
+    }
+    let force_mag =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    if force_mag < 1e-12 {
+        return Err("NLGEOM force_n magnitude must be non-zero".into());
+    }
+    let (nodes, tets, clmax) =
+        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+    let fixed_nodes = select_multiphysics_bc_nodes(
+        &nodes,
+        mesh,
+        &config.fixed_face_ids,
+        config.fixed_side,
+        clmax,
+    );
+    let mut load_nodes =
+        select_multiphysics_bc_nodes(&nodes, mesh, &config.load_face_ids, config.load_side, clmax);
+    if fixed_nodes.is_empty() {
+        return Err("NLGEOM fixed boundary side/face has no mesh nodes".into());
+    }
+    let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+    load_nodes.retain(|nid| !fixed_set.contains(nid));
+    if load_nodes.is_empty() {
+        return Err(
+            "NLGEOM load boundary has no free nodes after excluding fixed support nodes".into(),
+        );
+    }
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.force_n[0] * inv_n,
+                    config.force_n[1] * inv_n,
+                    config.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    crate::fem_physics::solve_nlgeom_fem(&crate::fem_physics::NlgeomInput {
+        nodes_mm: nodes,
+        tets,
+        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
+        poissons_ratio: config.material.poissons_ratio(),
+        fixed_nodes,
+        fixed_dofs: vec![],
+        nodal_forces_n,
+        num_load_steps: num_load_steps.clamp(1, 24),
+    })
+}
+
+/// Runs live automatic N-body assembly contact FEM across all built parts of an
+/// `AssemblyBuildOutput` (`N >= 2`), automatically discovering every mating contact interface
+/// and supporting `Bonded`, `FrictionlessCompressionOnly`, and Coulomb `FrictionalCompressionOnly`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_nbody_assembly_contact_analysis(
+    assembly_out: &crate::assembly::AssemblyBuildOutput,
+    materials: &[MaterialKind],
+    fixed_body_index: usize,
+    loaded_body_index: usize,
+    config: &FemConfig,
+    contact_mode: crate::fem_physics::ContactMode,
+    contact_tolerance_mm: f64,
+    bolt_pretension_n: f64,
+) -> Result<crate::fem_physics::NBodyContactResult, String> {
+    let n_parts = assembly_out.component_parts.len();
+    if n_parts < 2 {
+        return Err("N-body assembly contact FEM requires at least 2 built assembly parts".into());
+    }
+    if fixed_body_index >= n_parts || loaded_body_index >= n_parts {
+        return Err("fixed_body_index or loaded_body_index out of range".into());
+    }
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("N-body contact force_n components must all be finite".into());
+    }
+
+    let mut bodies = Vec::with_capacity(n_parts);
+    let mut clmax_max = 0.0_f64;
+    let mut fixed_nodes = Vec::new();
+    let mut load_nodes = Vec::new();
+
+    for (idx, part) in assembly_out.component_parts.iter().enumerate() {
+        let mp = part.solid.mass_properties();
+        let (nodes, tets, clmax) =
+            build_conformal_tet4_for_multiphysics(&part.solid, &mp, config.grid_resolution)?;
+        clmax_max = clmax_max.max(clmax);
+        let mesh = part.solid.tessellate(0.5, 0.35);
+        if idx == fixed_body_index {
+            fixed_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &mesh,
+                &config.fixed_face_ids,
+                config.fixed_side,
+                clmax,
+            );
+        }
+        if idx == loaded_body_index {
+            load_nodes = select_multiphysics_bc_nodes(
+                &nodes,
+                &mesh,
+                &config.load_face_ids,
+                config.load_side,
+                clmax,
+            );
+        }
+        let mat = materials.get(idx).copied().unwrap_or(config.material);
+        bodies.push(crate::fem_physics::ContactBodyMesh {
+            name: part.name.clone(),
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: mat.youngs_modulus_mpa(),
+            poissons_ratio: mat.poissons_ratio(),
+            yield_strength_mpa: mat.yield_strength_mpa(),
+        });
+    }
+    if fixed_nodes.is_empty() || load_nodes.is_empty() {
+        return Err("N-body assembly contact fixed or load boundary has no mesh nodes".into());
+    }
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.force_n[0] * inv_n,
+                    config.force_n[1] * inv_n,
+                    config.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    let tol_eff = contact_tolerance_mm.max(clmax_max * 0.85);
+    crate::fem_physics::solve_nbody_contact_fem(&crate::fem_physics::NBodyContactInput {
+        bodies,
+        contact_mode,
+        contact_tolerance_mm: tol_eff,
+        fixed_body_index,
+        fixed_nodes,
+        fixed_dofs: vec![],
+        loaded_body_index,
+        nodal_forces_n,
+        bolt_pretension_n,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

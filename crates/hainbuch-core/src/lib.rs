@@ -30,6 +30,7 @@ pub mod threads;
 pub mod tnp;
 pub mod toolbox;
 pub mod verify;
+pub mod weldments;
 
 pub use document::{
     import_cad_file, BooleanOp, FeatureKind, FeatureNode, PartConfiguration, PartDocument,

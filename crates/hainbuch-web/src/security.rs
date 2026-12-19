@@ -180,6 +180,16 @@ fn validate_part_dos_caps_with_budget(
             } if loop_a_3d.len() > 512 || loop_b_3d.len() > 512 => {
                 return Err("RuledSurface exceeds maximum loop point limit (512)".into());
             }
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                interior_guides_3d,
+                ..
+            } if boundary_3d.len() > 512 || interior_guides_3d.len() > 256 => {
+                return Err("BoundaryPatchG2 exceeds maximum point limit (512/256)".into());
+            }
+            FeatureKind::WeldmentFrame { spec } if spec.members.len() > 256 => {
+                return Err("WeldmentFrame exceeds maximum member limit (256)".into());
+            }
             _ => {}
         }
     }

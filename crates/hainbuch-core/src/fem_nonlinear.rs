@@ -516,12 +516,14 @@ pub fn solve_elastoplastic_fem(input: &ElastoplasticInput) -> Result<Elastoplast
 // ============================================================================
 
 /// Contact interface formulation between mating bodies in a multi-body FEM solve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ContactMode {
     /// Tied/bonded interface transferring both normal and tangential tractions.
     Bonded,
     /// Compression-only frictionless contact solved via active-set iterations (releases under tension).
     FrictionlessCompressionOnly,
+    /// Compression-only contact with Coulomb stick/slip friction (`|f_t| <= friction_mu * f_n`).
+    FrictionalCompressionOnly { friction_mu: f64 },
 }
 
 /// Single body `Tet4` mesh & material specification inside a multi-body contact problem.
@@ -572,6 +574,12 @@ pub struct MultiBodyContactResult {
     pub converged: bool,
     /// Total compressive normal force transmitted across the contact interface (N, >= 0).
     pub transmitted_normal_force_n: f64,
+    /// Total tangential friction/shear force transmitted across the contact interface (N, >= 0).
+    #[serde(default)]
+    pub transmitted_tangential_force_n: f64,
+    /// Number of active contact pairs currently in Coulomb slip (`|f_t| == mu * f_n`).
+    #[serde(default)]
+    pub sliding_contact_pairs: usize,
     /// Mean contact pressure across the interface (MPa).
     pub mean_contact_pressure_mpa: f64,
     pub max_displacement_mm: f64,
@@ -760,9 +768,25 @@ pub fn solve_multibody_contact_fem(
     let k_pen = (max_diag_k * 200.0).max(1e6);
     let k_stab = (max_diag_k * 1e-6).max(1e-2);
     let mut active = vec![true; pairs.len()];
+    let mut kt_pair = vec![
+        match input.contact_mode {
+            ContactMode::Bonded => k_pen,
+            ContactMode::FrictionlessCompressionOnly => k_stab,
+            ContactMode::FrictionalCompressionOnly { friction_mu } => {
+                if friction_mu > 0.0 {
+                    k_pen * 0.5
+                } else {
+                    k_stab
+                }
+            }
+        };
+        pairs.len()
+    ];
+    let mut sliding = vec![false; pairs.len()];
     let max_as_iters = match input.contact_mode {
         ContactMode::Bonded => 1,
         ContactMode::FrictionlessCompressionOnly => 10,
+        ContactMode::FrictionalCompressionOnly { .. } => 16,
     };
 
     let mut u_vec = vec![0.0_f64; n_dof];
@@ -779,6 +803,13 @@ pub fn solve_multibody_contact_fem(
             let kt = match input.contact_mode {
                 ContactMode::Bonded => k_pen,
                 ContactMode::FrictionlessCompressionOnly => k_stab,
+                ContactMode::FrictionalCompressionOnly { .. } => {
+                    if active[pi] {
+                        kt_pair[pi].max(k_stab)
+                    } else {
+                        k_stab
+                    }
+                }
             };
             // Symmetric 3x3 spring matrix K_c = kn * (n o n) + kt * (I - n o n)
             let mut kc = [[0.0_f64; 3]; 3];
@@ -815,20 +846,57 @@ pub fn solve_multibody_contact_fem(
         let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
         u_vec = u_sol;
 
-        if input.contact_mode == ContactMode::Bonded {
+        if matches!(input.contact_mode, ContactMode::Bonded) {
             converged = true;
             break;
         }
-        // Update compression-only active set: active iff normal gap g_n = (u_B - u_A) . nc <= 0
+        // Update compression-only active set + Coulomb stick/slip tangential secant stiffness
         let mut changed = false;
+        let mu = match input.contact_mode {
+            ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
+            _ => 0.0,
+        };
         for (pi, &(ia, ib)) in pairs.iter().enumerate() {
-            let gn = (u_vec[3 * (na + ib)] - u_vec[3 * ia]) * nc[0]
-                + (u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1]) * nc[1]
-                + (u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2]) * nc[2];
+            let du = [
+                u_vec[3 * (na + ib)] - u_vec[3 * ia],
+                u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
+                u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
+            ];
+            let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
             let should_be_active = gn <= 1e-9;
             if should_be_active != active[pi] {
                 active[pi] = should_be_active;
                 changed = true;
+            }
+            if matches!(
+                input.contact_mode,
+                ContactMode::FrictionalCompressionOnly { .. }
+            ) {
+                if !should_be_active || mu <= 1e-9 {
+                    if sliding[pi] {
+                        sliding[pi] = false;
+                        changed = true;
+                    }
+                    kt_pair[pi] = k_stab;
+                } else {
+                    let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+                    let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+                    let fn_comp = (-k_pen * gn).max(0.0);
+                    let ft_limit = mu * fn_comp;
+                    let kt_stick = k_pen * 0.5;
+                    let ft_trial = kt_stick * ut_mag;
+                    let (new_kt, is_slip) = if ut_mag > 1e-12 && ft_trial > ft_limit {
+                        ((ft_limit / ut_mag).clamp(k_stab, kt_stick), true)
+                    } else {
+                        (kt_stick, false)
+                    };
+                    let rel_diff = (new_kt - kt_pair[pi]).abs() / kt_pair[pi].max(1.0);
+                    if is_slip != sliding[pi] || rel_diff > 0.03 {
+                        changed = true;
+                    }
+                    sliding[pi] = is_slip;
+                    kt_pair[pi] = new_kt;
+                }
             }
         }
         if !changed {
@@ -837,17 +905,33 @@ pub fn solve_multibody_contact_fem(
         }
     }
 
-    // 4. Compute transmitted compressive contact force, pressure, max disp & max von Mises stress
+    // 4. Compute transmitted compressive normal & tangential contact forces, pressure, max disp & stress
     let mut transmitted_normal_force_n = 0.0_f64;
+    let mut transmitted_tangential_force_n = 0.0_f64;
     let mut active_pairs = 0usize;
+    let mut sliding_pairs = 0usize;
     for (pi, &(ia, ib)) in pairs.iter().enumerate() {
-        let gn = (u_vec[3 * (na + ib)] - u_vec[3 * ia]) * nc[0]
-            + (u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1]) * nc[1]
-            + (u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2]) * nc[2];
+        let du = [
+            u_vec[3 * (na + ib)] - u_vec[3 * ia],
+            u_vec[3 * (na + ib) + 1] - u_vec[3 * ia + 1],
+            u_vec[3 * (na + ib) + 2] - u_vec[3 * ia + 2],
+        ];
+        let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
         if active[pi] {
             active_pairs += 1;
             let fn_comp = (-k_pen * gn).max(0.0);
             transmitted_normal_force_n += fn_comp;
+            let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+            let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+            let kt_eff = match input.contact_mode {
+                ContactMode::Bonded => k_pen,
+                ContactMode::FrictionlessCompressionOnly => 0.0,
+                ContactMode::FrictionalCompressionOnly { .. } => kt_pair[pi],
+            };
+            transmitted_tangential_force_n += kt_eff * ut_mag;
+            if sliding[pi] {
+                sliding_pairs += 1;
+            }
         }
     }
 
@@ -932,9 +1016,1002 @@ pub fn solve_multibody_contact_fem(
         active_set_iterations: as_iters,
         converged,
         transmitted_normal_force_n,
+        transmitted_tangential_force_n,
+        sliding_contact_pairs: sliding_pairs,
         mean_contact_pressure_mpa: transmitted_normal_force_n / area_est,
         max_displacement_mm: max_disp,
         max_von_mises_mpa: max_vm,
+        dof_count: n_dof,
+    })
+}
+
+// ============================================================================
+// 6. FULL N-BODY AUTOMATIC ASSEMBLY CONTACT FEM (WITH COULOMB FRICTION)
+// ============================================================================
+
+/// Input for automatic N-body assembly contact FEM across `N >= 2` mating `Tet4` solids.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NBodyContactInput {
+    pub bodies: Vec<ContactBodyMesh>,
+    pub contact_mode: ContactMode,
+    /// Maximum node-to-node search gap (`mm`) for automatic mating interface discovery.
+    pub contact_tolerance_mm: f64,
+    /// Index into `bodies` of the grounded/clamped body.
+    pub fixed_body_index: usize,
+    /// Clamped node indices on `bodies[fixed_body_index]`.
+    pub fixed_nodes: Vec<usize>,
+    /// Optional per-body roller/axis constraints `(body_idx, node_idx, axis)`.
+    #[serde(default)]
+    pub fixed_dofs: Vec<(usize, usize, usize)>,
+    /// Index into `bodies` of the externally loaded body.
+    pub loaded_body_index: usize,
+    /// Applied external nodal forces `(node_idx, [fx, fy, fz] in N)` on `bodies[loaded_body_index]`.
+    pub nodal_forces_n: Vec<(usize, [f64; 3])>,
+    /// Optional bolt pretension clamping force (N) applied across discovered contact interfaces.
+    #[serde(default)]
+    pub bolt_pretension_n: f64,
+}
+
+/// Summary of one automatically discovered mating contact interface `(body_a <-> body_b)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NBodyContactPairSummary {
+    pub body_a_index: usize,
+    pub body_b_index: usize,
+    pub body_a_name: String,
+    pub body_b_name: String,
+    pub normal_a_to_b: [f64; 3],
+    pub candidate_pairs: usize,
+    pub active_pairs: usize,
+    pub sliding_pairs: usize,
+    pub normal_force_n: f64,
+    pub tangential_force_n: f64,
+}
+
+/// Output of full N-body automatic assembly contact FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NBodyContactResult {
+    pub body_count: usize,
+    pub interface_count: usize,
+    pub interfaces: Vec<NBodyContactPairSummary>,
+    pub total_active_pairs: usize,
+    pub total_sliding_pairs: usize,
+    pub total_transmitted_normal_force_n: f64,
+    pub total_transmitted_tangential_force_n: f64,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub active_set_iterations: usize,
+    pub converged: bool,
+    pub dof_count: usize,
+}
+
+fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut c = [0.0_f64; 3];
+    for p in nodes {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+            c[k] += p[k];
+        }
+    }
+    let inv = 1.0 / (nodes.len().max(1) as f64);
+    (bmin, bmax, [c[0] * inv, c[1] * inv, c[2] * inv])
+}
+
+/// Automatically discovers all mating contact interfaces across `N >= 2` bodies and solves the
+/// coupled global Sparse $LDL^T$ contact system (`Bonded`, `FrictionlessCompressionOnly`, or
+/// Coulomb `FrictionalCompressionOnly`).
+pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContactResult, String> {
+    let n_bodies = input.bodies.len();
+    if n_bodies < 2 {
+        return Err("N-body assembly contact FEM requires at least 2 bodies".into());
+    }
+    if input.fixed_body_index >= n_bodies || input.loaded_body_index >= n_bodies {
+        return Err("fixed_body_index or loaded_body_index out of bounds".into());
+    }
+
+    let mut node_offsets = Vec::with_capacity(n_bodies);
+    let mut total_nodes = 0usize;
+    let mut bboxes = Vec::with_capacity(n_bodies);
+    for (bi, b) in input.bodies.iter().enumerate() {
+        if b.nodes_mm.len() < 4 || b.tets.is_empty() {
+            return Err(format!(
+                "Body {} ('{}') has an invalid Tet4 mesh",
+                bi, b.name
+            ));
+        }
+        node_offsets.push(total_nodes);
+        total_nodes += b.nodes_mm.len();
+        bboxes.push(body_bbox_and_centroid(&b.nodes_mm));
+    }
+
+    let tol = input.contact_tolerance_mm.max(1e-3);
+    let tol_sq = tol * tol;
+
+    struct DiscoveredInterface {
+        bi: usize,
+        bj: usize,
+        normal: [f64; 3],
+        pairs: Vec<(usize, usize)>, // (local_node_i, local_node_j)
+    }
+
+    let mut interfaces_raw: Vec<DiscoveredInterface> = Vec::new();
+    for bi in 0..n_bodies {
+        for bj in (bi + 1)..n_bodies {
+            let (min_i, max_i, ci) = bboxes[bi];
+            let (min_j, max_j, cj) = bboxes[bj];
+            if max_i[0] + tol < min_j[0]
+                || max_j[0] + tol < min_i[0]
+                || max_i[1] + tol < min_j[1]
+                || max_j[1] + tol < min_i[1]
+                || max_i[2] + tol < min_j[2]
+                || max_j[2] + tol < min_i[2]
+            {
+                continue;
+            }
+            let mut pairs = Vec::new();
+            for (nj, pj) in input.bodies[bj].nodes_mm.iter().enumerate() {
+                let mut best_d2 = tol_sq;
+                let mut best_ni: Option<usize> = None;
+                for (ni, pi) in input.bodies[bi].nodes_mm.iter().enumerate() {
+                    let d2 =
+                        (pj[0] - pi[0]).powi(2) + (pj[1] - pi[1]).powi(2) + (pj[2] - pi[2]).powi(2);
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        best_ni = Some(ni);
+                    }
+                }
+                if let Some(ni) = best_ni {
+                    pairs.push((ni, nj));
+                }
+            }
+            if !pairs.is_empty() {
+                let d = [cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]];
+                let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let normal = if dl > 1e-9 {
+                    [d[0] / dl, d[1] / dl, d[2] / dl]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                interfaces_raw.push(DiscoveredInterface {
+                    bi,
+                    bj,
+                    normal,
+                    pairs,
+                });
+            }
+        }
+    }
+    if interfaces_raw.is_empty() {
+        return Err(format!(
+            "No mating contact interfaces discovered among {} bodies within {:.3} mm tolerance",
+            n_bodies, tol
+        ));
+    }
+
+    let n_dof = total_nodes * 3;
+    let mut fixed_dof_set: HashSet<usize> = HashSet::new();
+    let fix_off = node_offsets[input.fixed_body_index];
+    let fix_n = input.bodies[input.fixed_body_index].nodes_mm.len();
+    for &nid in &input.fixed_nodes {
+        if nid < fix_n {
+            fixed_dof_set.insert(3 * (fix_off + nid));
+            fixed_dof_set.insert(3 * (fix_off + nid) + 1);
+            fixed_dof_set.insert(3 * (fix_off + nid) + 2);
+        }
+    }
+    for &(bi, nid, axis) in &input.fixed_dofs {
+        if bi < n_bodies && nid < input.bodies[bi].nodes_mm.len() && axis < 3 {
+            fixed_dof_set.insert(3 * (node_offsets[bi] + nid) + axis);
+        }
+    }
+    if fixed_dof_set.len() < 6 {
+        return Err("N-body contact FEM requires at least 6 constrained DOFs".into());
+    }
+
+    struct ElemInfo {
+        dofs: [usize; 12],
+        b: [[f64; 12]; 6],
+        d_mat: [[f64; 6]; 6],
+    }
+    let mut base_triplets: Vec<(usize, usize, f64)> = Vec::new();
+    let mut all_elems: Vec<ElemInfo> = Vec::new();
+    let mut max_diag_k = 0.0_f64;
+
+    for (bi, body) in input.bodies.iter().enumerate() {
+        let off = node_offsets[bi];
+        let d_mat = isotropic_d_matrix(body.youngs_modulus_mpa, body.poissons_ratio);
+        for &tet in &body.tets {
+            let pts = [
+                body.nodes_mm[tet[0]],
+                body.nodes_mm[tet[1]],
+                body.nodes_mm[tet[2]],
+                body.nodes_mm[tet[3]],
+            ];
+            let Some((vol, grads)) = tet4_vol_and_grads(pts) else {
+                continue;
+            };
+            let b = tet4_b_matrix(&grads);
+            let mut db = [[0.0_f64; 12]; 6];
+            for i in 0..6 {
+                for j in 0..12 {
+                    let mut s = 0.0;
+                    for m in 0..6 {
+                        s += d_mat[i][m] * b[m][j];
+                    }
+                    db[i][j] = s;
+                }
+            }
+            let dofs = [
+                3 * (off + tet[0]),
+                3 * (off + tet[0]) + 1,
+                3 * (off + tet[0]) + 2,
+                3 * (off + tet[1]),
+                3 * (off + tet[1]) + 1,
+                3 * (off + tet[1]) + 2,
+                3 * (off + tet[2]),
+                3 * (off + tet[2]) + 1,
+                3 * (off + tet[2]) + 2,
+                3 * (off + tet[3]),
+                3 * (off + tet[3]) + 1,
+                3 * (off + tet[3]) + 2,
+            ];
+            for i in 0..12 {
+                if fixed_dof_set.contains(&dofs[i]) {
+                    continue;
+                }
+                for j in i..12 {
+                    if fixed_dof_set.contains(&dofs[j]) {
+                        continue;
+                    }
+                    let mut ke = 0.0;
+                    for m in 0..6 {
+                        ke += b[m][i] * db[m][j];
+                    }
+                    ke *= vol;
+                    if i == j {
+                        max_diag_k = max_diag_k.max(ke);
+                    }
+                    if ke.abs() > 0.0 {
+                        base_triplets.push((dofs[i], dofs[j], ke));
+                    }
+                }
+            }
+            all_elems.push(ElemInfo { dofs, b, d_mat });
+        }
+    }
+    for &fd in &fixed_dof_set {
+        base_triplets.push((fd, fd, 1.0));
+    }
+
+    let mut f_vec = vec![0.0_f64; n_dof];
+    let load_off = node_offsets[input.loaded_body_index];
+    let load_n = input.bodies[input.loaded_body_index].nodes_mm.len();
+    for &(nid, f) in &input.nodal_forces_n {
+        if nid < load_n {
+            for (axis, &fc) in f.iter().enumerate() {
+                let d = 3 * (load_off + nid) + axis;
+                if !fixed_dof_set.contains(&d) && fc.is_finite() {
+                    f_vec[d] += fc;
+                }
+            }
+        }
+    }
+    if input.bolt_pretension_n.is_finite() && input.bolt_pretension_n > 0.0 {
+        for iface in &interfaces_raw {
+            let f_per = input.bolt_pretension_n / (iface.pairs.len() as f64);
+            let off_i = node_offsets[iface.bi];
+            let off_j = node_offsets[iface.bj];
+            for &(ni, nj) in &iface.pairs {
+                for (axis, &nc_a) in iface.normal.iter().enumerate() {
+                    let da = 3 * (off_i + ni) + axis;
+                    let db = 3 * (off_j + nj) + axis;
+                    if !fixed_dof_set.contains(&db) {
+                        f_vec[db] -= f_per * nc_a;
+                    }
+                    if !fixed_dof_set.contains(&da) {
+                        f_vec[da] += f_per * nc_a;
+                    }
+                }
+            }
+        }
+    }
+
+    let k_pen = (max_diag_k * 200.0).max(1e6);
+    let k_stab = (max_diag_k * 1e-6).max(1e-2);
+    let total_pair_count: usize = interfaces_raw.iter().map(|it| it.pairs.len()).sum();
+    let mut active = vec![true; total_pair_count];
+    let mut sliding = vec![false; total_pair_count];
+    let init_kt = match input.contact_mode {
+        ContactMode::Bonded => k_pen,
+        ContactMode::FrictionlessCompressionOnly => k_stab,
+        ContactMode::FrictionalCompressionOnly { friction_mu } => {
+            if friction_mu > 0.0 {
+                k_pen * 0.5
+            } else {
+                k_stab
+            }
+        }
+    };
+    let mut kt_pair = vec![init_kt; total_pair_count];
+    let max_as_iters = match input.contact_mode {
+        ContactMode::Bonded => 1,
+        ContactMode::FrictionlessCompressionOnly => 10,
+        ContactMode::FrictionalCompressionOnly { .. } => 16,
+    };
+
+    let mut u_vec = vec![0.0_f64; n_dof];
+    let mut as_iters = 0usize;
+    let mut converged = false;
+
+    for _it in 0..max_as_iters {
+        as_iters += 1;
+        let mut triplets = base_triplets.clone();
+        let mut gp = 0usize;
+        for iface in &interfaces_raw {
+            let off_i = node_offsets[iface.bi];
+            let off_j = node_offsets[iface.bj];
+            let nc = iface.normal;
+            for &(ni, nj) in &iface.pairs {
+                let da_base = 3 * (off_i + ni);
+                let db_base = 3 * (off_j + nj);
+                let kn = if active[gp] { k_pen } else { k_stab };
+                let kt = match input.contact_mode {
+                    ContactMode::Bonded => k_pen,
+                    ContactMode::FrictionlessCompressionOnly => k_stab,
+                    ContactMode::FrictionalCompressionOnly { .. } => {
+                        if active[gp] {
+                            kt_pair[gp].max(k_stab)
+                        } else {
+                            k_stab
+                        }
+                    }
+                };
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let nn = nc[r] * nc[c];
+                        let delta = if r == c { 1.0 } else { 0.0 };
+                        let v = kn * nn + kt * (delta - nn);
+                        if v.abs() < 1e-18 {
+                            continue;
+                        }
+                        let ra = da_base + r;
+                        let ca = da_base + c;
+                        let rb = db_base + r;
+                        let cb = db_base + c;
+                        if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&ca) && ra <= ca
+                        {
+                            triplets.push((ra, ca, v));
+                        }
+                        if !fixed_dof_set.contains(&rb) && !fixed_dof_set.contains(&cb) && rb <= cb
+                        {
+                            triplets.push((rb, cb, v));
+                        }
+                        if !fixed_dof_set.contains(&ra) && !fixed_dof_set.contains(&cb) {
+                            let (lo, hi) = if ra <= cb { (ra, cb) } else { (cb, ra) };
+                            triplets.push((lo, hi, -v));
+                        }
+                    }
+                }
+                gp += 1;
+            }
+        }
+
+        let k_mat = SparseSymCsc::from_triplets(n_dof, &triplets);
+        let (u_sol, _, _) = solve_sparse_ldlt_spd(&k_mat, &f_vec)?;
+        u_vec = u_sol;
+
+        if matches!(input.contact_mode, ContactMode::Bonded) {
+            converged = true;
+            break;
+        }
+        let mu = match input.contact_mode {
+            ContactMode::FrictionalCompressionOnly { friction_mu } => friction_mu.clamp(0.0, 2.0),
+            _ => 0.0,
+        };
+        let mut changed = false;
+        let mut gp = 0usize;
+        for iface in &interfaces_raw {
+            let off_i = node_offsets[iface.bi];
+            let off_j = node_offsets[iface.bj];
+            let nc = iface.normal;
+            for &(ni, nj) in &iface.pairs {
+                let da = 3 * (off_i + ni);
+                let db = 3 * (off_j + nj);
+                let du = [
+                    u_vec[db] - u_vec[da],
+                    u_vec[db + 1] - u_vec[da + 1],
+                    u_vec[db + 2] - u_vec[da + 2],
+                ];
+                let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+                let should_be_active = gn <= 1e-9;
+                if should_be_active != active[gp] {
+                    active[gp] = should_be_active;
+                    changed = true;
+                }
+                if matches!(
+                    input.contact_mode,
+                    ContactMode::FrictionalCompressionOnly { .. }
+                ) {
+                    if !should_be_active || mu <= 1e-9 {
+                        if sliding[gp] {
+                            sliding[gp] = false;
+                            changed = true;
+                        }
+                        kt_pair[gp] = k_stab;
+                    } else {
+                        let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+                        let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+                        let fn_comp = (-k_pen * gn).max(0.0);
+                        let ft_limit = mu * fn_comp;
+                        let kt_stick = k_pen * 0.5;
+                        let (new_kt, is_slip) = if ut_mag > 1e-12 && kt_stick * ut_mag > ft_limit {
+                            ((ft_limit / ut_mag).clamp(k_stab, kt_stick), true)
+                        } else {
+                            (kt_stick, false)
+                        };
+                        if is_slip != sliding[gp]
+                            || (new_kt - kt_pair[gp]).abs() / kt_pair[gp].max(1.0) > 0.03
+                        {
+                            changed = true;
+                        }
+                        sliding[gp] = is_slip;
+                        kt_pair[gp] = new_kt;
+                    }
+                }
+                gp += 1;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(interfaces_raw.len());
+    let mut total_active = 0usize;
+    let mut total_sliding = 0usize;
+    let mut total_fn = 0.0_f64;
+    let mut total_ft = 0.0_f64;
+    let mut gp = 0usize;
+    for iface in &interfaces_raw {
+        let off_i = node_offsets[iface.bi];
+        let off_j = node_offsets[iface.bj];
+        let nc = iface.normal;
+        let mut act = 0usize;
+        let mut slp = 0usize;
+        let mut fn_sum = 0.0_f64;
+        let mut ft_sum = 0.0_f64;
+        for &(ni, nj) in &iface.pairs {
+            let da = 3 * (off_i + ni);
+            let db = 3 * (off_j + nj);
+            let du = [
+                u_vec[db] - u_vec[da],
+                u_vec[db + 1] - u_vec[da + 1],
+                u_vec[db + 2] - u_vec[da + 2],
+            ];
+            let gn = du[0] * nc[0] + du[1] * nc[1] + du[2] * nc[2];
+            if active[gp] {
+                act += 1;
+                fn_sum += (-k_pen * gn).max(0.0);
+                let ut = [du[0] - gn * nc[0], du[1] - gn * nc[1], du[2] - gn * nc[2]];
+                let ut_mag = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
+                let kt_eff = match input.contact_mode {
+                    ContactMode::Bonded => k_pen,
+                    ContactMode::FrictionlessCompressionOnly => 0.0,
+                    ContactMode::FrictionalCompressionOnly { .. } => kt_pair[gp],
+                };
+                ft_sum += kt_eff * ut_mag;
+                if sliding[gp] {
+                    slp += 1;
+                }
+            }
+            gp += 1;
+        }
+        total_active += act;
+        total_sliding += slp;
+        total_fn += fn_sum;
+        total_ft += ft_sum;
+        summaries.push(NBodyContactPairSummary {
+            body_a_index: iface.bi,
+            body_b_index: iface.bj,
+            body_a_name: input.bodies[iface.bi].name.clone(),
+            body_b_name: input.bodies[iface.bj].name.clone(),
+            normal_a_to_b: iface.normal,
+            candidate_pairs: iface.pairs.len(),
+            active_pairs: act,
+            sliding_pairs: slp,
+            normal_force_n: fn_sum,
+            tangential_force_n: ft_sum,
+        });
+    }
+
+    let mut max_disp = 0.0_f64;
+    for i in 0..total_nodes {
+        let mag =
+            (u_vec[3 * i].powi(2) + u_vec[3 * i + 1].powi(2) + u_vec[3 * i + 2].powi(2)).sqrt();
+        max_disp = max_disp.max(mag);
+    }
+    let mut max_vm = 0.0_f64;
+    for el in &all_elems {
+        let mut eps = [0.0_f64; 6];
+        for i in 0..6 {
+            let mut s = 0.0;
+            for j in 0..12 {
+                s += el.b[i][j] * u_vec[el.dofs[j]];
+            }
+            eps[i] = s;
+        }
+        let mut sig = [0.0_f64; 6];
+        for i in 0..6 {
+            let mut s = 0.0;
+            for j in 0..6 {
+                s += el.d_mat[i][j] * eps[j];
+            }
+            sig[i] = s;
+        }
+        let d01 = sig[0] - sig[1];
+        let d12 = sig[1] - sig[2];
+        let d20 = sig[2] - sig[0];
+        let vm = (0.5
+            * (d01 * d01
+                + d12 * d12
+                + d20 * d20
+                + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])))
+            .sqrt();
+        max_vm = max_vm.max(vm);
+    }
+
+    Ok(NBodyContactResult {
+        body_count: n_bodies,
+        interface_count: summaries.len(),
+        interfaces: summaries,
+        total_active_pairs: total_active,
+        total_sliding_pairs: total_sliding,
+        total_transmitted_normal_force_n: total_fn,
+        total_transmitted_tangential_force_n: total_ft,
+        max_displacement_mm: max_disp,
+        max_von_mises_mpa: max_vm,
+        active_set_iterations: as_iters,
+        converged,
+        dof_count: n_dof,
+    })
+}
+
+// ============================================================================
+// 7. GEOMETRIC NONLINEARITY (NLGEOM) — TOTAL-LAGRANGIAN 3D TET4 SOLVER
+// ============================================================================
+
+/// Input for large-deformation geometrically nonlinear 3D `Tet4` FEM (`NLGEOM`,
+/// Total-Lagrangian Green-Lagrange strain $E = \frac{1}{2}(F^T F - I)$, St. Venant-Kirchhoff
+/// 2nd Piola-Kirchhoff stress $S = D : E$, full tangent $K_T = K_{\text{mat}}(u) + K_{\text{geo}}(S)$).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlgeomInput {
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[usize; 4]>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub fixed_nodes: Vec<usize>,
+    #[serde(default)]
+    pub fixed_dofs: Vec<(usize, usize)>,
+    pub nodal_forces_n: Vec<(usize, [f64; 3])>,
+    #[serde(default = "default_nlgeom_steps")]
+    pub num_load_steps: usize,
+}
+
+fn default_nlgeom_steps() -> usize {
+    8
+}
+
+/// Output of Total-Lagrangian geometrically nonlinear (`NLGEOM`) 3D FEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlgeomResult {
+    pub displacements_mm: Vec<[f64; 3]>,
+    pub max_displacement_mm: f64,
+    /// Small-strain linear baseline max displacement (mm) under the identical full load.
+    pub linear_max_displacement_mm: f64,
+    /// Ratio `linear_max_displacement_mm / max_displacement_mm` (`> 1.0` indicates membrane stiffening).
+    pub geometric_stiffening_ratio: f64,
+    pub element_cauchy_von_mises_mpa: Vec<f64>,
+    pub max_cauchy_von_mises_mpa: f64,
+    pub converged: bool,
+    pub total_newton_iterations: usize,
+    pub load_disp_curve: Vec<(f64, f64)>,
+    pub dof_count: usize,
+}
+
+/// Builds the Total-Lagrangian nonlinear strain-displacement matrix `B_L(F)` (`6 x 12`)
+/// such that `delta E_voigt = B_L(F) * delta u_elem` with engineering shear `2 E_xy, 2 E_yz, 2 E_xz`.
+fn tet4_total_lagrangian_bl(f: &[[f64; 3]; 3], grads: &[[f64; 3]; 4]) -> [[f64; 12]; 6] {
+    let mut bl = [[0.0_f64; 12]; 6];
+    for (a, grad) in grads.iter().enumerate() {
+        let gx = grad[0];
+        let gy = grad[1];
+        let gz = grad[2];
+        for (i, fi) in f.iter().enumerate() {
+            let col = 3 * a + i;
+            // dE_XX / du_ai = F_{i0} * dN_a/dX
+            bl[0][col] = fi[0] * gx;
+            // dE_YY / du_ai = F_{i1} * dN_a/dY
+            bl[1][col] = fi[1] * gy;
+            // dE_ZZ / du_ai = F_{i2} * dN_a/dZ
+            bl[2][col] = fi[2] * gz;
+            // d(2 E_XY) / du_ai = F_{i0} * dN_a/dY + F_{i1} * dN_a/dX
+            bl[3][col] = fi[0] * gy + fi[1] * gx;
+            // d(2 E_YZ) / du_ai = F_{i1} * dN_a/dZ + F_{i2} * dN_a/dY
+            bl[4][col] = fi[1] * gz + fi[2] * gy;
+            // d(2 E_XZ) / du_ai = F_{i0} * dN_a/dZ + F_{i2} * dN_a/dX
+            bl[5][col] = fi[0] * gz + fi[2] * gx;
+        }
+    }
+    bl
+}
+
+/// Solves 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM via incremental Newton-Raphson
+/// with full material + geometric stress-stiffening tangent $K_T = K_{\text{mat}} + K_{\text{geo}}$.
+pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
+    let n_nodes = input.nodes_mm.len();
+    if n_nodes < 4 || input.tets.is_empty() {
+        return Err("NLGEOM FEM requires at least 4 nodes and 1 Tet4 element".into());
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio <= -0.9
+        || input.poissons_ratio >= 0.495
+    {
+        return Err("Invalid elastic constants for NLGEOM FEM".into());
+    }
+    let n_dof = n_nodes * 3;
+    let mut fixed_dof_set: HashSet<usize> = HashSet::new();
+    for &nid in &input.fixed_nodes {
+        if nid < n_nodes {
+            fixed_dof_set.insert(3 * nid);
+            fixed_dof_set.insert(3 * nid + 1);
+            fixed_dof_set.insert(3 * nid + 2);
+        }
+    }
+    for &(nid, axis) in &input.fixed_dofs {
+        if nid < n_nodes && axis < 3 {
+            fixed_dof_set.insert(3 * nid + axis);
+        }
+    }
+    if fixed_dof_set.len() < 6 {
+        return Err("NLGEOM FEM requires at least 6 constrained DOFs".into());
+    }
+
+    let mut f_ext_full = vec![0.0_f64; n_dof];
+    for &(nid, f) in &input.nodal_forces_n {
+        if nid < n_nodes {
+            for (axis, &fc) in f.iter().enumerate() {
+                let d = 3 * nid + axis;
+                if !fixed_dof_set.contains(&d) && fc.is_finite() {
+                    f_ext_full[d] += fc;
+                }
+            }
+        }
+    }
+    let f_full_norm = f_ext_full.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if f_full_norm < 1e-12 {
+        return Err("NLGEOM FEM requires non-zero external load on free DOFs".into());
+    }
+
+    let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio);
+    struct NlElem {
+        dofs: [usize; 12],
+        vol: f64,
+        grads: [[f64; 3]; 4],
+    }
+    let mut elems = Vec::with_capacity(input.tets.len());
+    for &tet in &input.tets {
+        let pts = [
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ];
+        if let Some((vol, grads)) = tet4_vol_and_grads(pts) {
+            let dofs = [
+                3 * tet[0],
+                3 * tet[0] + 1,
+                3 * tet[0] + 2,
+                3 * tet[1],
+                3 * tet[1] + 1,
+                3 * tet[1] + 2,
+                3 * tet[2],
+                3 * tet[2] + 1,
+                3 * tet[2] + 2,
+                3 * tet[3],
+                3 * tet[3] + 1,
+                3 * tet[3] + 2,
+            ];
+            elems.push(NlElem { dofs, vol, grads });
+        }
+    }
+    if elems.is_empty() {
+        return Err("All Tet4 elements in NLGEOM mesh are degenerate".into());
+    }
+
+    // Helper: assemble internal force vector & full Total-Lagrangian tangent K_T = K_mat + K_geo
+    let assemble_tl = |u: &[f64], diag_reg: f64| -> (Vec<f64>, SparseSymCsc, Vec<f64>) {
+        let mut f_int = vec![0.0_f64; n_dof];
+        let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(elems.len() * 78);
+        let mut cauchy_vm = Vec::with_capacity(elems.len());
+
+        for el in &elems {
+            // Deformation gradient F = I + sum_a u_a (x) grad_N_a
+            let mut f = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            for a in 0..4 {
+                let ua = [
+                    u[el.dofs[3 * a]],
+                    u[el.dofs[3 * a + 1]],
+                    u[el.dofs[3 * a + 2]],
+                ];
+                let ga = el.grads[a];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        f[i][j] += ua[i] * ga[j];
+                    }
+                }
+            }
+            // Right Cauchy-Green C = F^T F and Green-Lagrange strain E = 0.5 (C - I)
+            let mut c = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    c[i][j] = f[0][i] * f[0][j] + f[1][i] * f[1][j] + f[2][i] * f[2][j];
+                }
+            }
+            let e_voigt = [
+                0.5 * (c[0][0] - 1.0),
+                0.5 * (c[1][1] - 1.0),
+                0.5 * (c[2][2] - 1.0),
+                c[0][1], // 2 * E_XY
+                c[1][2], // 2 * E_YZ
+                c[0][2], // 2 * E_XZ
+            ];
+            // 2nd Piola-Kirchhoff stress S = D : E
+            let mut s_voigt = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut sum = 0.0;
+                for j in 0..6 {
+                    sum += d_mat[i][j] * e_voigt[j];
+                }
+                s_voigt[i] = sum;
+            }
+            let s_mat = [
+                [s_voigt[0], s_voigt[3], s_voigt[5]],
+                [s_voigt[3], s_voigt[1], s_voigt[4]],
+                [s_voigt[5], s_voigt[4], s_voigt[2]],
+            ];
+
+            // Cauchy stress sigma = (1 / J) * F * S * F^T for physical von Mises stress
+            let det_f = f[0][0] * (f[1][1] * f[2][2] - f[1][2] * f[2][1])
+                - f[0][1] * (f[1][0] * f[2][2] - f[1][2] * f[2][0])
+                + f[0][2] * (f[1][0] * f[2][1] - f[1][1] * f[2][0]);
+            let inv_j = if det_f.abs() > 1e-6 {
+                1.0 / det_f.abs()
+            } else {
+                1.0
+            };
+            let mut fs = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    fs[i][j] =
+                        f[i][0] * s_mat[0][j] + f[i][1] * s_mat[1][j] + f[i][2] * s_mat[2][j];
+                }
+            }
+            let mut sig = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    sig[i][j] =
+                        inv_j * (fs[i][0] * f[j][0] + fs[i][1] * f[j][1] + fs[i][2] * f[j][2]);
+                }
+            }
+            let d01 = sig[0][0] - sig[1][1];
+            let d12 = sig[1][1] - sig[2][2];
+            let d20 = sig[2][2] - sig[0][0];
+            let vm = (0.5
+                * (d01 * d01
+                    + d12 * d12
+                    + d20 * d20
+                    + 6.0 * (sig[0][1].powi(2) + sig[1][2].powi(2) + sig[0][2].powi(2))))
+            .sqrt();
+            cauchy_vm.push(vm);
+
+            let bl = tet4_total_lagrangian_bl(&f, &el.grads);
+            // Internal force f_int = V0 * B_L^T * S
+            for j in 0..12 {
+                let dj = el.dofs[j];
+                if !fixed_dof_set.contains(&dj) {
+                    let mut fi = 0.0;
+                    for m in 0..6 {
+                        fi += bl[m][j] * s_voigt[m];
+                    }
+                    f_int[dj] += el.vol * fi;
+                }
+            }
+
+            // Material tangent K_mat = V0 * B_L^T * D * B_L
+            let mut d_bl = [[0.0_f64; 12]; 6];
+            for i in 0..6 {
+                for j in 0..12 {
+                    let mut sum = 0.0;
+                    for m in 0..6 {
+                        sum += d_mat[i][m] * bl[m][j];
+                    }
+                    d_bl[i][j] = sum;
+                }
+            }
+            // Geometric stress-stiffening scalars g_ab = V0 * (grad_a^T * S * grad_b)
+            let mut g_ab = [[0.0_f64; 4]; 4];
+            for a in 0..4 {
+                let ga = el.grads[a];
+                let s_ga = [
+                    s_mat[0][0] * ga[0] + s_mat[0][1] * ga[1] + s_mat[0][2] * ga[2],
+                    s_mat[1][0] * ga[0] + s_mat[1][1] * ga[1] + s_mat[1][2] * ga[2],
+                    s_mat[2][0] * ga[0] + s_mat[2][1] * ga[1] + s_mat[2][2] * ga[2],
+                ];
+                for b in a..4 {
+                    let gb = el.grads[b];
+                    let val = el.vol * (gb[0] * s_ga[0] + gb[1] * s_ga[1] + gb[2] * s_ga[2]);
+                    g_ab[a][b] = val;
+                    g_ab[b][a] = val;
+                }
+            }
+
+            for i in 0..12 {
+                let di = el.dofs[i];
+                if fixed_dof_set.contains(&di) {
+                    continue;
+                }
+                let a = i / 3;
+                let ci = i % 3;
+                for j in i..12 {
+                    let dj = el.dofs[j];
+                    if fixed_dof_set.contains(&dj) {
+                        continue;
+                    }
+                    let mut ke = 0.0;
+                    for m in 0..6 {
+                        ke += bl[m][i] * d_bl[m][j];
+                    }
+                    ke *= el.vol;
+                    let b = j / 3;
+                    let cj = j % 3;
+                    if ci == cj {
+                        ke += g_ab[a][b];
+                    }
+                    if i == j && diag_reg > 0.0 {
+                        ke += diag_reg;
+                    }
+                    if ke.abs() > 0.0 {
+                        let (lo, hi) = if di <= dj { (di, dj) } else { (dj, di) };
+                        triplets.push((lo, hi, ke));
+                    }
+                }
+            }
+        }
+        for &fd in &fixed_dof_set {
+            triplets.push((fd, fd, 1.0));
+        }
+        (
+            f_int,
+            SparseSymCsc::from_triplets(n_dof, &triplets),
+            cauchy_vm,
+        )
+    };
+
+    // 1. Solve linear small-strain baseline at u = 0 for direct geometric stiffening comparison
+    let u_zero = vec![0.0_f64; n_dof];
+    let (_, k0, _) = assemble_tl(&u_zero, 0.0);
+    let (u_lin, _, _) = solve_sparse_ldlt_spd(&k0, &f_ext_full)?;
+    let mut linear_max_disp = 0.0_f64;
+    for i in 0..n_nodes {
+        let m = (u_lin[3 * i].powi(2) + u_lin[3 * i + 1].powi(2) + u_lin[3 * i + 2].powi(2)).sqrt();
+        linear_max_disp = linear_max_disp.max(m);
+    }
+
+    // 2. Incremental Newton-Raphson Total-Lagrangian solution
+    let steps = input.num_load_steps.clamp(1, 24);
+    let mut u = vec![0.0_f64; n_dof];
+    let mut all_converged = true;
+    let mut total_iters = 0usize;
+    let mut load_disp_curve = Vec::with_capacity(steps);
+    let mut final_vm = vec![0.0_f64; elems.len()];
+
+    for step in 1..=steps {
+        let lam = (step as f64) / (steps as f64);
+        let target_norm = (f_full_norm * lam).max(1e-6);
+        let mut step_conv = false;
+
+        for _iter in 0..18 {
+            total_iters += 1;
+            let (f_int, k_t, vm) = assemble_tl(&u, 0.0);
+            final_vm = vm;
+            let mut rhs = vec![0.0_f64; n_dof];
+            let mut r_norm_sq = 0.0_f64;
+            for d in 0..n_dof {
+                if !fixed_dof_set.contains(&d) {
+                    let r = lam * f_ext_full[d] - f_int[d];
+                    rhs[d] = r;
+                    r_norm_sq += r * r;
+                }
+            }
+            if r_norm_sq.sqrt() <= 1e-4 * target_norm {
+                step_conv = true;
+                break;
+            }
+            let du = match solve_sparse_ldlt_spd(&k_t, &rhs) {
+                Ok((sol, _, _)) => sol,
+                Err(_) => {
+                    // Fallback with mild positive diagonal stabilization if local compressive stress softens K_T
+                    let reg = input.youngs_modulus_mpa * 1e-3;
+                    let (_, k_reg, _) = assemble_tl(&u, reg);
+                    solve_sparse_ldlt_spd(&k_reg, &rhs)?.0
+                }
+            };
+            // Backtracking line search to guarantee residual descent on extreme deflections
+            let r0 = r_norm_sq.sqrt();
+            let mut alpha = 1.0_f64;
+            for _ls in 0..5 {
+                let mut u_try = u.clone();
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        u_try[d] += alpha * du[d];
+                    }
+                }
+                let (fi_try, _, vm_try) = assemble_tl(&u_try, 0.0);
+                let mut r_try_sq = 0.0_f64;
+                for d in 0..n_dof {
+                    if !fixed_dof_set.contains(&d) {
+                        let r = lam * f_ext_full[d] - fi_try[d];
+                        r_try_sq += r * r;
+                    }
+                }
+                if r_try_sq.sqrt() <= r0 * 1.02 || alpha <= 0.125 {
+                    u = u_try;
+                    final_vm = vm_try;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+        }
+        if !step_conv {
+            all_converged = false;
+        }
+        let mut step_max = 0.0_f64;
+        for i in 0..n_nodes {
+            let m = (u[3 * i].powi(2) + u[3 * i + 1].powi(2) + u[3 * i + 2].powi(2)).sqrt();
+            step_max = step_max.max(m);
+        }
+        load_disp_curve.push((lam, step_max));
+    }
+
+    let mut displacements_mm = Vec::with_capacity(n_nodes);
+    let mut max_disp = 0.0_f64;
+    for i in 0..n_nodes {
+        let ui = [u[3 * i], u[3 * i + 1], u[3 * i + 2]];
+        max_disp = max_disp.max((ui[0] * ui[0] + ui[1] * ui[1] + ui[2] * ui[2]).sqrt());
+        displacements_mm.push(ui);
+    }
+    let max_vm = final_vm.iter().copied().fold(0.0_f64, f64::max);
+    let stiffening = if max_disp > 1e-12 {
+        linear_max_disp / max_disp
+    } else {
+        1.0
+    };
+
+    Ok(NlgeomResult {
+        displacements_mm,
+        max_displacement_mm: max_disp,
+        linear_max_displacement_mm: linear_max_disp,
+        geometric_stiffening_ratio: stiffening,
+        element_cauchy_von_mises_mpa: final_vm,
+        max_cauchy_von_mises_mpa: max_vm,
+        converged: all_converged,
+        total_newton_iterations: total_iters,
+        load_disp_curve,
         dof_count: n_dof,
     })
 }

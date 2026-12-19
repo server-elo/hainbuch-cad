@@ -120,6 +120,8 @@ impl DependencyGraph {
                 | FeatureKind::MoveFace { .. }
                 | FeatureKind::DeepHeal
                 | FeatureKind::SurfaceKnit { .. }
+                | FeatureKind::SurfaceTrim { .. }
+                | FeatureKind::SurfaceExtend { .. }
                 | FeatureKind::ThickenSurface { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
@@ -166,7 +168,9 @@ impl DependencyGraph {
                 | FeatureKind::SheetEdgeFlange { .. }
                 | FeatureKind::SheetUnfold { .. }
                 | FeatureKind::FillPatch { .. }
-                | FeatureKind::RuledSurface { .. } => {
+                | FeatureKind::RuledSurface { .. }
+                | FeatureKind::BoundaryPatchG2 { .. }
+                | FeatureKind::WeldmentFrame { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
@@ -254,7 +258,9 @@ impl DependencyGraph {
             | FeatureKind::SheetMetal { .. }
             | FeatureKind::SheetBaseFlange { .. }
             | FeatureKind::FillPatch { .. }
-            | FeatureKind::RuledSurface { .. } => true,
+            | FeatureKind::RuledSurface { .. }
+            | FeatureKind::BoundaryPatchG2 { .. }
+            | FeatureKind::WeldmentFrame { .. } => true,
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
@@ -285,6 +291,8 @@ impl DependencyGraph {
             | FeatureKind::SplitFace { .. }
             | FeatureKind::DeepHeal
             | FeatureKind::SurfaceKnit { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceExtend { .. }
             | FeatureKind::TextEngrave { .. }
             | FeatureKind::ThickenSurface { .. } => true,
             FeatureKind::RefPlane {

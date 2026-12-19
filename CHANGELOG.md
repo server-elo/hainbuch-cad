@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v9.0.0] - 2026-12-19
+
+### Neu in v9.0.0 — Stahlbau-Schweisskonstruktionen (DIN/EN + Zuschnittliste), N-Koerper Coulomb-Kontakt-FEM, Grosse Verformung (`NLGEOM`) & Erweiterte Flaechenmodellierung (Phase 4)
+- **Stahlbau / Schweisskonstruktionen (`crates/hainbuch-core/src/weldments.rs`)**: Neuer DIN/EN-Stahlprofil-Katalog (`EN 10365 IPE 80/100/120`, `HEA 100`, `EN 10219 SHS 40x40x3 / 60x60x4 / RHS 80x40x3 / Rohr 48.3x3.2`, `EN 10056 L 50x50x5`) mit exakter 3D-B-Rep-Erzeugung, automatischem 45°-Gehrungsschnitt (`miter_corners`) und gruppierter Werkstatt-Zuschnittliste (`compute_weldment_cut_list`: Stueckzahl, Laenge, Schnittwinkel, Einzel-/Gesamtmasse) — voll integriert in `FeatureKind::WeldmentFrame`, Ribbon (`Stahlbau`), PropertyManager-Zuschnittliste und MCP `cad_add_feature(type: "weldment_frame")`.
+- **N-Koerper Baugruppen-Kontakt-FEM mit Coulomb-Reibung (`crates/hainbuch-core/src/fem_nonlinear.rs`, `fem.rs`)**: Neuer `ContactMode::FrictionalCompressionOnly { friction_mu }` (Active-Set Haft-/Gleit-Sekantenverfahren $|f_t| \le \mu f_n$) sowie vollautomatischer `solve_nbody_contact_fem` & `run_nbody_assembly_contact_analysis` ueber beliebig viele Baugruppen-Bauteile ($N \ge 2$) mit automatischer Interface-Erkennung — live im Baugruppen-Workspace und MCP `cad_assembly_run(run_nbody_contact: true, contact_mode: "frictional")`.
+- **Geometrisch nichtlineare FEM (`NLGEOM` Total-Lagrangian)**: Neuer 3D-`Tet4`-Solver `solve_nlgeom_fem` & `run_nlgeom_analysis` mit exaktem Deformationsgradienten $F = I + \nabla_X u$, Green-Lagrange-Verzerrung $E = \frac{1}{2}(F^T F - I)$, 2. Piola-Kirchhoff-/Cauchy-Spannung und voller Tangentensteifigkeit $K_T = K_{\text{mat}}(u) + K_{\text{geo}}(S)$ inkl. geometrischer Membranversteifung — live im FEM-Workspace (`BackgroundWorker::submit_fem_nlgeom`) und MCP `cad_run_fem(analysis_type: "nlgeom")`.
+- **Erweiterte Flaechenmodellierung im OCCT-Kernel (`occt_bridge.cpp`)**: Neue native B-Rep-Operationen `SurfaceTrim` (`trim_solid_by_plane`), `SurfaceExtend` (`extend_face_solid` inkl. TNP-Aufloesung & Repair-Wizard) und `BoundaryPatchG2` (`make_g2_boundary_patch` mit inneren $G^2$-Kuppel-Leitpunkten).
+- **Verifikation (`bench25` & `bench26`)**: Real-World-Torture-Benchmarks fuer DIN/EN-Stahlrahmen + Zuschnittliste, `SurfaceTrim`/`SurfaceExtend`/`BoundaryPatchG2`, 3-Koerper-Coulomb-Haft-/Gleitkontakt, `NLGEOM`-Membranversteifung und komplexes STEP-AP242-Semantic-PMI-Round-Trip.
+
 ## [v8.3.0] - 2026-12-19
 
 ### Neu in v8.3.0 — Generation-Gesicherter Async-Worker, Interaktiver TNP-Reparatur-Assistent & FEM-Modularisierung (Phase 3)

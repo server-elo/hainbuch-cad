@@ -213,6 +213,21 @@ std::unique_ptr<ShapeHandle> make_ruled_surface_solid(
     rust::Slice<const double> loop_b_xyz,
     double thickness_mm);
 
+std::unique_ptr<ShapeHandle> trim_solid_by_plane(
+    const ShapeHandle& shape,
+    double ox, double oy, double oz,
+    double nx, double ny, double nz);
+
+std::unique_ptr<ShapeHandle> extend_face_solid(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    double distance_mm);
+
+std::unique_ptr<ShapeHandle> make_g2_boundary_patch(
+    rust::Slice<const double> boundary_xyz,
+    rust::Slice<const double> guide_xyz,
+    double thickness_mm);
+
 std::unique_ptr<ShapeHandle> make_loft_circles(
     double ox, double oy, double oz,
     double ux, double uy, double uz,

@@ -2906,8 +2906,114 @@ impl AgentSession {
                     thickness_mm,
                 })
             }
+            "surface_trim" => {
+                let plane_origin_mm =
+                    parse_vec3_opt(args.get("plane_origin_mm")).unwrap_or([0.0, 0.0, 0.0]);
+                let plane_normal =
+                    parse_vec3_opt(args.get("plane_normal")).unwrap_or([0.0, 1.0, 0.0]);
+                Ok(FeatureKind::SurfaceTrim {
+                    plane_origin_mm,
+                    plane_normal,
+                })
+            }
+            "surface_extend" => {
+                let face_id = args
+                    .get("face_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("surface_extend requires 'face_id' (1-based)")?
+                    as u32;
+                let distance_mm = args
+                    .get("distance_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10.0);
+                let face_signature = self
+                    .last_build
+                    .mesh
+                    .faces
+                    .iter()
+                    .find(|f| f.id == face_id)
+                    .map(FaceSignature::from);
+                Ok(FeatureKind::SurfaceExtend {
+                    face_id,
+                    face_signature,
+                    distance_mm,
+                })
+            }
+            "boundary_patch_g2" | "g2_patch" => {
+                let parse_pts = |field: &str| -> Result<Vec<[f64; 3]>, String> {
+                    let Some(arr) = args.get(field).and_then(|v| v.as_array()) else {
+                        return Ok(Vec::new());
+                    };
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, pt) in arr.iter().enumerate() {
+                        let c = pt
+                            .as_array()
+                            .filter(|a| a.len() == 3)
+                            .ok_or_else(|| format!("{field}[{i}] must be [x,y,z]"))?;
+                        out.push([
+                            c[0].as_f64().ok_or_else(|| format!("{field}[{i}][0] numeric"))?,
+                            c[1].as_f64().ok_or_else(|| format!("{field}[{i}][1] numeric"))?,
+                            c[2].as_f64().ok_or_else(|| format!("{field}[{i}][2] numeric"))?,
+                        ]);
+                    }
+                    Ok(out)
+                };
+                let boundary_3d = parse_pts("boundary_3d")?;
+                if boundary_3d.len() < 3 {
+                    return Err("boundary_patch_g2 requires at least 3 boundary_3d points".into());
+                }
+                let interior_guides_3d = parse_pts("interior_guides_3d")?;
+                let thickness_mm = args
+                    .get("thickness_mm")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(3.0);
+                Ok(FeatureKind::BoundaryPatchG2 {
+                    boundary_3d,
+                    interior_guides_3d,
+                    thickness_mm,
+                })
+            }
+            "weldment_frame" | "weldment" => {
+                use hainbuch_core::weldments::{
+                    WeldmentFrameSpec, WeldmentMember, WeldmentProfileKind,
+                };
+                let profile = args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .and_then(WeldmentProfileKind::from_name)
+                    .unwrap_or(WeldmentProfileKind::Shs40x40x3);
+                let miter_corners = args
+                    .get("miter_corners")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let members = if let Some(arr) = args.get("members").and_then(|v| v.as_array()) {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (i, mv) in arr.iter().enumerate() {
+                        let start_mm = parse_vec3_opt(mv.get("start_mm"))
+                            .ok_or_else(|| format!("members[{i}].start_mm must be [x,y,z]"))?;
+                        let end_mm = parse_vec3_opt(mv.get("end_mm"))
+                            .ok_or_else(|| format!("members[{i}].end_mm must be [x,y,z]"))?;
+                        let roll_deg = mv.get("roll_deg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        out.push(WeldmentMember {
+                            start_mm,
+                            end_mm,
+                            roll_deg,
+                        });
+                    }
+                    out
+                } else {
+                    WeldmentFrameSpec::default().members
+                };
+                Ok(FeatureKind::WeldmentFrame {
+                    spec: WeldmentFrameSpec {
+                        profile,
+                        members,
+                        miter_corners,
+                    },
+                })
+            }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface, surface_trim, surface_extend, boundary_patch_g2, weldment_frame"
             )),
         }
     }
@@ -3353,6 +3459,33 @@ impl AgentSession {
                         "load_disp_curve": ep.load_disp_curve,
                     })),
                     Err(e) => ToolResult::err(e, json!({ "analysis_type": "elastoplastic" })),
+                };
+            }
+            "nlgeom" | "large_deformation" | "geometric_nonlinear" => {
+                let num_load_steps = args
+                    .get("num_load_steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8) as usize;
+                return match hainbuch_core::fem::run_nlgeom_analysis(
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    &cfg,
+                    num_load_steps,
+                ) {
+                    Ok(nl) => ToolResult::ok(json!({
+                        "ok": nl.converged,
+                        "analysis_type": "nlgeom",
+                        "converged": nl.converged,
+                        "dof_count": nl.dof_count,
+                        "max_displacement_mm": nl.max_displacement_mm,
+                        "linear_max_displacement_mm": nl.linear_max_displacement_mm,
+                        "geometric_stiffening_ratio": nl.geometric_stiffening_ratio,
+                        "max_cauchy_von_mises_mpa": nl.max_cauchy_von_mises_mpa,
+                        "total_newton_iterations": nl.total_newton_iterations,
+                        "load_disp_curve": nl.load_disp_curve,
+                    })),
+                    Err(e) => ToolResult::err(e, json!({ "analysis_type": "nlgeom" })),
                 };
             }
             "buckling" => {
@@ -4487,6 +4620,76 @@ impl AgentSession {
         let total_instances = build.components.len();
         let unique_meshes = unique_geom_keys.len();
 
+        let nbody_contact_json = if args
+            .get("run_nbody_contact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let mode_str = args
+                .get("contact_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bonded")
+                .to_ascii_lowercase();
+            let friction_mu = args
+                .get("friction_mu")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.2);
+            let cmode = match mode_str.as_str() {
+                "frictionless" | "compression_only" => {
+                    hainbuch_core::fem_physics::ContactMode::FrictionlessCompressionOnly
+                }
+                "frictional" | "coulomb" => {
+                    hainbuch_core::fem_physics::ContactMode::FrictionalCompressionOnly {
+                        friction_mu,
+                    }
+                }
+                _ => hainbuch_core::fem_physics::ContactMode::Bonded,
+            };
+            let fix_i = args
+                .get("fixed_body_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let load_i = args
+                .get("loaded_body_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(build.component_parts.len().saturating_sub(1) as u64)
+                as usize;
+            let force_n = parse_vec3_opt(args.get("force_n")).unwrap_or([0.0, -10_000.0, 0.0]);
+            let pretension_n = args
+                .get("bolt_pretension_n")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let cfg = FemConfig {
+                grid_resolution: args
+                    .get("grid_resolution")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5)
+                    .clamp(4, 12) as usize,
+                fixed_side: BoundarySide::BottomY,
+                load_side: BoundarySide::TopY,
+                force_n,
+                material: self.doc.material,
+                mesher: FemMesherKind::ConformalTet4Gmsh,
+                ..Default::default()
+            };
+            let mats = vec![self.doc.material; build.component_parts.len()];
+            match hainbuch_core::fem::run_nbody_assembly_contact_analysis(
+                &build,
+                &mats,
+                fix_i,
+                load_i,
+                &cfg,
+                cmode,
+                2.0,
+                pretension_n,
+            ) {
+                Ok(nr) => serde_json::to_value(&nr).unwrap_or(Value::Null),
+                Err(e) => json!({ "error": e }),
+            }
+        } else {
+            Value::Null
+        };
+
         let asm_name = asm.name.clone();
         let active_configuration = asm.active_configuration.clone();
         let config_names: Vec<String> = asm.configurations.iter().map(|c| c.name.clone()).collect();
@@ -4503,6 +4706,7 @@ impl AgentSession {
             "mate_angular_residual_deg": build.mate_angular_residual_deg,
             "component_count": comps_json.len(),
             "components": comps_json,
+            "nbody_contact_fem": nbody_contact_json,
             "instancing": {
                 "unique_meshes": unique_meshes,
                 "total_instances": total_instances,
@@ -7932,6 +8136,11 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
         (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => {
             *thickness_mm = as_f64()?
         }
+        (FeatureKind::SurfaceExtend { distance_mm, .. }, "distance_mm") => *distance_mm = as_f64()?,
+        (FeatureKind::BoundaryPatchG2 { thickness_mm, .. }, "thickness_mm") => {
+            *thickness_mm = as_f64()?
+        }
+        (FeatureKind::WeldmentFrame { spec }, "miter_corners") => spec.miter_corners = as_bool()?,
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = as_f64()?
         }

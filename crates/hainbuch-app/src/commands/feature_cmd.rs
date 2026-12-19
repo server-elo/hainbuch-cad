@@ -114,6 +114,10 @@ pub enum PendingFeatureType {
     FillPatch,
     SurfaceKnit,
     RuledSurface,
+    SurfaceTrim,
+    SurfaceExtend,
+    BoundaryPatchG2,
+    WeldmentFrame,
 }
 
 impl PendingFeatureType {
@@ -155,6 +159,10 @@ impl PendingFeatureType {
             PendingFeatureType::FillPatch => "FLAECHE FUELLEN (3D-PATCH)",
             PendingFeatureType::SurfaceKnit => "FLAECHEN ZUSAMMENFUEGEN (KNIT)",
             PendingFeatureType::RuledSurface => "REGELFLAECHE (RULED SURFACE)",
+            PendingFeatureType::SurfaceTrim => "FLAECHE TRIMMEN (SURFACE TRIM)",
+            PendingFeatureType::SurfaceExtend => "FLAECHE VERLAENGERN (EXTEND)",
+            PendingFeatureType::BoundaryPatchG2 => "G2-GRENZFLICKEN (BOUNDARY PATCH)",
+            PendingFeatureType::WeldmentFrame => "SCHWEISSKONSTRUKTION (STAHLPROFIL)",
         }
     }
 
@@ -780,6 +788,49 @@ impl PendingFeatureCmd {
                         [-15.0, 30.0, 12.0],
                     ],
                     thickness_mm: 0.0,
+                },
+            ),
+            PendingFeatureType::SurfaceTrim => (
+                "Flaeche trimmen".into(),
+                FeatureKind::SurfaceTrim {
+                    plane_origin_mm: [0.0, 0.0, 0.0],
+                    plane_normal: [0.0, 1.0, 0.0],
+                },
+            ),
+            PendingFeatureType::SurfaceExtend => {
+                let fid = selected_faces.first().copied().unwrap_or(1);
+                let sig = mesh.and_then(|m| {
+                    m.faces
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(FaceSignature::from)
+                });
+                (
+                    "Flaeche verlaengern".into(),
+                    FeatureKind::SurfaceExtend {
+                        face_id: fid,
+                        face_signature: sig,
+                        distance_mm: 10.0,
+                    },
+                )
+            }
+            PendingFeatureType::BoundaryPatchG2 => (
+                "G2-Grenzflicken".into(),
+                FeatureKind::BoundaryPatchG2 {
+                    boundary_3d: vec![
+                        [-30.0, 0.0, -20.0],
+                        [30.0, 0.0, -20.0],
+                        [30.0, 0.0, 20.0],
+                        [-30.0, 0.0, 20.0],
+                    ],
+                    interior_guides_3d: vec![[0.0, 10.0, 0.0]],
+                    thickness_mm: 3.0,
+                },
+            ),
+            PendingFeatureType::WeldmentFrame => (
+                "Stahlrahmen (SHS 40x40x3)".into(),
+                FeatureKind::WeldmentFrame {
+                    spec: hainbuch_core::weldments::WeldmentFrameSpec::default(),
                 },
             ),
         };
@@ -1707,6 +1758,30 @@ impl PendingFeatureCmd {
             } => ctrl
                 .doc
                 .add_ruled_surface(self.name, loop_a_3d, loop_b_3d, thickness_mm),
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm,
+                plane_normal,
+            } => ctrl
+                .doc
+                .add_surface_trim(self.name, plane_origin_mm, plane_normal),
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                distance_mm,
+            } => ctrl
+                .doc
+                .add_surface_extend(self.name, face_id, face_signature, distance_mm),
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                interior_guides_3d,
+                thickness_mm,
+            } => ctrl.doc.add_boundary_patch_g2(
+                self.name,
+                boundary_3d,
+                interior_guides_3d,
+                thickness_mm,
+            ),
+            FeatureKind::WeldmentFrame { spec } => ctrl.doc.add_weldment_frame(self.name, spec),
             other => ctrl.doc.push_feature(self.name, other),
         };
         ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);

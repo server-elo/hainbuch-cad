@@ -2096,3 +2096,445 @@ fn bench24_v8_native_ap242_xcaf_pmi_surfacing_and_sheet_metal_hem_jog() {
     let dxf = export_flat_pattern_dxf(&fp);
     assert!(dxf.contains("UMSCHLAG") && dxf.contains("KROEPFUNG"));
 }
+
+/// Benchmark 25 (v9.0.0): Structural Weldments (DIN/EN SHS 40x40x3 mitered 3D frame + IPE 100
+/// beam + shop-floor Saw Cut List) & Advanced Surfacing (`SurfaceTrim`, `SurfaceExtend`,
+/// `BoundaryPatchG2` dome guide).
+#[test]
+fn bench25_weldment_steel_frame_cut_list_and_advanced_surfacing() {
+    use hainbuch_core::weldments::{
+        compute_weldment_cut_list, WeldmentFrameSpec, WeldmentMember, WeldmentProfileKind,
+    };
+
+    // 1. Structural Weldment Frame: 400 x 300 mm mitered SHS 40x40x3 steel frame
+    let spec = WeldmentFrameSpec::default();
+    let mut wdoc = PartDocument::empty("Weldment_SHS40_Frame");
+    wdoc.add_weldment_frame("Rahmen_SHS40", spec.clone());
+    let wout = wdoc.rebuild(0.25);
+    assert!(
+        !wout.has_errors(),
+        "WeldmentFrame errors: {:?}",
+        wout.diagnostics
+    );
+    let wsolid = wout.solid.expect("valid SHS40x40x3 mitered weldment solid");
+    assert!(wsolid.validate_geometry_report().is_valid);
+    let wmp = wsolid.mass_properties();
+    assert!(
+        wmp.volume_mm3 > 500_000.0 && wmp.volume_mm3 < 700_000.0,
+        "SHS 40x40x3 400x300 mitered frame volume should be ~621,600 mm^3, got {:.1}",
+        wmp.volume_mm3
+    );
+
+    // Verify exact grouped Cut List: 2x 300 mm (45/45 deg) + 2x 400 mm (45/45 deg)
+    let cut_list = compute_weldment_cut_list(&spec, 7850.0);
+    assert_eq!(cut_list.total_member_count, 4);
+    assert_eq!(cut_list.items.len(), 2);
+    assert!((cut_list.total_length_mm - 1400.0).abs() < 1e-3);
+    for item in &cut_list.items {
+        assert_eq!(item.quantity, 2);
+        assert!((item.start_cut_deg - 45.0).abs() < 0.5);
+        assert!((item.end_cut_deg - 45.0).abs() < 0.5);
+    }
+    let expected_mass_kg = (444.0 * 1e-6) * 1.4 * 7850.0; // A = 40^2 - 34^2 = 444 mm^2
+    assert!(
+        (cut_list.total_mass_kg - expected_mass_kg).abs() < 0.01,
+        "Cut list mass {:.4} kg != analytical {:.4} kg",
+        cut_list.total_mass_kg,
+        expected_mass_kg
+    );
+
+    // Also verify EN 10365 IPE 100 I-beam profile builds cleanly
+    let ipe_spec = WeldmentFrameSpec {
+        profile: WeldmentProfileKind::Ipe100,
+        members: vec![WeldmentMember {
+            start_mm: [0.0, 0.0, 0.0],
+            end_mm: [500.0, 0.0, 0.0],
+            roll_deg: 0.0,
+        }],
+        miter_corners: false,
+    };
+    let ipe_solid = hainbuch_core::weldments::build_weldment_frame_solid(&ipe_spec)
+        .expect("IPE 100 beam solid");
+    assert!(ipe_solid.validate_geometry_report().is_valid);
+    let ipe_vol_expected = WeldmentProfileKind::Ipe100.cross_section_area_mm2() * 500.0;
+    let ipe_vol = ipe_solid.mass_properties().volume_mm3;
+    assert!(
+        ((ipe_vol - ipe_vol_expected) / ipe_vol_expected).abs() < 0.01,
+        "IPE 100 volume {:.1} != expected {:.1}",
+        ipe_vol,
+        ipe_vol_expected
+    );
+
+    // 2. Advanced Surfacing: SurfaceTrim + SurfaceExtend + BoundaryPatchG2
+    let mut sdoc = PartDocument::empty("Advanced_Surfacing_Test");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+    let sk_id = sdoc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    sdoc.push_feature(
+        "Cube40",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 40.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    // Trim away everything below y = 25 mm (keep normal +Y => remaining height 15 mm, V = 24,000 mm^3)
+    sdoc.add_surface_trim("TrimY25", [0.0, 25.0, 0.0], [0.0, 1.0, 0.0]);
+    let trim_out = sdoc.rebuild(0.25);
+    assert!(
+        !trim_out.has_errors(),
+        "SurfaceTrim errors: {:?}",
+        trim_out.diagnostics
+    );
+    let trim_vol = trim_out.mass_props.volume_mm3;
+    assert!(
+        (trim_vol - 24_000.0).abs() < 120.0,
+        "SurfaceTrim expected 24,000 mm^3, got {:.1}",
+        trim_vol
+    );
+
+    // Find top +Y planar face on trimmed block and SurfaceExtend by +15 mm => back to 48,000 mm^3
+    let top_fid = trim_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.normal[1] > 0.95)
+        .map(|f| f.id)
+        .expect("top planar face after trim");
+    sdoc.add_surface_extend("ExtendTop15", top_fid, None, 15.0);
+    let ext_out = sdoc.rebuild(0.25);
+    assert!(
+        !ext_out.has_errors(),
+        "SurfaceExtend errors: {:?}",
+        ext_out.diagnostics
+    );
+    let ext_vol = ext_out.mass_props.volume_mm3;
+    assert!(
+        (ext_vol - 48_000.0).abs() < 200.0,
+        "SurfaceExtend expected 48,000 mm^3, got {:.1}",
+        ext_vol
+    );
+
+    // BoundaryPatchG2 with interior dome guide point [0, 12, 0]
+    let mut g2doc = PartDocument::empty("G2_Dome_Patch");
+    g2doc.add_boundary_patch_g2(
+        "DomePatchG2",
+        vec![
+            [-30.0, 0.0, -20.0],
+            [30.0, 0.0, -20.0],
+            [30.0, 0.0, 20.0],
+            [-30.0, 0.0, 20.0],
+        ],
+        vec![[0.0, 12.0, 0.0]],
+        3.0,
+    );
+    let g2out = g2doc.rebuild(0.25);
+    assert!(
+        !g2out.has_errors(),
+        "BoundaryPatchG2 errors: {:?}",
+        g2out.diagnostics
+    );
+    let g2solid = g2out.solid.expect("G2 dome solid");
+    assert!(g2solid.validate_geometry_report().is_valid);
+    assert!(
+        g2out.mass_props.bbox_max[1] > 11.0,
+        "Expected G2 interior dome peak > 11 mm, got {:.2} mm",
+        g2out.mass_props.bbox_max[1]
+    );
+}
+
+/// Benchmark 26 (v9.0.0): Real-World Multiphysics & Complex AP242 Torture Suite:
+/// 1. 3-Body Automatic Assembly Contact FEM with Coulomb stick/slip friction (`mu = 0.25`)
+/// 2. Total-Lagrangian Large-Deformation `NLGEOM` doubly-clamped membrane strip (geometric stiffening)
+/// 3. Complex Multi-Feature Housing STEP AP242 Semantic PMI round-trip fidelity
+#[test]
+fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
+    use hainbuch_core::fem_physics::{
+        solve_nbody_contact_fem, solve_nlgeom_fem, ContactBodyMesh, ContactMode, NBodyContactInput,
+        NlgeomInput,
+    };
+
+    // Helper: structured hex-split-to-5-tets box mesh `[x0..x1] x [y0..y1] x [z0..z1]`
+    let make_tet_box = |x0: f64,
+                        x1: f64,
+                        y0: f64,
+                        y1: f64,
+                        z0: f64,
+                        z1: f64,
+                        nx: usize,
+                        ny: usize,
+                        nz: usize|
+     -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
+        let mut nodes = Vec::new();
+        for iz in 0..=nz {
+            let z = z0 + (z1 - z0) * (iz as f64) / (nz as f64);
+            for iy in 0..=ny {
+                let y = y0 + (y1 - y0) * (iy as f64) / (ny as f64);
+                for ix in 0..=nx {
+                    let x = x0 + (x1 - x0) * (ix as f64) / (nx as f64);
+                    nodes.push([x, y, z]);
+                }
+            }
+        }
+        let idx = |ix: usize, iy: usize, iz: usize| -> usize {
+            iz * (ny + 1) * (nx + 1) + iy * (nx + 1) + ix
+        };
+        let mut tets = Vec::new();
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let n000 = idx(ix, iy, iz);
+                    let n100 = idx(ix + 1, iy, iz);
+                    let n010 = idx(ix, iy + 1, iz);
+                    let n110 = idx(ix + 1, iy + 1, iz);
+                    let n001 = idx(ix, iy, iz + 1);
+                    let n101 = idx(ix + 1, iy, iz + 1);
+                    let n011 = idx(ix, iy + 1, iz + 1);
+                    let n111 = idx(ix + 1, iy + 1, iz + 1);
+                    if (ix + iy + iz) % 2 == 0 {
+                        tets.push([n000, n100, n110, n101]);
+                        tets.push([n000, n110, n010, n011]);
+                        tets.push([n000, n011, n101, n001]);
+                        tets.push([n110, n101, n011, n111]);
+                        tets.push([n000, n110, n101, n011]);
+                    } else {
+                        tets.push([n100, n110, n010, n111]);
+                        tets.push([n000, n100, n010, n001]);
+                        tets.push([n100, n111, n001, n101]);
+                        tets.push([n010, n111, n001, n011]);
+                        tets.push([n100, n010, n111, n001]);
+                    }
+                }
+            }
+        }
+        (nodes, tets)
+    };
+
+    // 1. 3-Body Automatic N-Body Assembly Contact FEM + Coulomb Friction (mu = 0.25)
+    let (n0, t0) = make_tet_box(0.0, 20.0, 0.0, 10.0, 0.0, 20.0, 2, 1, 2);
+    let (n1, t1) = make_tet_box(0.0, 20.0, 10.0, 20.0, 0.0, 20.0, 2, 1, 2);
+    let (n2, t2) = make_tet_box(0.0, 20.0, 20.0, 30.0, 0.0, 20.0, 2, 1, 2);
+    let fixed_bottom: Vec<usize> = n0
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1] < 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let top_nodes: Vec<usize> = n2
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1] > 30.0 - 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let inv_top = 1.0 / (top_nodes.len() as f64);
+
+    // Stick-regime shear (Fx = 1,200 N < mu * Fn = 0.25 * 10,000 = 2,500 N)
+    let stick_res = solve_nbody_contact_fem(&NBodyContactInput {
+        bodies: vec![
+            ContactBodyMesh {
+                name: "BasePlate".into(),
+                nodes_mm: n0.clone(),
+                tets: t0.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            ContactBodyMesh {
+                name: "MiddleSpacer".into(),
+                nodes_mm: n1.clone(),
+                tets: t1.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            ContactBodyMesh {
+                name: "TopClamp".into(),
+                nodes_mm: n2.clone(),
+                tets: t2.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+        ],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_tolerance_mm: 0.5,
+        fixed_body_index: 0,
+        fixed_nodes: fixed_bottom.clone(),
+        fixed_dofs: vec![],
+        loaded_body_index: 2,
+        nodal_forces_n: top_nodes
+            .iter()
+            .map(|&nid| (nid, [1_200.0 * inv_top, -10_000.0 * inv_top, 0.0]))
+            .collect(),
+        bolt_pretension_n: 0.0,
+    })
+    .expect("3-body Coulomb contact stick solve");
+    assert_eq!(stick_res.body_count, 3);
+    assert_eq!(
+        stick_res.interface_count, 2,
+        "Expected 2 auto-discovered interfaces (Body0<->Body1 and Body1<->Body2)"
+    );
+    assert!(stick_res.total_active_pairs >= 16);
+    assert!(
+        stick_res.total_transmitted_normal_force_n > 18_000.0,
+        "Expected ~20,000 N summed across both 10 kN interfaces, got {:.1} N",
+        stick_res.total_transmitted_normal_force_n
+    );
+    assert!(
+        stick_res.total_transmitted_tangential_force_n > 1_800.0,
+        "Expected stick friction transmitting tangential shear across both interfaces, got {:.1} N",
+        stick_res.total_transmitted_tangential_force_n
+    );
+
+    // Slip-regime shear (Fx = 6,000 N > mu * Fn = 2,500 N -> triggers Coulomb slip!)
+    let slip_res = solve_nbody_contact_fem(&NBodyContactInput {
+        bodies: vec![
+            ContactBodyMesh {
+                name: "BasePlate".into(),
+                nodes_mm: n0,
+                tets: t0,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            ContactBodyMesh {
+                name: "MiddleSpacer".into(),
+                nodes_mm: n1,
+                tets: t1,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            ContactBodyMesh {
+                name: "TopClamp".into(),
+                nodes_mm: n2,
+                tets: t2,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+        ],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_tolerance_mm: 0.5,
+        fixed_body_index: 0,
+        fixed_nodes: fixed_bottom,
+        fixed_dofs: vec![],
+        loaded_body_index: 2,
+        nodal_forces_n: top_nodes
+            .iter()
+            .map(|&nid| (nid, [6_000.0 * inv_top, -10_000.0 * inv_top, 0.0]))
+            .collect(),
+        bolt_pretension_n: 0.0,
+    })
+    .expect("3-body Coulomb contact slip solve");
+    assert!(
+        slip_res.total_sliding_pairs > 0,
+        "Expected Coulomb slip pairs when Fx=6kN > mu*Fn=2.5kN"
+    );
+
+    // 2. Total-Lagrangian Large-Deformation NLGEOM (doubly-clamped thin clip exhibits strong membrane stiffening when w > h)
+    let (snodes, stets) = make_tet_box(0.0, 100.0, 0.0, 2.0, 0.0, 10.0, 10, 1, 1);
+    let clamped_ends: Vec<usize> = snodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] < 1e-6 || p[0] > 100.0 - 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let mid_nodes: Vec<usize> = snodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[0] - 50.0).abs() < 1e-6 && p[1] > 2.0 - 1e-6)
+        .map(|(i, _)| i)
+        .collect();
+    let inv_mid = 1.0 / (mid_nodes.len() as f64);
+    let nl = solve_nlgeom_fem(&NlgeomInput {
+        nodes_mm: snodes,
+        tets: stets,
+        youngs_modulus_mpa: 20_000.0,
+        poissons_ratio: 0.33,
+        fixed_nodes: clamped_ends,
+        fixed_dofs: vec![],
+        nodal_forces_n: mid_nodes
+            .iter()
+            .map(|&nid| (nid, [0.0, -3_500.0 * inv_mid, 0.0]))
+            .collect(),
+        num_load_steps: 10,
+    })
+    .expect("NLGEOM doubly-clamped strip solve");
+    assert!(nl.converged, "NLGEOM Newton-Raphson did not converge");
+    assert!(
+        nl.geometric_stiffening_ratio > 1.08,
+        "Expected geometric membrane stiffening (u_lin/u_NL > 1.08), got {:.4} (u_lin={:.3}, u_NL={:.3})",
+        nl.geometric_stiffening_ratio,
+        nl.linear_max_displacement_mm,
+        nl.max_displacement_mm
+    );
+    assert!(nl.max_cauchy_von_mises_mpa > 50.0 && nl.max_cauchy_von_mises_mpa.is_finite());
+
+    // 3. Complex Multi-Feature Housing STEP AP242 Semantic PMI Round-Trip Torture Test
+    use hainbuch_core::drawing::{
+        export_step_ap242_with_pmi, generate_drawing, DatumTag, DrawingDocument, GdtCallout,
+        GdtSymbol,
+    };
+    let hdoc = PartDocument::sample_hainbuch_flange();
+    let hout = hdoc.rebuild(0.25);
+    assert!(!hout.has_errors(), "Housing errors: {:?}", hout.diagnostics);
+    let hsolid = hout.solid.as_ref().expect("flange solid");
+    let orig_vol = hout.mass_props.volume_mm3;
+    let mut dcfg = DrawingDocument {
+        title: "Hainbuch_Torture_Housing".into(),
+        ..Default::default()
+    };
+    dcfg.datum_tags.push(DatumTag {
+        letter: "A".into(),
+        x_mm: 80.0,
+        y_mm: 120.0,
+    });
+    dcfg.gdt_callouts.push(GdtCallout {
+        symbol: GdtSymbol::Flatness,
+        tolerance_mm: 0.015,
+        datum: String::new(),
+        note: "Stirnflaeche".into(),
+    });
+    dcfg.gdt_callouts.push(GdtCallout {
+        symbol: GdtSymbol::Position,
+        tolerance_mm: 0.05,
+        datum: "A".into(),
+        note: "Lochbild".into(),
+    });
+    let drw = generate_drawing(
+        &hdoc,
+        hsolid,
+        &hout.mesh,
+        &hout.mass_props,
+        hout.mass_grams,
+        &dcfg,
+    );
+    let pmi_path = std::env::temp_dir().join(format!(
+        "hainbuch_bench26_ap242_torture_{}.step",
+        std::process::id()
+    ));
+    export_step_ap242_with_pmi(hsolid, &drw, &pmi_path).expect("AP242 PMI export");
+    let step_txt = std::fs::read_to_string(&pmi_path).expect("read AP242 STEP");
+    assert!(step_txt.contains("FLATNESS_TOLERANCE") || step_txt.contains("GEOMETRIC_TOLERANCE"));
+    assert!(step_txt.contains("DATUM"));
+    let reimported =
+        hainbuch_kernel::BrepSolid::import_step(&pmi_path).expect("reimport AP242 STEP");
+    let _ = std::fs::remove_file(&pmi_path);
+    let _ = std::fs::remove_file(pmi_path.with_extension("pmi.json"));
+    let re_vol = reimported.mass_properties().volume_mm3;
+    assert!(
+        ((re_vol - orig_vol) / orig_vol).abs() < 0.005,
+        "STEP AP242 round-trip volume drift > 0.5%: orig={:.1}, reimport={:.1}",
+        orig_vol,
+        re_vol
+    );
+}

@@ -4,11 +4,12 @@
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
     run_buckling_analysis, run_elastoplastic_analysis, run_fem_analysis, run_mesh_convergence,
-    run_modal_analysis, run_thermal_analysis, run_thermomechanical_analysis, FemConfig, FemResult,
-    MeshConvergenceReport, ModalAnalysisResult,
+    run_modal_analysis, run_nlgeom_analysis, run_thermal_analysis, run_thermomechanical_analysis,
+    FemConfig, FemResult, MeshConvergenceReport, ModalAnalysisResult,
 };
 use hainbuch_core::fem_physics::{
-    BucklingAnalysisResult, ElastoplasticResult, ThermalAnalysisResult, ThermoMechanicalResult,
+    BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
+    ThermoMechanicalResult,
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
@@ -52,6 +53,11 @@ pub enum BackgroundResult {
         doc_name: String,
         mesh_revision: u64,
         result: Result<ElastoplasticResult, String>,
+    },
+    FemNlgeom {
+        doc_name: String,
+        mesh_revision: u64,
+        result: Result<NlgeomResult, String>,
     },
     DrawingGeneration {
         doc_name: String,
@@ -316,6 +322,41 @@ impl BackgroundWorker {
                 let _ = tx.send((
                     job_gen,
                     BackgroundResult::FemBuckling {
+                        doc_name,
+                        mesh_revision,
+                        result,
+                    },
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fem_nlgeom(
+        &mut self,
+        doc_name: String,
+        mesh_revision: u64,
+        solid: &BrepSolid,
+        mesh: Arc<RenderMesh>,
+        mass_props: MassProperties,
+        cfg: FemConfig,
+        num_load_steps: usize,
+    ) -> Result<(), String> {
+        if self.is_busy() {
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let solid_copy = solid.deep_copy().map_err(|e| e.to_string())?;
+        let (job_gen, gen_arc) = self.next_generation();
+        let (tx, rx) = mpsc::channel();
+        self.active_label = Some(format!("NLGEOM ({num_load_steps} Schritte)"));
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = run_nlgeom_analysis(&solid_copy, &mesh, &mass_props, &cfg, num_load_steps);
+            if gen_arc.load(Ordering::Acquire) == job_gen {
+                let _ = tx.send((
+                    job_gen,
+                    BackgroundResult::FemNlgeom {
                         doc_name,
                         mesh_revision,
                         result,

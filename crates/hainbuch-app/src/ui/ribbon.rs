@@ -594,6 +594,10 @@ pub fn draw_command_ribbon(
                             ("Flaeche fuellen (3D-Patch)", PendingFeatureType::FillPatch),
                             ("Flaechen zusammenfuegen (Knit)", PendingFeatureType::SurfaceKnit),
                             ("Regelflaeche (Ruled Surface)", PendingFeatureType::RuledSurface),
+                            ("Flaeche trimmen (Trim)", PendingFeatureType::SurfaceTrim),
+                            ("Flaeche verlaengern (Extend)", PendingFeatureType::SurfaceExtend),
+                            ("G2-Grenzflicken (Boundary Patch)", PendingFeatureType::BoundaryPatchG2),
+                            ("Schweisskonstruktion (Stahlprofil)", PendingFeatureType::WeldmentFrame),
                         ] {
                             if ui.button(lbl).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -1337,6 +1341,21 @@ pub fn draw_command_ribbon(
                         {
                             *center_mode = CenterMode::Viewport3D;
                             action = RibbonAction::StartFeatureCmd(PendingFeatureType::RuledSurface);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::Sweep,
+                            "Stahlbau",
+                            true,
+                            false,
+                            "",
+                            Some("DIN/EN Schweisskonstruktion (IPE/HEA/SHS/RHS/L-Profil) mit Gehrung & Zuschnittliste"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action =
+                                RibbonAction::StartFeatureCmd(PendingFeatureType::WeldmentFrame);
                         }
                         ui.separator();
 

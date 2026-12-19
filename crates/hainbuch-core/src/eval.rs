@@ -3729,6 +3729,117 @@ impl EvalState {
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm,
+                plane_normal,
+            } => {
+                if let Some(ref solid) = self.current_solid {
+                    match solid.trim_by_plane(*plane_origin_mm, *plane_normal) {
+                        Ok(trimmed) => {
+                            self.step_tnp_on_solid(feat.id, true, &trimmed);
+                            self.set_solid(Some(trimmed));
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "SurfaceTrim erfordert einen bestehenden Grundkoerper",
+                    ));
+                }
+            }
+            FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                distance_mm,
+            } => {
+                if !distance_mm.is_finite() || *distance_mm < 0.05 || *distance_mm > 5000.0 {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        "SurfaceExtend Abstand muss endlich und in [0.05, 5000.0] mm liegen",
+                    ));
+                } else if self.current_solid.is_none() {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "SurfaceExtend erfordert einen bestehenden Grundkoerper",
+                    ));
+                } else {
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_id = if has_tnp || face_signature.is_some() {
+                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
+                        let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Flaechenreferenz mehrdeutig - bitte neu auswaehlen",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Flaeche nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        res.ids[0]
+                    } else {
+                        *face_id
+                    };
+                    let res = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .extend_face(target_id, *distance_mm);
+                    match res {
+                        Ok(extended) => {
+                            self.step_tnp_on_solid(feat.id, true, &extended);
+                            self.set_solid(Some(extended));
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                }
+            }
+            FeatureKind::BoundaryPatchG2 {
+                boundary_3d,
+                interior_guides_3d,
+                thickness_mm,
+            } => match BrepSolid::make_g2_boundary_patch(
+                boundary_3d,
+                interior_guides_3d,
+                *thickness_mm,
+            ) {
+                Ok(patch) => {
+                    self.apply_boolean_or_restore(feat.id, patch, false);
+                }
+                Err(e) => self
+                    .diagnostics
+                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+            },
+            FeatureKind::WeldmentFrame { spec } => {
+                match crate::weldments::build_weldment_frame_solid(spec) {
+                    Ok(frame_solid) => {
+                        self.apply_boolean_or_restore(feat.id, frame_solid, false);
+                    }
+                    Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    )),
+                }
+            }
             FeatureKind::SheetBaseFlange {
                 base_width_mm,
                 base_depth_mm,
