@@ -81,15 +81,62 @@ fn global_cache() -> &'static Mutex<ContentCacheInner> {
     GLOBAL_SOLID_CACHE.get_or_init(|| Mutex::new(ContentCacheInner::new(256)))
 }
 
+/// Deterministic key-sorted JSON serializer so `HashMap` fields inside `PartDocument`
+/// (`tnp_face_refs`, `tnp_edge_refs`, `parameter_overrides`) always produce identical SHA-256 keys.
+fn write_canonical_json(val: &serde_json::Value, out: &mut String) {
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => {
+            if let Ok(escaped) = serde_json::to_string(s) {
+                out.push_str(&escaped);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Ok(escaped) = serde_json::to_string(k) {
+                    out.push_str(&escaped);
+                }
+                out.push(':');
+                write_canonical_json(&map[k], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 /// Computes a deterministic SHA-256 content key for a `PartDocument` and deflection tolerance.
-/// Includes any referenced external STEP/IGES/BREP/STL file lengths & mtimes so modified
-/// external files automatically invalidate cached solids.
+/// Uses key-sorted canonical JSON so `HashMap` fields never cause spurious cache misses, and
+/// includes referenced external STEP/IGES/BREP/STL file sizes & mtimes.
 pub fn part_content_key(doc: &PartDocument, deflection_mm: f64) -> String {
     let mut payload = String::with_capacity(1024);
-    if let Ok(json) = serde_json::to_string(doc) {
-        payload.push_str(&json);
+    match serde_json::to_value(doc) {
+        Ok(val) => write_canonical_json(&val, &mut payload),
+        Err(err) => payload.push_str(&format!("__non_serializable:{err}:{:?}", doc.name)),
     }
-    payload.push_str(&format!("|defl:{:.6}", deflection_mm));
+    let defl_bits = if deflection_mm.is_finite() {
+        format!("{:.6}", deflection_mm)
+    } else {
+        "nonfinite".to_string()
+    };
+    payload.push_str(&format!("|defl:{defl_bits}"));
     for f in &doc.features {
         if let crate::FeatureKind::ImportedStep { path } = &f.kind {
             if let Ok(meta) = std::fs::metadata(path) {

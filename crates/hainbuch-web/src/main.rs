@@ -334,6 +334,50 @@ fn is_external_cad_path_allowed(
     })
 }
 
+fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
+    if doc.features.len() > 256 {
+        return Err("PartDocument exceeds maximum allowed feature count (256)".into());
+    }
+    for feat in &doc.features {
+        match &feat.kind {
+            FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                for ent in &sketch.entities {
+                    if let hainbuch_sketch::SketchEntity::Spline { control_points, .. } = ent {
+                        if control_points.len() > 512 {
+                            return Err("Spline exceeds maximum control point limit (512)".into());
+                        }
+                    }
+                }
+            }
+            FeatureKind::SheetMetal { part } if part.holes.len() > 512 => {
+                return Err("SheetMetal exceeds maximum hole count (512)".into());
+            }
+            FeatureKind::FillPatch { boundary_3d, .. } if boundary_3d.len() > 512 => {
+                return Err("FillPatch exceeds maximum boundary point limit (512)".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), String> {
+    if asm.components.len() > 128 {
+        return Err("Assembly exceeds maximum component count (128)".into());
+    }
+    if asm.mates.len() > 256 {
+        return Err("Assembly exceeds maximum mate count (256)".into());
+    }
+    for c in &asm.components {
+        match &c.source {
+            ComponentSource::EmbeddedPart(doc) => validate_part_dos_caps(doc)?,
+            ComponentSource::SubAssembly(sub) => validate_assembly_dos_caps(sub)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_part_external_paths(doc: &PartDocument, st: &ServerState) -> Result<(), PathBuf> {
     let mut existing = HashSet::new();
     collect_part_external_paths(&st.doc, &mut existing);
@@ -1696,6 +1740,10 @@ fn handle_client_with_timeout(
         },
         ("POST", "/api/doc") => match PartDocument::from_json_slice(&body) {
             Ok(mut new_doc) => {
+                if let Err(msg) = validate_part_dos_caps(&new_doc) {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
+                }
                 clamp_rollback_count(&mut new_doc);
                 let slot = {
                     let mut guard = lock_state(&state);
@@ -1850,6 +1898,10 @@ fn handle_client_with_timeout(
         }
         ("POST", "/api/assembly") => match serde_json::from_slice::<AssemblyDocument>(&body) {
             Ok(asm) => {
+                if let Err(msg) = validate_assembly_dos_caps(&asm) {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
+                }
                 let seq_opt = {
                     let mut guard = lock_state(&state);
                     if validate_assembly_external_paths(&asm, &guard).is_err() {

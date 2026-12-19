@@ -3,8 +3,6 @@
 //! providing one-click access to Zoom-to-Fit, Previous View, Section View, Normal-To,
 //! Standard Views, Display Style, Visibility toggles, and Persp/Ortho projection.
 
-#![allow(dead_code)]
-
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{CAD_NAVY, SW_BORDER};
@@ -67,6 +65,7 @@ pub enum HeadsUpAction {
 
 impl HeadsUpAction {
     /// Returns `true` when an actionable toolbar command was triggered.
+    #[cfg(test)]
     pub fn is_triggered(self) -> bool {
         !matches!(self, HeadsUpAction::None)
     }
@@ -92,6 +91,7 @@ pub const DISPLAY_STYLE_MENU: &[(DisplayMode, &str)] = &[
 ];
 
 /// Compact button labels used by the Heads-Up View Toolbar (strictly ASCII + Latin-1).
+#[cfg(test)]
 pub const HEADS_UP_LABELS: &[&str] = &[
     "Fit",
     "Zurueck",

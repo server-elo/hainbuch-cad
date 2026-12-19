@@ -1097,6 +1097,29 @@ impl HainbuchCadApp {
                 )
             }
             SketchPlaneTarget::PlanarFace(face_id) => {
+                if sketch_idx == 0 {
+                    self.status_toast = format!(
+                        "Skizze #{fid} ist das erste Feature - eine 3D-Planflaeche existiert erst nach einem Volumenkoerper"
+                    );
+                    return false;
+                }
+                if let Some(face_key) = self.ctrl.tnp_registry.face_id_to_key.get(&face_id) {
+                    if let Some(owner_idx) = self
+                        .ctrl
+                        .doc
+                        .features
+                        .iter()
+                        .position(|f| f.id == face_key.feature_id)
+                    {
+                        if owner_idx >= sketch_idx {
+                            self.status_toast = format!(
+                                "Flaeche #{face_id} gehoert zu Feature #{} nach Skizze #{fid} (DAG-Zyklus verhindert)",
+                                face_key.feature_id
+                            );
+                            return false;
+                        }
+                    }
+                }
                 let Some(fmeta) = self
                     .ctrl
                     .mesh
@@ -4783,7 +4806,6 @@ impl eframe::App for HainbuchCadApp {
                 ConfigManagerAction::ImportCsv => {
                     self.handle_ribbon_action(ctx, RibbonAction::ImportConfigCsv);
                 }
-                ConfigManagerAction::Toast(msg) => self.status_toast = msg,
             }
             match mgr_out.dimxpert_action {
                 DimXpertAction::None => {}
@@ -4893,7 +4915,6 @@ impl eframe::App for HainbuchCadApp {
                     self.status_toast = format!("Erscheinungsbild '{}' zugewiesen", preset.name);
                 }
             }
-            TaskPaneAction::Toast(msg) => self.status_toast = msg,
         }
 
         // Classic Right PropertyManager only when split mode is active

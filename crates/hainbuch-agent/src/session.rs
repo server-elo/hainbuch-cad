@@ -3158,6 +3158,65 @@ impl AgentSession {
             cfg.force_n = fvec;
         }
 
+        let analysis_type = args
+            .get("analysis_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("static")
+            .to_ascii_lowercase();
+        if analysis_type == "thermal" {
+            let hot_c = args
+                .get("hot_temp_c")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0);
+            let cold_c = args
+                .get("cold_temp_c")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(20.0);
+            let k_cond = args
+                .get("conductivity_w_mk")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(42.0);
+            return match hainbuch_core::fem::run_thermal_analysis(
+                solid,
+                &self.last_build.mass_props,
+                &cfg,
+                hot_c,
+                cold_c,
+                k_cond,
+            ) {
+                Ok(tres) => ToolResult::ok(json!({
+                    "ok": true,
+                    "analysis_type": "thermal",
+                    "dof_count": tres.dof_count,
+                    "min_temp_c": tres.min_temp_c,
+                    "max_temp_c": tres.max_temp_c,
+                    "max_heat_flux_w_m2": tres.max_heat_flux_w_m2,
+                    "relative_residual": tres.relative_residual,
+                })),
+                Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermal" })),
+            };
+        }
+        if analysis_type == "buckling" {
+            let num_modes = args.get("num_modes").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            return match hainbuch_core::fem::run_buckling_analysis(
+                solid,
+                &self.last_build.mass_props,
+                &cfg,
+                num_modes,
+            ) {
+                Ok(bres) => ToolResult::ok(json!({
+                    "ok": true,
+                    "analysis_type": "buckling",
+                    "dof_count": bres.dof_count,
+                    "critical_load_factor": bres.critical_load_factor,
+                    "buckling_safe": bres.buckling_safe,
+                    "pre_buckling_max_disp_mm": bres.pre_buckling_max_disp_mm,
+                    "mode_load_factors": bres.modes.iter().map(|m| m.load_factor).collect::<Vec<_>>(),
+                })),
+                Err(e) => ToolResult::err(e, json!({ "analysis_type": "buckling" })),
+            };
+        }
+
         let res = run_fem_analysis(
             solid,
             &self.last_build.mesh,

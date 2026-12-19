@@ -2,8 +2,6 @@
 //! Right-click-and-drag radial quick-command wheel for instant view orientation,
 //! Zoom-to-Fit, Section View, and Smart Sketch triggers.
 
-#![allow(dead_code)]
-
 use crate::ui::theme::{CAD_BLUE, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use egui::{Align2, Color32, FontId, Id, LayerId, Order, Pos2, Shape, Stroke, Vec2};
 use std::f32::consts::TAU;
@@ -16,6 +14,7 @@ pub const DEFAULT_GESTURE_CANCEL_RADIUS_PX: f32 = 14.0;
 /// Number of directional wedges shown on the radial gesture wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureWheelMode {
+    #[allow(dead_code)]
     FourWay,
     EightWay,
 }
@@ -135,6 +134,7 @@ impl MouseGestureState {
 
     /// Maps a screen-space delta `(dx, dy)` (with `+X` right, `+Y` down) to a sector index
     /// starting at `0 = North/Top` and proceeding clockwise, or `None` inside the deadzone.
+    #[cfg(test)]
     pub fn sector_for_delta(dx: f32, dy: f32, mode: GestureWheelMode) -> Option<usize> {
         let dist = dx.hypot(dy);
         if !dist.is_finite() || dist < DEFAULT_GESTURE_CANCEL_RADIUS_PX {

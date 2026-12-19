@@ -5,8 +5,6 @@
 //!   2. Datei-Explorer (local CAD file browser for `.hcpart`/`.hcad`/`.hcproj`/`.step`/`.stp`/`.iges`)
 //!   3. Erscheinungsbilder (8 industrial PBR appearance presets with 1-click apply)
 
-#![allow(dead_code)]
-
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
@@ -229,10 +227,10 @@ pub enum TaskPaneAction {
     OpenPartFile(PathBuf),
     ImportStepFile(PathBuf),
     ApplyAppearance(AppearancePreset),
-    Toast(String),
 }
 
 /// Compact ASCII rail label for each Task Pane tab.
+#[cfg(test)]
 pub fn task_tab_rail_label(tab: TaskPaneTab) -> &'static str {
     match tab {
         TaskPaneTab::DesignLibrary => "Lib",

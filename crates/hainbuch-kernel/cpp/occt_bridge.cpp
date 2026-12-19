@@ -2811,6 +2811,9 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe(
                     throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine fit failed");
                 }
                 Handle(Geom_BSplineCurve) curve = bsp.Curve();
+                if (curve.IsNull()) {
+                    throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine curve is null");
+                }
                 curve->D1(curve->FirstParameter(), start_pt, start_tan);
                 curve->D1(curve->LastParameter(), end_pt, end_tan);
                 if (start_tan.Magnitude() < 1e-6) {
@@ -2957,6 +2960,9 @@ std::unique_ptr<ShapeHandle> make_sweep_polygon(
                 throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine fit failed");
             }
             Handle(Geom_BSplineCurve) curve = bsp.Curve();
+            if (curve.IsNull()) {
+                throw std::runtime_error("E_OPERATION_FAILED|OCCT BSpline spine curve is null");
+            }
             curve->D1(curve->FirstParameter(), start_pt, tangent);
             TopoDS_Edge e = BRepBuilderAPI_MakeEdge(curve);
             spine_wire = BRepBuilderAPI_MakeWire(e);

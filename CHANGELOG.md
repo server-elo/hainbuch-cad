@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.1.0] - 2026-12-19
+
+### Added
+- **Live Multiphysics FEM (3D Thermal Conduction & Linear Buckling in `fem.rs` + MCP `cad_run_fem`):**
+  - Added `hainbuch_core::fem::run_thermal_analysis` and `hainbuch_core::fem::run_buckling_analysis` using Gmsh conformal `Tet4` meshing + `fem_physics` Direct Sparse $LDL^T$ / Krylov Rayleigh-Ritz solvers.
+  - Wired `analysis_type: "thermal" | "buckling"` directly into MCP `cad_run_fem` (`crates/hainbuch-agent/src/session.rs`).
+
+### Fixed
+- **TNP & Error-Restore Completeness (`crates/hainbuch-core/src/eval.rs`):**
+  - Wired `SplitFace` and `TextEngrave` through `resolve_faces_for_feature` so TNP-bound face references resolve via OCCT `BRepTools_History` first.
+  - Replaced all 9 remaining `set_solid` error-fallback arms (`LoftConic`, `RevolveBoss`, `RevolveCut`, `SweepPipe`, `Rib`, `MultiSketchLoft`, `ImportedStep`, `Groove`) with `apply_boolean_or_restore` / `restore_solid_unchanged` so failed operations never corrupt `TnpRegistry`.
+- **Deterministic SHA-256 B-Rep Cache (`crates/hainbuch-core/src/cache.rs`):**
+  - Replaced `serde_json::to_string` with key-sorted canonical JSON serialization (`write_canonical_json`) so `HashMap` fields never cause spurious cache misses across processes.
+- **Web API DoS Caps, Zero Sheet-Metal Panics, DAG Guard & C++ Null Guards:**
+  - Enforced feature (`<= 256`), spline (`<= 512`), sheet-hole (`<= 512`), FillPatch (`<= 512`), assembly component (`<= 128`), and mate (`<= 256`) DoS caps on `POST /api/doc` and `POST /api/assembly` (`crates/hainbuch-web/src/main.rs`).
+  - Eliminated all 12 production `.unwrap()` calls in `crates/hainbuch-core/src/sheet_metal.rs` (proper `Result` propagation).
+  - Added DAG ordering check in `HainbuchCadApp::change_sketch_plane` preventing re-hosting an earlier sketch onto a downstream solid face (`crates/hainbuch-app/src/app.rs`).
+  - Added `curve.IsNull()` guards before `curve->D1(...)` in `crates/hainbuch-kernel/cpp/occt_bridge.cpp`.
+
+### Removed
+- **Dead-Code Purge & Strict Compiler Enforcement:**
+  - Removed drifted, zero-caller `crates/hainbuch-core/src/feature_meta.rs`.
+  - Stripped all 5 file-wide `#![allow(dead_code)]` pragmas (`gestures.rs`, `heads_up.rs`, `breadcrumbs.rs`, `manager_tabs.rs`, `task_pane.rs`) and all 4 `#[allow(unused_imports)]` in `viewport/mod.rs`, removed dead enum variants (`ConfigManagerAction::Toast`, `TaskPaneAction::Toast`), and gated test-only helpers behind `#[cfg(test)]`.
+
+---
+
 ## [v6.0.2] - 2026-12-19
 
 ### Fixed

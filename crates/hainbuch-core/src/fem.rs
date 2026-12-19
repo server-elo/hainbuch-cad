@@ -5251,6 +5251,219 @@ pub fn run_modal_analysis(
     }
 }
 
+type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>);
+
+/// Builds a conformal `Tet4` mesh from a 3D `BrepSolid` using Gmsh (when available) or a
+/// structured bounding-box fallback, returning `(nodes_mm, tets)`.
+fn build_conformal_tet4_for_multiphysics(
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+    grid_resolution: usize,
+) -> Result<Tet4MeshData, String> {
+    let bmin = mass_props.bbox_min;
+    let bmax = mass_props.bbox_max;
+    let gmsh_bin = find_gmsh_binary().ok_or_else(|| {
+        "Gmsh binary not found for conformal Tet4 multiphysics meshing".to_string()
+    })?;
+    let base_clmax = compute_gmsh_clmax(bmin, bmax, grid_resolution);
+    let (msh_txt, _strategy, _clmax, _warnings) =
+        run_gmsh_with_retry(&gmsh_bin, solid, base_clmax, 1, "mp4")?;
+
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut node_coords: Vec<[f64; 3]> = Vec::new();
+    let mut tets: Vec<[usize; 4]> = Vec::new();
+    let mut section = "";
+    let mut skip_count_line = false;
+    for line in msh_txt.lines() {
+        let t = line.trim();
+        if t == "$Nodes" {
+            section = "nodes";
+            skip_count_line = true;
+            continue;
+        } else if t == "$EndNodes" || t == "$EndElements" {
+            section = "";
+            continue;
+        } else if t == "$Elements" {
+            section = "elems";
+            skip_count_line = true;
+            continue;
+        }
+        if skip_count_line {
+            skip_count_line = false;
+            continue;
+        }
+        if section == "nodes" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 4 {
+                if let (Ok(id), Ok(x), Ok(y), Ok(z)) = (
+                    parts[0].parse::<usize>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    let idx = node_coords.len();
+                    id_to_idx.insert(id, idx);
+                    node_coords.push([x, y, z]);
+                }
+            }
+        } else if section == "elems" {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 7 {
+                if let (Ok(etype), Ok(ntags)) =
+                    (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+                {
+                    if etype == 4 && parts.len() >= 3 + ntags + 4 {
+                        let base = 3 + ntags;
+                        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                            parts[base].parse::<usize>(),
+                            parts[base + 1].parse::<usize>(),
+                            parts[base + 2].parse::<usize>(),
+                            parts[base + 3].parse::<usize>(),
+                        ) {
+                            if let (Some(&ia), Some(&ib), Some(&ic), Some(&id_)) = (
+                                id_to_idx.get(&a),
+                                id_to_idx.get(&b),
+                                id_to_idx.get(&c),
+                                id_to_idx.get(&d),
+                            ) {
+                                tets.push([ia, ib, ic, id_]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tets.is_empty() || node_coords.len() < 4 {
+        return Err("Gmsh Tet4 multiphysics mesh contains no valid tetrahedra".into());
+    }
+    Ok((node_coords, tets))
+}
+
+fn select_tet_nodes_on_side(
+    nodes: &[[f64; 3]],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    side: BoundarySide,
+) -> Vec<usize> {
+    let span = [
+        (bmax[0] - bmin[0]).abs().max(1.0),
+        (bmax[1] - bmin[1]).abs().max(1.0),
+        (bmax[2] - bmin[2]).abs().max(1.0),
+    ];
+    let tol = 0.04;
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| match side {
+            BoundarySide::BottomY => (p[1] - bmin[1]).abs() <= tol * span[1],
+            BoundarySide::TopY => (bmax[1] - p[1]).abs() <= tol * span[1],
+            BoundarySide::LeftX => (p[0] - bmin[0]).abs() <= tol * span[0],
+            BoundarySide::RightX => (bmax[0] - p[0]).abs() <= tol * span[0],
+            BoundarySide::FrontZ => (bmax[2] - p[2]).abs() <= tol * span[2],
+            BoundarySide::BackZ => (p[2] - bmin[2]).abs() <= tol * span[2],
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Runs live 3D steady-state thermal conduction analysis on a B-Rep solid using Gmsh conformal `Tet4`
+/// meshing and [`crate::fem_physics::solve_steady_state_thermal`].
+pub fn run_thermal_analysis(
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    hot_temp_c: f64,
+    cold_temp_c: f64,
+    conductivity_w_mk: f64,
+) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
+    let (nodes, tets) =
+        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+    let cold_nodes = select_tet_nodes_on_side(
+        &nodes,
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.fixed_side,
+    );
+    let hot_nodes = select_tet_nodes_on_side(
+        &nodes,
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.load_side,
+    );
+    if cold_nodes.is_empty() || hot_nodes.is_empty() {
+        return Err("Thermal boundary sides have no mesh nodes".into());
+    }
+    crate::fem_physics::solve_steady_state_thermal(&crate::fem_physics::ThermalAnalysisInput {
+        nodes_mm: nodes,
+        tets,
+        conductivity_w_mk,
+        internal_heat_w_m3: 0.0,
+        dirichlet_bcs: vec![
+            crate::fem_physics::ThermalDirichletBc {
+                node_indices: cold_nodes,
+                temperature_c: cold_temp_c,
+            },
+            crate::fem_physics::ThermalDirichletBc {
+                node_indices: hot_nodes,
+                temperature_c: hot_temp_c,
+            },
+        ],
+        convection_bcs: vec![],
+        heat_flux_bcs: vec![],
+    })
+}
+
+/// Runs live 3D linear eigenvalue buckling analysis (`K * phi = -lambda * K_G * phi`) on a B-Rep
+/// solid using Gmsh conformal `Tet4` meshing and [`crate::fem_physics::solve_linear_buckling`].
+pub fn run_buckling_analysis(
+    solid: &BrepSolid,
+    mass_props: &MassProperties,
+    config: &FemConfig,
+    num_modes: usize,
+) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
+    let (nodes, tets) =
+        build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
+    let fixed_nodes = select_tet_nodes_on_side(
+        &nodes,
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.fixed_side,
+    );
+    let load_nodes = select_tet_nodes_on_side(
+        &nodes,
+        mass_props.bbox_min,
+        mass_props.bbox_max,
+        config.load_side,
+    );
+    if fixed_nodes.is_empty() || load_nodes.is_empty() {
+        return Err("Buckling fixed/load boundary sides have no mesh nodes".into());
+    }
+    let inv_n = 1.0 / (load_nodes.len() as f64);
+    let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
+        .into_iter()
+        .map(|nid| {
+            (
+                nid,
+                [
+                    config.force_n[0] * inv_n,
+                    config.force_n[1] * inv_n,
+                    config.force_n[2] * inv_n,
+                ],
+            )
+        })
+        .collect();
+    crate::fem_physics::solve_linear_buckling(&crate::fem_physics::BucklingAnalysisInput {
+        nodes_mm: nodes,
+        tets,
+        youngs_modulus_mpa: config.material.youngs_modulus_mpa(),
+        poissons_ratio: config.material.poissons_ratio(),
+        fixed_nodes,
+        nodal_forces_n,
+        num_modes: num_modes.clamp(1, 6),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

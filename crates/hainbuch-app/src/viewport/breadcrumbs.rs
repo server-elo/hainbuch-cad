@@ -2,8 +2,6 @@
 //! Floating crisp pill hierarchy anchored top-left in the 3D viewport showing
 //! the active selection chain (Part > Solid > Feature / Plane > Face > Edge).
 
-#![allow(dead_code)]
-
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER,
 };

@@ -10,7 +10,6 @@ pub mod diff;
 pub mod document;
 pub mod drawing;
 pub mod eval;
-pub mod feature_meta;
 pub mod featureworks;
 pub mod fem;
 pub mod fem_direct;

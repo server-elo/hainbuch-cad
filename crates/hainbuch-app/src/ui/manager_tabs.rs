@@ -4,8 +4,6 @@
 //! - Tab 3 (`Konfig.`): ConfigurationManager (activate, create, duplicate, delete, CSV import/export)
 //! - Tab 4 (`DimXpert`): DimXpert / ISO Toleranz-Manager (ISO 2768-mK, threads, Datums A/B/C, GD&T)
 
-#![allow(dead_code)]
-
 use crate::commands::PendingFeatureCmd;
 use crate::document::DocumentController;
 use crate::ui::feature_manager::{
@@ -43,7 +41,6 @@ pub enum ConfigManagerAction {
     Deleted(String),
     ExportCsv,
     ImportCsv,
-    Toast(String),
 }
 
 /// Single GD&T Form-/Lagetoleranz annotation attached to a part or face in DimXpert.
@@ -167,6 +164,7 @@ impl DimXpertState {
     }
 
     /// Returns all GD&T annotations bound to `face_id`.
+    #[cfg(test)]
     pub fn annotations_for_face(&self, face_id: u32) -> Vec<&DimXpertEntry> {
         self.annotations
             .iter()
@@ -213,6 +211,7 @@ pub fn left_tab_label(tab: LeftManagerTab) -> &'static str {
 }
 
 /// Returns the single-letter rail code shown when the left Manager panel is collapsed.
+#[cfg(test)]
 pub fn left_tab_rail_code(tab: LeftManagerTab) -> &'static str {
     match tab {
         LeftManagerTab::FeatureManager => "B",

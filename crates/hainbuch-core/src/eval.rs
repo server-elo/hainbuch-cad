@@ -350,6 +350,37 @@ impl EvalState {
         self.current_solid = Some(solid);
     }
 
+    /// Fuses (or cuts) `tool` into the current solid (or installs it as the initial solid),
+    /// advancing TNP per kernel op on success and restoring the base solid unchanged on error.
+    fn apply_boolean_or_restore(&mut self, feat_id: FeatureId, tool: BrepSolid, cut: bool) {
+        match self.take_solid() {
+            None => {
+                if !cut {
+                    self.step_tnp_on_solid(feat_id, false, &tool);
+                    self.set_solid(Some(tool));
+                }
+            }
+            Some(prev) => {
+                let op_res = if cut {
+                    prev.cut(&tool)
+                } else {
+                    prev.fuse(&tool)
+                };
+                match op_res {
+                    Ok(res) => {
+                        self.step_tnp_on_solid(feat_id, true, &res);
+                        self.set_solid(Some(res));
+                    }
+                    Err(e) => {
+                        self.diagnostics
+                            .push(FeatureDiagnostic::kernel(feat_id, &e));
+                        self.restore_solid_unchanged(prev);
+                    }
+                }
+            }
+        }
+    }
+
     fn take_solid(&mut self) -> Option<BrepSolid> {
         self.cached_mesh = None;
         self.current_solid.take()
@@ -1269,20 +1300,7 @@ impl EvalState {
                     (*top_dia_mm * 0.5).max(1.0),
                 ];
                 match BrepSolid::loft_circles(frame, &heights, &radii, *ruled) {
-                    Ok(part) => {
-                        let next_solid = match self.take_solid() {
-                            None => Some(part),
-                            Some(prev) => match prev.fuse(&part) {
-                                Ok(fused) => Some(fused),
-                                Err(e) => {
-                                    self.diagnostics
-                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                    Some(prev)
-                                }
-                            },
-                        };
-                        self.set_solid(next_solid);
-                    }
+                    Ok(part) => self.apply_boolean_or_restore(feat.id, part, false),
                     Err(e) => self
                         .diagnostics
                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -1331,20 +1349,7 @@ impl EvalState {
                                 frame.v_axis,
                                 *angle_deg,
                             ) {
-                                Ok(part) => {
-                                    let next_solid = match self.take_solid() {
-                                        None => Some(part),
-                                        Some(prev) => match prev.fuse(&part) {
-                                            Ok(fused) => Some(fused),
-                                            Err(e) => {
-                                                self.diagnostics
-                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                                Some(prev)
-                                            }
-                                        },
-                                    };
-                                    self.set_solid(next_solid);
-                                }
+                                Ok(part) => self.apply_boolean_or_restore(feat.id, part, false),
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -1541,28 +1546,7 @@ impl EvalState {
                                     };
                                     match BrepSolid::sweep_pipe_bspline(&eff_spine, r_out, r_in) {
                                         Ok(pipe) => {
-                                            let next_solid = match self.take_solid() {
-                                                None => Some(pipe),
-                                                Some(prev) => {
-                                                    let op_res = if *cut {
-                                                        prev.cut(&pipe)
-                                                    } else {
-                                                        prev.fuse(&pipe)
-                                                    };
-                                                    match op_res {
-                                                        Ok(res) => Some(res),
-                                                        Err(e) => {
-                                                            self.diagnostics.push(
-                                                                FeatureDiagnostic::kernel(
-                                                                    feat.id, &e,
-                                                                ),
-                                                            );
-                                                            Some(prev)
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            self.set_solid(next_solid);
+                                            self.apply_boolean_or_restore(feat.id, pipe, *cut);
                                         }
                                         Err(e) => self
                                             .diagnostics
@@ -1594,27 +1578,7 @@ impl EvalState {
                             spine_points.clone()
                         };
                         match BrepSolid::sweep_pipe(&eff_spine, r_out, r_in) {
-                            Ok(pipe) => {
-                                let next_solid = match self.take_solid() {
-                                    None => Some(pipe),
-                                    Some(prev) => {
-                                        let op_res = if *cut {
-                                            prev.cut(&pipe)
-                                        } else {
-                                            prev.fuse(&pipe)
-                                        };
-                                        match op_res {
-                                            Ok(res) => Some(res),
-                                            Err(e) => {
-                                                self.diagnostics
-                                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                                Some(prev)
-                                            }
-                                        }
-                                    }
-                                };
-                                self.set_solid(next_solid);
-                            }
+                            Ok(pipe) => self.apply_boolean_or_restore(feat.id, pipe, *cut),
                             Err(e) => self
                                 .diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2218,20 +2182,7 @@ impl EvalState {
                         [x1_mm - nx, y1_mm - ny],
                     ];
                     match BrepSolid::extrude_polygon(plane.to_frame(), &poly, *height_mm, false) {
-                        Ok(rib) => {
-                            let next_solid = match self.take_solid() {
-                                None => Some(rib),
-                                Some(prev) => match prev.fuse(&rib) {
-                                    Ok(fused) => Some(fused),
-                                    Err(e) => {
-                                        self.diagnostics
-                                            .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                        Some(prev)
-                                    }
-                                },
-                            };
-                            self.set_solid(next_solid);
-                        }
+                        Ok(rib) => self.apply_boolean_or_restore(feat.id, rib, false),
                         Err(e) => self
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2286,20 +2237,7 @@ impl EvalState {
                 }
                 if sections.len() >= 2 {
                     match BrepSolid::loft_polygons(&sections, *ruled) {
-                        Ok(loft) => {
-                            let next_solid = match self.take_solid() {
-                                None => Some(loft),
-                                Some(prev) => match prev.fuse(&loft) {
-                                    Ok(fused) => Some(fused),
-                                    Err(e) => {
-                                        self.diagnostics
-                                            .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                        Some(prev)
-                                    }
-                                },
-                            };
-                            self.set_solid(next_solid);
-                        }
+                        Ok(loft) => self.apply_boolean_or_restore(feat.id, loft, false),
                         Err(e) => self
                             .diagnostics
                             .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2313,20 +2251,7 @@ impl EvalState {
                 }
             }
             FeatureKind::ImportedStep { path } => match import_cad_file(path) {
-                Ok(imported) => {
-                    let next_solid = match self.take_solid() {
-                        None => Some(imported),
-                        Some(prev) => match prev.fuse(&imported) {
-                            Ok(fused) => Some(fused),
-                            Err(e) => {
-                                self.diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                Some(prev)
-                            }
-                        },
-                    };
-                    self.set_solid(next_solid);
-                }
+                Ok(imported) => self.apply_boolean_or_restore(feat.id, imported, false),
                 Err(e) => self
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2644,6 +2569,7 @@ impl EvalState {
                         ));
                     } else if let Some(base) = self.take_solid() {
                         let mut acc = base;
+                        let mut rev_mutated = false;
                         for prof in &profiles {
                             let poly = profile_to_polygon_2d(prof);
                             if poly.len() < 3 {
@@ -2662,7 +2588,11 @@ impl EvalState {
                                 *angle_deg,
                             ) {
                                 Ok(tool) => match acc.cut(&tool) {
-                                    Ok(cut_res) => acc = cut_res,
+                                    Ok(cut_res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &cut_res);
+                                        acc = cut_res;
+                                        rev_mutated = true;
+                                    }
                                     Err(e) => self
                                         .diagnostics
                                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2672,7 +2602,11 @@ impl EvalState {
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
-                        self.set_solid(Some(acc));
+                        if rev_mutated {
+                            self.set_solid(Some(acc));
+                        } else {
+                            self.restore_solid_unchanged(acc);
+                        }
                     } else {
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
@@ -3179,8 +3113,7 @@ impl EvalState {
                                     (ctr, n, dia, *is_internal)
                                 };
 
-                            let mut acc = base;
-                            match acc.apply_revolved_groove(
+                            match base.apply_revolved_groove(
                                 center,
                                 axis_dir,
                                 base_dia,
@@ -3188,12 +3121,16 @@ impl EvalState {
                                 *depth_mm,
                                 eff_internal,
                             ) {
-                                Ok(res) => acc = res,
-                                Err(e) => self
-                                    .diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                                Ok(res) => {
+                                    self.step_tnp_on_solid(feat.id, true, &res);
+                                    self.set_solid(Some(res));
+                                }
+                                Err(e) => {
+                                    self.diagnostics
+                                        .push(FeatureDiagnostic::kernel(feat.id, &e));
+                                    self.restore_solid_unchanged(base);
+                                }
                             }
-                            self.set_solid(Some(acc));
                         }
                     }
                 }
@@ -3402,11 +3339,13 @@ impl EvalState {
                         plane.to_frame()
                     };
 
-                    let target_id = if let Some(sig) = face_signature {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig))
-                        };
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_id = if has_tnp || face_signature.is_some() {
+                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
+                        let res = self.resolve_faces_for_feature(feat.id, &[*face_id], &sigs);
                         if !res.ambiguous.is_empty() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,
@@ -3544,12 +3483,18 @@ impl EvalState {
                     return;
                 }
 
-                let frame = if face_signature.is_some() || face_id.is_some_and(|id| id > 0) {
-                    let target_id = if let Some(sig) = face_signature {
-                        let res = {
-                            let mesh = self.get_or_build_resolve_mesh().unwrap();
-                            resolve_faces(mesh, &[face_id.unwrap_or(0)], std::slice::from_ref(sig))
-                        };
+                let has_tnp = self
+                    .tnp_face_refs
+                    .get(&feat.id)
+                    .is_some_and(|v| !v.is_empty());
+                let frame = if has_tnp
+                    || face_signature.is_some()
+                    || face_id.is_some_and(|id| id > 0)
+                {
+                    let target_id = if has_tnp || face_signature.is_some() {
+                        let sigs: Vec<FaceSignature> = face_signature.iter().cloned().collect();
+                        let res =
+                            self.resolve_faces_for_feature(feat.id, &[face_id.unwrap_or(0)], &sigs);
                         if !res.ambiguous.is_empty() {
                             self.diagnostics.push(FeatureDiagnostic::error(
                                 feat.id,

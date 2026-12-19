@@ -1167,7 +1167,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         (Some(fx), None) => {
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
-                let xb = x_bend_px.unwrap();
+                let xb = x_bend_px
+                    .ok_or_else(|| "Interner Fehler: PosX-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [xb - 0.5 * rw, by_neg]);
                 push_pt(&mut contour, [xb - 0.5 * rw, by_neg + rd]);
                 push_pt(&mut contour, [xb + 0.5 * rw, by_neg + rd]);
@@ -1179,7 +1180,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             push_pt(&mut contour, [bx_pos, y_tip_nz]);
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
-                let yb = y_bend_nz.unwrap();
+                let yb = y_bend_nz
+                    .ok_or_else(|| "Interner Fehler: NegZ-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [bx_pos, yb - 0.5 * rw]);
                 push_pt(&mut contour, [bx_pos - rd, yb - 0.5 * rw]);
                 push_pt(&mut contour, [bx_pos - rd, yb + 0.5 * rw]);
@@ -1208,7 +1210,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             push_pt(&mut contour, [x_tip_px, by_pos]);
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
-                let xb = x_bend_px.unwrap();
+                let xb = x_bend_px
+                    .ok_or_else(|| "Interner Fehler: PosX-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [xb + 0.5 * rw, by_pos]);
                 push_pt(&mut contour, [xb + 0.5 * rw, by_pos - rd]);
                 push_pt(&mut contour, [xb - 0.5 * rw, by_pos - rd]);
@@ -1218,7 +1221,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         (None, Some(fz)) => {
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
-                let yb = y_bend_pz.unwrap();
+                let yb = y_bend_pz
+                    .ok_or_else(|| "Interner Fehler: PosZ-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [bx_pos, yb - 0.5 * rw]);
                 push_pt(&mut contour, [bx_pos - rd, yb - 0.5 * rw]);
                 push_pt(&mut contour, [bx_pos - rd, yb + 0.5 * rw]);
@@ -1247,7 +1251,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         (Some(fx), None) => {
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
-                let xb = x_bend_nx.unwrap();
+                let xb = x_bend_nx
+                    .ok_or_else(|| "Interner Fehler: NegX-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [xb + 0.5 * rw, by_pos]);
                 push_pt(&mut contour, [xb + 0.5 * rw, by_pos - rd]);
                 push_pt(&mut contour, [xb - 0.5 * rw, by_pos - rd]);
@@ -1259,7 +1264,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             push_pt(&mut contour, [bx_neg, y_tip_pz]);
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
-                let yb = y_bend_pz.unwrap();
+                let yb = y_bend_pz
+                    .ok_or_else(|| "Interner Fehler: PosZ-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [bx_neg, yb + 0.5 * rw]);
                 push_pt(&mut contour, [bx_neg + rd, yb + 0.5 * rw]);
                 push_pt(&mut contour, [bx_neg + rd, yb - 0.5 * rw]);
@@ -1288,7 +1294,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             push_pt(&mut contour, [x_tip_nx, by_neg]);
             let (rw, rd) = side_relief(fx, core_h);
             if rw > 0.0 {
-                let xb = x_bend_nx.unwrap();
+                let xb = x_bend_nx
+                    .ok_or_else(|| "Interner Fehler: NegX-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [xb - 0.5 * rw, by_neg]);
                 push_pt(&mut contour, [xb - 0.5 * rw, by_neg + rd]);
                 push_pt(&mut contour, [xb + 0.5 * rw, by_neg + rd]);
@@ -1298,7 +1305,8 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         (None, Some(fz)) => {
             let (rw, rd) = side_relief(fz, core_w);
             if rw > 0.0 {
-                let yb = y_bend_nz.unwrap();
+                let yb = y_bend_nz
+                    .ok_or_else(|| "Interner Fehler: NegZ-Biegelinie fehlt".to_string())?;
                 push_pt(&mut contour, [bx_neg, yb + 0.5 * rw]);
                 push_pt(&mut contour, [bx_neg + rd, yb + 0.5 * rw]);
                 push_pt(&mut contour, [bx_neg + rd, yb - 0.5 * rw]);
@@ -1342,7 +1350,7 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
     };
 
     if let Some(fx) = map.pos_x {
-        let xb = x_bend_px.unwrap();
+        let xb = x_bend_px.ok_or_else(|| "Interner Fehler: PosX-Biegelinie fehlt".to_string())?;
         let (_, rd_bot) = if map.neg_z.is_none() {
             side_relief(fx, core_h)
         } else {
@@ -1365,7 +1373,7 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         });
     }
     if let Some(fx) = map.neg_x {
-        let xb = x_bend_nx.unwrap();
+        let xb = x_bend_nx.ok_or_else(|| "Interner Fehler: NegX-Biegelinie fehlt".to_string())?;
         let (_, rd_bot) = if map.neg_z.is_none() {
             side_relief(fx, core_h)
         } else {
@@ -1388,7 +1396,7 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         });
     }
     if let Some(fz) = map.pos_z {
-        let yb = y_bend_pz.unwrap();
+        let yb = y_bend_pz.ok_or_else(|| "Interner Fehler: PosZ-Biegelinie fehlt".to_string())?;
         let (_, rd_left) = if map.neg_x.is_none() {
             side_relief(fz, core_w)
         } else {
@@ -1411,7 +1419,7 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
         });
     }
     if let Some(fz) = map.neg_z {
-        let yb = y_bend_nz.unwrap();
+        let yb = y_bend_nz.ok_or_else(|| "Interner Fehler: NegZ-Biegelinie fehlt".to_string())?;
         let (_, rd_left) = if map.neg_x.is_none() {
             side_relief(fz, core_w)
         } else {
