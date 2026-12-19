@@ -1432,8 +1432,9 @@ pub struct CadViewportCallback {
     pub eye_pos: [f32; 3],
     pub base_color: [f32; 3],
     pub vertex_colors: Option<Arc<Vec<[f32; 3]>>>,
-    /// Optional GPU-instanced assembly batches (1 draw call per unique part geometry).
+    /// Optional GPU-instanced assembly or visual-diff batches (1 draw call per unique part geometry).
     pub instanced_batches: Option<Arc<Vec<InstancedMeshBatch>>>,
+    pub instanced_revision: u64,
     pub cap_color: [f32; 3],
     pub display_mode: DisplayMode,
     pub show_grid: bool,
@@ -1494,7 +1495,7 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         res.upload_instanced_batches_if_needed(
             device,
             self.instanced_batches.as_deref().map(|v| v.as_slice()),
-            self.revision,
+            self.instanced_revision,
         );
         res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
         if self.show_planes {
@@ -1585,19 +1586,22 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         }
 
         if self.display_mode != DisplayMode::Wireframe {
-            if self.instanced_batches.is_some() && !res.instanced_batches.is_empty() {
-                let pipe = if self.display_mode == DisplayMode::Transparent {
-                    &res.instanced_transparent_pipeline
-                } else {
-                    &res.instanced_mesh_pipeline
-                };
-                render_pass.set_pipeline(pipe);
-                render_pass.set_bind_group(0, &res.bind_group, &[]);
-                for batch in &res.instanced_batches {
-                    render_pass.set_vertex_buffer(0, batch.vbuf.slice(..));
-                    render_pass.set_vertex_buffer(1, batch.instance_buf.slice(..));
-                    render_pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..batch.index_count, 0, 0..batch.instance_count);
+            if self.instanced_batches.is_some() {
+                if !res.instanced_batches.is_empty() {
+                    let pipe = if self.display_mode == DisplayMode::Transparent {
+                        &res.instanced_transparent_pipeline
+                    } else {
+                        &res.instanced_mesh_pipeline
+                    };
+                    render_pass.set_pipeline(pipe);
+                    render_pass.set_bind_group(0, &res.bind_group, &[]);
+                    for batch in &res.instanced_batches {
+                        render_pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                        render_pass.set_vertex_buffer(1, batch.instance_buf.slice(..));
+                        render_pass
+                            .set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        render_pass.draw_indexed(0..batch.index_count, 0, 0..batch.instance_count);
+                    }
                 }
             } else if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
                 if res.mesh_index_count > 0 {

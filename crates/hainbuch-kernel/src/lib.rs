@@ -1060,11 +1060,20 @@ impl PlaneFrame {
     }
 
     pub fn offset(&self, distance: f64) -> Self {
+        if !distance.is_finite() {
+            return *self;
+        }
+        let raw_n = DVec3::from_array(self.normal);
+        let n = if raw_n.is_finite() && raw_n.length_squared() > 1e-18 {
+            raw_n.normalize()
+        } else {
+            raw_n
+        };
         Self {
             origin: [
-                self.origin[0] + self.normal[0] * distance,
-                self.origin[1] + self.normal[1] * distance,
-                self.origin[2] + self.normal[2] * distance,
+                self.origin[0] + n.x * distance,
+                self.origin[1] + n.y * distance,
+                self.origin[2] + n.z * distance,
             ],
             ..*self
         }
@@ -1158,9 +1167,12 @@ impl PlaneFrame {
             let mid_ref = oa * 0.5 + ob * 0.5;
             let origin = p0 + line_dir * (mid_ref.dot(line_dir) / d2);
 
-            let sum = na + nb;
-            let n_mid = if sum.length_squared() >= 1e-12 {
-                sum.normalize_or_zero()
+            // Choose the acute bisector when normals point roughly the same way (c >= 0)
+            // and the opposing-wall symmetry bisector when normals face opposite directions
+            // (c < 0, e.g. opposite drafted/tapered walls), remaining continuous with both
+            // the parallel (c -> +1) and anti-parallel (c -> -1) branches above.
+            let n_mid = if c >= 0.0 {
+                (na + nb).normalize_or_zero()
             } else {
                 (na - nb).normalize_or_zero()
             };
@@ -7010,5 +7022,179 @@ mod tests {
             !multi.operation_history().entries.is_empty(),
             "Multi-thickness shell must record OCCT BRepTools_History"
         );
+    }
+
+    #[test]
+    fn midplane_between_opposite_drafted_walls_and_non_unit_offset() {
+        // Opposite 5-deg drafted box walls: left wall at x = -20, right wall at x = +20,
+        // both tilted upward in +Z by 5 deg. Symmetry midplane must be vertical at x = 0.
+        let alpha = 5.0_f64.to_radians();
+        let left_wall = PlaneFrame {
+            origin: [-20.0, 0.0, 10.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [alpha.sin(), 0.0, alpha.cos()],
+            normal: [-alpha.cos(), 0.0, alpha.sin()],
+        };
+        let right_wall = PlaneFrame {
+            origin: [20.0, 0.0, 10.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [-alpha.sin(), 0.0, alpha.cos()],
+            normal: [alpha.cos(), 0.0, alpha.sin()],
+        };
+        let mid = PlaneFrame::midplane(&left_wall, &right_wall).expect("drafted walls midplane");
+        assert!(
+            mid.origin[0].abs() < 1e-9,
+            "midplane origin must lie on x = 0 symmetry plane, got {:?}",
+            mid.origin
+        );
+        assert!(
+            mid.normal[0].abs() > 0.999_999 && mid.normal[2].abs() < 1e-9,
+            "midplane normal must be horizontal along +/-X, got {:?}",
+            mid.normal
+        );
+
+        // Non-unit PlaneFrame::offset must shift by exact `distance` along unit normal.
+        let non_unit = PlaneFrame {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 2.0],
+        };
+        let shifted = non_unit.offset(10.0);
+        assert!((shifted.origin[2] - 10.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn loft_polygons_differing_vertex_counts_and_complete_history() {
+        // Loft from a 4-vertex 20x20 square at z=0 to a 6-vertex regular hexagon (R=10) at z=30
+        let square = vec![
+            [-10.0, -10.0, 0.0],
+            [10.0, -10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+        ];
+        let hex: Vec<[f64; 3]> = (0..6)
+            .map(|k| {
+                let a = (k as f64) * std::f64::consts::TAU / 6.0;
+                [10.0 * a.cos(), 10.0 * a.sin(), 30.0]
+            })
+            .collect();
+        let lofted =
+            BrepSolid::loft_polygons(&[square, hex], true).expect("4-to-6 vertex ruled loft");
+        let audit = lofted.validate_geometry_report();
+        assert!(
+            audit.is_valid,
+            "4-to-6 loft must be valid: {:?}",
+            audit.issues
+        );
+        let props = lofted.mass_properties();
+        assert!(props.volume_mm3 > 7_000.0 && props.volume_mm3 < 13_000.0);
+        let hist = lofted.operation_history();
+        assert_eq!(
+            hist.entries.len() as u32,
+            props.num_faces,
+            "every output face of 4-to-6 loft must have a TNP history entry"
+        );
+    }
+
+    #[test]
+    fn hollow_cavity_volume_preserved_across_knit_sew_brep_and_stl() {
+        // Outer 30x30x30 (27,000 mm^3) minus centered inner 10x10x10 (1,000 mm^3) = 26,000 mm^3
+        let outer = BrepSolid::make_box([30.0, 30.0, 30.0], [0.0, 0.0, 0.0]).unwrap();
+        let inner = BrepSolid::make_box([10.0, 10.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let hollow = outer.cut(&inner).expect("hollow cavity cut");
+        assert!((hollow.mass_properties().volume_mm3 - 26_000.0).abs() < 5.0);
+
+        let knitted = hollow.knit_sew(1e-3).expect("knit_sew hollow solid");
+        let knit_props = knitted.mass_properties();
+        assert_eq!(knit_props.num_solids, 1);
+        assert!(
+            (knit_props.volume_mm3 - 26_000.0).abs() < 5.0,
+            "knit_sew must preserve hollow cavity volume 26,000 mm^3 (got {:.1})",
+            knit_props.volume_mm3
+        );
+
+        let brep_path = std::env::temp_dir().join("hainbuch_hollow_cavity_test.brep");
+        hollow.export_brep(&brep_path).expect("export brep");
+        let from_brep = BrepSolid::import_brep(&brep_path).expect("import brep");
+        let _ = std::fs::remove_file(&brep_path);
+        assert!(
+            (from_brep.mass_properties().volume_mm3 - 26_000.0).abs() < 5.0,
+            "import_brep must preserve hollow cavity volume"
+        );
+
+        let stl_path = std::env::temp_dir().join("hainbuch_hollow_cavity_test.stl");
+        hollow.export_stl(&stl_path, 0.2).expect("export stl");
+        let from_stl = BrepSolid::import_stl(&stl_path).expect("import stl");
+        let _ = std::fs::remove_file(&stl_path);
+        let stl_props = from_stl.mass_properties();
+        assert_eq!(stl_props.num_solids, 1);
+        assert!(
+            (stl_props.volume_mm3 - 26_000.0).abs() < 25.0,
+            "import_stl must preserve hollow cavity volume ~26,000 mm^3 (got {:.1})",
+            stl_props.volume_mm3
+        );
+    }
+
+    #[test]
+    fn extrude_circle_ellipse_chamfer_two_dist_and_transform_preserve_history_and_bounds() {
+        let cyl = BrepSolid::extrude_circle(PlaneFrame::top(), [0.0, 0.0], 10.0, 25.0, false)
+            .expect("extrude_circle");
+        assert!(!cyl.operation_history().entries.is_empty());
+
+        let el = BrepSolid::extrude_ellipse_on_frame(
+            &PlaneFrame::top(),
+            0.0,
+            0.0,
+            15.0,
+            8.0,
+            0.0,
+            20.0,
+            false,
+        )
+        .expect("extrude_ellipse");
+        assert!(!el.operation_history().entries.is_empty());
+
+        let bx = BrepSolid::make_box([20.0, 20.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let ch = bx
+            .chamfer_two_dist(&[1], 1.5, 2.5)
+            .expect("chamfer_two_dist");
+        assert!(!ch.operation_history().entries.is_empty());
+
+        let xf = bx
+            .transformed([5.0, -3.0, 10.0], [0.0, 0.0, 45.0])
+            .expect("transformed");
+        assert_eq!(xf.operation_history().entries.len(), 6);
+
+        let uni = bx.unify_same_domain().expect("unify_same_domain");
+        assert_eq!(uni.operation_history().entries.len(), 6);
+
+        // Out-of-bounds face/edge IDs and invalid PMI references must fail with InvalidInput.
+        assert_eq!(
+            bx.shell(&[1, 999], 1.0).err().unwrap().code,
+            KernelErrorCode::InvalidInput
+        );
+        assert_eq!(
+            bx.chamfer_two_dist(&[1, 999], 1.0, 2.0).err().unwrap().code,
+            KernelErrorCode::InvalidInput
+        );
+        let pmi_path = std::env::temp_dir().join("hainbuch_invalid_pmi_test.step");
+        let bad_pmi = bx.export_step_ap242_semantic_pmi(
+            &pmi_path,
+            "InvalidPmiPart",
+            &[PmiGdtSpec {
+                gdt_type: PmiGdtKind::Perpendicularity,
+                tolerance_mm: 0.05,
+                face_id: 2,
+                datum_letter: "UNREGISTERED".into(),
+                note: String::new(),
+            }],
+            &[PmiDatumSpec {
+                letter: "A".into(),
+                face_id: 1,
+            }],
+        );
+        let _ = std::fs::remove_file(&pmi_path);
+        assert_eq!(bad_pmi.unwrap_err().code, KernelErrorCode::InvalidInput);
     }
 }

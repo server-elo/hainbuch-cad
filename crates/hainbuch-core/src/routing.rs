@@ -194,10 +194,20 @@ pub fn compute_pipe_centerline_and_schedule(
     }
 
     let (od_mm, wall_mm, default_r) = spec.schedule.dims_mm();
-    let bend_r = spec
-        .custom_bend_radius_mm
-        .filter(|r| r.is_finite() && *r >= od_mm * 0.75)
-        .unwrap_or(default_r);
+    let outer_r = 0.5 * od_mm;
+    let min_safe_r = outer_r * 1.05;
+    let bend_r = match spec.custom_bend_radius_mm {
+        Some(r) => {
+            if !r.is_finite() || r <= min_safe_r {
+                return Err(format!(
+                    "PipeRouting benutzerdefinierter Biegeradius {:.2} mm muss > {:.2} mm (1,05 * Aussenradius) sein",
+                    r, min_safe_r
+                ));
+            }
+            r
+        }
+        None => default_r,
+    };
 
     let pts = &spec.waypoints_mm;
     let n = pts.len();
@@ -205,6 +215,7 @@ pub fn compute_pipe_centerline_and_schedule(
     spine.push(pts[0]);
 
     let mut bends = Vec::new();
+    let mut min_eff_r: Option<f64> = None;
     let mut prev_tangent_end = pts[0];
     let mut prev_bend_normal: Option<[f64; 3]> = None;
     let mut total_cut_length_mm = 0.0_f64;
@@ -245,6 +256,15 @@ pub fn compute_pipe_centerline_and_schedule(
         let raw_setback = bend_r * (0.5 * theta_rad).tan();
         let setback = raw_setback.min(max_setback);
         let eff_r = setback / (0.5 * theta_rad).tan().max(1e-9);
+        if eff_r <= min_safe_r {
+            return Err(format!(
+                "PipeRouting Segment bei Wegpunkt {} zu kurz fuer Rohrbiegung: effektiver Biegeradius {:.2} mm <= {:.2} mm (Selbstueberschneidung)",
+                i + 1,
+                eff_r,
+                min_safe_r
+            ));
+        }
+        min_eff_r = Some(min_eff_r.map_or(eff_r, |prev| prev.min(eff_r)));
 
         let t_in = v_sub(p_cur, v_scale(u_in, setback));
         let t_out = v_add(p_cur, v_scale(u_out, setback));
@@ -320,7 +340,7 @@ pub fn compute_pipe_centerline_and_schedule(
         schedule_label: spec.schedule.label().to_string(),
         od_mm,
         wall_mm,
-        bend_radius_mm: bend_r,
+        bend_radius_mm: min_eff_r.unwrap_or(bend_r),
         bend_count: bends.len(),
         total_cut_length_mm,
         total_mass_kg,

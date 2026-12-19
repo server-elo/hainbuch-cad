@@ -6,7 +6,7 @@
 
 use crate::{FeatureId, PartDocument};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeatureDiffKind {
@@ -107,14 +107,14 @@ pub fn diff_part_documents(
         }
     }
 
-    // Compare global parameters / equations
+    // Compare global parameters / equations deterministically via BTreeMap
     let mut parameter_changes = Vec::new();
-    let p_base: HashMap<&str, &str> = base
+    let p_base: BTreeMap<&str, &str> = base
         .parameters
         .iter()
         .map(|p| (p.name.as_str(), p.expr.as_str()))
         .collect();
-    let p_target: HashMap<&str, &str> = target
+    let p_target: BTreeMap<&str, &str> = target
         .parameters
         .iter()
         .map(|p| (p.name.as_str(), p.expr.as_str()))
@@ -183,11 +183,25 @@ pub fn diff_part_documents(
         None
     };
 
-    let identical_geometry = dv.abs() < 1e-3
+    let cog_same = (0..3).all(|k| {
+        (out_b.mass_props.center_of_mass[k] - out_a.mass_props.center_of_mass[k]).abs() < 1e-2
+    });
+    let bounds_same = (0..3).all(|k| {
+        (out_b.mass_props.bbox_min[k] - out_a.mass_props.bbox_min[k]).abs() < 1e-2
+            && (out_b.mass_props.bbox_max[k] - out_a.mass_props.bbox_max[k]).abs() < 1e-2
+    });
+    let both_built_clean = out_a.solid.is_some()
+        && out_b.solid.is_some()
+        && !out_a.has_errors()
+        && !out_b.has_errors();
+    let identical_geometry = both_built_clean
+        && dv.abs() < 1e-3
         && area_delta.abs() < 1e-2
         && face_delta == 0
         && edge_delta == 0
-        && bbox_delta.iter().all(|d| d.abs() < 1e-3);
+        && bbox_delta.iter().all(|d| d.abs() < 1e-3)
+        && cog_same
+        && bounds_same;
 
     let summary_de = format!(
         "3D-Diff '{}' -> '{}': {} Feature-Aenderung(en), {} Parameter-Aenderung(en), Volumen {:+.2} mm^3 ({:+.2}%), Masse {:+.2} g, Flaechen {:+}, Kanten {:+}",

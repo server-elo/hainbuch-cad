@@ -268,12 +268,23 @@ pub fn lookup_din6935_bend_table(
 
 /// Computes exact DIN 6935 flat-pattern length addition for a 180-degree closed Hem (Umschlag).
 pub fn hem_flat_addition_mm(thickness_mm: f64, hem_leg_mm: f64, k_factor: f64) -> f64 {
-    let r_min = 0.5 * thickness_mm;
-    let ba_180 = PI * (r_min + k_factor * thickness_mm);
+    hem_flat_addition_with_gap_mm(thickness_mm, hem_leg_mm, 0.0, k_factor)
+}
+
+/// Computes exact DIN 6935 flat-pattern length addition for a 180-degree Hem (Umschlag) with clear `gap_mm`.
+pub fn hem_flat_addition_with_gap_mm(
+    thickness_mm: f64,
+    hem_leg_mm: f64,
+    gap_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    let r_in = 0.5 * thickness_mm + 0.5 * gap_mm.max(0.0);
+    let ba_180 = PI * (r_in + k_factor * thickness_mm);
     hem_leg_mm.max(thickness_mm) + ba_180 - thickness_mm
 }
 
-/// Computes exact DIN 6935 flat-pattern length addition for a Z-step Jog (Abkröpfung) of height `offset_mm`.
+/// Computes exact DIN 6935 flat-pattern length addition for a Z-step Jog (Abkröpfung) of height `offset_mm`:
+/// deducts two full bend deductions (`2 * BD = 4 * OSSB - 2 * BA`) across the opposite equal bends.
 pub fn jog_flat_addition_mm(
     thickness_mm: f64,
     offset_mm: f64,
@@ -282,11 +293,10 @@ pub fn jog_flat_addition_mm(
     k_factor: f64,
 ) -> f64 {
     let th = angle_deg.clamp(15.0, 89.0).to_radians();
-    let ba = bend_allowance_mm(angle_deg, inner_radius_mm, thickness_mm, k_factor);
-    let ossb = outside_setback_mm(angle_deg, inner_radius_mm, thickness_mm);
+    let bd = bend_deduction_mm(angle_deg, inner_radius_mm, thickness_mm, k_factor);
     let slant = offset_mm.abs() / th.sin();
     let horiz = offset_mm.abs() / th.tan();
-    (slant + 2.0 * (ba - ossb) - horiz).max(0.0)
+    (slant - 2.0 * bd - horiz).max(0.0)
 }
 
 /// Converts an imported or native 3D B-Rep solid (e.g. from STEP/IGES) into a parametric
@@ -342,17 +352,69 @@ pub fn convert_solid_to_sheet_metal(
             }
         }
     }
-    let (_, thickness_mm, _sheet_normal) = best_pair.ok_or_else(|| {
+    let (_, thickness_mm, raw_normal) = best_pair.ok_or_else(|| {
         "Konnte keine gleichmäßige Blech-Wandstärke (0,3..25 mm) zwischen parallelen Planflächen erkennen"
             .to_string()
     })?;
+    let n_len = (raw_normal[0] * raw_normal[0]
+        + raw_normal[1] * raw_normal[1]
+        + raw_normal[2] * raw_normal[2])
+        .sqrt()
+        .max(1e-12);
+    let n_sheet = [
+        raw_normal[0] / n_len,
+        raw_normal[1] / n_len,
+        raw_normal[2] / n_len,
+    ];
+    // Orthonormal tangent frame (u_ax, v_ax) on the detected sheet plane (reduces to +X, +Z when Y-normal)
+    let (u_ax, v_ax) = if n_sheet[1].abs() > 0.99 {
+        ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    } else {
+        let ref_up = if n_sheet[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let ux = ref_up[1] * n_sheet[2] - ref_up[2] * n_sheet[1];
+        let uy = ref_up[2] * n_sheet[0] - ref_up[0] * n_sheet[2];
+        let uz = ref_up[0] * n_sheet[1] - ref_up[1] * n_sheet[0];
+        let ul = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-12);
+        let u = [ux / ul, uy / ul, uz / ul];
+        let v = [
+            n_sheet[1] * u[2] - n_sheet[2] * u[1],
+            n_sheet[2] * u[0] - n_sheet[0] * u[2],
+            n_sheet[0] * u[1] - n_sheet[1] * u[0],
+        ];
+        (u, v)
+    };
 
-    let base_width_mm = (mp.bbox_max[0] - mp.bbox_min[0]).max(1.0);
-    let base_depth_mm = (mp.bbox_max[2] - mp.bbox_min[2]).max(1.0);
-    let cx = 0.5 * (mp.bbox_min[0] + mp.bbox_max[0]);
-    let cz = 0.5 * (mp.bbox_min[2] + mp.bbox_max[2]);
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for p in &mesh.positions {
+        let px = p[0] as f64;
+        let py = p[1] as f64;
+        let pz = p[2] as f64;
+        let u = px * u_ax[0] + py * u_ax[1] + pz * u_ax[2];
+        let v = px * v_ax[0] + py * v_ax[1] + pz * v_ax[2];
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    if !u_min.is_finite() || !v_min.is_finite() {
+        u_min = mp.bbox_min[0];
+        u_max = mp.bbox_max[0];
+        v_min = mp.bbox_min[2];
+        v_max = mp.bbox_max[2];
+    }
+    let base_width_mm = (u_max - u_min).max(1.0);
+    let base_depth_mm = (v_max - v_min).max(1.0);
+    let cu = 0.5 * (u_min + u_max);
+    let cv = 0.5 * (v_min + v_max);
 
-    // 2. Detect cylindrical through-holes oriented along Y whose height matches `thickness_mm`
+    // 2. Detect cylindrical through-holes oriented perpendicular to the sheet plane
     let mut holes = Vec::new();
     for f in &mesh.faces {
         if f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder
@@ -361,8 +423,11 @@ pub fn convert_solid_to_sheet_metal(
         {
             let expected_area = 2.0 * PI * f.radius_mm * thickness_mm;
             if (f.area_mm2 - expected_area).abs() / expected_area.max(1e-6) < 0.35 {
-                let hx = f.centroid[0] as f64 - cx;
-                let hz = f.centroid[2] as f64 - cz;
+                let fcx = f.centroid[0] as f64;
+                let fcy = f.centroid[1] as f64;
+                let fcz = f.centroid[2] as f64;
+                let hx = (fcx * u_ax[0] + fcy * u_ax[1] + fcz * u_ax[2]) - cu;
+                let hz = (fcx * v_ax[0] + fcy * v_ax[1] + fcz * v_ax[2]) - cv;
                 let duplicate = holes
                     .iter()
                     .any(|h: &SheetHoleSpec| (h.x_mm - hx).hypot(h.z_mm - hz) < 0.5);
@@ -1223,22 +1288,23 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
         }
     };
 
-    // Build and fuse 3D 180-degree folded Hems (Umschlaege)
+    // Build and fuse 3D 180-degree folded Hems (Umschlaege) flush with base outer mold line (u = 0)
     for hem in &part.hems {
         let (frame, span) = edge_profile_frame(hem.edge, hem.direction);
         let g_eff = hem.gap_mm.max(0.15 * t);
         let r_in = 0.5 * g_eff;
         let r_out = r_in + t;
-        let leg = hem.leg_length_mm.max(t);
+        let leg = hem.leg_length_mm.max(r_out + 0.2);
+        let stub = r_out + 0.1;
         let poly = [
-            [-0.1, 0.0],
-            [r_out, 0.0],
-            [r_out, 2.0 * t + g_eff],
+            [-stub, 0.0],
+            [0.0, 0.0],
+            [0.0, 2.0 * t + g_eff],
             [-leg, 2.0 * t + g_eff],
             [-leg, t + g_eff],
-            [r_in, t + g_eff],
-            [r_in, t],
-            [-0.1, t],
+            [-r_out, t + g_eff],
+            [-r_out, t],
+            [-stub, t],
         ];
         let hem_solid = BrepSolid::extrude_polygon(frame, &poly, span, true).map_err(|e| {
             format!(
@@ -1254,22 +1320,24 @@ pub fn build_bent_3d_solid(part: &SheetMetalPart) -> Result<BrepSolid, String> {
         })?;
     }
 
-    // Build and fuse 3D Z-step Jogs (Abkroepfungen)
+    // Build and fuse 3D Z-step Jogs (Abkroepfungen) with exact miter-bisector uniform thickness `t`
     for jog in &part.jogs {
         let (frame, span) = edge_profile_frame(jog.edge, jog.direction);
         let th = jog.angle_deg.clamp(20.0, 89.0).to_radians();
         let dx = jog.offset_mm / th.tan();
         let h = jog.offset_mm;
         let r = jog.run_mm;
+        let du = t * (0.5 * th).tan();
+        let stub = du + 0.1;
         let poly = [
-            [-0.1, 0.0],
+            [-stub, 0.0],
             [0.0, 0.0],
             [dx, h],
             [dx + r, h],
             [dx + r, h + t],
-            [dx, h + t],
-            [0.0, t],
-            [-0.1, t],
+            [dx - du, h + t],
+            [-du, t],
+            [-stub, t],
         ];
         let jog_solid = BrepSolid::extrude_polygon(frame, &poly, span, true).map_err(|e| {
             format!(
@@ -1344,17 +1412,22 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
     let jog_for = |e: FlangeEdge| part.jogs.iter().find(|j| j.edge == e).copied();
     let extra_add_for = |e: FlangeEdge| -> f64 {
         if let Some(h) = hem_for(e) {
-            hem_flat_addition_mm(p_sm.thickness_mm, h.leg_length_mm, p_sm.k_factor)
+            hem_flat_addition_with_gap_mm(
+                p_sm.thickness_mm,
+                h.leg_length_mm,
+                h.gap_mm,
+                p_sm.k_factor,
+            )
         } else if let Some(j) = jog_for(e) {
-            let dx = j.offset_mm / j.angle_deg.clamp(20.0, 89.0).to_radians().tan();
-            dx + j.run_mm
-                + jog_flat_addition_mm(
-                    p_sm.thickness_mm,
-                    j.offset_mm,
-                    j.angle_deg,
-                    p_sm.bend_radius_mm,
-                    p_sm.k_factor,
-                )
+            let th = j.angle_deg.clamp(20.0, 89.0).to_radians();
+            let slant = j.offset_mm / th.sin();
+            let bd = bend_deduction_mm(
+                j.angle_deg,
+                p_sm.bend_radius_mm,
+                p_sm.thickness_mm,
+                p_sm.k_factor,
+            );
+            (slant + j.run_mm - 2.0 * bd).max(0.0)
         } else {
             0.0
         }
@@ -1736,15 +1809,26 @@ pub fn compute_flat_pattern(part: &SheetMetalPart) -> Result<FlatPattern2D, Stri
             p_sm.k_factor,
         );
         let slant = jog.offset_mm / jog.angle_deg.clamp(20.0, 89.0).to_radians().sin();
+        let step_2 = (slant - bd).max(0.5);
         let opp_dir = match jog.direction {
             BendDirection::Up => BendDirection::Down,
             BendDirection::Down => BendDirection::Up,
         };
         let (s1, e1, s2, e2) = match jog.edge {
-            FlangeEdge::PosX => ([hx, -hy], [hx, hy], [hx + slant, -hy], [hx + slant, hy]),
-            FlangeEdge::NegX => ([-hx, -hy], [-hx, hy], [-hx - slant, -hy], [-hx - slant, hy]),
-            FlangeEdge::PosZ => ([-hx, hy], [hx, hy], [-hx, hy + slant], [hx, hy + slant]),
-            FlangeEdge::NegZ => ([-hx, -hy], [hx, -hy], [-hx, -hy - slant], [hx, -hy - slant]),
+            FlangeEdge::PosX => ([hx, -hy], [hx, hy], [hx + step_2, -hy], [hx + step_2, hy]),
+            FlangeEdge::NegX => (
+                [-hx, -hy],
+                [-hx, hy],
+                [-hx - step_2, -hy],
+                [-hx - step_2, hy],
+            ),
+            FlangeEdge::PosZ => ([-hx, hy], [hx, hy], [-hx, hy + step_2], [hx, hy + step_2]),
+            FlangeEdge::NegZ => (
+                [-hx, -hy],
+                [hx, -hy],
+                [-hx, -hy - step_2],
+                [hx, -hy - step_2],
+            ),
         };
         bend_lines.push(BendLine2D {
             start: s1,

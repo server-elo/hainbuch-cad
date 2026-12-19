@@ -379,11 +379,17 @@ pub enum ProjectedInput2D {
     },
 }
 
+fn default_next_id() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sketch2D {
     pub entities: Vec<SketchEntity>,
     pub constraints: Vec<SketchConstraint>,
+    #[serde(default = "default_next_id")]
     next_entity_id: EntityId,
+    #[serde(default = "default_next_id")]
     next_constraint_id: ConstraintId,
 }
 
@@ -403,9 +409,60 @@ impl Sketch2D {
         }
     }
 
+    fn alloc_entity_id(&mut self) -> EntityId {
+        let max_existing = self
+            .entities
+            .iter()
+            .map(SketchEntity::id)
+            .max()
+            .unwrap_or(0);
+        let mut candidate = self.next_entity_id.max(1);
+        if candidate <= max_existing {
+            if let Some(next_after_max) = max_existing.checked_add(1) {
+                candidate = next_after_max;
+            } else {
+                candidate = 1;
+                while self.entities.iter().any(|e| e.id() == candidate) {
+                    if let Some(next) = candidate.checked_add(1) {
+                        candidate = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.next_entity_id = candidate.saturating_add(1);
+        candidate
+    }
+
+    fn alloc_constraint_id(&mut self) -> ConstraintId {
+        let max_existing = self
+            .constraints
+            .iter()
+            .map(SketchConstraint::id)
+            .max()
+            .unwrap_or(0);
+        let mut candidate = self.next_constraint_id.max(1);
+        if candidate <= max_existing {
+            if let Some(next_after_max) = max_existing.checked_add(1) {
+                candidate = next_after_max;
+            } else {
+                candidate = 1;
+                while self.constraints.iter().any(|c| c.id() == candidate) {
+                    if let Some(next) = candidate.checked_add(1) {
+                        candidate = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        self.next_constraint_id = candidate.saturating_add(1);
+        candidate
+    }
+
     pub fn add_point(&mut self, x: f64, y: f64, fixed: bool) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         self.entities.push(SketchEntity::Point {
             id,
             x,
@@ -417,8 +474,7 @@ impl Sketch2D {
     }
 
     pub fn add_line(&mut self, start: EntityId, end: EntityId, construction: bool) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         self.entities.push(SketchEntity::Line {
             id,
             start,
@@ -430,8 +486,7 @@ impl Sketch2D {
 
     pub fn add_circle(&mut self, cx: f64, cy: f64, radius: f64, construction: bool) -> EntityId {
         let center = self.add_point(cx, cy, false);
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         let r = if radius.is_finite() {
             radius.max(0.05)
         } else {
@@ -454,8 +509,7 @@ impl Sketch2D {
         ccw: bool,
         construction: bool,
     ) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         self.entities.push(SketchEntity::Arc {
             id,
             center,
@@ -475,8 +529,7 @@ impl Sketch2D {
         height: f64,
         construction: bool,
     ) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         let w = if width.is_finite() {
             width.max(0.1)
         } else {
@@ -507,8 +560,7 @@ impl Sketch2D {
         width: f64,
         construction: bool,
     ) -> EntityId {
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         let w = if width.is_finite() {
             width.max(0.2)
         } else {
@@ -551,8 +603,7 @@ impl Sketch2D {
             return Err(format!("Ellipse rotation ({rotation_rad}) must be finite"));
         }
         let center = self.add_point(cx, cy, false);
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         self.entities.push(SketchEntity::Ellipse {
             id,
             center,
@@ -599,8 +650,7 @@ impl Sketch2D {
         for &[x, y] in pts {
             control_points.push(self.add_point(x, y, false));
         }
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
+        let id = self.alloc_entity_id();
         self.entities.push(SketchEntity::Spline {
             id,
             control_points,
@@ -617,6 +667,7 @@ impl Sketch2D {
         let ok_coord = is_valid_coord;
         let ok_pos = is_valid_pos_dim;
 
+        let mut seen_entity_ids: HashSet<EntityId> = HashSet::with_capacity(self.entities.len());
         let mut points: HashSet<EntityId> = HashSet::new();
         let mut lines: HashSet<EntityId> = HashSet::new();
         let mut circles: HashSet<EntityId> = HashSet::new();
@@ -624,6 +675,10 @@ impl Sketch2D {
         let mut ellipses: HashSet<EntityId> = HashSet::new();
 
         for ent in &self.entities {
+            let eid = ent.id();
+            if !seen_entity_ids.insert(eid) {
+                errs.push(format!("Doppelte Element-ID #{eid}"));
+            }
             match ent {
                 SketchEntity::Point { id, .. } => {
                     points.insert(*id);
@@ -768,7 +823,13 @@ impl Sketch2D {
             }
         }
 
+        let mut seen_constraint_ids: HashSet<ConstraintId> =
+            HashSet::with_capacity(self.constraints.len());
         for c in &self.constraints {
+            let cid = c.id();
+            if !seen_constraint_ids.insert(cid) {
+                errs.push(format!("Doppelte Bedingungs-ID #{cid}"));
+            }
             match *c {
                 SketchConstraint::Fixed { id, point, x, y } => {
                     if !points.contains(&point) {
@@ -809,12 +870,21 @@ impl Sketch2D {
                     }
                 }
                 SketchConstraint::Radius { id, circle, value } => {
-                    if !circles.contains(&circle) {
-                        errs.push(format!("Bedingung #{id} (Radius): Kreis #{circle} fehlt"));
-                    }
-                    if !ok_pos(value) {
+                    if circles.contains(&circle) {
+                        if !ok_pos(value) {
+                            errs.push(format!(
+                                "Bedingung #{id} (Radius): ungültiger Radius {value}"
+                            ));
+                        }
+                    } else if ellipses.contains(&circle) {
+                        if !is_valid_ellipse_radius(value) {
+                            errs.push(format!(
+                                "Bedingung #{id} (Radius): ungültige Ellipsen-Halbachse {value}"
+                            ));
+                        }
+                    } else {
                         errs.push(format!(
-                            "Bedingung #{id} (Radius): ungültiger Radius {value}"
+                            "Bedingung #{id} (Radius): Kreis/Ellipse #{circle} fehlt"
                         ));
                     }
                 }
@@ -960,8 +1030,7 @@ impl Sketch2D {
     }
 
     pub fn add_constraint(&mut self, mut c: SketchConstraint) -> ConstraintId {
-        let id = self.next_constraint_id;
-        self.next_constraint_id += 1;
+        let id = self.alloc_constraint_id();
         match &mut c {
             SketchConstraint::Fixed { id: cid, .. }
             | SketchConstraint::Coincident { id: cid, .. }
@@ -1379,8 +1448,7 @@ impl Sketch2D {
                         }
                     }
                     if mapped_ok {
-                        let id = self.next_entity_id;
-                        self.next_entity_id += 1;
+                        let id = self.alloc_entity_id();
                         self.entities.push(SketchEntity::Spline {
                             id,
                             control_points: new_pids,
@@ -1396,15 +1464,70 @@ impl Sketch2D {
         added
     }
 
-    /// Trims (removes) an entity and cleans up any constraints referencing it.
+    /// Trims (removes) an entity, cascade-removes any curve entities whose required point
+    /// references depended on a removed `Point`, and cleans up all constraints referencing removed entities.
     pub fn trim_entity(&mut self, entity_id: EntityId) -> bool {
-        let before = self.entities.len();
-        self.entities.retain(|e| e.id() != entity_id);
-        let removed = self.entities.len() < before;
-        if removed {
-            self.constraints.retain(|c| !constraint_refs(c, entity_id));
+        if !self.entities.iter().any(|e| e.id() == entity_id) {
+            return false;
         }
-        removed
+        let mut removed_ids: HashSet<EntityId> = HashSet::new();
+        removed_ids.insert(entity_id);
+
+        for ent in &mut self.entities {
+            match ent {
+                SketchEntity::Spline {
+                    id,
+                    control_points,
+                    closed,
+                    ..
+                } if *id != entity_id && control_points.contains(&entity_id) => {
+                    control_points.retain(|&pid| pid != entity_id);
+                    let min_pts = if *closed { 3 } else { 2 };
+                    if control_points.len() < min_pts {
+                        removed_ids.insert(*id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        loop {
+            let mut grew = false;
+            for ent in &self.entities {
+                let eid = ent.id();
+                if removed_ids.contains(&eid) {
+                    continue;
+                }
+                let depends_on_removed = match *ent {
+                    SketchEntity::Line { start, end, .. } => {
+                        removed_ids.contains(&start) || removed_ids.contains(&end)
+                    }
+                    SketchEntity::Circle { center, .. } | SketchEntity::Ellipse { center, .. } => {
+                        removed_ids.contains(&center)
+                    }
+                    SketchEntity::Arc {
+                        center, start, end, ..
+                    } => {
+                        removed_ids.contains(&center)
+                            || removed_ids.contains(&start)
+                            || removed_ids.contains(&end)
+                    }
+                    _ => false,
+                };
+                if depends_on_removed {
+                    removed_ids.insert(eid);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        self.entities.retain(|e| !removed_ids.contains(&e.id()));
+        self.constraints
+            .retain(|c| !removed_ids.iter().any(|&rid| constraint_refs(c, rid)));
+        true
     }
 
     /// Updates a non-fixed point's coordinates directly (used for interactive mouse dragging).
@@ -2274,6 +2397,8 @@ impl Sketch2D {
             }
         }
 
+        self.rebind_trimmed_corner(shared, other_a, p_ta, ta, other_b, p_tb, tb, v);
+
         // Cross product determines CCW sweep from ta to tb around center
         let v1 = [ta[0] - center_xy[0], ta[1] - center_xy[1]];
         let v2 = [tb[0] - center_xy[0], tb[1] - center_xy[1]];
@@ -2394,7 +2519,97 @@ impl Sketch2D {
                 }
             }
         }
+        self.rebind_trimmed_corner(shared, other_a, p_ta, ta, other_b, p_tb, tb, v);
         Ok(self.add_line(p_ta, p_tb, false))
+    }
+
+    /// Migrates Horizontal/Vertical and axis-aligned dimensional constraints from a trimmed
+    /// corner vertex `shared` onto the new trim endpoints `(p_ta, p_tb)` and removes `shared`
+    /// if no entity references it anymore.
+    #[allow(clippy::too_many_arguments)]
+    fn rebind_trimmed_corner(
+        &mut self,
+        shared: EntityId,
+        other_a: EntityId,
+        p_ta: EntityId,
+        ta: [f64; 2],
+        other_b: EntityId,
+        p_tb: EntityId,
+        tb: [f64; 2],
+        v: [f64; 2],
+    ) {
+        let ta_same_x = (ta[0] - v[0]).abs() <= 1e-9;
+        let tb_same_x = (tb[0] - v[0]).abs() <= 1e-9;
+        let ta_same_y = (ta[1] - v[1]).abs() <= 1e-9;
+        let tb_same_y = (tb[1] - v[1]).abs() <= 1e-9;
+
+        for c in &mut self.constraints {
+            match c {
+                SketchConstraint::Horizontal { a, b, .. }
+                | SketchConstraint::Vertical { a, b, .. } => {
+                    if *a == shared && *b == other_a {
+                        *a = p_ta;
+                    } else if *b == shared && *a == other_a {
+                        *b = p_ta;
+                    } else if *a == shared && *b == other_b {
+                        *a = p_tb;
+                    } else if *b == shared && *a == other_b {
+                        *b = p_tb;
+                    }
+                }
+                SketchConstraint::HorizontalDistance { a, b, .. }
+                    if *a == shared || *b == shared =>
+                {
+                    let repl = if tb_same_x && *a != other_b && *b != other_b {
+                        Some(p_tb)
+                    } else if ta_same_x && *a != other_a && *b != other_a {
+                        Some(p_ta)
+                    } else {
+                        None
+                    };
+                    if let Some(np) = repl {
+                        if *a == shared {
+                            *a = np;
+                        } else {
+                            *b = np;
+                        }
+                    }
+                }
+                SketchConstraint::VerticalDistance { a, b, .. } if *a == shared || *b == shared => {
+                    let repl = if ta_same_y && *a != other_a && *b != other_a {
+                        Some(p_ta)
+                    } else if tb_same_y && *a != other_b && *b != other_b {
+                        Some(p_tb)
+                    } else {
+                        None
+                    };
+                    if let Some(np) = repl {
+                        if *a == shared {
+                            *a = np;
+                        } else {
+                            *b = np;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let still_used_by_entity = self.entities.iter().any(|e| match e {
+            SketchEntity::Line { start, end, .. } => *start == shared || *end == shared,
+            SketchEntity::Circle { center, .. } | SketchEntity::Ellipse { center, .. } => {
+                *center == shared
+            }
+            SketchEntity::Arc {
+                center, start, end, ..
+            } => *center == shared || *start == shared || *end == shared,
+            SketchEntity::Spline { control_points, .. } => control_points.contains(&shared),
+            _ => false,
+        });
+        if !still_used_by_entity {
+            self.entities.retain(|e| e.id() != shared);
+            self.constraints.retain(|c| !constraint_refs(c, shared));
+        }
     }
 
     /// Creates a 2D sketch chamfer between two lines sharing a corner vertex.
@@ -2677,8 +2892,7 @@ impl Sketch2D {
                                     }
                                 }
                                 if ok {
-                                    let id = self.next_entity_id;
-                                    self.next_entity_id += 1;
+                                    let id = self.alloc_entity_id();
                                     self.entities.push(SketchEntity::Spline {
                                         id,
                                         control_points: new_pids,
@@ -3019,8 +3233,7 @@ impl Sketch2D {
                                 }
                             }
                             if ok {
-                                let id = self.next_entity_id;
-                                self.next_entity_id += 1;
+                                let id = self.alloc_entity_id();
                                 self.entities.push(SketchEntity::Spline {
                                     id,
                                     control_points: new_pids,
@@ -3303,9 +3516,9 @@ impl Sketch2D {
                         locals.len() <= NV
                     } else if let (PSlot::Fixed(c), PSlot::Fixed(s), PSlot::Fixed(e)) = (pc, ps, pe)
                     {
-                        let r_s2 = (s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2);
-                        let r_e2 = (e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2);
-                        (r_s2 - r_e2).abs() > 1e-6
+                        let r_s = ((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2) + 1e-18).sqrt();
+                        let r_e = ((e[0] - c[0]).powi(2) + (e[1] - c[1]).powi(2) + 1e-18).sqrt();
+                        (r_s - r_e).abs() > 1e-6
                     } else {
                         false
                     };
@@ -3689,8 +3902,13 @@ impl Sketch2D {
                 | SketchConstraint::VerticalDistance { value, .. } => {
                     (!value.is_finite(), !is_valid_coord(value))
                 }
-                SketchConstraint::Radius { value, .. } => {
-                    (!value.is_finite(), !is_valid_pos_dim(value))
+                SketchConstraint::Radius { circle, value, .. } => {
+                    let valid_r = if sys.var_map_ellipse.contains_key(&circle) {
+                        is_valid_ellipse_radius(value)
+                    } else {
+                        is_valid_pos_dim(value)
+                    };
+                    (!value.is_finite(), !valid_r)
                 }
                 SketchConstraint::Angle { angle_deg, .. } => {
                     (!angle_deg.is_finite(), angle_deg.abs() > 360.0)
@@ -4852,7 +5070,7 @@ impl Sketch2D {
                     let dx = x2 - x1;
                     let dy = y2 - y1;
                     let len = (dx * dx + dy * dy).sqrt();
-                    let r = (width * 0.5).max(0.2);
+                    let r = width * 0.5;
                     if len < 1e-4 {
                         profiles.push(ClosedProfile2D::Circle {
                             entity_id: *id,
@@ -5702,11 +5920,27 @@ fn arc_sweep_angle(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) 
 }
 
 fn arc_midpoint(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> [f64; 2] {
-    let r = (start[0] - center[0]).hypot(start[1] - center[1]);
-    let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+    let rs = (start[0] - center[0]).hypot(start[1] - center[1]);
+    let re = (end[0] - center[0]).hypot(end[1] - center[1]);
+    let r_avg = 0.5 * (rs + re);
     let sweep = arc_sweep_angle(center, start, end, ccw);
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let chord = dx.hypot(dy);
+    if chord >= 1e-9 && r_avg >= 1e-9 {
+        let (mut nx, mut ny) = (dy / chord, -dx / chord);
+        if !ccw {
+            nx = -nx;
+            ny = -ny;
+        }
+        let sag = r_avg * (1.0 - (0.5 * sweep.abs()).cos());
+        let mx = 0.5 * (start[0] + end[0]);
+        let my = 0.5 * (start[1] + end[1]);
+        return [mx + sag * nx, my + sag * ny];
+    }
+    let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
     let am = a0 + 0.5 * sweep;
-    [center[0] + r * am.cos(), center[1] + r * am.sin()]
+    [center[0] + r_avg * am.cos(), center[1] + r_avg * am.sin()]
 }
 
 fn constraint_refs(c: &SketchConstraint, eid: EntityId) -> bool {

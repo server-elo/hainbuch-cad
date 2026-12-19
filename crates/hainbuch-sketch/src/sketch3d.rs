@@ -102,6 +102,24 @@ impl Sketch3D {
                 ));
             }
         }
+        let mut distinct: Vec<[f64; 3]> = Vec::with_capacity(points.len());
+        for &p in points {
+            if distinct.last().is_none_or(|&prev| dist3(prev, p) >= 1e-6) {
+                distinct.push(p);
+            }
+        }
+        if closed {
+            while distinct.len() > 1 && dist3(distinct[0], *distinct.last().unwrap()) < 1e-6 {
+                distinct.pop();
+            }
+        }
+        if distinct.len() < min_pts {
+            return Err(format!(
+                "{} Spline3D requires at least {min_pts} distinct non-coincident points (got {})",
+                if closed { "Closed" } else { "Open" },
+                distinct.len()
+            ));
+        }
         let idx = self.entities.len();
         self.entities.push(Sketch3DEntity::Spline3D {
             points: points.to_vec(),

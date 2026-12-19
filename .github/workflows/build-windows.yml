@@ -288,6 +288,7 @@ jobs:
                 <key>CFBundleTypeExtensions</key>
                 <array>
                   <string>hcad</string>
+                  <string>hcpart</string>
                   <string>hcasm</string>
                   <string>hcdrw</string>
                   <string>hcproj</string>
@@ -710,12 +711,14 @@ jobs:
           )
           PY
 
-          # Create clean launcher wrappers exposing bundled bin/ (for gmsh) without relying on LD_LIBRARY_PATH
+          # Create clean launcher wrappers exposing bundled bin/ (for gmsh) without relying on LD_LIBRARY_PATH.
+          # Dereference symlinks via readlink -f so /usr/bin/hainbuch-* symlinks in the .deb resolve to /opt/hainbuch-cad.
           for tool in hainbuch-cad hainbuch-mcp hainbuch-cli hainbuch-web; do
             cat > "$STAGE/$tool" <<EOF
           #!/usr/bin/env bash
           set -euo pipefail
-          DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+          SELF="\$(readlink -f "\${BASH_SOURCE[0]}")"
+          DIR="\$(cd "\$(dirname "\$SELF")" && pwd)"
           export PATH="\$DIR/bin:\${PATH:-}"
           exec "\$DIR/bin/${tool}" "\$@"
           EOF
@@ -811,7 +814,13 @@ jobs:
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.tar.gz
 
           # Build Debian/Ubuntu .deb package from the verified self-contained portable stage
-          DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
+          DEB_VER=""
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v?(.+)$ ]]; then
+            DEB_VER="${BASH_REMATCH[1]}"
+          fi
+          if [[ -z "$DEB_VER" ]]; then
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
+          fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
           mkdir -p \
@@ -842,6 +851,7 @@ jobs:
           Section: science
           Priority: optional
           Architecture: amd64
+          Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libwayland-client0, libgl1 | libvulkan1
           Maintainer: Hainbuch CAD Contributors <noreply@github.com>
           Description: Cross-Platform Parametric 3D Mechanical CAD (Rust + OpenCASCADE)
            Native parametric 3D mechanical CAD with B-Rep kernel, 2D/3D sketching,

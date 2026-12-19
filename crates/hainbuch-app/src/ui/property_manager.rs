@@ -331,8 +331,17 @@ pub fn draw_property_manager_contents(
                                     | HolePickStage::PointPlaced { face_id } = stage
                                     {
                                         ui.horizontal(|ui| {
+                                            let target_lbl = if face_id > 0 {
+                                                format!(
+                                                    "{}: F{face_id}",
+                                                    t("Flaeche", "Face")
+                                                )
+                                            } else {
+                                                t("Ziel: Manuelle Ebene", "Target: Manual Plane")
+                                                    .to_string()
+                                            };
                                             ui.label(
-                                                RichText::new(format!("Flaeche: F{face_id}"))
+                                                RichText::new(target_lbl)
                                                     .small()
                                                     .color(CAD_MUTED),
                                             );
@@ -386,8 +395,14 @@ pub fn draw_property_manager_contents(
                             });
                             ui.add_space(2.0);
                         }
-                        let prev_hole_xy = if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &cmd.kind {
-                            Some((*x_mm, *y_mm))
+                        let prev_hole_state = if let FeatureKind::HoleWizard {
+                            plane,
+                            x_mm,
+                            y_mm,
+                            ..
+                        } = &cmd.kind
+                        {
+                            Some((*plane, *x_mm, *y_mm))
                         } else {
                             None
                         };
@@ -405,16 +420,29 @@ pub fn draw_property_manager_contents(
                             preview_heal,
                         ) {
                             if let (
-                                Some((old_x, old_y)),
-                                FeatureKind::HoleWizard { x_mm, y_mm, .. },
-                            ) = (prev_hole_xy, &cmd.kind)
+                                Some((old_plane, old_x, old_y)),
+                                FeatureKind::HoleWizard {
+                                    plane, x_mm, y_mm, ..
+                                },
+                            ) = (prev_hole_state, &cmd.kind)
                             {
-                                if (*x_mm - old_x).abs() > 1e-9 || (*y_mm - old_y).abs() > 1e-9 {
-                                    if let Some(HolePickStage::PlacePoint { face_id }) =
-                                        cmd.hole_pick_stage
-                                    {
-                                        cmd.hole_pick_stage =
-                                            Some(HolePickStage::PointPlaced { face_id });
+                                if *plane != old_plane {
+                                    cmd.hole_pick_stage =
+                                        Some(HolePickStage::PointPlaced { face_id: 0 });
+                                    cmd.hole_hover_world = None;
+                                } else if (*x_mm - old_x).abs() > 1e-9
+                                    || (*y_mm - old_y).abs() > 1e-9
+                                {
+                                    match cmd.hole_pick_stage {
+                                        Some(HolePickStage::SelectFace) => {
+                                            cmd.hole_pick_stage =
+                                                Some(HolePickStage::PointPlaced { face_id: 0 });
+                                        }
+                                        Some(HolePickStage::PlacePoint { face_id }) => {
+                                            cmd.hole_pick_stage =
+                                                Some(HolePickStage::PointPlaced { face_id });
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1364,23 +1392,41 @@ fn draw_feature_kind_editor(
                 );
             } else {
                 ui.label(
-                    RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
-                        .strong()
-                        .small(),
+                    RichText::new(format!(
+                        "Leitkurve (3D-Stuetzpunkte {}):",
+                        crate::ui::i18n::active_unit_system().length_suffix()
+                    ))
+                    .strong()
+                    .small(),
                 );
                 let mut remove_pt: Option<usize> = None;
                 for (idx, pt) in spine_points.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("P{}:", idx + 1));
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                            .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[0],
+                            "X ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[1],
+                            "Y ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[2],
+                            "Z ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
                         if idx >= 2 && ui.small_button("-").clicked() {
                             remove_pt = Some(idx);
                         }
@@ -1489,36 +1535,36 @@ fn draw_feature_kind_editor(
                 });
             }
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(counterbore_dia_mm)
-                            .prefix("Zyl.-Senk Ø ")
-                            .speed(0.2)
-                            .range(0.0..=250.0),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(counterbore_depth_mm)
-                            .prefix("T ")
-                            .speed(0.2)
-                            .range(0.0..=100.0),
-                    )
-                    .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    counterbore_dia_mm,
+                    t("Zyl.-Senk Ø ", "C'bore Ø "),
+                    0.2,
+                    0.0..=250.0,
+                )
+                .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    counterbore_depth_mm,
+                    "T ",
+                    0.2,
+                    0.0..=100.0,
+                )
+                .changed();
             });
             ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(countersink_dia_mm)
-                            .prefix("Kegelsenkung Ø ")
-                            .speed(0.2)
-                            .range(0.0..=250.0),
-                    )
-                    .changed();
+                changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    countersink_dia_mm,
+                    t("Kegelsenkung Ø ", "C'sink Ø "),
+                    0.2,
+                    0.0..=250.0,
+                )
+                .changed();
                 changed |= ui
                     .add(
                         egui::DragValue::new(countersink_angle_deg)
-                            .prefix("Winkel ")
+                            .prefix(t("Winkel ", "Angle "))
                             .suffix("°")
                             .speed(1.0)
                             .range(30.0..=150.0),
@@ -1798,23 +1844,41 @@ fn draw_feature_kind_editor(
                 );
             } else {
                 ui.label(
-                    RichText::new("Leitkurve (3D-Stuetzpunkte mm):")
-                        .strong()
-                        .small(),
+                    RichText::new(format!(
+                        "Leitkurve (3D-Stuetzpunkte {}):",
+                        crate::ui::i18n::active_unit_system().length_suffix()
+                    ))
+                    .strong()
+                    .small(),
                 );
                 let mut remove_pt: Option<usize> = None;
                 for (idx, pt) in spine_points.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("P{}:", idx + 1));
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                            .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[0],
+                            "X ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[1],
+                            "Y ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
+                        changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut pt[2],
+                            "Z ",
+                            1.0,
+                            -5000.0..=5000.0,
+                        )
+                        .changed();
                         if idx >= 2 && ui.small_button("-").clicked() {
                             remove_pt = Some(idx);
                         }
@@ -3365,20 +3429,30 @@ fn draw_feature_kind_editor(
             for (idx, h) in part.holes.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("#{}:", idx + 1));
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut h.x_mm).prefix("X ").speed(0.5))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut h.z_mm).prefix("Z ").speed(0.5))
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut h.diameter_mm)
-                                .prefix("D ")
-                                .speed(0.2)
-                                .range(1.0..=200.0),
-                        )
-                        .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut h.x_mm,
+                        "X ",
+                        0.5,
+                        -2000.0..=2000.0,
+                    )
+                    .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut h.z_mm,
+                        "Z ",
+                        0.5,
+                        -2000.0..=2000.0,
+                    )
+                    .changed();
+                    changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut h.diameter_mm,
+                        "D ",
+                        0.2,
+                        1.0..=200.0,
+                    )
+                    .changed();
                     if ui
                         .small_button(RichText::new("X").color(HAINBUCH_RED))
                         .clicked()
@@ -3510,15 +3584,16 @@ fn draw_feature_kind_editor(
         }
         FeatureKind::SurfaceKnit { tolerance_mm } => {
             ui.horizontal(|ui| {
-                ui.label(t("Naehtoleranz (mm):", "Sewing Tolerance (mm):"));
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(tolerance_mm)
-                            .speed(0.001)
-                            .range(1e-5..=5.0)
-                            .fixed_decimals(4),
-                    )
-                    .changed();
+                ui.label(t("Naehtoleranz:", "Sewing Tolerance:"));
+                changed |= crate::ui::i18n::drag_length_mm_precision(
+                    ui,
+                    tolerance_mm,
+                    "",
+                    0.001,
+                    1e-5..=5.0,
+                    4,
+                )
+                .changed();
             });
         }
         FeatureKind::RuledSurface {
@@ -4000,22 +4075,44 @@ fn draw_sketch_3d_editor(ui: &mut egui::Ui, sketch: &mut Sketch3D) -> bool {
         if waypoints.len() < 2 {
             waypoints = vec![[0.0, 0.0, 0.0], [0.0, 35.0, 0.0]];
         }
-        ui.label(RichText::new("3D-Linienzug Punkte (mm):").strong().small());
+        ui.label(
+            RichText::new(format!(
+                "3D-Linienzug Punkte ({}):",
+                crate::ui::i18n::active_unit_system().length_suffix()
+            ))
+            .strong()
+            .small(),
+        );
         let mut pts_changed = false;
         let mut remove_idx: Option<usize> = None;
         let can_remove = waypoints.len() > 2;
         for (idx, pt) in waypoints.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("P{}:", idx + 1));
-                pts_changed |= ui
-                    .add(egui::DragValue::new(&mut pt[0]).prefix("X").speed(1.0))
-                    .changed();
-                pts_changed |= ui
-                    .add(egui::DragValue::new(&mut pt[1]).prefix("Y").speed(1.0))
-                    .changed();
-                pts_changed |= ui
-                    .add(egui::DragValue::new(&mut pt[2]).prefix("Z").speed(1.0))
-                    .changed();
+                pts_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut pt[0],
+                    "X ",
+                    1.0,
+                    -5000.0..=5000.0,
+                )
+                .changed();
+                pts_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut pt[1],
+                    "Y ",
+                    1.0,
+                    -5000.0..=5000.0,
+                )
+                .changed();
+                pts_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut pt[2],
+                    "Z ",
+                    1.0,
+                    -5000.0..=5000.0,
+                )
+                .changed();
                 if can_remove && ui.small_button("-").clicked() {
                     remove_idx = Some(idx);
                 }

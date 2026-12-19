@@ -262,10 +262,12 @@ impl DependencyGraph {
             | FeatureKind::SheetBaseFlange { .. }
             | FeatureKind::FillPatch { .. }
             | FeatureKind::RuledSurface { .. }
-            | FeatureKind::BoundaryPatchG2 { .. }
             | FeatureKind::GuideLoft { .. }
             | FeatureKind::WeldmentFrame { .. }
             | FeatureKind::PipeRouting { .. } => true,
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            } => support_face_id.is_none(),
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
@@ -298,9 +300,14 @@ impl DependencyGraph {
             | FeatureKind::SurfaceKnit { .. }
             | FeatureKind::SurfaceTrim { .. }
             | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SheetEdgeFlange { .. }
+            | FeatureKind::SheetUnfold { .. }
             | FeatureKind::CurveDrivenPattern { .. }
             | FeatureKind::TextEngrave { .. }
             | FeatureKind::ThickenSurface { .. } => true,
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            } => support_face_id.is_some(),
             FeatureKind::RefPlane {
                 definition:
                     Some(RefPlaneDef::ParallelToFace { .. })
@@ -378,7 +385,15 @@ impl DependencyGraph {
                 face_id,
                 face_signature,
                 ..
+            }
+            | FeatureKind::SurfaceExtend {
+                face_id,
+                face_signature,
+                ..
             } => *face_id > 0 || face_signature.is_some(),
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            } => support_face_id.is_some_and(|id| id > 0),
             FeatureKind::TextEngrave {
                 face_id,
                 face_signature,

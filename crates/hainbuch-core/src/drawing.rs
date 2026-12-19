@@ -171,6 +171,10 @@ pub struct BrokenViewSpec {
     pub visual_gap_mm: f64,
 }
 
+fn default_hole_view_name() -> String {
+    "top".to_string()
+}
+
 /// Automatic DIN-style hole coordinate table entry (`BOHRUNGSTABELLE`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoleTableEntry {
@@ -181,6 +185,8 @@ pub struct HoleTableEntry {
     pub depth_mm: f64,
     #[serde(default)]
     pub thread_label: Option<String>,
+    #[serde(default = "default_hole_view_name")]
+    pub view_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,29 +617,59 @@ pub fn export_step_ap242_with_pmi(
     }
     let mut step_txt = std::fs::read_to_string(path)
         .map_err(|e| format!("STEP-Datei konnte für PMI-Anreicherung nicht gelesen werden: {e}"))?;
+    let sanitize_step_comment = |s: &str| -> String {
+        s.replace("*/", "* /")
+            .replace("/*", "/ *")
+            .replace(['\r', '\n'], " ")
+    };
     let mut pmi = String::from("\n/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN\n");
     let _ = writeln!(pmi, "SCHEMA: AP242DIS (ISO 10303-242 / ISO 16792)");
-    let _ = writeln!(pmi, "PART: {}", drw.config.title);
-    let _ = writeln!(pmi, "PART_NUMBER: {}", drw.config.part_number);
-    let _ = writeln!(pmi, "REVISION: {}", drw.config.revision);
-    let _ = writeln!(pmi, "MATERIAL: {}", drw.material_name);
-    let _ = writeln!(pmi, "GENERAL_TOLERANCE: {}", drw.config.general_tolerance);
-    let _ = writeln!(pmi, "SURFACE_FINISH: {}", drw.config.surface_finish);
+    let _ = writeln!(pmi, "PART: {}", sanitize_step_comment(&drw.config.title));
+    let _ = writeln!(
+        pmi,
+        "PART_NUMBER: {}",
+        sanitize_step_comment(&drw.config.part_number)
+    );
+    let _ = writeln!(
+        pmi,
+        "REVISION: {}",
+        sanitize_step_comment(&drw.config.revision)
+    );
+    let _ = writeln!(
+        pmi,
+        "MATERIAL: {}",
+        sanitize_step_comment(&drw.material_name)
+    );
+    let _ = writeln!(
+        pmi,
+        "GENERAL_TOLERANCE: {}",
+        sanitize_step_comment(&drw.config.general_tolerance)
+    );
+    let _ = writeln!(
+        pmi,
+        "SURFACE_FINISH: {}",
+        sanitize_step_comment(&drw.config.surface_finish)
+    );
     for g in &drw.config.gdt_callouts {
         let _ = writeln!(
             pmi,
             "GDT: {} | {:.4} mm | DATUM={} | {}",
             g.symbol.ascii_code(),
             g.tolerance_mm,
-            g.datum,
-            g.note
+            sanitize_step_comment(&g.datum),
+            sanitize_step_comment(&g.note)
         );
     }
     for m in &drw.config.manual_dimensions {
-        let _ = writeln!(pmi, "DIM: {}", m.formatted_label());
+        let _ = writeln!(pmi, "DIM: {}", sanitize_step_comment(&m.formatted_label()));
     }
     for t in &drw.detected_threads {
-        let _ = writeln!(pmi, "THREAD: {} (L={:.2} mm)", t.designation, t.length_mm);
+        let _ = writeln!(
+            pmi,
+            "THREAD: {} (L={:.2} mm)",
+            sanitize_step_comment(&t.designation),
+            t.length_mm
+        );
     }
     pmi.push_str("HAINBUCH_CAD_STEP_AP242_PMI_END */\n");
     if let Some(pos) = step_txt.rfind("END-ISO-10303-21;") {
@@ -875,19 +911,20 @@ fn current_utc_epoch_s() -> u64 {
 }
 
 fn compute_audit_entry_hash(prev_hash: &str, e: &DrawingRevisionEntry) -> String {
-    let payload = format!(
-        "prev={prev_hash}|rev={}|approver={}|role={}|actor={}|date={}|utc={}|note={}|model={}|content={}",
-        e.revision,
-        e.approver,
-        e.approver_role,
-        e.system_actor,
-        e.date_iso,
+    let payload = serde_json::to_vec(&(
+        prev_hash,
+        &e.revision,
+        &e.approver,
+        &e.approver_role,
+        &e.system_actor,
+        &e.date_iso,
         e.recorded_utc_epoch_s,
-        e.note,
-        e.model_fingerprint,
-        e.content_fingerprint,
-    );
-    sha256_hex(payload.as_bytes())
+        &e.note,
+        &e.model_fingerprint,
+        &e.content_fingerprint,
+    ))
+    .unwrap_or_default();
+    sha256_hex(&payload)
 }
 
 /// Serializes a `serde_json::Value` with strictly deterministic `BTreeMap`-sorted object keys
@@ -1033,114 +1070,42 @@ pub fn compute_part_model_fingerprint(
 }
 
 /// Computes an immutable SHA-256 fingerprint binding all drawing metadata, tolerances, GD&T,
-/// BOM, revision and source 3D model fingerprint together (excluding approval & history).
+/// weld symbols, balloons, view offsets, section/broken/detail/auxiliary views, BOM, revision,
+/// and source 3D model fingerprint together (excluding approval & revision history).
 pub fn compute_drawing_fingerprint(cfg: &DrawingDocument, model_fingerprint: &str) -> String {
-    let mut payload = String::with_capacity(512);
-    let _ = write!(
-        payload,
-        "model={model_fingerprint}|title={}|pn={}|rev={}|sheet={:?}|hid={}|sec={}|ra={}|tol={}",
-        cfg.title.trim(),
-        cfg.part_number.trim(),
-        cfg.revision.trim(),
-        cfg.sheet_size,
-        cfg.show_hidden_lines,
-        cfg.include_section_view,
-        cfg.surface_finish.trim(),
-        cfg.general_tolerance.trim(),
-    );
-    for g in &cfg.gdt_callouts {
-        let _ = write!(
-            payload,
-            "|gdt:{:?}:{:.6}:{}:{}",
-            g.symbol,
-            g.tolerance_mm,
-            g.datum.trim(),
-            g.note.trim()
-        );
-    }
-    for b in &cfg.bom_items {
-        let _ = write!(
-            payload,
-            "|bom:{}:{}:{}:{}:{:.3}",
-            b.item_no, b.part_number, b.name, b.quantity, b.unit_mass_grams
-        );
-    }
-    for m in &cfg.manual_dimensions {
-        let _ = write!(
-            payload,
-            "|mdim:{}:{:?}:{:.2},{:.2}->{:.2},{:.2}:{}:{}",
-            m.id,
-            m.kind,
-            m.x1_mm,
-            m.y1_mm,
-            m.x2_mm,
-            m.y2_mm,
-            m.value_text.trim(),
-            m.tolerance_fit.trim()
-        );
-    }
-    for d in &cfg.datum_tags {
-        let _ = write!(
-            payload,
-            "|datum:{}:{:.2},{:.2}",
-            d.letter.trim(),
-            d.x_mm,
-            d.y_mm
-        );
-    }
-    if cfg.exploded {
-        payload.push_str("|exploded:true");
-    }
-    if let Some(ref tpl) = cfg.title_block_template {
-        let _ = write!(
-            payload,
-            "|tpl:{}:{}:{}",
-            tpl.company.trim(),
-            tpl.standard.trim(),
-            tpl.accent_hex.trim()
-        );
-        for (k, v) in &tpl.extra_fields {
-            let _ = write!(payload, "|tf:{}={}", k.trim(), v.trim());
+    let mut clean = cfg.clone();
+    clean.approval = None;
+    clean.revision_history.clear();
+    clean.title = clean.title.trim().to_string();
+    clean.part_number = clean.part_number.trim().to_string();
+    clean.revision = clean.revision.trim().to_string();
+    clean.author = clean.author.trim().to_string();
+    clean.surface_finish = clean.surface_finish.trim().to_string();
+    clean.general_tolerance = clean.general_tolerance.trim().to_string();
+    for m in &mut clean.manual_dimensions {
+        m.tolerance_fit = m.tolerance_fit.trim().to_string();
+        if m.associative.is_some() {
+            // Canonicalize derived layout cache fields on 3D-associative dimensions so signing off
+            // before or after `generate_drawing` produces the exact same content fingerprint while
+            // still binding `m.associative`, `m.tolerance_fit`, `view_offsets_mm`, and `model_fingerprint`.
+            m.x1_mm = 0.0;
+            m.y1_mm = 0.0;
+            m.x2_mm = 0.0;
+            m.y2_mm = 0.0;
+            m.text_x_mm = 0.0;
+            m.text_y_mm = 0.0;
+            m.value_text.clear();
+            m.orphaned = false;
+        } else {
+            m.value_text = m.value_text.trim().to_string();
         }
     }
-    if cfg.orientation != SheetOrientation::Landscape {
-        let _ = write!(payload, "|orient:{:?}", cfg.orientation);
-    }
-    for s in &cfg.sheets {
-        let _ = write!(
-            payload,
-            "|sheet_spec:{}:{}:{:?}:{:?}:{:.4}",
-            s.sheet_number,
-            s.title.trim(),
-            s.size,
-            s.orientation,
-            s.scale
-        );
-    }
-    for dv in &cfg.detail_views {
-        let _ = write!(
-            payload,
-            "|detail:{}:{}:{:.3},{:.3}:{:.3}:{:.3}",
-            dv.label.trim(),
-            dv.source_view.trim(),
-            dv.center_u_mm,
-            dv.center_v_mm,
-            dv.radius_mm,
-            dv.zoom_scale
-        );
-    }
-    for av in &cfg.auxiliary_views {
-        let _ = write!(
-            payload,
-            "|aux:{}:{:.4},{:.4},{:.4}",
-            av.label.trim(),
-            av.direction[0],
-            av.direction[1],
-            av.direction[2]
-        );
-    }
-    if cfg.show_hole_table {
-        payload.push_str("|hole_table:true");
+    let mut payload = String::with_capacity(1024);
+    if let Ok(val) = crate::cache::canonical_serde::to_canonical_value(&(model_fingerprint, &clean))
+    {
+        crate::cache::write_canonical_json(&val, &mut payload);
+    } else if let Ok(val) = serde_json::to_value((model_fingerprint, &clean)) {
+        write_canonical_json_value(&val, &mut payload);
     }
     sha256_hex(payload.as_bytes())
 }
@@ -1759,6 +1724,44 @@ pub fn generate_drawing(
     mass_grams: f64,
     config: &DrawingDocument,
 ) -> DrawingOutput {
+    let needs_tnp = !part_doc.features.is_empty()
+        && config.manual_dimensions.iter().any(|m| {
+            m.tnp_face_key.is_some()
+                || matches!(
+                    &m.associative,
+                    Some(AssociativeDimTarget::CylinderDiameter {
+                        tnp_face_key: Some(_),
+                        ..
+                    }) | Some(AssociativeDimTarget::FaceToFaceDistance {
+                        tnp_face_a: Some(_),
+                        ..
+                    }) | Some(AssociativeDimTarget::FaceToFaceDistance {
+                        tnp_face_b: Some(_),
+                        ..
+                    })
+                )
+        });
+    let owned_tnp = needs_tnp.then(|| part_doc.rebuild(0.5).tnp_registry);
+    generate_drawing_with_tnp(
+        part_doc,
+        solid,
+        mesh,
+        mass_props,
+        mass_grams,
+        config,
+        owned_tnp.as_ref(),
+    )
+}
+
+pub fn generate_drawing_with_tnp(
+    part_doc: &PartDocument,
+    solid: &BrepSolid,
+    mesh: &RenderMesh,
+    mass_props: &MassProperties,
+    mass_grams: f64,
+    config: &DrawingDocument,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> DrawingOutput {
     let (sw, sh) = config.active_sheet_dims();
 
     // 1. Project 4 views via OpenCASCADE HLRBRep_Algo (ISO 128-30 First-Angle / Method E):
@@ -2082,7 +2085,13 @@ pub fn generate_drawing(
     }
 
     // Re-evaluate 3D-associative dimensions against current rebuilt B-Rep & projected views
-    update_associative_dimensions(&mut cfg.manual_dimensions, &views, mesh, mass_props);
+    update_associative_dimensions(
+        &mut cfg.manual_dimensions,
+        &views,
+        mesh,
+        mass_props,
+        tnp_registry,
+    );
 
     let (centerlines, pitch_circles) = if cfg.show_centerlines {
         extract_drawing_centerlines(&views, mesh)
@@ -2132,7 +2141,8 @@ fn project_model_pt_to_view_sheet(view: &DrawingViewSheet, p: [f64; 3]) -> Optio
     let (u, v) = match view.name.to_ascii_lowercase().as_str() {
         "front" | "section" => (p[0], p[1]),
         "top" => (p[0], -p[2]),
-        "left" => (-p[2], p[1]),
+        // Matches `occt_bridge.cpp`: `zdir = [-1, 0, 0]`, `up = [0, 1, 0]` => `xdir = up × zdir = [0, 0, +1]`.
+        "left" => (p[2], p[1]),
         _ => return None,
     };
     let hlr_cx = 0.5 * (view.hlr.min_x + view.hlr.max_x);
@@ -2142,18 +2152,37 @@ fn project_model_pt_to_view_sheet(view: &DrawingViewSheet, p: [f64; 3]) -> Optio
     Some([sx, sy])
 }
 
+fn resolve_assoc_face_id(
+    raw_id: u32,
+    key_opt: Option<&crate::tnp::TnpFaceKey>,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
+) -> Option<u32> {
+    if let (Some(key), Some(reg)) = (key_opt, tnp_registry) {
+        if !reg.face_id_to_key.is_empty() {
+            return match reg
+                .resolve_face_with_policy(key, crate::tnp::TnpResolutionPolicy::ExactOne)
+            {
+                crate::tnp::TnpResolutionOutcome::Resolved(ids) if ids.len() == 1 => Some(ids[0]),
+                _ => None,
+            };
+        }
+    }
+    Some(raw_id)
+}
+
 /// Recomputes 2D endpoints and numeric value text for all associative dimensions anchored to 3D B-Rep topology.
 fn update_associative_dimensions(
     dims: &mut [ManualDimension],
     views: &[DrawingViewSheet],
     mesh: &RenderMesh,
     mass_props: &MassProperties,
+    tnp_registry: Option<&crate::tnp::TnpRegistry>,
 ) {
     for dim in dims.iter_mut() {
-        let Some(ref target) = dim.associative else {
+        let Some(target) = dim.associative.clone() else {
             continue;
         };
-        match target {
+        match &target {
             AssociativeDimTarget::BboxSpan { view_name, axis } => {
                 let vname = view_name.trim().to_ascii_lowercase();
                 let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
@@ -2208,17 +2237,25 @@ fn update_associative_dimensions(
                 }
             }
             AssociativeDimTarget::CylinderDiameter {
-                view_name, face_id, ..
+                view_name,
+                face_id,
+                tnp_face_key,
             } => {
                 let vname = view_name.trim().to_ascii_lowercase();
                 let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
                     dim.orphaned = true;
                     continue;
                 };
+                let eff_key = tnp_face_key.as_ref().or(dim.tnp_face_key.as_ref());
+                let Some(resolved_id) = resolve_assoc_face_id(*face_id, eff_key, tnp_registry)
+                else {
+                    dim.orphaned = true;
+                    continue;
+                };
                 let face_opt = mesh
                     .faces
                     .iter()
-                    .find(|f| f.id == *face_id && f.is_cylindrical && f.radius_mm > 0.05);
+                    .find(|f| f.id == resolved_id && f.is_cylindrical && f.radius_mm > 0.05);
                 if let Some(face) = face_opt {
                     let c3 = [
                         face.centroid[0] as f64,
@@ -2246,21 +2283,23 @@ fn update_associative_dimensions(
                 view_name,
                 face_a_id,
                 face_b_id,
-                ..
+                tnp_face_a,
+                tnp_face_b,
             } => {
                 let vname = view_name.trim().to_ascii_lowercase();
                 let Some(view) = views.iter().find(|v| v.name.to_ascii_lowercase() == vname) else {
                     dim.orphaned = true;
                     continue;
                 };
-                let fa = mesh
-                    .faces
-                    .iter()
-                    .find(|f| f.id == *face_a_id && f.is_planar);
-                let fb = mesh
-                    .faces
-                    .iter()
-                    .find(|f| f.id == *face_b_id && f.is_planar);
+                let (Some(res_a), Some(res_b)) = (
+                    resolve_assoc_face_id(*face_a_id, tnp_face_a.as_ref(), tnp_registry),
+                    resolve_assoc_face_id(*face_b_id, tnp_face_b.as_ref(), tnp_registry),
+                ) else {
+                    dim.orphaned = true;
+                    continue;
+                };
+                let fa = mesh.faces.iter().find(|f| f.id == res_a && f.is_planar);
+                let fb = mesh.faces.iter().find(|f| f.id == res_b && f.is_planar);
                 if let (Some(a), Some(b)) = (fa, fb) {
                     let na = [a.normal[0] as f64, a.normal[1] as f64, a.normal[2] as f64];
                     let ca = [
@@ -2854,7 +2893,8 @@ fn extract_hole_table(
         }
     };
 
-    let mut raw_entries: Vec<(f64, f64, f64, f64, Option<String>)> = groups
+    type RawHoleRow = (f64, f64, f64, f64, Option<String>, &'static str);
+    let mut raw_entries: Vec<RawHoleRow> = groups
         .into_iter()
         .map(|g| {
             let t_mid = 0.5 * (g.t_min + g.t_max);
@@ -2863,12 +2903,12 @@ fn extract_hole_table(
             let ay = g.axis_dir[1].abs();
             let az = g.axis_dir[2].abs();
             // Project onto the canonical orthogonal view plane aligned with the bore axis
-            let (u, v) = if ay >= ax && ay >= az {
-                (mid[0], -mid[2]) // Top plane (PlaneFrame::top)
+            let (vname, u, v) = if ay >= ax && ay >= az {
+                ("top", mid[0], -mid[2]) // Top plane (PlaneFrame::top)
             } else if az >= ax {
-                (mid[0], mid[1]) // Front plane (PlaneFrame::front)
+                ("front", mid[0], mid[1]) // Front plane (PlaneFrame::front)
             } else {
-                (mid[2], mid[1]) // Left plane
+                ("left", mid[2], mid[1]) // Left plane
             };
             (
                 clean(u),
@@ -2876,6 +2916,7 @@ fn extract_hole_table(
                 clean(g.radius_mm * 2.0),
                 clean((g.t_max - g.t_min).abs()),
                 g.thread_label,
+                vname,
             )
         })
         .collect();
@@ -2890,13 +2931,14 @@ fn extract_hole_table(
         .into_iter()
         .enumerate()
         .map(
-            |(idx, (x_mm, y_mm, diameter_mm, depth_mm, thread_label))| HoleTableEntry {
+            |(idx, (x_mm, y_mm, diameter_mm, depth_mm, thread_label, view_name))| HoleTableEntry {
                 tag: format!("A{}", idx + 1),
                 x_mm,
                 y_mm,
                 diameter_mm,
                 depth_mm,
                 thread_label,
+                view_name: view_name.to_string(),
             },
         )
         .collect()
@@ -3855,23 +3897,30 @@ pub fn render_drawing_svg(drw: &DrawingOutput) -> String {
         }
     }
 
-    // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags on main view
+    // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags on each hole's projected view
     if drw.config.show_hole_table && !drw.hole_table.is_empty() {
-        if let Some(tv) = hole_table_callout_view(drw) {
-            for (idx, h) in drw.hole_table.iter().enumerate() {
-                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
-                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
-                let _ = writeln!(
-                    svg,
-                    r##"<line x1="{hx:.2}" y1="{hy:.2}" x2="{lx:.2}" y2="{ly:.2}" stroke="#155ec2" stroke-width="0.22"/><circle cx="{hx:.2}" cy="{hy:.2}" r="0.55" fill="#155ec2"/><text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#155ec2">{}</text>"##,
-                    lx + 1.0,
-                    ly - 0.6,
-                    escape_xml(&h.tag)
-                );
-            }
+        let fallback_view = hole_table_callout_view(drw);
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let Some(tv) = drw
+                .views
+                .iter()
+                .find(|v| v.name == h.view_name)
+                .or(fallback_view)
+            else {
+                continue;
+            };
+            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{hx:.2}" y1="{hy:.2}" x2="{lx:.2}" y2="{ly:.2}" stroke="#155ec2" stroke-width="0.22"/><circle cx="{hx:.2}" cy="{hy:.2}" r="0.55" fill="#155ec2"/><text x="{:.2}" y="{:.2}" font-size="2.6" font-weight="bold" fill="#155ec2">{}</text>"##,
+                lx + 1.0,
+                ly - 0.6,
+                escape_xml(&h.tag)
+            );
         }
         let bom_offset = if drw.config.bom_items.is_empty() {
             0.0
@@ -4907,29 +4956,36 @@ fn build_drawing_pdf_page_stream(drw: &DrawingOutput) -> String {
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in PDF
     if drw.config.show_hole_table && !drw.hole_table.is_empty() {
-        if let Some(tv) = hole_table_callout_view(drw) {
-            for (idx, h) in drw.hole_table.iter().enumerate() {
-                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
-                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
-                let _ = writeln!(
-                    content,
-                    "0.08 0.37 0.76 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S",
-                    x_pdf(hx),
-                    y_pdf(hy),
-                    x_pdf(lx),
-                    y_pdf(ly)
-                );
-                let _ = writeln!(
-                    content,
-                    "BT /F1 7 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
-                    x_pdf(lx + 1.0),
-                    y_pdf(ly - 0.6),
-                    pdf_escape(&h.tag)
-                );
-            }
+        let fallback_view = hole_table_callout_view(drw);
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let Some(tv) = drw
+                .views
+                .iter()
+                .find(|v| v.name == h.view_name)
+                .or(fallback_view)
+            else {
+                continue;
+            };
+            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            let _ = writeln!(
+                content,
+                "0.08 0.37 0.76 RG 0.5 w {:.2} {:.2} m {:.2} {:.2} l S",
+                x_pdf(hx),
+                y_pdf(hy),
+                x_pdf(lx),
+                y_pdf(ly)
+            );
+            let _ = writeln!(
+                content,
+                "BT /F1 7 Tf 0.08 0.37 0.76 rg {:.2} {:.2} Td ({}) Tj ET",
+                x_pdf(lx + 1.0),
+                y_pdf(ly - 0.6),
+                pdf_escape(&h.tag)
+            );
         }
         let bom_offset = if drw.config.bom_items.is_empty() {
             0.0
@@ -5036,11 +5092,12 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
          0\nLTYPE\n2\nDASHED\n70\n0\n3\nDashed __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n\
          0\nLTYPE\n2\nCENTER\n70\n0\n3\nCenter ____ _ ____\n72\n65\n73\n4\n40\n10.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n\
          0\nENDTAB\n\
-         0\nTABLE\n2\nLAYER\n70\n15\n\
+         0\nTABLE\n2\nLAYER\n70\n17\n\
          0\nLAYER\n2\nBORDER\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nVISIBLE\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n\
          0\nLAYER\n2\nCENTER\n70\n0\n62\n1\n6\nCENTER\n\
+         0\nLAYER\n2\nCENTERLINES\n70\n0\n62\n3\n6\nCENTER\n\
          0\nLAYER\n2\nHATCH\n70\n0\n62\n8\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nTHREADS\n70\n0\n62\n3\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nKNURL\n70\n0\n62\n5\n6\nCONTINUOUS\n\
@@ -5048,6 +5105,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
          0\nLAYER\n2\nDIMENSIONS_REF\n70\n0\n62\n8\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nDATUMS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nGDT\n70\n0\n62\n1\n6\nCONTINUOUS\n\
+         0\nLAYER\n2\nWELDS\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nBOM\n70\n0\n62\n7\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nBALLOONS\n70\n0\n62\n1\n6\nCONTINUOUS\n\
          0\nLAYER\n2\nDETAIL\n70\n0\n62\n1\n6\nDASHED\n\
@@ -5067,7 +5125,7 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
                      y1: f64| {
         let ltype = match layer {
             "HIDDEN" => "6\nDASHED\n",
-            "CENTER" => "6\nCENTER\n",
+            "CENTER" | "CENTERLINES" => "6\nCENTER\n",
             _ => "",
         };
         let _ = write!(
@@ -5734,16 +5792,23 @@ pub fn export_drawing_dxf(drw: &DrawingOutput) -> String {
 
     // Automatic DIN-style Hole Table (`BOHRUNGSTABELLE`) + callout tags in DXF
     if drw.config.show_hole_table && !drw.hole_table.is_empty() {
-        if let Some(tv) = hole_table_callout_view(drw) {
-            for (idx, h) in drw.hole_table.iter().enumerate() {
-                let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
-                let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
-                let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
-                let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
-                let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
-                emit_line(&mut dxf, "HOLE_TABLE", 5, hx, hy, lx, ly);
-                emit_text(&mut dxf, "HOLE_TABLE", 5, lx + 1.0, ly - 0.6, 2.4, &h.tag);
-            }
+        let fallback_view = hole_table_callout_view(drw);
+        for (idx, h) in drw.hole_table.iter().enumerate() {
+            let Some(tv) = drw
+                .views
+                .iter()
+                .find(|v| v.name == h.view_name)
+                .or(fallback_view)
+            else {
+                continue;
+            };
+            let (hx, hy) = map_view_pt(tv, h.x_mm as f32, h.y_mm as f32);
+            let ang = -std::f64::consts::FRAC_PI_4 + (idx as f64) * 0.55;
+            let dist = (h.diameter_mm * 0.5 * tv.scale + 5.0).clamp(6.0, 14.0);
+            let lx = (hx + dist * ang.cos()).clamp(bx + 6.0, bx + bw - 14.0);
+            let ly = (hy + dist * ang.sin()).clamp(by + 10.0, by + bh - 10.0);
+            emit_line(&mut dxf, "HOLE_TABLE", 5, hx, hy, lx, ly);
+            emit_text(&mut dxf, "HOLE_TABLE", 5, lx + 1.0, ly - 0.6, 2.4, &h.tag);
         }
         let bom_offset = if drw.config.bom_items.is_empty() {
             0.0

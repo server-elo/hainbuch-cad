@@ -2471,3 +2471,213 @@ fn phase1_ellipse_reaches_fully_defined_with_ellipse_radii_constraint() {
     let too_many = vec![[0.0, 0.0]; 600];
     assert!(sk.add_spline(&too_many, false, false).is_err());
 }
+
+#[test]
+fn deserialized_sketch_id_overflow_and_duplicate_id_detection() {
+    // 1. Deserialized sketch with next_entity_id / next_constraint_id at u32::MAX must not panic
+    //    and must allocate valid unused IDs via gap-finding fallback.
+    let json_max = r#"{
+        "entities": [
+            {"Point": {"id": 5, "x": 1.0, "y": 2.0, "fixed": false, "construction": false}}
+        ],
+        "constraints": [],
+        "next_entity_id": 4294967295,
+        "next_constraint_id": 4294967295
+    }"#;
+    let mut sk_max: Sketch2D = serde_json::from_str(json_max).expect("deserialize u32::MAX sketch");
+    let p_a = sk_max.add_point(10.0, 0.0, false);
+    let p_b = sk_max.add_point(20.0, 0.0, false);
+    assert_ne!(p_a, 0);
+    assert_ne!(p_b, 0);
+    assert_ne!(p_a, 5);
+    assert_ne!(p_b, 5);
+    assert_ne!(p_a, p_b);
+    let l_id = sk_max.add_line(p_a, p_b, false);
+    assert_ne!(l_id, p_a);
+    let c_id = sk_max.add_constraint(SketchConstraint::Horizontal {
+        id: 0,
+        a: p_a,
+        b: p_b,
+    });
+    assert_ne!(c_id, 0);
+    let circ_id = sk_max.add_circle(0.0, 0.0, 5.0, false);
+    assert_ne!(circ_id, 0);
+    assert!(sk_max.offset_all(1.5) >= 1);
+    assert!(sk_max.validate_inputs().is_empty());
+
+    // 2. Deserialized sketch omitting next_entity_id / next_constraint_id (or with stale < max ID)
+    //    must synchronize above existing IDs and never collide.
+    let json_omitted = r#"{
+        "entities": [
+            {"Point": {"id": 12, "x": 0.0, "y": 0.0, "fixed": true, "construction": false}}
+        ],
+        "constraints": []
+    }"#;
+    let mut sk_omitted: Sketch2D =
+        serde_json::from_str(json_omitted).expect("deserialize omitted next_id sketch");
+    let next_p = sk_omitted.add_point(5.0, 5.0, false);
+    assert!(next_p > 12, "expected next_p > 12, got {next_p}");
+
+    // 3. Duplicate EntityId or ConstraintId must fail validate_inputs() and solve() as Inconsistent.
+    let mut sk_dup = Sketch2D::new();
+    let p1 = sk_dup.add_point(0.0, 0.0, false);
+    sk_dup.entities.push(SketchEntity::Point {
+        id: p1,
+        x: 3.0,
+        y: 4.0,
+        fixed: false,
+        construction: false,
+    });
+    assert!(!sk_dup.validate_inputs().is_empty());
+    assert_eq!(sk_dup.solve().status, SolveStatus::Inconsistent);
+}
+
+#[test]
+fn slot_sub_04mm_profile_width_and_radius_on_ellipse() {
+    // 1. A 0.2 mm micro-slot must preserve 0.2 mm profile width (not inflate to 0.4 mm).
+    let mut sk = Sketch2D::new();
+    sk.add_slot(0.0, 0.0, 4.0, 0.0, 0.2, false);
+    let (bmin, bmax) = sk.bounding_box().expect("slot bbox");
+    assert!(((bmax[1] - bmin[1]) - 0.2).abs() < 1e-6);
+
+    let profiles = sk.extract_profiles();
+    assert_eq!(profiles.len(), 1);
+    let (min_y, max_y) = match &profiles[0] {
+        ClosedProfile2D::Polygon { points, .. } => (
+            points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+            points
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max),
+        ),
+        ClosedProfile2D::WireLoop { segments, .. } => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for seg in segments {
+                match seg {
+                    WireSegment2D::Line { start, end } => {
+                        lo = lo.min(start[1]).min(end[1]);
+                        hi = hi.max(start[1]).max(end[1]);
+                    }
+                    WireSegment2D::Arc3Pt { start, mid, end } => {
+                        lo = lo.min(start[1]).min(mid[1]).min(end[1]);
+                        hi = hi.max(start[1]).max(mid[1]).max(end[1]);
+                    }
+                }
+            }
+            (lo, hi)
+        }
+        other => panic!("expected Polygon or WireLoop slot profile, got {other:?}"),
+    };
+    assert!(
+        ((max_y - min_y) - 0.2).abs() < 1e-5,
+        "expected 0.2 mm slot profile span, got {}",
+        max_y - min_y
+    );
+
+    // 2. SketchConstraint::Radius targeting an Ellipse must pass validation and solve cleanly.
+    let mut sk_el = Sketch2D::new();
+    let e_id = sk_el.add_ellipse(0.0, 0.0, 12.0, 8.0, 0.0, false).unwrap();
+    sk_el.add_constraint(SketchConstraint::Radius {
+        id: 0,
+        circle: e_id,
+        value: 25.0,
+    });
+    assert!(sk_el.validate_inputs().is_empty());
+    let rep = sk_el.solve();
+    assert_ne!(rep.status, SolveStatus::Inconsistent);
+    let rx = match sk_el.entities.iter().find(|e| e.id() == e_id) {
+        Some(SketchEntity::Ellipse { rx, .. }) => *rx,
+        other => panic!("expected Ellipse, got {other:?}"),
+    };
+    assert!((rx - 25.0).abs() < 1e-4, "expected rx=25.0, got {rx}");
+}
+
+#[test]
+fn fixed_point_arc_sub_micron_radial_drift_solves_fully_defined() {
+    // At R = 20 mm, a 2e-7 mm radial difference gives |r_s - r_e| = 2e-7 < 1e-6 mm
+    // even though |r_s^2 - r_e^2| = 8e-6 mm^2 > 1e-6. Must solve to FullyDefined, not OverDefined.
+    let mut sk = Sketch2D::new();
+    let c = sk.add_point(0.0, 0.0, true);
+    let s = sk.add_point(20.0, 0.0, true);
+    let e = sk.add_point(0.0, 20.000_000_2, true);
+    sk.add_arc(c, s, e, true, false);
+
+    let rep = sk.solve();
+    assert_eq!(rep.status, SolveStatus::FullyDefined);
+    assert_eq!(rep.degrees_of_freedom, 0);
+}
+
+#[test]
+fn trim_point_cascades_dependent_entities_and_corner_fillet_leaves_no_orphan() {
+    // 1. Trimming a point must cascade-remove dependent lines/arcs/circles so no dangling IDs remain.
+    let mut sk = Sketch2D::new();
+    let p0 = sk.add_point(0.0, 0.0, true);
+    let p1 = sk.add_point(10.0, 0.0, false);
+    let p2 = sk.add_point(10.0, 10.0, false);
+    let l01 = sk.add_line(p0, p1, false);
+    let l12 = sk.add_line(p1, p2, false);
+    let a1 = sk.add_arc(p1, p0, p2, true, false);
+    assert!(sk.trim_entity(p1));
+    assert!(!sk.entities.iter().any(|e| e.id() == l01));
+    assert!(!sk.entities.iter().any(|e| e.id() == l12));
+    assert!(!sk.entities.iter().any(|e| e.id() == a1));
+    assert!(sk.validate_inputs().is_empty());
+
+    // 2. Corner fillet and chamfer on add_constrained_rect must leave zero unreferenced orphan points.
+    let mut rect_sk = Sketch2D::new();
+    let [bottom, right, top, left] = rect_sk.add_constrained_rect(0.0, 0.0, 40.0, 30.0);
+    rect_sk
+        .try_fillet_corner(bottom, right, 5.0)
+        .expect("fillet corner");
+    rect_sk
+        .try_chamfer_corner(top, left, 4.0)
+        .expect("chamfer corner");
+
+    for ent in &rect_sk.entities {
+        if let SketchEntity::Point { id: pid, .. } = ent {
+            let referenced = rect_sk.entities.iter().any(|other| match other {
+                SketchEntity::Line { start, end, .. } => *start == *pid || *end == *pid,
+                SketchEntity::Circle { center, .. } | SketchEntity::Ellipse { center, .. } => {
+                    *center == *pid
+                }
+                SketchEntity::Arc {
+                    center, start, end, ..
+                } => *center == *pid || *start == *pid || *end == *pid,
+                SketchEntity::Spline { control_points, .. } => control_points.contains(pid),
+                SketchEntity::Point { .. }
+                | SketchEntity::Rectangle { .. }
+                | SketchEntity::Slot { .. } => false,
+            });
+            assert!(
+                referenced,
+                "orphan point {pid} left behind after corner fillet/chamfer"
+            );
+        }
+    }
+    let rep = rect_sk.solve();
+    assert_ne!(rep.status, SolveStatus::Inconsistent);
+}
+
+#[test]
+fn sketch3d_spline_rejects_coincident_points() {
+    let mut sk3 = Sketch3D::new();
+    assert!(
+        sk3.add_spline(
+            &[[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]],
+            false,
+            false,
+        )
+        .is_err(),
+        "all-coincident open 3D spline must be rejected"
+    );
+    assert!(
+        sk3.add_spline(
+            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            true,
+            false,
+        )
+        .is_err(),
+        "closed 3D spline with only 2 distinct points must be rejected"
+    );
+}

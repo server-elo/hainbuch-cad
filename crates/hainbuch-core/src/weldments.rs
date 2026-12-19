@@ -285,14 +285,16 @@ fn member_local_frame(origin: [f64; 3], axis_dir: [f64; 3], roll_deg: f64) -> Pl
     }
 }
 
-/// Finds a miter-bisector keep normal and saw cut angle (`deg`) at `endpoint` for member `idx`.
-fn find_endpoint_miter(
+/// Finds all miter-bisector keep normals and saw cut angles (`deg`) at `endpoint` for member `idx`
+/// so 3-way 3D frame corners trim cleanly against every incident non-collinear neighbor.
+fn find_endpoint_miters(
     members: &[WeldmentMember],
     idx: usize,
     endpoint: [f64; 3],
     dir_into_self: [f64; 3],
-) -> Option<([f64; 3], f64)> {
+) -> Vec<([f64; 3], f64)> {
     const JOINT_TOL_MM: f64 = 0.5;
+    let mut miters = Vec::new();
     for (j, other) in members.iter().enumerate() {
         if j == idx {
             continue;
@@ -313,11 +315,11 @@ fn find_endpoint_miter(
         if (30.0..=150.0).contains(&ang_deg) {
             if let Some(keep_normal) = vec_norm(vec_sub(dir_into_self, d_other)) {
                 let cut_deg = (90.0 - 0.5 * ang_deg).abs();
-                return Some((keep_normal, cut_deg));
+                miters.push((keep_normal, cut_deg));
             }
         }
     }
-    None
+    miters
 }
 
 fn extrude_single_member(
@@ -440,33 +442,49 @@ pub fn build_weldment_frame_solid(spec: &WeldmentFrameSpec) -> Result<BrepSolid,
             ));
         }
         let axis = vec_norm(delta).ok_or_else(|| "Degenerate weldment member axis".to_string())?;
-        let start_miter = if spec.miter_corners {
-            find_endpoint_miter(&spec.members, idx, m.start_mm, axis)
+        let start_miters = if spec.miter_corners {
+            find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
         } else {
-            None
+            Vec::new()
         };
-        let end_miter = if spec.miter_corners {
-            find_endpoint_miter(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
+        let end_miters = if spec.miter_corners {
+            find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
         } else {
-            None
+            Vec::new()
         };
 
-        let ext_start = if start_miter.is_some() { pad } else { 0.0 };
-        let ext_end = if end_miter.is_some() { pad } else { 0.0 };
+        let ext_start = if !start_miters.is_empty() { pad } else { 0.0 };
+        let ext_end = if !end_miters.is_empty() { pad } else { 0.0 };
         let origin = vec_add(m.start_mm, vec_scale(axis, -ext_start));
         let total_len = len + ext_start + ext_end;
         let frame = member_local_frame(origin, axis, m.roll_deg);
 
         let mut solid = extrude_single_member(spec.profile, frame, total_len)?;
-        if let Some((keep_n, _)) = start_miter {
-            if let Ok(trimmed) = solid.trim_by_plane(m.start_mm, keep_n) {
-                solid = trimmed;
+        let mut trim_failed = false;
+        for (keep_n, _) in &start_miters {
+            match solid.trim_by_plane(m.start_mm, *keep_n) {
+                Ok(trimmed) => solid = trimmed,
+                Err(_) => {
+                    trim_failed = true;
+                    break;
+                }
             }
         }
-        if let Some((keep_n, _)) = end_miter {
-            if let Ok(trimmed) = solid.trim_by_plane(m.end_mm, keep_n) {
-                solid = trimmed;
+        if !trim_failed {
+            for (keep_n, _) in &end_miters {
+                match solid.trim_by_plane(m.end_mm, *keep_n) {
+                    Ok(trimmed) => solid = trimmed,
+                    Err(_) => {
+                        trim_failed = true;
+                        break;
+                    }
+                }
             }
+        }
+        if trim_failed {
+            // Fall back to exact unpadded centerline segment rather than leaving untrimmed +pad overhang
+            let unpadded_frame = member_local_frame(m.start_mm, axis, m.roll_deg);
+            solid = extrude_single_member(spec.profile, unpadded_frame, len)?;
         }
         built_members.push(solid);
     }
@@ -510,16 +528,18 @@ pub fn compute_weldment_cut_list(
             continue;
         };
         let c1 = if spec.miter_corners {
-            find_endpoint_miter(&spec.members, idx, m.start_mm, axis)
+            find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
+                .into_iter()
                 .map(|(_, deg)| deg)
-                .unwrap_or(0.0)
+                .fold(0.0_f64, f64::max)
         } else {
             0.0
         };
         let c2 = if spec.miter_corners {
-            find_endpoint_miter(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
+            find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
+                .into_iter()
                 .map(|(_, deg)| deg)
-                .unwrap_or(0.0)
+                .fold(0.0_f64, f64::max)
         } else {
             0.0
         };

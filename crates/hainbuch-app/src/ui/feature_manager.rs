@@ -221,9 +221,6 @@ pub fn draw_feature_manager_contents(
         draw_inline_icon(ui, CadIcon::PartRoot, 14.0, None);
         if state.renaming_part {
             let edit = ui.text_edit_singleline(&mut state.part_rename_buffer);
-            if edit.gained_focus() {
-                ctrl.begin_transaction("Bauteil umbenennen", None);
-            }
             edit.request_focus();
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -231,17 +228,9 @@ pub fn draw_feature_manager_contents(
                 if !esc && !state.part_rename_buffer.trim().is_empty() {
                     let new_name = state.part_rename_buffer.trim().to_string();
                     if new_name != ctrl.doc.name {
-                        if !ctrl.in_transaction() {
-                            ctrl.begin_transaction("Bauteil umbenennen", None);
-                        }
+                        ctrl.push_undo_labeled("Bauteil umbenennen");
                         ctrl.doc.name = new_name;
-                        ctrl.mark_tx_modified_metadata();
                     }
-                }
-                if esc {
-                    ctrl.rollback_transaction();
-                } else {
-                    ctrl.commit_transaction();
                 }
                 state.renaming_part = false;
             }

@@ -407,7 +407,7 @@ pub fn draw_command_ribbon(
                 ui.menu_button(tr(lang, "Bearbeiten", "Edit"), |ui| {
                     if ui
                         .add_enabled(
-                            ctrl.undo.can_undo() || ctrl.in_transaction(),
+                            ctrl.undo.can_undo() || ctrl.has_modified_transaction(),
                             egui::Button::new("Rueckgaengig   Ctrl+Z"),
                         )
                         .clicked()
@@ -823,7 +823,7 @@ pub fn draw_command_ribbon(
                         "Rueckgaengig",
                         false,
                         false,
-                        ctrl.undo.can_undo() || ctrl.in_transaction(),
+                        ctrl.undo.can_undo() || ctrl.has_modified_transaction(),
                     )
                     .on_hover_text("Rueckgaengig (Ctrl+Z)")
                     .clicked()

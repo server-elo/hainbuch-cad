@@ -95,6 +95,8 @@ pub struct HainbuchCadApp {
     show_featureworks_modal: bool,
     visual_diff: Option<VisualDiffState>,
     visual_diff_rev_counter: u64,
+    visual_diff_mesh_rev: u64,
+    triad_dragging_refpoint: bool,
     featureworks_report: Option<hainbuch_core::featureworks::FeatureWorksReport>,
     show_library_modal: bool,
     show_view_popup: bool,
@@ -114,6 +116,7 @@ enum StartupFileKind {
     Part,
     Project,
     Assembly,
+    Drawing,
     ExternalCad,
     Unsupported,
 }
@@ -128,6 +131,7 @@ impl StartupFileKind {
             Some("hcad" | "hcpart" | "json") => Self::Part,
             Some("hcproj") => Self::Project,
             Some("hcasm") => Self::Assembly,
+            Some("hcdrw") => Self::Drawing,
             Some("step" | "stp" | "iges" | "igs" | "brep" | "brp" | "stl") => Self::ExternalCad,
             _ => Self::Unsupported,
         }
@@ -359,6 +363,8 @@ impl HainbuchCadApp {
             show_featureworks_modal: false,
             visual_diff: None,
             visual_diff_rev_counter: 1_000_000,
+            visual_diff_mesh_rev: 0,
+            triad_dragging_refpoint: false,
             featureworks_report: None,
             show_library_modal: false,
             show_view_popup: false,
@@ -442,6 +448,8 @@ impl HainbuchCadApp {
             show_featureworks_modal: false,
             visual_diff: None,
             visual_diff_rev_counter: 1_000_000,
+            visual_diff_mesh_rev: 0,
+            triad_dragging_refpoint: false,
             featureworks_report: None,
             show_library_modal: false,
             show_view_popup: false,
@@ -1582,6 +1590,26 @@ impl HainbuchCadApp {
                     }
                 }
             }
+            StartupFileKind::Drawing => match std::fs::read_to_string(path) {
+                Ok(raw) => match hainbuch_core::drawing::DrawingDocument::from_json_str(&raw) {
+                    Ok(drw) => {
+                        self.clear_analysis_overlays_keep_temp_dir();
+                        let title = drw.title.clone();
+                        self.workspaces.drawing.drawing_cfg = drw;
+                        self.workspaces.drawing.drawing_out = None;
+                        self.ribbon_tab = RibbonTab::Drawing;
+                        self.center_mode = CenterMode::Drawing;
+                        self.status_toast =
+                            format!("Zeichnung '{}' geoeffnet: {}", title, path.display());
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Zeichnung oeffnen fehlgeschlagen: {e}");
+                    }
+                },
+                Err(e) => {
+                    self.status_toast = format!("Zeichnung lesen fehlgeschlagen: {e}");
+                }
+            },
             StartupFileKind::ExternalCad => {
                 if !path.is_file() {
                     self.status_toast = format!("CAD-Datei nicht gefunden: {}", path.display());
@@ -2286,7 +2314,7 @@ impl HainbuchCadApp {
                         .set_title("Baseline-Revision fuer 3D-Diff waehlen (.hcad / .step)")
                         .add_filter(
                             "CAD-Revision",
-                            &["hcad", "step", "stp", "iges", "igs", "brep"],
+                            &["hcad", "hcpart", "step", "stp", "iges", "igs", "brep"],
                         )
                         .pick_file()
                     {
@@ -2305,6 +2333,7 @@ impl HainbuchCadApp {
                                     diff.removed_volume_mm3,
                                     diff.delta_mass_grams
                                 );
+                                self.visual_diff_mesh_rev = self.ctrl.mesh_revision;
                                 self.visual_diff = Some(diff);
                                 self.center_mode = CenterMode::Viewport3D;
                             }
@@ -2506,7 +2535,18 @@ impl HainbuchCadApp {
                 let ctrl_mod = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                 let picking_plane_mode =
                     self.awaiting_sketch_plane || self.editing_sketch_plane_for.is_some();
+                let active_hole_stage = if !picking_plane_mode && self.tool != ViewportTool::Measure
+                {
+                    self.pending_cmd.as_ref().and_then(|c| c.hole_pick_stage)
+                } else {
+                    None
+                };
+                if active_hole_stage.is_some() {
+                    self.marquee_start = None;
+                    self.marquee_current = None;
+                }
                 let wants_marquee = !picking_plane_mode
+                    && active_hole_stage.is_none()
                     && self.tool == ViewportTool::Select
                     && (self.marquee_mode_active || alt_mod);
 
@@ -2659,11 +2699,6 @@ impl HainbuchCadApp {
                 let mut sketch_pick_plane: Option<PlaneTarget> = None;
                 let mut sketch_pick_face: Option<u32> = None;
                 let mut hole_cursor_badge: Option<(Pos2, String, Color32)> = None;
-                let active_hole_stage = if !picking_plane_mode && self.tool != ViewportTool::Measure {
-                    self.pending_cmd.as_ref().and_then(|c| c.hole_pick_stage)
-                } else {
-                    None
-                };
 
                 if let Some(pos) = response.hover_pos() {
                     if rect.contains(pos) && self.marquee_start.is_none() {
@@ -2751,47 +2786,144 @@ impl HainbuchCadApp {
                                     if let Some(hit) = mesh_hit {
                                         self.cursor_world_pos = Some(hit.hit_point.to_array());
                                         if let Some(fid) = hit.face_id {
-                                            if let Some(fm) =
+                                            if cap_faces.contains(&fid) {
+                                                self.selection.hover_face = 0;
+                                                hole_cursor_badge = Some((
+                                                    pos,
+                                                    crate::ui::i18n::t(
+                                                        "Schnittebene - reale Bauteilflaeche waehlen",
+                                                        "Section cap - pick a real part face",
+                                                    )
+                                                    .to_string(),
+                                                    CAD_AMBER,
+                                                ));
+                                                if response.clicked_by(egui::PointerButton::Primary)
+                                                {
+                                                    self.status_toast = crate::ui::i18n::t(
+                                                        "Virtuelle Schnittebene kann nicht gebohrt werden - bitte reale Bauteilflaeche anklicken.",
+                                                        "Cannot drill virtual section cap - please click a real part face.",
+                                                    )
+                                                    .into();
+                                                }
+                                            } else if let Some(fm) =
                                                 display_mesh.faces.iter().find(|f| f.id == fid)
                                             {
                                                 if fm.is_planar {
-                                                    self.selection.hover_face = fid;
-                                                    hole_cursor_badge = Some((
-                                                        pos,
-                                                        format!(
-                                                            "Planflaeche F{fid} - Klicken fuer Bohrung"
-                                                        ),
-                                                        CAD_GREEN,
-                                                    ));
-                                                    if response
-                                                        .clicked_by(egui::PointerButton::Primary)
-                                                    {
-                                                        let fm_cl = fm.clone();
-                                                        if let Some(ref mut cmd) = self.pending_cmd
-                                                        {
-                                                            match cmd.select_hole_face(&fm_cl) {
-                                                                Ok(msg) => {
-                                                                    self.selected_plane = None;
-                                                                    self.selection.selected_faces =
-                                                                        vec![fid];
-                                                                    self.selection
-                                                                        .selected_edges
-                                                                        .clear();
-                                                                    self.status_toast = msg;
+                                                    let resolved_face = if self.section.enabled {
+                                                        let hp = hit.hit_point.to_array();
+                                                        self.ctrl
+                                                            .mesh
+                                                            .faces
+                                                            .iter()
+                                                            .filter(|rf| rf.is_planar)
+                                                            .find(|rf| {
+                                                                let ndot = rf.normal[0]
+                                                                    * fm.normal[0]
+                                                                    + rf.normal[1] * fm.normal[1]
+                                                                    + rf.normal[2] * fm.normal[2];
+                                                                let pdist = ((hp[0]
+                                                                    - rf.centroid[0])
+                                                                    * rf.normal[0]
+                                                                    + (hp[1] - rf.centroid[1])
+                                                                        * rf.normal[1]
+                                                                    + (hp[2] - rf.centroid[2])
+                                                                        * rf.normal[2])
+                                                                    .abs();
+                                                                ndot > 0.999 && pdist < 0.35
+                                                            })
+                                                            .cloned()
+                                                            .unwrap_or_else(|| fm.clone())
+                                                    } else {
+                                                        fm.clone()
+                                                    };
+                                                    match PendingFeatureCmd::try_hole_plane_from_face(&resolved_face) {
+                                                        Ok(_) => {
+                                                            self.selection.hover_face = fid;
+                                                            let badge_txt = if crate::ui::i18n::active_language()
+                                                                == crate::ui::UiLanguage::En
+                                                            {
+                                                                format!(
+                                                                    "Planar face F{} - Click to place hole",
+                                                                    resolved_face.id
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Planflaeche F{} - Klicken fuer Bohrung",
+                                                                    resolved_face.id
+                                                                )
+                                                            };
+                                                            hole_cursor_badge = Some((
+                                                                pos,
+                                                                badge_txt,
+                                                                CAD_GREEN,
+                                                            ));
+                                                            if response.clicked_by(
+                                                                egui::PointerButton::Primary,
+                                                            ) {
+                                                                let target_fid = resolved_face.id;
+                                                                if let Some(ref mut cmd) =
+                                                                    self.pending_cmd
+                                                                {
+                                                                    match cmd.select_hole_face(
+                                                                        &resolved_face,
+                                                                    ) {
+                                                                        Ok(msg) => {
+                                                                            self.selected_plane =
+                                                                                None;
+                                                                            self.selection
+                                                                                .selected_faces =
+                                                                                vec![target_fid];
+                                                                            self.selection
+                                                                                .selected_edges
+                                                                                .clear();
+                                                                            self.status_toast = msg;
+                                                                        }
+                                                                        Err(err) => {
+                                                                            self.status_toast = err;
+                                                                        }
+                                                                    }
                                                                 }
-                                                                Err(err) => {
-                                                                    self.status_toast = err;
-                                                                }
+                                                            }
+                                                        }
+                                                        Err(tilt_err) => {
+                                                            self.selection.hover_face = 0;
+                                                            let badge_txt = if crate::ui::i18n::active_language()
+                                                                == crate::ui::UiLanguage::En
+                                                            {
+                                                                format!(
+                                                                    "F{}: compound tilt (use Sketch on Face + Cut)",
+                                                                    resolved_face.id
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "F{}: mehrachsig geneigt (Skizze auf Flaeche + Schnitt nutzen)",
+                                                                    resolved_face.id
+                                                                )
+                                                            };
+                                                            hole_cursor_badge = Some((
+                                                                pos,
+                                                                badge_txt,
+                                                                CAD_AMBER,
+                                                            ));
+                                                            if response.clicked_by(
+                                                                egui::PointerButton::Primary,
+                                                            ) {
+                                                                self.status_toast = tilt_err;
                                                             }
                                                         }
                                                     }
                                                 } else {
                                                     self.selection.hover_face = 0;
+                                                    let badge_txt = if crate::ui::i18n::active_language()
+                                                        == crate::ui::UiLanguage::En
+                                                    {
+                                                        format!("F{fid} not planar - pick a planar face")
+                                                    } else {
+                                                        format!("F{fid} nicht planar - ebene Flaeche waehlen")
+                                                    };
                                                     hole_cursor_badge = Some((
                                                         pos,
-                                                        format!(
-                                                            "F{fid} nicht planar - ebene Flaeche waehlen"
-                                                        ),
+                                                        badge_txt,
                                                         CAD_MUTED,
                                                     ));
                                                     if response
@@ -2866,7 +2998,12 @@ impl HainbuchCadApp {
                                             })
                                         };
 
-                                    self.selection.hover_face = face_id;
+                                    self.selection.hover_face =
+                                        match mesh_hit.and_then(|h| h.face_id) {
+                                            Some(hid) if face_id > 0 && hid == face_id => face_id,
+                                            Some(hid) if face_id == 0 => hid,
+                                            _ => 0,
+                                        };
                                     if let Some(wpt) = hit_world {
                                         let snapped_local = self
                                             .pending_cmd
@@ -2894,14 +3031,31 @@ impl HainbuchCadApp {
                                             cmd.hole_hover_world = Some(snapped_world);
                                         }
                                         if let Some((su, sv)) = snapped_local {
-                                            let snap_hint = if alt_mod { "0,1" } else { "0,5" };
-                                            hole_cursor_badge = Some((
-                                                pos,
-                                                format!(
-                                                    "Bohrung X: {su:.1}  Y: {sv:.1} mm ({snap_hint} mm)"
-                                                ),
-                                                HAINBUCH_RED,
-                                            ));
+                                            let unit = crate::ui::i18n::active_unit_system();
+                                            let is_en = crate::ui::i18n::active_language()
+                                                == crate::ui::UiLanguage::En;
+                                            let step_mm = if alt_mod { 0.1 } else { 0.5 };
+                                            let lbl_txt = match unit {
+                                                crate::ui::i18n::UnitSystem::Mm => {
+                                                    let snap_hint = if alt_mod { "0,1" } else { "0,5" };
+                                                    if is_en {
+                                                        format!("Hole X: {su:.1}  Y: {sv:.1} mm ({step_mm:.1} mm)")
+                                                    } else {
+                                                        format!("Bohrung X: {su:.1}  Y: {sv:.1} mm ({snap_hint} mm)")
+                                                    }
+                                                }
+                                                crate::ui::i18n::UnitSystem::Inch => {
+                                                    let xu = unit.display_from_mm(su);
+                                                    let yu = unit.display_from_mm(sv);
+                                                    let su_in = unit.display_from_mm(step_mm);
+                                                    if is_en {
+                                                        format!("Hole X: {xu:.3}  Y: {yu:.3} in ({su_in:.3} in)")
+                                                    } else {
+                                                        format!("Bohrung X: {xu:.3}  Y: {yu:.3} in ({su_in:.3} in)")
+                                                    }
+                                                }
+                                            };
+                                            hole_cursor_badge = Some((pos, lbl_txt, HAINBUCH_RED));
                                         }
                                         if response.clicked_by(egui::PointerButton::Primary) {
                                             if let Some(ref mut cmd) = self.pending_cmd {
@@ -3294,7 +3448,9 @@ impl HainbuchCadApp {
                     self.start_feature_command(cmd_ty);
                 }
                 if let Some((fid, cmd_ty)) = ctx_start_face_cmd {
-                    if !self.selection.selected_faces.contains(&fid) {
+                    if cmd_ty == PendingFeatureType::HoleWizard
+                        || !self.selection.selected_faces.contains(&fid)
+                    {
                         self.selection.selected_faces = vec![fid];
                     }
                     self.start_feature_command(cmd_ty);
@@ -3483,18 +3639,23 @@ impl HainbuchCadApp {
                 };
                 let cam_overlay_active = !cam_overlay_lines.is_empty();
 
-                let (diff_batches, effective_rev) = if let Some(ref diff) = self.visual_diff {
+                if self.visual_diff.is_some()
+                    && self.visual_diff_mesh_rev != self.ctrl.mesh_revision
+                {
+                    self.visual_diff = None;
+                }
+                let (diff_batches, diff_instanced_rev) = if let Some(ref diff) = self.visual_diff {
                     (
                         Some(std::sync::Arc::new(diff.build_gpu_batches())),
                         diff.revision,
                     )
                 } else {
-                    (None, display_rev)
+                    (None, 0)
                 };
 
                 let cb = CadViewportCallback {
                     mesh: display_mesh.clone(),
-                    revision: effective_rev,
+                    revision: display_rev,
                     ghost_mesh,
                     ghost_revision: ghost_rev,
                     ghost_color,
@@ -3505,6 +3666,7 @@ impl HainbuchCadApp {
                         .unwrap_or_else(|| self.ctrl.doc.material.base_color()),
                     vertex_colors: None,
                     instanced_batches: diff_batches,
+                    instanced_revision: diff_instanced_rev,
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,
@@ -3918,10 +4080,8 @@ impl HainbuchCadApp {
                                 }
                                 1 => {
                                     if let Some(fid) = feat_opt {
-                                        if !self.ctrl.in_transaction() {
-                                            self.ctrl
-                                                .begin_transaction("Ref-Punkt verschieben", Some(fid));
-                                        }
+                                        self.ctrl
+                                            .begin_transaction("Ref-Punkt verschieben", Some(fid));
                                         if let Some(node) = self.ctrl.doc.feature_mut(fid) {
                                             if let FeatureKind::RefPoint { position } = &mut node.kind
                                             {
@@ -3938,6 +4098,7 @@ impl HainbuchCadApp {
                                             }
                                         }
                                         self.ctrl.mark_tx_modified_and_rebuild();
+                                        self.triad_dragging_refpoint = true;
                                     }
                                 }
                                 _ => {
@@ -4690,25 +4851,45 @@ impl HainbuchCadApp {
                 let mut hole_banner_reset_face = false;
                 let mut hole_banner_commit = false;
                 let mut hole_banner_cancel = false;
-                if !picking_plane_mode {
+                if !picking_plane_mode && self.tool != ViewportTool::Measure {
                     if let Some(ref cmd) = self.pending_cmd {
                         if let Some(stage) = cmd.hole_pick_stage {
+                            let is_en =
+                                crate::ui::i18n::active_language() == crate::ui::UiLanguage::En;
+                            let unit = crate::ui::i18n::active_unit_system();
                             let (title_txt, border_col, show_ok, show_change_face) = match stage {
                                 HolePickStage::SelectFace => (
-                                    "Bohrung (Schritt 1/2): Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken"
-                                        .to_string(),
+                                    if is_en {
+                                        "Hole (Step 1/2): Click a planar target face in the 3D viewport".to_string()
+                                    } else {
+                                        "Bohrung (Schritt 1/2): Bitte zuerst eine ebene Ziel-Flaeche im 3D-Viewport anklicken".to_string()
+                                    },
                                     HAINBUCH_RED,
                                     false,
                                     false,
                                 ),
-                                HolePickStage::PlacePoint { face_id } => (
-                                    format!(
-                                        "Bohrung (Schritt 2/2): Jetzt Punkt auf Flaeche F{face_id} anklicken (Alt = 0,1 mm Raster)"
-                                    ),
-                                    CAD_BLUE,
-                                    false,
-                                    true,
-                                ),
+                                HolePickStage::PlacePoint { face_id } => {
+                                    let fine_str = match unit {
+                                        crate::ui::i18n::UnitSystem::Mm => {
+                                            if is_en { "0.1 mm" } else { "0,1 mm" }
+                                        }
+                                        crate::ui::i18n::UnitSystem::Inch => "0.004 in",
+                                    };
+                                    (
+                                        if is_en {
+                                            format!(
+                                                "Hole (Step 2/2): Click center point on face F{face_id} (Alt = {fine_str} grid)"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Bohrung (Schritt 2/2): Jetzt Punkt auf Flaeche F{face_id} anklicken (Alt = {fine_str} Raster)"
+                                            )
+                                        },
+                                        CAD_BLUE,
+                                        false,
+                                        true,
+                                    )
+                                }
                                 HolePickStage::PointPlaced { face_id } => {
                                     let (hx, hy) =
                                         if let FeatureKind::HoleWizard { x_mm, y_mm, .. } = &cmd.kind
@@ -4717,10 +4898,31 @@ impl HainbuchCadApp {
                                         } else {
                                             (0.0, 0.0)
                                         };
+                                    let xy_txt = format!(
+                                        "X = {}, Y = {}",
+                                        unit.format_length(hx),
+                                        unit.format_length(hy)
+                                    );
+                                    let target_de = if face_id > 0 {
+                                        format!("F{face_id}")
+                                    } else {
+                                        "Ebene".to_string()
+                                    };
+                                    let target_en = if face_id > 0 {
+                                        format!("F{face_id}")
+                                    } else {
+                                        "plane".to_string()
+                                    };
                                     (
-                                        format!(
-                                            "Bohrung auf F{face_id} gesetzt (X = {hx:.1} mm, Y = {hy:.1} mm) - Klick auf Flaeche versetzt"
-                                        ),
+                                        if is_en {
+                                            format!(
+                                                "Hole placed on {target_en} ({xy_txt}) - click face to reposition"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Bohrung auf {target_de} gesetzt ({xy_txt}) - Klick auf Flaeche versetzt"
+                                            )
+                                        },
                                         CAD_GREEN,
                                         true,
                                         true,
@@ -5295,7 +5497,7 @@ impl HainbuchCadApp {
             }
             let cur_file = self.ctrl.current_file.clone();
             let cur_proj = self.ctrl.current_project_file.clone();
-            let had_unsaved = self.ctrl.dirty || self.ctrl.in_transaction();
+            let had_unsaved = self.ctrl.dirty || self.ctrl.has_modified_transaction();
             self.ctrl
                 .replace_document_live_sync(env.doc, cur_file, cur_proj);
             self.cleanup_project_temp_dir();
@@ -5328,9 +5530,16 @@ impl eframe::App for HainbuchCadApp {
         crate::ui::i18n::set_active_unit_system(self.panels.unit_system);
         crate::ui::i18n::set_active_language(self.panels.ui_lang);
 
+        if self.triad_dragging_refpoint && !ctx.input(|i| i.pointer.any_down()) {
+            self.triad_dragging_refpoint = false;
+            self.ctrl.commit_transaction();
+        }
+
         // Intercept window close when there are unsaved changes (crash-safe confirmation)
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.ctrl.dirty && !self.allow_close_without_save {
+            if (self.ctrl.dirty || self.ctrl.has_modified_transaction())
+                && !self.allow_close_without_save
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.show_unsaved_close_confirm = true;
             } else {
@@ -5766,6 +5975,7 @@ impl eframe::App for HainbuchCadApp {
                 self.task_pane.pdm_status = inspect_pdm_for_file(&target, 25);
             }
             TaskPaneAction::PdmSaveRevision { message, tag } => {
+                self.ctrl.commit_transaction();
                 if let Some(ref path) = self.ctrl.current_file {
                     if let Err(e) = self.ctrl.doc.save_to_file(path) {
                         self.status_toast = format!("Speichern fehlgeschlagen: {e}");
@@ -5814,6 +6024,7 @@ impl eframe::App for HainbuchCadApp {
                                         "3D-Diff vs. Git {label}: +{:.0} mm3 / -{:.0} mm3",
                                         diff.added_volume_mm3, diff.removed_volume_mm3
                                     );
+                                    self.visual_diff_mesh_rev = self.ctrl.mesh_revision;
                                     self.visual_diff = Some(diff);
                                     self.center_mode = CenterMode::Viewport3D;
                                 }
@@ -6283,7 +6494,9 @@ impl eframe::App for HainbuchCadApp {
         }
 
         // Publish committed GUI edits back to the live sync bridge so hainbuch-mcp stays in sync
-        if self.ctrl.mesh_revision != self.last_published_mesh_rev && !self.ctrl.in_transaction() {
+        if self.ctrl.mesh_revision != self.last_published_mesh_rev
+            && !self.ctrl.has_modified_transaction()
+        {
             self.last_published_mesh_rev = self.ctrl.mesh_revision;
             self.live_sync.publish_gui("gui_edit", &self.ctrl.doc);
         }

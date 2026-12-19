@@ -110,8 +110,7 @@ pub fn compute_visual_3d_solid_diff(
         .map(|s| Arc::new(s.tessellate(0.25, 0.3)));
     let unchanged_mesh = unchanged_solid
         .filter(|s| s.mass_properties().volume_mm3 > 1e-3)
-        .map(|s| Arc::new(s.tessellate(0.25, 0.3)))
-        .or_else(|| Some(Arc::new(current.tessellate(0.25, 0.3))));
+        .map(|s| Arc::new(s.tessellate(0.25, 0.3)));
 
     let delta_vol = mp_cur.volume_mm3 - mp_base.volume_mm3;
     let delta_mass_g = (delta_vol / 1000.0) * density_g_cm3;
@@ -153,7 +152,7 @@ pub fn compute_visual_3d_diff_from_path(
         .unwrap_or("Baseline")
         .to_string();
 
-    if ext == "hcad" || ext == "json" {
+    if matches!(ext.as_str(), "hcad" | "hcpart" | "json") {
         let base_doc = PartDocument::load_from_file(baseline_path)
             .map_err(|e| format!("Baseline .hcad Ladefehler: {e}"))?;
         let base_out = base_doc.rebuild(0.25);

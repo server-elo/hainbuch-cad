@@ -1423,3 +1423,164 @@ fn offset_section_and_broken_view_render_across_svg_pdf_and_dxf() {
     let dxf = export_drawing_dxf(&drw);
     assert!(dxf.contains("STUFENSCHNITT B-B") && dxf.contains("BRUCHANSICHT"));
 }
+
+#[test]
+fn weld_symbol_and_balloon_edits_invalidate_approval_and_step_ap242_sanitizes_comment_close() {
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().unwrap();
+    let mut cfg = DrawingDocument::for_part(&doc);
+    let drw0 = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg,
+    );
+    let fp = drw0.model_fingerprint.clone();
+
+    cfg.approve_for_manufacturing(
+        "Dr. Pruefer",
+        "2026-12-19",
+        "Freigabe Serie",
+        DrawingApprovalChecklist {
+            dimensions_verified: true,
+            tolerances_verified: true,
+            material_verified: true,
+        },
+        &fp,
+    )
+    .expect("approve drawing");
+    assert!(cfg.is_approved_for_state(&fp));
+
+    // BUG-03: Adding/modifying a weld symbol MUST invalidate manufacturing approval!
+    let mut cfg_weld = cfg.clone();
+    cfg_weld.weld_symbols.push(WeldSymbolCallout {
+        kind: WeldSymbolKind::Fillet,
+        size_mm: 4.0,
+        size_prefix: "a".into(),
+        length_mm: Some(50.0),
+        all_around: false,
+        field_weld: false,
+        other_side: false,
+        process_iso4063: "135".into(),
+        arrow_x_mm: 80.0,
+        arrow_y_mm: 80.0,
+        ref_x_mm: 95.0,
+        ref_y_mm: 95.0,
+    });
+    assert!(
+        !cfg_weld.is_approved_for_state(&fp),
+        "Adding a weld symbol must invalidate drawing approval"
+    );
+    let drw_weld = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_weld,
+    );
+    assert!(!drw_weld.approval_valid);
+
+    // Modifying balloons MUST also invalidate manufacturing approval!
+    let mut cfg_bal = cfg.clone();
+    cfg_bal.balloons.push(BalloonCallout {
+        item_no: 2,
+        target_x_mm: 50.0,
+        target_y_mm: 60.0,
+        balloon_x_mm: 65.0,
+        balloon_y_mm: 75.0,
+    });
+    assert!(
+        !cfg_bal.is_approved_for_state(&fp),
+        "Adding/editing a BOM balloon must invalidate drawing approval"
+    );
+
+    // STEP AP242 `*/` comment-injection sanitization
+    let mut cfg_inj = DrawingDocument::for_part(&doc);
+    cfg_inj.title = "Flansch */ END-ISO-10303-21; /*".into();
+    let drw_inj = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg_inj,
+    );
+    let step_path = std::env::temp_dir().join(format!(
+        "hainbuch_ap242_sanitize_{}.step",
+        std::process::id()
+    ));
+    export_step_ap242_with_pmi(solid, &drw_inj, &step_path).expect("export AP242");
+    let step_txt = std::fs::read_to_string(&step_path).expect("read step");
+    let _ = std::fs::remove_file(&step_path);
+    let _ = std::fs::remove_file(step_path.with_extension("pmi.json"));
+    let pmi_block = step_txt
+        .split("/* HAINBUCH_CAD_STEP_AP242_PMI_BEGIN")
+        .nth(1)
+        .expect("PMI block");
+    let (inside_comment, _) = pmi_block.split_once("*/").expect("closing */");
+    assert!(
+        inside_comment.contains("HAINBUCH_CAD_STEP_AP242_PMI_END"),
+        "Premature '*/' inside title must be sanitized so comment stays open until PMI_END"
+    );
+}
+
+#[test]
+fn left_view_projection_sign_and_dxf_declared_layers_match_entities() {
+    let doc = PartDocument::sample_hainbuch_flange();
+    let out = doc.rebuild(0.25);
+    let solid = out.solid.as_ref().unwrap();
+    let mut cfg = DrawingDocument::for_part(&doc);
+    cfg.show_centerlines = true;
+    cfg.weld_symbols.push(WeldSymbolCallout {
+        kind: WeldSymbolKind::Fillet,
+        size_mm: 3.0,
+        size_prefix: "a".into(),
+        length_mm: None,
+        all_around: true,
+        field_weld: false,
+        other_side: false,
+        process_iso4063: "141".into(),
+        arrow_x_mm: 70.0,
+        arrow_y_mm: 70.0,
+        ref_x_mm: 85.0,
+        ref_y_mm: 85.0,
+    });
+    let drw = generate_drawing(
+        &doc,
+        solid,
+        &out.mesh,
+        &out.mass_props,
+        out.mass_grams,
+        &cfg,
+    );
+    let left_view = drw
+        .views
+        .iter()
+        .find(|v| v.name == "left")
+        .expect("left view");
+
+    // BUG-07a: In OCCT project_hlr([-1,0,0], [0,1,0]), xdir = up x zdir = [0, 0, +1], so +Z maps to larger sheet X!
+    let s_pos_z = project_model_pt_to_view_sheet(left_view, [0.0, 5.0, 25.0]).unwrap();
+    let s_neg_z = project_model_pt_to_view_sheet(left_view, [0.0, 5.0, -25.0]).unwrap();
+    assert!(
+        s_pos_z[0] > s_neg_z[0],
+        "Left view must project +Z to larger sheet X matching OCCT HLR, got pos={:.2} vs neg={:.2}",
+        s_pos_z[0],
+        s_neg_z[0]
+    );
+
+    // BUG-07d: DXF TABLES -> LAYER must declare both CENTERLINES and WELDS layers
+    let dxf = export_drawing_dxf(&drw);
+    let tables_sec = dxf
+        .split("0\nSECTION\n2\nTABLES\n")
+        .nth(1)
+        .and_then(|s| s.split("0\nENDSEC\n").next())
+        .expect("DXF TABLES section");
+    assert!(tables_sec.contains("0\nTABLE\n2\nLAYER\n70\n17\n"));
+    assert!(tables_sec.contains("0\nLAYER\n2\nCENTERLINES\n"));
+    assert!(tables_sec.contains("0\nLAYER\n2\nWELDS\n"));
+}

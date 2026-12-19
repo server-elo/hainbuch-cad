@@ -546,16 +546,17 @@ pub fn ui_assembly(
             {
                 need_gpu_rebuild = true;
             }
-            if ui
-                .add(
-                    egui::DragValue::new(&mut state.lod_distance_mm)
-                        .prefix("LOD > ")
-                        .suffix(" mm")
-                        .speed(25.0)
-                        .range(0.0..=50_000.0),
-                )
-                .changed()
+            let mut lod_mm = state.lod_distance_mm as f64;
+            if crate::ui::i18n::drag_length_mm_prefixed(
+                ui,
+                &mut lod_mm,
+                "LOD > ",
+                25.0,
+                0.0..=50_000.0,
+            )
+            .changed()
             {
+                state.lod_distance_mm = lod_mm as f32;
                 need_gpu_rebuild = true;
             }
             if !out.in_context_resolved.is_empty() {
@@ -713,10 +714,31 @@ pub fn ui_assembly(
                 cols[0].separator();
                 cols[0].strong(format!("Position / Drehung: #{} {}", comp.id, comp.name));
                 cols[0].horizontal(|ui| {
-                    ui.label("Pos (mm):");
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.translation_mm[0]).prefix("X ").speed(1.0)).changed();
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.translation_mm[1]).prefix("Y ").speed(1.0)).changed();
-                    comp_changed |= ui.add(egui::DragValue::new(&mut comp.translation_mm[2]).prefix("Z ").speed(1.0)).changed();
+                    ui.label("Pos:");
+                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut comp.translation_mm[0],
+                        "X ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    )
+                    .changed();
+                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut comp.translation_mm[1],
+                        "Y ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    )
+                    .changed();
+                    comp_changed |= crate::ui::i18n::drag_length_mm_prefixed(
+                        ui,
+                        &mut comp.translation_mm[2],
+                        "Z ",
+                        1.0,
+                        -10_000.0..=10_000.0,
+                    )
+                    .changed();
                 });
                 cols[0].horizontal(|ui| {
                     ui.label("Rot (°):");
@@ -1302,11 +1324,12 @@ pub fn ui_assembly(
                         .prefix("x")
                         .speed(0.05),
                 );
-                ui.add(
-                    egui::DragValue::new(&mut state.link_offset_mm)
-                        .prefix("+")
-                        .suffix(" mm")
-                        .speed(0.5),
+                crate::ui::i18n::drag_length_mm_prefixed(
+                    ui,
+                    &mut state.link_offset_mm,
+                    "+",
+                    0.5,
+                    -5000.0..=5000.0,
                 );
                 if ui.small_button("+ Link").clicked()
                     && state.link_src_comp != state.link_tgt_comp
@@ -1755,6 +1778,7 @@ fn draw_assembly_3d_preview(
         base_color: [0.65, 0.70, 0.76],
         vertex_colors: None,
         instanced_batches: Some(gpu_instanced_batches),
+        instanced_revision: gpu_revision,
         cap_color: [0.82, 0.20, 0.22],
         display_mode,
         show_grid,

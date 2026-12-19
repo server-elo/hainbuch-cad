@@ -60,8 +60,9 @@ Section "Hainbuch CAD (Kernprogramm)" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\HainbuchCAD" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Windows file associations (.hcad, .hcasm, .hcdrw, .hcproj)
+  ; Windows file associations (.hcad, .hcpart, .hcasm, .hcdrw, .hcproj)
   WriteRegStr HKLM "Software\Classes\.hcad" "" "HainbuchCAD.Document"
+  WriteRegStr HKLM "Software\Classes\.hcpart" "" "HainbuchCAD.Document"
   WriteRegStr HKLM "Software\Classes\.hcasm" "" "HainbuchCAD.Document"
   WriteRegStr HKLM "Software\Classes\.hcdrw" "" "HainbuchCAD.Document"
   WriteRegStr HKLM "Software\Classes\.hcproj" "" "HainbuchCAD.Document"
@@ -101,6 +102,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\Classes\.hcad"
+  DeleteRegKey HKLM "Software\Classes\.hcpart"
   DeleteRegKey HKLM "Software\Classes\.hcasm"
   DeleteRegKey HKLM "Software\Classes\.hcdrw"
   DeleteRegKey HKLM "Software\Classes\.hcproj"

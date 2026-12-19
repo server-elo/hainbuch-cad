@@ -121,15 +121,29 @@ fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
 }
 
 fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
-    // Hash strictly the geometry-determining state so identical parts with different document names
-    // or display materials share both the OCCT B-Rep cache and 1-draw-call GPU instancing batches.
-    let mut bytes = serde_json::to_vec(&(
+    // Hash strictly the geometry-determining state (including TNP face/edge bindings and using
+    // canonical map-sorted + NaN/Inf-preserving serialization) so identical parts with different
+    // document names or display materials share the B-Rep cache & GPU instancing batches, while
+    // distinct TNP bindings or non-finite parameters never collide.
+    let mut tnp_faces: Vec<(&crate::FeatureId, &Vec<crate::tnp::TnpFaceKey>)> =
+        part.tnp_face_refs.iter().collect();
+    tnp_faces.sort_by_key(|(fid, _)| **fid);
+    let mut tnp_edges: Vec<(&crate::FeatureId, &Vec<crate::tnp::TnpEdgeKey>)> =
+        part.tnp_edge_refs.iter().collect();
+    tnp_edges.sort_by_key(|(fid, _)| **fid);
+
+    let val = crate::cache::canonical_serde::to_canonical_value(&(
         &part.features,
         &part.parameters,
         &part.parameter_bindings,
         part.rollback_count,
+        tnp_faces,
+        tnp_edges,
     ))
     .ok()?;
+    let mut canonical = String::with_capacity(512);
+    crate::cache::write_canonical_json(&val, &mut canonical);
+    let mut bytes = canonical.into_bytes();
     // Mix external file metadata for any unsuppressed ImportedStep features so modifying an
     // external STEP file on disk immediately invalidates cached EmbeddedPart solids!
     for feat in &part.features {
@@ -890,9 +904,10 @@ impl AssemblyBuildOutput {
         let robot_name = sanitize_urdf_ident(&asm.name, "hainbuch_robot");
         let n_links = self.components.len().min(self.component_parts.len());
 
-        // Assign unique sanitized link names per component ID
+        // Assign unique sanitized link names and solved world poses per component ID
         let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut comp_id_to_link: HashMap<ComponentId, String> = HashMap::new();
+        let mut comp_pose_map: HashMap<ComponentId, ([f64; 3], Quat)> = HashMap::new();
         let mut link_names: Vec<String> = Vec::with_capacity(n_links);
         for comp in self.components.iter().take(n_links) {
             let base = sanitize_urdf_ident(&comp.name, &format!("link_{}", comp.id));
@@ -903,7 +918,178 @@ impl AssemblyBuildOutput {
                 suffix += 1;
             }
             comp_id_to_link.insert(comp.id, candidate.clone());
+            comp_pose_map.insert(
+                comp.id,
+                (
+                    comp.translation_mm,
+                    Quat::from_euler_xyz_deg(comp.rotation_deg),
+                ),
+            );
             link_names.push(candidate);
+        }
+
+        // Build a valid connected kinematic tree FIRST so every link frame origin sits at its
+        // true 3D joint pivot in meters and off-origin revolute/prismatic joints rotate/translate
+        // around their solved world anchor rather than orbiting (0, 0, 0).
+        let root_id = asm
+            .components
+            .iter()
+            .find(|c| !c.suppressed && c.fixed && comp_id_to_link.contains_key(&c.id))
+            .map(|c| c.id)
+            .unwrap_or(self.components[0].id);
+        let mut connected: std::collections::HashSet<ComponentId> =
+            std::collections::HashSet::new();
+        connected.insert(root_id);
+        let mut link_origin_m: HashMap<ComponentId, [f64; 3]> = HashMap::new();
+        link_origin_m.insert(root_id, [0.0, 0.0, 0.0]);
+
+        struct PlannedUrdfJoint {
+            name: String,
+            jtype: &'static str,
+            parent_link: String,
+            child_link: String,
+            origin_xyz_m: [f64; 3],
+            axis_opt: Option<[f64; 3]>,
+            limits_opt: Option<(f64, f64)>,
+        }
+        let mut planned_joints: Vec<PlannedUrdfJoint> = Vec::new();
+        let mut joint_count = 0usize;
+
+        // Pass 1: translate kinematic mates into tree edges whenever one endpoint is connected
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for mate in &asm.mates {
+                if mate.suppressed {
+                    continue;
+                }
+                let a_in = connected.contains(&mate.comp_a);
+                let b_in = connected.contains(&mate.comp_b);
+                if a_in == b_in {
+                    continue;
+                }
+                let (parent_id, child_id, child_is_b) = if a_in {
+                    (mate.comp_a, mate.comp_b, true)
+                } else {
+                    (mate.comp_b, mate.comp_a, false)
+                };
+                let (Some(parent_link), Some(child_link)) = (
+                    comp_id_to_link.get(&parent_id).cloned(),
+                    comp_id_to_link.get(&child_id).cloned(),
+                ) else {
+                    continue;
+                };
+                connected.insert(child_id);
+                progress = true;
+                joint_count += 1;
+
+                let default_axis = match &mate.kind {
+                    MateKind::Rigid { .. } => [0.0, 1.0, 0.0],
+                    MateKind::Coincident { axis, .. }
+                    | MateKind::Concentric { axis }
+                    | MateKind::Distance { axis, .. }
+                    | MateKind::Revolute { axis, .. }
+                    | MateKind::Slider { axis, .. }
+                    | MateKind::Parallel { axis }
+                    | MateKind::Perpendicular { axis }
+                    | MateKind::Angle { axis, .. }
+                    | MateKind::LimitDistance { axis, .. }
+                    | MateKind::GearRatio { axis, .. } => axis.unit_vec(),
+                };
+                let (parent_anc, child_anc) = if child_is_b {
+                    (
+                        mate.anchor_a
+                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
+                        mate.anchor_b
+                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
+                    )
+                } else {
+                    (
+                        mate.anchor_b
+                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
+                        mate.anchor_a
+                            .unwrap_or_else(|| MateAnchor::new([0.0; 3], default_axis)),
+                    )
+                };
+                let (_, parent_q) = comp_pose_map
+                    .get(&parent_id)
+                    .copied()
+                    .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                let (child_t_mm, child_q) = comp_pose_map
+                    .get(&child_id)
+                    .copied()
+                    .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                let pivot_mm = v3_add(child_t_mm, child_q.rot_vec(child_anc.origin_mm));
+                let world_axis = v3_norm(parent_q.rot_vec(parent_anc.axis));
+                let child_orig_m = [pivot_mm[0] * 1e-3, pivot_mm[1] * 1e-3, pivot_mm[2] * 1e-3];
+                let parent_orig_m = link_origin_m.get(&parent_id).copied().unwrap_or([0.0; 3]);
+                link_origin_m.insert(child_id, child_orig_m);
+                let rel_orig_m = [
+                    child_orig_m[0] - parent_orig_m[0],
+                    child_orig_m[1] - parent_orig_m[1],
+                    child_orig_m[2] - parent_orig_m[2],
+                ];
+
+                let jname = sanitize_urdf_ident(&mate.name, &format!("joint_{joint_count}"));
+                let jname = format!("{jname}_{joint_count}");
+                let (jtype, axis_opt, limits_opt) = match &mate.kind {
+                    MateKind::Revolute { .. } => (
+                        "revolute",
+                        Some(world_axis),
+                        Some((-std::f64::consts::PI, std::f64::consts::PI)),
+                    ),
+                    MateKind::Slider { .. } => ("prismatic", Some(world_axis), Some((-0.25, 0.25))),
+                    MateKind::LimitDistance { min_mm, max_mm, .. } => (
+                        "prismatic",
+                        Some(world_axis),
+                        Some((min_mm * 1e-3, max_mm * 1e-3)),
+                    ),
+                    _ => ("fixed", None, None),
+                };
+                planned_joints.push(PlannedUrdfJoint {
+                    name: jname,
+                    jtype,
+                    parent_link,
+                    child_link,
+                    origin_xyz_m: rel_orig_m,
+                    axis_opt,
+                    limits_opt,
+                });
+            }
+        }
+
+        // Pass 2: attach any remaining unmated/pattern links via fixed joints to root_link
+        let root_link = comp_id_to_link[&root_id].clone();
+        let root_orig_m = link_origin_m.get(&root_id).copied().unwrap_or([0.0; 3]);
+        for i in 0..n_links {
+            let cid = self.components[i].id;
+            if connected.insert(cid) {
+                joint_count += 1;
+                let (child_t_mm, _) = comp_pose_map
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(([0.0; 3], Quat::IDENTITY));
+                let child_orig_m = [
+                    child_t_mm[0] * 1e-3,
+                    child_t_mm[1] * 1e-3,
+                    child_t_mm[2] * 1e-3,
+                ];
+                link_origin_m.insert(cid, child_orig_m);
+                let child_link = link_names[i].clone();
+                planned_joints.push(PlannedUrdfJoint {
+                    name: format!("fixed_{child_link}_{joint_count}"),
+                    jtype: "fixed",
+                    parent_link: root_link.clone(),
+                    child_link,
+                    origin_xyz_m: [
+                        child_orig_m[0] - root_orig_m[0],
+                        child_orig_m[1] - root_orig_m[1],
+                        child_orig_m[2] - root_orig_m[2],
+                    ],
+                    axis_opt: None,
+                    limits_opt: None,
+                });
+            }
         }
 
         let mut xml = String::with_capacity(n_links * 1024);
@@ -916,6 +1102,9 @@ impl AssemblyBuildOutput {
         let mut mesh_files = Vec::with_capacity(n_links);
         let mut total_mass_kg = 0.0_f64;
 
+        let clean_u = |v: f64| if v.abs() < 5e-7 { 0.0 } else { v };
+        let clean_v3 = |a: [f64; 3]| [clean_u(a[0]), clean_u(a[1]), clean_u(a[2])];
+
         for (i, comp) in self.components.iter().take(n_links).enumerate() {
             let part = &self.component_parts[i];
             let link_name = &link_names[i];
@@ -926,14 +1115,16 @@ impl AssemblyBuildOutput {
                 .map_err(|e| format!("Failed to export URDF STL for '{link_name}': {e}"))?;
             mesh_files.push(stl_abs.to_string_lossy().to_string());
 
+            let lo_m = link_origin_m.get(&comp.id).copied().unwrap_or([0.0; 3]);
             let mp = part.solid.mass_properties();
             let mass_kg = (comp.mass_grams * 1e-3).max(1e-6);
             total_mass_kg += mass_kg;
-            let cog_m = [
-                mp.center_of_mass[0] * 1e-3,
-                mp.center_of_mass[1] * 1e-3,
-                mp.center_of_mass[2] * 1e-3,
-            ];
+            let cog_rel_m = clean_v3([
+                mp.center_of_mass[0] * 1e-3 - lo_m[0],
+                mp.center_of_mass[1] * 1e-3 - lo_m[1],
+                mp.center_of_mass[2] * 1e-3 - lo_m[2],
+            ]);
+            let mesh_off_m = clean_v3([-lo_m[0], -lo_m[1], -lo_m[2]]);
             let dx = ((mp.bbox_max[0] - mp.bbox_min[0]).abs() * 1e-3).max(1e-3);
             let dy = ((mp.bbox_max[1] - mp.bbox_min[1]).abs() * 1e-3).max(1e-3);
             let dz = ((mp.bbox_max[2] - mp.bbox_min[2]).abs() * 1e-3).max(1e-3);
@@ -951,7 +1142,7 @@ impl AssemblyBuildOutput {
                  \x20\x20\x20\x20\x20\x20<inertia ixx=\"{:.8e}\" ixy=\"0\" ixz=\"0\" iyy=\"{:.8e}\" iyz=\"0\" izz=\"{:.8e}\"/>\n\
                  \x20\x20\x20\x20</inertial>\n\
                  \x20\x20\x20\x20<visual>\n\
-                 \x20\x20\x20\x20\x20\x20<origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n\
+                 \x20\x20\x20\x20\x20\x20<origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>\n\
                  \x20\x20\x20\x20\x20\x20<geometry>\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20<mesh filename=\"{rel_mesh_uri}\" scale=\"0.001 0.001 0.001\"/>\n\
                  \x20\x20\x20\x20\x20\x20</geometry>\n\
@@ -960,115 +1151,50 @@ impl AssemblyBuildOutput {
                  \x20\x20\x20\x20\x20\x20</material>\n\
                  \x20\x20\x20\x20</visual>\n\
                  \x20\x20\x20\x20<collision>\n\
-                 \x20\x20\x20\x20\x20\x20<origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n\
+                 \x20\x20\x20\x20\x20\x20<origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>\n\
                  \x20\x20\x20\x20\x20\x20<geometry>\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20<mesh filename=\"{rel_mesh_uri}\" scale=\"0.001 0.001 0.001\"/>\n\
                  \x20\x20\x20\x20\x20\x20</geometry>\n\
                  \x20\x20\x20\x20</collision>\n\
                  \x20\x20</link>\n",
-                cog_m[0], cog_m[1], cog_m[2], mass_kg, ixx, iyy, izz,
+                cog_rel_m[0],
+                cog_rel_m[1],
+                cog_rel_m[2],
+                mass_kg,
+                ixx,
+                iyy,
+                izz,
+                mesh_off_m[0],
+                mesh_off_m[1],
+                mesh_off_m[2],
+                mesh_off_m[0],
+                mesh_off_m[1],
+                mesh_off_m[2],
             ));
         }
 
-        // Build a valid connected kinematic tree rooted at the first fixed component (or link 0)
-        let root_id = asm
-            .components
-            .iter()
-            .find(|c| !c.suppressed && c.fixed && comp_id_to_link.contains_key(&c.id))
-            .map(|c| c.id)
-            .unwrap_or(self.components[0].id);
-        let mut connected: std::collections::HashSet<ComponentId> =
-            std::collections::HashSet::new();
-        connected.insert(root_id);
-
-        let mut joint_count = 0usize;
-        // Pass 1: translate kinematic mates into tree edges whenever one endpoint is connected
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for mate in &asm.mates {
-                if mate.suppressed {
-                    continue;
-                }
-                let a_in = connected.contains(&mate.comp_a);
-                let b_in = connected.contains(&mate.comp_b);
-                if a_in == b_in {
-                    continue;
-                }
-                let (parent_id, child_id) = if a_in {
-                    (mate.comp_a, mate.comp_b)
-                } else {
-                    (mate.comp_b, mate.comp_a)
-                };
-                let (Some(parent_link), Some(child_link)) = (
-                    comp_id_to_link.get(&parent_id),
-                    comp_id_to_link.get(&child_id),
-                ) else {
-                    continue;
-                };
-                connected.insert(child_id);
-                progress = true;
-                joint_count += 1;
-
-                let jname = sanitize_urdf_ident(&mate.name, &format!("joint_{joint_count}"));
-                let jname = format!("{jname}_{joint_count}");
-                let (jtype, axis_opt, limits_opt) = match &mate.kind {
-                    MateKind::Revolute { axis, .. } => (
-                        "revolute",
-                        Some(axis.unit_vec()),
-                        Some((-std::f64::consts::PI, std::f64::consts::PI)),
-                    ),
-                    MateKind::Slider { axis, .. } => {
-                        ("prismatic", Some(axis.unit_vec()), Some((-0.25, 0.25)))
-                    }
-                    MateKind::LimitDistance {
-                        axis,
-                        min_mm,
-                        max_mm,
-                    } => (
-                        "prismatic",
-                        Some(axis.unit_vec()),
-                        Some((min_mm * 1e-3, max_mm * 1e-3)),
-                    ),
-                    _ => ("fixed", None, None),
-                };
-
+        for pj in &planned_joints {
+            let orig = clean_v3(pj.origin_xyz_m);
+            xml.push_str(&format!(
+                "  <joint name=\"{}\" type=\"{}\">\n\
+                 \x20\x20\x20\x20<parent link=\"{}\"/>\n\
+                 \x20\x20\x20\x20<child link=\"{}\"/>\n\
+                 \x20\x20\x20\x20<origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>\n",
+                pj.name, pj.jtype, pj.parent_link, pj.child_link, orig[0], orig[1], orig[2],
+            ));
+            if let Some(ax_raw) = pj.axis_opt {
+                let ax = clean_v3(ax_raw);
                 xml.push_str(&format!(
-                    "  <joint name=\"{jname}\" type=\"{jtype}\">\n\
-                     \x20\x20\x20\x20<parent link=\"{parent_link}\"/>\n\
-                     \x20\x20\x20\x20<child link=\"{child_link}\"/>\n\
-                     \x20\x20\x20\x20<origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n"
-                ));
-                if let Some(ax) = axis_opt {
-                    xml.push_str(&format!(
-                        "    <axis xyz=\"{:.6} {:.6} {:.6}\"/>\n",
-                        ax[0], ax[1], ax[2]
-                    ));
-                }
-                if let Some((lo, hi)) = limits_opt {
-                    xml.push_str(&format!(
-                        "    <limit lower=\"{lo:.6}\" upper=\"{hi:.6}\" effort=\"100.0\" velocity=\"2.0\"/>\n"
-                    ));
-                }
-                xml.push_str("  </joint>\n");
-            }
-        }
-
-        // Pass 2: attach any remaining unmated/pattern links via fixed joints to root_link
-        let root_link = comp_id_to_link[&root_id].clone();
-        for i in 0..n_links {
-            let cid = self.components[i].id;
-            if connected.insert(cid) {
-                joint_count += 1;
-                let child_link = &link_names[i];
-                xml.push_str(&format!(
-                    "  <joint name=\"fixed_{child_link}_{joint_count}\" type=\"fixed\">\n\
-                     \x20\x20\x20\x20<parent link=\"{root_link}\"/>\n\
-                     \x20\x20\x20\x20<child link=\"{child_link}\"/>\n\
-                     \x20\x20\x20\x20<origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n\
-                     \x20\x20</joint>\n"
+                    "    <axis xyz=\"{:.6} {:.6} {:.6}\"/>\n",
+                    ax[0], ax[1], ax[2]
                 ));
             }
+            if let Some((lo, hi)) = pj.limits_opt {
+                xml.push_str(&format!(
+                    "    <limit lower=\"{lo:.6}\" upper=\"{hi:.6}\" effort=\"100.0\" velocity=\"2.0\"/>\n"
+                ));
+            }
+            xml.push_str("  </joint>\n");
         }
 
         xml.push_str("</robot>\n");
@@ -1084,6 +1210,17 @@ impl AssemblyBuildOutput {
             mesh_files,
         })
     }
+}
+
+struct SolvedKinematics {
+    pos: HashMap<ComponentId, [f64; 3]>,
+    rot: HashMap<ComponentId, [f64; 3]>,
+    solve_status: AssemblySolveStatus,
+    total_remaining_dof: usize,
+    dof_status: HashMap<ComponentId, ComponentDofStatus>,
+    mate_diagnostics: Vec<MateDiagnostic>,
+    mate_residual_mm: f64,
+    mate_angular_residual_deg: f64,
 }
 
 impl AssemblyDocument {
@@ -1506,6 +1643,31 @@ impl AssemblyDocument {
                 )));
             }
         }
+        for feat in &self.assembly_features {
+            match feat {
+                AssemblyFeature::CutHole {
+                    name,
+                    origin,
+                    axis_dir,
+                    diameter_mm,
+                    depth_mm,
+                    ..
+                } => {
+                    if !origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !diameter_mm.is_finite()
+                        || *diameter_mm <= 0.1
+                        || !depth_mm.is_finite()
+                        || *depth_mm <= 0.1
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Baugruppen-Feature '{name}': ungültige Bohrungsparameter oder Null-Achse."
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1735,6 +1897,31 @@ impl AssemblyDocument {
                 )));
             }
         }
+        for feat in &self.assembly_features {
+            match feat {
+                AssemblyFeature::CutHole {
+                    name,
+                    origin,
+                    axis_dir,
+                    diameter_mm,
+                    depth_mm,
+                    ..
+                } => {
+                    if !origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !diameter_mm.is_finite()
+                        || *diameter_mm <= 0.1
+                        || !depth_mm.is_finite()
+                        || *depth_mm <= 0.1
+                    {
+                        return Err(CoreError::InvalidDocument(format!(
+                            "Baugruppen-Feature '{name}': ungültige Bohrungsparameter oder Null-Achse."
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1951,30 +2138,13 @@ impl AssemblyDocument {
         asm
     }
 
-    pub fn solve_and_build(&self, linear_deflection: f64) -> AssemblyBuildOutput {
-        let t0 = Instant::now();
-        let mut diagnostics = Vec::new();
-
-        // 0a. Top-Down In-Context Assembly Reference propagation (topological order + cycle detection)
-        let mut working_asm_owned: Option<AssemblyDocument> = None;
-        let in_context_resolved = if !self.in_context_links.is_empty() {
-            let mut cloned = self.clone();
-            let resolved =
-                resolve_in_context_links(&mut cloned, linear_deflection, &mut diagnostics);
-            working_asm_owned = Some(cloned);
-            resolved
-        } else {
-            Vec::new()
-        };
-        let active_asm: &AssemblyDocument = working_asm_owned.as_ref().unwrap_or(self);
-
-        // 0b. Flatten flexible SubAssemblies into the parent solver so internal sub-assembly
-        // components & mates keep their true internal DOF inside the parent assembly.
-        let flattened = flatten_assembly_for_solve(active_asm);
+    fn solve_flattened_kinematics(
+        &self,
+        flattened: &FlattenedAssembly<'_>,
+        diagnostics: &mut Vec<String>,
+    ) -> SolvedKinematics {
         let solved_comps = &flattened.components;
         let solved_mates = &flattened.mates;
-
-        // 1. Build 6-DOF SE(3) pose state (translation + unit quaternion) for all active components
         let mut pos: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut rot: HashMap<ComponentId, [f64; 3]> = HashMap::new();
         let mut active_ids: std::collections::HashSet<ComponentId> =
@@ -2580,6 +2750,49 @@ impl AssemblyDocument {
                 });
             }
         }
+        SolvedKinematics {
+            pos,
+            rot,
+            solve_status,
+            total_remaining_dof,
+            dof_status,
+            mate_diagnostics,
+            mate_residual_mm,
+            mate_angular_residual_deg,
+        }
+    }
+
+    pub fn solve_and_build(&self, linear_deflection: f64) -> AssemblyBuildOutput {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+
+        // 0a. Top-Down In-Context Assembly Reference propagation (topological order + cycle detection)
+        let mut working_asm_owned: Option<AssemblyDocument> = None;
+        let in_context_resolved = if !self.in_context_links.is_empty() {
+            let mut cloned = self.clone();
+            let resolved =
+                resolve_in_context_links(&mut cloned, linear_deflection, &mut diagnostics);
+            working_asm_owned = Some(cloned);
+            resolved
+        } else {
+            Vec::new()
+        };
+        let active_asm: &AssemblyDocument = working_asm_owned.as_ref().unwrap_or(self);
+
+        // 0b. Flatten flexible SubAssemblies into the parent solver so internal sub-assembly
+        // components & mates keep their true internal DOF inside the parent assembly.
+        let flattened = flatten_assembly_for_solve(active_asm);
+        let solved_comps = &flattened.components;
+        let SolvedKinematics {
+            pos,
+            rot,
+            solve_status,
+            total_remaining_dof,
+            dof_status,
+            mate_diagnostics,
+            mate_residual_mm,
+            mate_angular_residual_deg,
+        } = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
 
         // 3. Build local B-Rep solids (via thread-safe LRU cache) and apply solved + exploded transforms
         // Note: `BrepSolid` is `Send`, and all OCCT C++ FFI entrypoints serialize through
@@ -3204,6 +3417,7 @@ impl AssemblyDocument {
                         || *depth_mm <= 0.1
                         || origin.iter().any(|v| !v.is_finite())
                         || axis_dir.iter().any(|v| !v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
                     {
                         diagnostics.push(format!(
                             "Baugruppen-Feature '{}': ungültige Bohrungsparameter (Ø={} mm, Tiefe={} mm)",
@@ -3543,26 +3757,40 @@ impl AssemblyDocument {
             .map(PathBuf::from)
             .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
         let mut diagnostics = Vec::new();
-        let flattened = flatten_assembly_for_solve(self);
+        let mut working_asm_owned: Option<AssemblyDocument> = None;
+        let in_context_resolved = if !self.in_context_links.is_empty() {
+            let mut cloned = self.clone();
+            let resolved =
+                resolve_in_context_links(&mut cloned, linear_deflection, &mut diagnostics);
+            working_asm_owned = Some(cloned);
+            resolved
+        } else {
+            Vec::new()
+        };
+        let active_asm: &AssemblyDocument = working_asm_owned.as_ref().unwrap_or(self);
+        let flattened = flatten_assembly_for_solve(active_asm);
         let solved_comps = &flattened.components;
+        let SolvedKinematics {
+            pos,
+            rot,
+            solve_status,
+            total_remaining_dof,
+            dof_status,
+            mate_diagnostics,
+            mate_residual_mm,
+            mate_angular_residual_deg,
+        } = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
 
         let mut disk_hits = 0usize;
         let mut disk_misses = 0usize;
         let mut render_components: Vec<ComponentRenderData> = Vec::new();
+        let mut comp_world_cogs: HashMap<ComponentId, [f64; 3]> = HashMap::new();
+        let mut comp_mat_names: HashMap<ComponentId, String> = HashMap::new();
         let mut bom_map: HashMap<(String, String), BomItem> = HashMap::new();
         let mut total_mass_grams = 0.0_f64;
         let mut weighted_cog = [0.0_f64; 3];
-        let mut dof_status: HashMap<ComponentId, ComponentDofStatus> = HashMap::new();
 
         for comp in solved_comps {
-            dof_status.insert(
-                comp.id,
-                if comp.fixed {
-                    ComponentDofStatus::Fixed
-                } else {
-                    ComponentDofStatus::UnderConstrained(6)
-                },
-            );
             let (fp_str, geom_key, density_g_cm3, mat_name) = match comp.source {
                 ComponentSource::EmbeddedPart(part) => {
                     let k = embedded_part_cache_key(part);
@@ -3607,7 +3835,7 @@ impl AssemblyDocument {
                         let out = part.rebuild(linear_deflection);
                         (out.mesh, out.mass_props)
                     }
-                    ComponentSource::StepFile { path } => match BrepSolid::import_step(path) {
+                    ComponentSource::StepFile { path } => match crate::import_cad_file(path) {
                         Ok(s) => {
                             let mp = s.mass_properties();
                             let m = s.tessellate(linear_deflection, 0.35);
@@ -3630,21 +3858,27 @@ impl AssemblyDocument {
                 (std::sync::Arc::new(mesh), mp)
             };
 
+            let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
+            let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
             let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
-            let world_mesh =
-                transform_render_mesh_pose(&local_mesh, comp.translation_mm, comp.rotation_deg);
-            let world_cog = v3_add(comp.translation_mm, mp.center_of_mass);
+            let world_mesh = transform_render_mesh_pose(&local_mesh, solved_t, solved_r);
+            let world_cog = v3_add(
+                solved_t,
+                Quat::from_euler_xyz_deg(solved_r).rot_vec(mp.center_of_mass),
+            );
             total_mass_grams += mass_g;
             for k in 0..3 {
                 weighted_cog[k] += world_cog[k] * mass_g;
             }
+            comp_world_cogs.insert(comp.id, world_cog);
+            comp_mat_names.insert(comp.id, mat_name.clone());
             let entry = bom_map
                 .entry((comp.part_number.to_string(), comp.display_name.to_string()))
                 .or_insert_with(|| BomItem {
                     item_no: 0,
                     part_number: comp.part_number.to_string(),
                     name: comp.display_name.to_string(),
-                    material: mat_name.clone(),
+                    material: mat_name,
                     quantity: 0,
                     unit_mass_grams: mass_g,
                     total_mass_grams: 0.0,
@@ -3661,8 +3895,8 @@ impl AssemblyDocument {
                 local_mesh: Some(local_mesh),
                 geometry_key: geom_key,
                 color: comp.color,
-                translation_mm: comp.translation_mm,
-                rotation_deg: comp.rotation_deg,
+                translation_mm: solved_t,
+                rotation_deg: solved_r,
                 mass_grams: mass_g,
                 volume_mm3: mp.volume_mm3,
                 interferes: false,
@@ -3676,7 +3910,7 @@ impl AssemblyDocument {
             .max()
             .unwrap_or(0)
             .saturating_add(1000);
-        for pat in &self.patterns {
+        for pat in &active_asm.patterns {
             match pat {
                 AssemblyPattern::Linear {
                     name,
@@ -3696,6 +3930,11 @@ impl AssemblyDocument {
                     else {
                         continue;
                     };
+                    let src_cog = comp_world_cogs
+                        .get(&src.id)
+                        .copied()
+                        .unwrap_or(src.translation_mm);
+                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
                     let d1 = v3_norm(*dir_1);
                     let d2 = v3_norm(*dir_2);
                     let c1 = (*count_1).clamp(1, 50);
@@ -3716,6 +3955,7 @@ impl AssemblyDocument {
                                     + d2[2] * (i2 as f64) * (*step_2_mm),
                             ];
                             let new_t = v3_add(src.translation_mm, off);
+                            let inst_cog = v3_add(src_cog, off);
                             let mut cloned = src.clone();
                             cloned.id = next_id;
                             next_id = next_id.saturating_add(1);
@@ -3726,6 +3966,23 @@ impl AssemblyDocument {
                                     transform_render_mesh_pose(lm, new_t, cloned.rotation_deg);
                             }
                             total_mass_grams += cloned.mass_grams;
+                            for k in 0..3 {
+                                weighted_cog[k] += inst_cog[k] * cloned.mass_grams;
+                            }
+                            let entry = bom_map
+                                .entry((src.part_number.clone(), src.name.clone()))
+                                .or_insert_with(|| BomItem {
+                                    item_no: 0,
+                                    part_number: src.part_number.clone(),
+                                    name: src.name.clone(),
+                                    material: src_mat.clone(),
+                                    quantity: 0,
+                                    unit_mass_grams: src.mass_grams,
+                                    total_mass_grams: 0.0,
+                                    volume_cm3: src.volume_mm3 / 1000.0,
+                                });
+                            entry.quantity += 1;
+                            entry.total_mass_grams += cloned.mass_grams;
                             render_components.push(cloned);
                         }
                     }
@@ -3739,6 +3996,14 @@ impl AssemblyDocument {
                     total_angle_deg,
                     ..
                 } => {
+                    if !axis_origin.iter().all(|v| v.is_finite())
+                        || !axis_dir.iter().all(|v| v.is_finite())
+                        || v3_dot(*axis_dir, *axis_dir) <= 1e-12
+                        || !total_angle_deg.is_finite()
+                        || total_angle_deg.abs() > 360.0
+                    {
+                        continue;
+                    }
                     let Some(src) = render_components
                         .iter()
                         .find(|c| c.id == *source_component_id)
@@ -3746,41 +4011,120 @@ impl AssemblyDocument {
                     else {
                         continue;
                     };
-                    let axis = v3_norm(*axis_dir);
+                    let src_cog = comp_world_cogs
+                        .get(&src.id)
+                        .copied()
+                        .unwrap_or(src.translation_mm);
+                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
+                    let ax = v3_norm(*axis_dir);
                     let n = (*count).clamp(1, 64);
-                    let step_deg = if (*total_angle_deg - 360.0).abs() < 1e-3 {
-                        360.0 / (n as f64)
-                    } else if n > 1 {
-                        *total_angle_deg / ((n - 1) as f64)
+                    if n <= 1 {
+                        continue;
+                    }
+                    let denom = if (total_angle_deg.abs() - 360.0).abs() > 1e-4 {
+                        (n - 1) as f64
                     } else {
-                        0.0
+                        n as f64
                     };
+                    let step_rad = total_angle_deg.to_radians() / denom;
                     for i in 1..n {
-                        let ang_rad = (step_deg * (i as f64)).to_radians();
-                        let rel = v3_sub(src.translation_mm, *axis_origin);
-                        let (ca, sa) = (ang_rad.cos(), ang_rad.sin());
-                        let k_dot_v = v3_dot(axis, rel);
-                        let k_cross_v = v3_cross(axis, rel);
-                        let rot_rel = [
-                            rel[0] * ca + k_cross_v[0] * sa + axis[0] * k_dot_v * (1.0 - ca),
-                            rel[1] * ca + k_cross_v[1] * sa + axis[1] * k_dot_v * (1.0 - ca),
-                            rel[2] * ca + k_cross_v[2] * sa + axis[2] * k_dot_v * (1.0 - ca),
-                        ];
-                        let new_t = v3_add(*axis_origin, rot_rel);
+                        let theta = step_rad * (i as f64);
+                        let q_rot =
+                            Quat::from_rotvec([ax[0] * theta, ax[1] * theta, ax[2] * theta]);
+                        let delta_t = v3_sub(*axis_origin, q_rot.rot_vec(*axis_origin));
+                        let new_t = v3_add(delta_t, q_rot.rot_vec(src.translation_mm));
+                        let new_rot = q_rot
+                            .mul(Quat::from_euler_xyz_deg(src.rotation_deg))
+                            .normalized()
+                            .to_euler_xyz_deg();
+                        let inst_cog = v3_add(delta_t, q_rot.rot_vec(src_cog));
                         let mut cloned = src.clone();
                         cloned.id = next_id;
                         next_id = next_id.saturating_add(1);
                         cloned.name = format!("{} [{} #{}]", src.name, name, i + 1);
                         cloned.translation_mm = new_t;
+                        cloned.rotation_deg = new_rot;
                         if let Some(ref lm) = cloned.local_mesh {
-                            cloned.mesh =
-                                transform_render_mesh_pose(lm, new_t, cloned.rotation_deg);
+                            cloned.mesh = transform_render_mesh_pose(lm, new_t, new_rot);
                         }
                         total_mass_grams += cloned.mass_grams;
+                        for k in 0..3 {
+                            weighted_cog[k] += inst_cog[k] * cloned.mass_grams;
+                        }
+                        let entry = bom_map
+                            .entry((src.part_number.clone(), src.name.clone()))
+                            .or_insert_with(|| BomItem {
+                                item_no: 0,
+                                part_number: src.part_number.clone(),
+                                name: src.name.clone(),
+                                material: src_mat.clone(),
+                                quantity: 0,
+                                unit_mass_grams: src.mass_grams,
+                                total_mass_grams: 0.0,
+                                volume_cm3: src.volume_mm3 / 1000.0,
+                            });
+                        entry.quantity += 1;
+                        entry.total_mass_grams += cloned.mass_grams;
                         render_components.push(cloned);
                     }
                 }
-                AssemblyPattern::Mirror { .. } => {}
+                AssemblyPattern::Mirror {
+                    name,
+                    source_component_id,
+                    plane_origin,
+                    plane_normal,
+                    ..
+                } => {
+                    if !plane_origin.iter().all(|v| v.is_finite())
+                        || !plane_normal.iter().all(|v| v.is_finite())
+                        || v3_dot(*plane_normal, *plane_normal) <= 1e-12
+                    {
+                        continue;
+                    }
+                    let Some(src) = render_components
+                        .iter()
+                        .find(|c| c.id == *source_component_id)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let src_cog = comp_world_cogs
+                        .get(&src.id)
+                        .copied()
+                        .unwrap_or(src.translation_mm);
+                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
+                    let n = v3_norm(*plane_normal);
+                    let mir_t = reflect_point(src.translation_mm, *plane_origin, n);
+                    let mir_cog = reflect_point(src_cog, *plane_origin, n);
+                    let mir_mesh = reflect_render_mesh(&src.mesh, *plane_origin, n);
+                    let mut cloned = src.clone();
+                    cloned.id = next_id;
+                    next_id = next_id.saturating_add(1);
+                    cloned.name = format!("{} [{} Spiegel]", src.name, name);
+                    cloned.translation_mm = mir_t;
+                    cloned.local_mesh = None;
+                    cloned.geometry_key = 0;
+                    cloned.mesh = mir_mesh;
+                    total_mass_grams += cloned.mass_grams;
+                    for k in 0..3 {
+                        weighted_cog[k] += mir_cog[k] * cloned.mass_grams;
+                    }
+                    let entry = bom_map
+                        .entry((src.part_number.clone(), src.name.clone()))
+                        .or_insert_with(|| BomItem {
+                            item_no: 0,
+                            part_number: src.part_number.clone(),
+                            name: src.name.clone(),
+                            material: src_mat,
+                            quantity: 0,
+                            unit_mass_grams: src.mass_grams,
+                            total_mass_grams: 0.0,
+                            volume_cm3: src.volume_mm3 / 1000.0,
+                        });
+                    entry.quantity += 1;
+                    entry.total_mass_grams += cloned.mass_grams;
+                    render_components.push(cloned);
+                }
             }
         }
 
@@ -3810,16 +4154,16 @@ impl AssemblyDocument {
             total_mass_grams,
             center_of_gravity_mm,
             min_clearance_mm: None,
-            solve_status: AssemblySolveStatus::FullyConstrained,
-            total_remaining_dof: 0,
+            solve_status,
+            total_remaining_dof,
             dof_status,
-            mate_diagnostics: Vec::new(),
-            mate_residual_mm: 0.0,
-            mate_angular_residual_deg: 0.0,
+            mate_diagnostics,
+            mate_residual_mm,
+            mate_angular_residual_deg,
             compound_solid: None,
             exploded_compound_solid: None,
             component_parts: Vec::new(),
-            in_context_resolved: Vec::new(),
+            in_context_resolved,
             diagnostics,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
@@ -3901,6 +4245,127 @@ fn transform_render_mesh_pose(
         faces,
         edges: Vec::new(),
     }
+}
+
+fn reflect_vec3(v: [f64; 3], unit_normal: [f64; 3]) -> [f64; 3] {
+    let two_d = 2.0 * v3_dot(v, unit_normal);
+    [
+        v[0] - two_d * unit_normal[0],
+        v[1] - two_d * unit_normal[1],
+        v[2] - two_d * unit_normal[2],
+    ]
+}
+
+fn reflect_render_mesh(
+    world: &RenderMesh,
+    plane_origin: [f64; 3],
+    unit_normal: [f64; 3],
+) -> RenderMesh {
+    let positions = world
+        .positions
+        .iter()
+        .map(|p| {
+            let v = reflect_point(
+                [p[0] as f64, p[1] as f64, p[2] as f64],
+                plane_origin,
+                unit_normal,
+            );
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    let normals = world
+        .normals
+        .iter()
+        .map(|n| {
+            let v = reflect_vec3([n[0] as f64, n[1] as f64, n[2] as f64], unit_normal);
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    let mut indices = world.indices.clone();
+    for tri in indices.as_chunks_mut::<3>().0 {
+        tri.swap(1, 2);
+    }
+    let edge_positions = world
+        .edge_positions
+        .iter()
+        .map(|p| {
+            let v = reflect_point(
+                [p[0] as f64, p[1] as f64, p[2] as f64],
+                plane_origin,
+                unit_normal,
+            );
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    let faces = world
+        .faces
+        .iter()
+        .map(|f| {
+            let mut nf = f.clone();
+            let c = reflect_point(
+                [
+                    f.centroid[0] as f64,
+                    f.centroid[1] as f64,
+                    f.centroid[2] as f64,
+                ],
+                plane_origin,
+                unit_normal,
+            );
+            let n = reflect_vec3(
+                [f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64],
+                unit_normal,
+            );
+            let ao = reflect_point(
+                [
+                    f.axis_origin[0] as f64,
+                    f.axis_origin[1] as f64,
+                    f.axis_origin[2] as f64,
+                ],
+                plane_origin,
+                unit_normal,
+            );
+            nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
+            nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+            nf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            nf
+        })
+        .collect();
+    RenderMesh {
+        positions,
+        normals,
+        vert_face_ids: world.vert_face_ids.clone(),
+        indices,
+        edge_positions,
+        edge_segment_ids: world.edge_segment_ids.clone(),
+        faces,
+        edges: Vec::new(),
+    }
+}
+
+fn transform_aabb(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let q = Quat::from_euler_xyz_deg(rotation_deg);
+    let mut w_min = [f64::INFINITY; 3];
+    let mut w_max = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        let x = if ix == 0 { bbox_min[0] } else { bbox_max[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { bbox_min[1] } else { bbox_max[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { bbox_min[2] } else { bbox_max[2] };
+                let p = v3_add(translation_mm, q.rot_vec([x, y, z]));
+                for k in 0..3 {
+                    w_min[k] = w_min[k].min(p[k]);
+                    w_max[k] = w_max[k].max(p[k]);
+                }
+            }
+        }
+    }
+    (w_min, w_max)
 }
 
 /// Infers an exact geometric `MateKind` and local-frame `MateAnchor`s from two 3D faces picked
@@ -4833,9 +5298,10 @@ pub fn run_motion_study(
     if kind == MotionKind::RotateDeg {
         let mut visited_ids: HashSet<ComponentId> = HashSet::new();
         visited_ids.insert(target_comp_id);
-        let mut q_bfs: VecDeque<(ComponentId, [f64; 3], f64)> = VecDeque::new();
-        q_bfs.push_back((target_comp_id, [0.0; 3], 1.0));
-        while let Some((cur_id, root_local_ax, cur_ratio)) = q_bfs.pop_front() {
+        type GearBfsNode = (ComponentId, [f64; 3], Option<[f64; 3]>, f64);
+        let mut q_bfs: VecDeque<GearBfsNode> = VecDeque::new();
+        q_bfs.push_back((target_comp_id, [0.0; 3], None, 1.0));
+        while let Some((cur_id, root_local_ax, prev_in_ax_opt, cur_ratio)) = q_bfs.pop_front() {
             for mate in &base_doc.mates {
                 if mate.suppressed {
                     continue;
@@ -4877,10 +5343,19 @@ pub fn run_motion_study(
                     continue;
                 }
                 visited_ids.insert(nbr_id);
-                let driver_ax = if cur_id == target_comp_id {
-                    cur_local_ax
+                let (driver_ax, align_sign) = if cur_id == target_comp_id {
+                    (cur_local_ax, 1.0)
                 } else {
-                    root_local_ax
+                    let sign = prev_in_ax_opt
+                        .map(|prev_ax| {
+                            if v3_dot(prev_ax, cur_local_ax) < 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            }
+                        })
+                        .unwrap_or(1.0);
+                    (root_local_ax, sign)
                 };
                 let nbr_comp = &base_out.components[nbr_idx];
                 let q_nbr0 = Quat::from_euler_xyz_deg(nbr_comp.rotation_deg);
@@ -4889,7 +5364,8 @@ pub fn run_motion_study(
                     q_nbr0.rot_vec(nbr_anchor.origin_mm),
                 );
                 let world_axis = v3_norm(q_nbr0.rot_vec(nbr_anchor.axis));
-                let next_ratio = cur_ratio * edge_ratio;
+                let nbr_in_local_ax = v3_norm(nbr_anchor.axis);
+                let next_ratio = cur_ratio * edge_ratio * align_sign;
                 coupled_gears.push(CoupledGearFollower {
                     comp_idx: nbr_idx,
                     comp_id: nbr_id,
@@ -4898,7 +5374,7 @@ pub fn run_motion_study(
                     driver_local_axis: driver_ax,
                     total_ratio: next_ratio,
                 });
-                q_bfs.push_back((nbr_id, driver_ax, next_ratio));
+                q_bfs.push_back((nbr_id, driver_ax, Some(nbr_in_local_ax), next_ratio));
             }
         }
     }
@@ -6267,21 +6743,90 @@ impl AssemblyDocument {
             if comp.suppressed {
                 continue;
             }
-            if let ComponentSource::EmbeddedPart(doc) = &comp.source {
-                if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
-                    let mass_g = art.mass_props.volume_mm3 * 1e-3 * doc.material.density_g_cm3();
-                    total_mass += mass_g;
-                    unique_keys.insert(art.content_key.clone());
-                    instances.push(LightweightInstanceDesc {
-                        component_id: comp.id,
-                        name: comp.name.clone(),
-                        content_key: art.content_key,
-                        translation_mm: comp.translation_mm,
-                        rotation_deg: comp.rotation_deg,
-                        bbox_min: art.mass_props.bbox_min,
-                        bbox_max: art.mass_props.bbox_max,
-                        mass_grams: mass_g,
-                    });
+            match &comp.source {
+                ComponentSource::EmbeddedPart(doc) => {
+                    if let Some(art) = crate::cache::rebuild_cached(doc, deflection_mm) {
+                        let mass_g =
+                            art.mass_props.volume_mm3 * 1e-3 * doc.material.density_g_cm3();
+                        total_mass += mass_g;
+                        unique_keys.insert(art.content_key.clone());
+                        let (w_min, w_max) = transform_aabb(
+                            art.mass_props.bbox_min,
+                            art.mass_props.bbox_max,
+                            comp.translation_mm,
+                            comp.rotation_deg,
+                        );
+                        instances.push(LightweightInstanceDesc {
+                            component_id: comp.id,
+                            name: comp.name.clone(),
+                            content_key: art.content_key,
+                            translation_mm: comp.translation_mm,
+                            rotation_deg: comp.rotation_deg,
+                            bbox_min: w_min,
+                            bbox_max: w_max,
+                            mass_grams: mass_g,
+                        });
+                    }
+                }
+                ComponentSource::StepFile { path } => {
+                    let mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
+                    let key_str = step_file_cache_key(path)
+                        .map(|sk| format!("step:{sk:?}:{:.6}", deflection_mm))
+                        .unwrap_or_else(|| {
+                            format!("step_path:{}:{:.6}", path.display(), deflection_mm)
+                        });
+                    if let Ok(s) = crate::import_cad_file(path) {
+                        let mp = s.mass_properties();
+                        let mass_g = mp.volume_mm3 * 1e-3 * mat.density_g_cm3();
+                        total_mass += mass_g;
+                        unique_keys.insert(key_str.clone());
+                        let (w_min, w_max) = transform_aabb(
+                            mp.bbox_min,
+                            mp.bbox_max,
+                            comp.translation_mm,
+                            comp.rotation_deg,
+                        );
+                        instances.push(LightweightInstanceDesc {
+                            component_id: comp.id,
+                            name: comp.name.clone(),
+                            content_key: key_str,
+                            translation_mm: comp.translation_mm,
+                            rotation_deg: comp.rotation_deg,
+                            bbox_min: w_min,
+                            bbox_max: w_max,
+                            mass_grams: mass_g,
+                        });
+                    }
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    let sub_lw = sub.build_lightweight(deflection_mm);
+                    let q_parent = Quat::from_euler_xyz_deg(comp.rotation_deg);
+                    for inst in sub_lw.instances {
+                        total_mass += inst.mass_grams;
+                        unique_keys.insert(inst.content_key.clone());
+                        let child_t =
+                            v3_add(comp.translation_mm, q_parent.rot_vec(inst.translation_mm));
+                        let child_rot = q_parent
+                            .mul(Quat::from_euler_xyz_deg(inst.rotation_deg))
+                            .normalized()
+                            .to_euler_xyz_deg();
+                        let (w_min, w_max) = transform_aabb(
+                            inst.bbox_min,
+                            inst.bbox_max,
+                            comp.translation_mm,
+                            comp.rotation_deg,
+                        );
+                        instances.push(LightweightInstanceDesc {
+                            component_id: comp.id,
+                            name: format!("{} > {}", comp.name, inst.name),
+                            content_key: inst.content_key,
+                            translation_mm: child_t,
+                            rotation_deg: child_rot,
+                            bbox_min: w_min,
+                            bbox_max: w_max,
+                            mass_grams: inst.mass_grams,
+                        });
+                    }
                 }
             }
         }

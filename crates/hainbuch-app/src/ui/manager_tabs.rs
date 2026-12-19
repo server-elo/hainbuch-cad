@@ -273,7 +273,7 @@ pub fn draw_left_manager_panel(
     tree_state.hovered_plane = None;
 
     let has_pending = pending_cmd.is_some();
-    let has_tx_badge = has_pending || ctrl.in_transaction();
+    let has_tx_badge = has_pending || ctrl.has_modified_transaction();
 
     // Auto-focus PropertyManager tab when a pending feature creation command starts
     if has_pending {
@@ -416,7 +416,7 @@ pub fn draw_left_manager_panel(
                         LeftManagerTab::PropertyManager => {
                             if has_pending {
                                 "PropertyManager (aktiver Befehl)"
-                            } else if ctrl.in_transaction() {
+                            } else if ctrl.has_modified_transaction() {
                                 "PropertyManager (aktive Transaktion)"
                             } else {
                                 "PropertyManager (Feature-Eigenschaften)"

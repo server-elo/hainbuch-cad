@@ -128,6 +128,16 @@ pub fn solve_steady_state_thermal(
     if !input.conductivity_w_mk.is_finite() || input.conductivity_w_mk <= 0.0 {
         return Err("Thermal conductivity must be finite and > 0 W/(m*K)".into());
     }
+    if !input.internal_heat_w_m3.is_finite() {
+        return Err("Thermal internal heat generation must be finite".into());
+    }
+    if input
+        .nodes_mm
+        .iter()
+        .any(|p| p.iter().any(|v| !v.is_finite()))
+    {
+        return Err("Thermal mesh contains non-finite node coordinates".into());
+    }
 
     // Consistent mm-W-K units:
     // k [W/(m*K)] = k * 1e-3 [W/(mm*K)]

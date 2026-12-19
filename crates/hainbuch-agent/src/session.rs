@@ -1978,9 +1978,13 @@ impl AgentSession {
                         .map(|fi| (fid, FaceSignature::from(fi)))
                 });
             let item_id_owned = item_id.to_string();
+            let pre_tnp = self.last_build.tnp_registry.clone();
             return match self.run_transactional(dry_run, auto_rollback, move |doc| {
                 let created_ids =
                     insert_library_item(doc, &item_id_owned, plane_ref, selected_face)?;
+                for &cid in &created_ids {
+                    doc.auto_bind_tnp_for_feature(cid, &pre_tnp);
+                }
                 let primary_id = created_ids.last().copied();
                 Ok((
                     primary_id,
@@ -3127,7 +3131,7 @@ impl AgentSession {
                 })
             }
             other => Err(format!(
-                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface, surface_trim, surface_extend, boundary_patch_g2, weldment_frame"
+                "Unknown feature type '{other}'. Supported: extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile, hole_wizard, circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe, sketch_3d, draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread, knurl, groove, text_engrave, thicken_surface, fill_patch, surface_knit, ruled_surface, surface_trim, surface_extend, boundary_patch_g2, guide_loft, curve_driven_pattern, weldment_frame, pipe_routing, library_item"
             )),
         }
     }
@@ -3161,18 +3165,13 @@ impl AgentSession {
         let action_str = action.to_string();
 
         match self.run_transactional(dry_run, auto_rollback, move |doc| {
+            let mut cascaded_ids: Vec<FeatureId> = Vec::new();
             match action_str.as_str() {
                 "suppress" => {
-                    let f = doc
-                        .feature_mut(fid)
-                        .ok_or_else(|| format!("Feature #{fid} not found"))?;
-                    f.suppressed = true;
+                    cascaded_ids = doc.set_feature_suppressed_checked(fid, true)?;
                 }
                 "unsuppress" => {
-                    let f = doc
-                        .feature_mut(fid)
-                        .ok_or_else(|| format!("Feature #{fid} not found"))?;
-                    f.suppressed = false;
+                    cascaded_ids = doc.set_feature_suppressed_checked(fid, false)?;
                 }
                 "rename" => {
                     let new_name = args_cloned
@@ -3212,7 +3211,13 @@ impl AgentSession {
                     ));
                 }
             }
-            Ok((Some(fid), json!({ "action": action_str })))
+            Ok((
+                Some(fid),
+                json!({
+                    "action": action_str,
+                    "cascaded_feature_ids": cascaded_ids,
+                }),
+            ))
         }) {
             Ok((_fid, payload)) => ToolResult::ok(payload),
             Err(err_res) => err_res,
@@ -6947,6 +6952,21 @@ impl AgentSession {
     // Tool 31: cad_convert_sheet_metal
     // -------------------------------------------------------------------------
     fn tool_convert_sheet_metal(&mut self, args: &Value) -> ToolResult {
+        let dry_run = args
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_rollback = args
+            .get("auto_rollback_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let dxf_path = match args.get("dxf_out_path").and_then(|v| v.as_str()) {
+            Some(dxf_str) => match self.resolve_sandboxed_path(dxf_str) {
+                Ok(p) => Some(p),
+                Err(e) => return ToolResult::err(e, json!({})),
+            },
+            None => None,
+        };
         let Some(solid) = self.last_build.solid.as_ref() else {
             return ToolResult::err("No active 3D solid to convert to sheet metal", json!({}));
         };
@@ -6962,29 +6982,49 @@ impl AgentSession {
             Ok(f) => f,
             Err(e) => return ToolResult::err(e, json!({})),
         };
-        let mut written_dxf: Option<String> = None;
-        if let Some(dxf_str) = args.get("dxf_out_path").and_then(|v| v.as_str()) {
-            let p = match self.resolve_sandboxed_path(dxf_str) {
-                Ok(p) => p,
-                Err(e) => return ToolResult::err(e, json!({})),
-            };
-            let dxf = hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp);
-            if let Err(e) = std::fs::write(&p, dxf) {
-                return ToolResult::err(format!("Failed writing Laser-DXF: {e}"), json!({}));
+
+        let feat_name = sm_part.name.clone();
+        let part_for_doc = sm_part.clone();
+        match self.run_transactional(dry_run, auto_rollback, move |doc| {
+            for f in &mut doc.features {
+                f.suppressed = true;
             }
-            written_dxf = Some(p.display().to_string());
+            let fid = doc.add_sheet_metal(feat_name, part_for_doc);
+            Ok((Some(fid), json!({ "type": "sheet_metal" })))
+        }) {
+            Ok((fid, mut payload)) => {
+                let mut written_dxf: Option<String> = None;
+                if !dry_run {
+                    if let Some(ref p) = dxf_path {
+                        if let Some(parent) = p.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        let dxf = hainbuch_core::sheet_metal::export_flat_pattern_dxf(&fp);
+                        if let Err(e) = std::fs::write(p, dxf) {
+                            return ToolResult::err(
+                                format!("Failed writing Laser-DXF: {e}"),
+                                json!({ "dxf_out_path": p.to_string_lossy() }),
+                            );
+                        }
+                        written_dxf = Some(p.display().to_string());
+                    }
+                }
+                payload["feature_id"] = json!(fid);
+                payload["name"] = json!(sm_part.name);
+                payload["thickness_mm"] = json!(sm_part.params.thickness_mm);
+                payload["k_factor"] = json!(sm_part.params.k_factor);
+                payload["base_width_mm"] = json!(sm_part.base_width_mm);
+                payload["base_depth_mm"] = json!(sm_part.base_depth_mm);
+                payload["holes_detected"] = json!(sm_part.holes.len());
+                payload["flat_width_mm"] = json!(fp.flat_width_mm);
+                payload["flat_height_mm"] = json!(fp.flat_height_mm);
+                payload["dxf_out_path"] = json!(written_dxf);
+                ToolResult::ok(payload)
+            }
+            Err(err_res) => err_res,
         }
-        ToolResult::ok(json!({
-            "name": sm_part.name,
-            "thickness_mm": sm_part.params.thickness_mm,
-            "k_factor": sm_part.params.k_factor,
-            "base_width_mm": sm_part.base_width_mm,
-            "base_depth_mm": sm_part.base_depth_mm,
-            "holes_detected": sm_part.holes.len(),
-            "flat_width_mm": fp.flat_width_mm,
-            "flat_height_mm": fp.flat_height_mm,
-            "dxf_out_path": written_dxf,
-        }))
     }
 
     // -------------------------------------------------------------------------
@@ -8251,16 +8291,84 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             *thickness_mm = as_f64()?
         }
         (FeatureKind::SurfaceExtend { distance_mm, .. }, "distance_mm") => *distance_mm = as_f64()?,
+        (
+            FeatureKind::SurfaceTrim {
+                plane_origin_mm, ..
+            },
+            "plane_origin_mm",
+        ) => {
+            *plane_origin_mm = parse_vec3_opt(Some(val))
+                .ok_or("Field 'plane_origin_mm' expects a [x, y, z] triple")?;
+        }
+        (FeatureKind::SurfaceTrim { plane_normal, .. }, "plane_normal") => {
+            *plane_normal = parse_vec3_opt(Some(val))
+                .ok_or("Field 'plane_normal' expects a [nx, ny, nz] triple")?;
+        }
         (FeatureKind::BoundaryPatchG2 { thickness_mm, .. }, "thickness_mm") => {
             *thickness_mm = as_f64()?
         }
+        (
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            },
+            "support_face_id",
+        ) => {
+            *support_face_id = if val.is_null() { None } else { Some(as_u32()?) };
+        }
         (FeatureKind::WeldmentFrame { spec }, "miter_corners") => spec.miter_corners = as_bool()?,
+        (FeatureKind::WeldmentFrame { spec }, "profile") => {
+            let s = val.as_str().ok_or("Field 'profile' expects a string")?;
+            spec.profile = hainbuch_core::weldments::WeldmentProfileKind::from_name(s)
+                .ok_or_else(|| format!("Unknown weldment profile '{s}'"))?;
+        }
+        (FeatureKind::PipeRouting { spec }, "schedule") => {
+            let s = val.as_str().ok_or("Field 'schedule' expects a string")?;
+            spec.schedule = hainbuch_core::routing::PipeScheduleKind::from_name(s)
+                .ok_or_else(|| format!("Unknown DIN 2605 pipe schedule '{s}' (DN15..DN100)"))?;
+        }
+        (FeatureKind::PipeRouting { spec }, "bend_radius_mm" | "custom_bend_radius_mm") => {
+            spec.custom_bend_radius_mm = if val.is_null() { None } else { Some(as_f64()?) };
+        }
+        (FeatureKind::PipeRouting { spec }, "waypoints_mm") => {
+            let arr = val
+                .as_array()
+                .ok_or("Field 'waypoints_mm' expects an array of [x, y, z] points")?;
+            if arr.len() < 2 {
+                return Err("Field 'waypoints_mm' requires at least 2 points".into());
+            }
+            let mut pts = Vec::with_capacity(arr.len());
+            for p in arr {
+                pts.push(
+                    parse_vec3_opt(Some(p)).ok_or("Every waypoint must be a [x, y, z] triple")?,
+                );
+            }
+            spec.waypoints_mm = pts;
+        }
         (FeatureKind::GuideLoft { twist_deg, .. }, "twist_deg") => *twist_deg = as_f64()?,
+        (FeatureKind::GuideLoft { num_sections, .. }, "num_sections") => {
+            *num_sections = as_u32()?.clamp(3, 24);
+        }
         (FeatureKind::CurveDrivenPattern { count, .. }, "count") => {
             *count = (as_f64()?.round() as u32).clamp(2, 64)
         }
         (FeatureKind::CurveDrivenPattern { align_tangent, .. }, "align_tangent") => {
             *align_tangent = as_bool()?
+        }
+        (FeatureKind::CurveDrivenPattern { curve_3d, .. }, "curve_3d") => {
+            let arr = val
+                .as_array()
+                .ok_or("Field 'curve_3d' expects an array of [x, y, z] points")?;
+            if arr.len() < 2 {
+                return Err("Field 'curve_3d' requires at least 2 points".into());
+            }
+            let mut pts = Vec::with_capacity(arr.len());
+            for p in arr {
+                pts.push(
+                    parse_vec3_opt(Some(p))
+                        .ok_or("Every curve_3d point must be a [x, y, z] triple")?,
+                );
+            }
+            *curve_3d = pts;
         }
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = as_f64()?

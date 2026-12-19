@@ -163,6 +163,13 @@ impl RebuildCache {
     }
 }
 
+pub(crate) struct ActiveSheetMetalState {
+    pub(crate) part: crate::sheet_metal::SheetMetalPart,
+    pub(crate) last_raw_solid: Option<BrepSolid>,
+    pub(crate) solid_generation: u64,
+    pub(crate) has_intermediate_edits: bool,
+}
+
 pub(crate) struct EvalState {
     pub(crate) sketches: HashMap<FeatureId, (PlaneFrame, Vec<ClosedProfile2D>)>,
     pub(crate) failed_sketches: HashSet<FeatureId>,
@@ -188,7 +195,7 @@ pub(crate) struct EvalState {
     pub(crate) tnp_advanced_inline: bool,
     pub(crate) tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
     pub(crate) tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
-    pub(crate) active_sheet_metal: Option<crate::sheet_metal::SheetMetalPart>,
+    pub(crate) active_sheet_metal: Option<ActiveSheetMetalState>,
 }
 
 impl EvalState {
@@ -448,7 +455,18 @@ impl EvalState {
             tnp_advanced_inline: false,
             tnp_face_refs: self.tnp_face_refs.clone(),
             tnp_edge_refs: self.tnp_edge_refs.clone(),
-            active_sheet_metal: self.active_sheet_metal.clone(),
+            active_sheet_metal: match &self.active_sheet_metal {
+                Some(st) => Some(ActiveSheetMetalState {
+                    part: st.part.clone(),
+                    last_raw_solid: match &st.last_raw_solid {
+                        Some(s) => Some(s.deep_copy()?),
+                        None => None,
+                    },
+                    solid_generation: st.solid_generation,
+                    has_intermediate_edits: st.has_intermediate_edits,
+                }),
+                None => None,
+            },
         })
     }
 }
@@ -1865,11 +1883,12 @@ impl EvalState {
                                 "Ungültiger Versatz für flächenparallele Ebene",
                             ))
                         } else if self.current_solid.is_some() {
-                            let res = self.resolve_faces_for_feature(
-                                feat.id,
-                                &[*face_id],
-                                std::slice::from_ref(face_signature),
-                            );
+                            let sigs: &[FaceSignature] = if face_signature.is_cleared() {
+                                &[]
+                            } else {
+                                std::slice::from_ref(face_signature)
+                            };
+                            let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
                             if let Some(&idx) = res.ambiguous.first() {
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
@@ -1921,59 +1940,82 @@ impl EvalState {
                         face2_signature,
                     }) => {
                         if self.current_solid.is_some() {
-                            let (r1, r2) = if let Some(keys) = self
+                            let sig1: &[FaceSignature] = if face1_signature.is_cleared() {
+                                &[]
+                            } else {
+                                std::slice::from_ref(face1_signature)
+                            };
+                            let sig2: &[FaceSignature] = if face2_signature.is_cleared() {
+                                &[]
+                            } else {
+                                std::slice::from_ref(face2_signature)
+                            };
+                            let keys_opt = self
                                 .tnp_face_refs
                                 .get(&feat.id)
                                 .filter(|v| v.len() >= 2)
-                                .cloned()
-                            {
-                                let h1 = self.tnp_registry.resolve_face(&keys[0]);
-                                let h2 = self.tnp_registry.resolve_face(&keys[1]);
-                                if !h1.is_empty() && !h2.is_empty() {
-                                    (
-                                        Resolution {
-                                            ids: h1,
-                                            uncertain: Vec::new(),
-                                            ambiguous: Vec::new(),
-                                            missing: Vec::new(),
-                                        },
-                                        Resolution {
-                                            ids: h2,
-                                            uncertain: Vec::new(),
-                                            ambiguous: Vec::new(),
-                                            missing: Vec::new(),
-                                        },
-                                    )
-                                } else {
-                                    let mesh = self.get_or_build_resolve_mesh().unwrap();
-                                    (
-                                        resolve_faces(
-                                            mesh,
-                                            &[*face1_id],
-                                            std::slice::from_ref(face1_signature),
-                                        ),
-                                        resolve_faces(
-                                            mesh,
-                                            &[*face2_id],
-                                            std::slice::from_ref(face2_signature),
-                                        ),
-                                    )
+                                .cloned();
+                            let resolve_single = |st: &mut Self,
+                                                  key_opt: Option<&crate::tnp::TnpFaceKey>,
+                                                  raw_id: u32,
+                                                  sigs: &[FaceSignature],
+                                                  idx: usize|
+                             -> Resolution {
+                                if let Some(k) = key_opt {
+                                    match st.tnp_registry.resolve_face_with_policy(
+                                        k,
+                                        crate::tnp::TnpResolutionPolicy::ExactOne,
+                                    ) {
+                                        crate::tnp::TnpResolutionOutcome::Resolved(hits)
+                                            if !hits.is_empty() =>
+                                        {
+                                            return Resolution {
+                                                ids: hits,
+                                                uncertain: Vec::new(),
+                                                ambiguous: Vec::new(),
+                                                missing: Vec::new(),
+                                            };
+                                        }
+                                        crate::tnp::TnpResolutionOutcome::AmbiguousSplit(_)
+                                            if sigs.is_empty() =>
+                                        {
+                                            return Resolution {
+                                                ids: Vec::new(),
+                                                uncertain: Vec::new(),
+                                                ambiguous: vec![idx],
+                                                missing: Vec::new(),
+                                            };
+                                        }
+                                        crate::tnp::TnpResolutionOutcome::Missing
+                                            if sigs.is_empty() =>
+                                        {
+                                            return Resolution {
+                                                ids: Vec::new(),
+                                                uncertain: Vec::new(),
+                                                ambiguous: Vec::new(),
+                                                missing: vec![idx],
+                                            };
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                            } else {
-                                let mesh = self.get_or_build_resolve_mesh().unwrap();
-                                (
-                                    resolve_faces(
-                                        mesh,
-                                        &[*face1_id],
-                                        std::slice::from_ref(face1_signature),
-                                    ),
-                                    resolve_faces(
-                                        mesh,
-                                        &[*face2_id],
-                                        std::slice::from_ref(face2_signature),
-                                    ),
-                                )
+                                let mesh = st.get_or_build_resolve_mesh().unwrap();
+                                resolve_faces(mesh, &[raw_id], sigs)
                             };
+                            let r1 = resolve_single(
+                                self,
+                                keys_opt.as_ref().map(|k| &k[0]),
+                                *face1_id,
+                                sig1,
+                                0,
+                            );
+                            let r2 = resolve_single(
+                                self,
+                                keys_opt.as_ref().map(|k| &k[1]),
+                                *face2_id,
+                                sig2,
+                                1,
+                            );
                             if !r1.ambiguous.is_empty() || !r2.ambiguous.is_empty() {
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
@@ -2046,11 +2088,12 @@ impl EvalState {
                                 "Ungültiger Winkel für Tangentialebene",
                             ))
                         } else if self.current_solid.is_some() {
-                            let res = self.resolve_faces_for_feature(
-                                feat.id,
-                                &[*face_id],
-                                std::slice::from_ref(face_signature),
-                            );
+                            let sigs: &[FaceSignature] = if face_signature.is_cleared() {
+                                &[]
+                            } else {
+                                std::slice::from_ref(face_signature)
+                            };
+                            let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
                             if !res.ambiguous.is_empty() {
                                 Err(FeatureDiagnostic::error(
                                     feat.id,
@@ -2314,11 +2357,12 @@ impl EvalState {
                     self.failed_sketches.insert(feat.id);
                     return;
                 }
-                let res = self.resolve_faces_for_feature(
-                    feat.id,
-                    &[*face_id],
-                    std::slice::from_ref(face_signature),
-                );
+                let sigs: &[FaceSignature] = if face_signature.is_cleared() {
+                    &[]
+                } else {
+                    std::slice::from_ref(face_signature)
+                };
+                let res = self.resolve_faces_for_feature(feat.id, &[*face_id], sigs);
                 if let Some(&idx) = res.ambiguous.first() {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -3818,29 +3862,72 @@ impl EvalState {
                 thickness_mm,
                 support_face_id,
             } => {
-                let res = if let (Some(sfid), Some(base)) =
-                    (*support_face_id, self.current_solid.as_ref())
-                {
-                    base.make_g1_boundary_patch_on_face(
-                        sfid,
-                        boundary_3d,
-                        interior_guides_3d,
-                        *thickness_mm,
-                    )
-                } else {
-                    BrepSolid::make_g2_boundary_patch(
-                        boundary_3d,
-                        interior_guides_3d,
-                        *thickness_mm,
-                    )
-                };
-                match res {
-                    Ok(patch) => {
-                        self.apply_boolean_or_restore(feat.id, patch, false);
+                if let Some(sfid) = *support_face_id {
+                    if self.current_solid.is_none() {
+                        self.diagnostics.push(FeatureDiagnostic::error(
+                            feat.id,
+                            DiagCode::NoBaseBody,
+                            "BoundaryPatchG2 mit Stuetzflaeche erfordert einen Grundkoerper",
+                        ));
+                        return;
                     }
-                    Err(e) => self
-                        .diagnostics
-                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    let has_tnp = self
+                        .tnp_face_refs
+                        .get(&feat.id)
+                        .is_some_and(|v| !v.is_empty());
+                    let target_sfid = if has_tnp {
+                        let res = self.resolve_faces_for_feature(feat.id, &[sfid], &[]);
+                        if !res.ambiguous.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::AmbiguousReference,
+                                "Stuetzflaechen-Referenz fuer BoundaryPatchG2 mehrdeutig",
+                            ));
+                            return;
+                        }
+                        if !res.missing.is_empty() || res.ids.is_empty() {
+                            self.diagnostics.push(FeatureDiagnostic::error(
+                                feat.id,
+                                DiagCode::MissingReference,
+                                "Referenzierte Stuetzflaeche fuer BoundaryPatchG2 nicht mehr gefunden",
+                            ));
+                            return;
+                        }
+                        res.ids[0]
+                    } else {
+                        sfid
+                    };
+                    let res = self
+                        .current_solid
+                        .as_ref()
+                        .unwrap()
+                        .make_g1_boundary_patch_on_face(
+                            target_sfid,
+                            boundary_3d,
+                            interior_guides_3d,
+                            *thickness_mm,
+                        );
+                    match res {
+                        Ok(patch) => {
+                            self.apply_boolean_or_restore(feat.id, patch, false);
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                } else {
+                    match BrepSolid::make_g2_boundary_patch(
+                        boundary_3d,
+                        interior_guides_3d,
+                        *thickness_mm,
+                    ) {
+                        Ok(patch) => {
+                            self.apply_boolean_or_restore(feat.id, patch, false);
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
                 }
             }
             FeatureKind::GuideLoft {
@@ -3927,8 +4014,17 @@ impl EvalState {
                 };
                 match crate::sheet_metal::build_bent_3d_solid(&sm) {
                     Ok(solid) => {
-                        self.active_sheet_metal = Some(sm);
+                        let raw_copy = solid.deep_copy().ok();
+                        self.tnp_registry =
+                            crate::tnp::TnpRegistry::from_generated_solid(feat.id, &solid);
+                        self.tnp_advanced_inline = true;
                         self.set_solid(Some(solid));
+                        self.active_sheet_metal = Some(ActiveSheetMetalState {
+                            part: sm,
+                            last_raw_solid: raw_copy,
+                            solid_generation: self.solid_generation,
+                            has_intermediate_edits: false,
+                        });
                     }
                     Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -3938,7 +4034,7 @@ impl EvalState {
                 }
             }
             FeatureKind::SheetEdgeFlange { flange } => {
-                let Some(mut sm) = self.active_sheet_metal.clone() else {
+                let Some(ref prev_st) = self.active_sheet_metal else {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::NoBaseBody,
@@ -3946,11 +4042,44 @@ impl EvalState {
                     ));
                     return;
                 };
+                let mut sm = prev_st.part.clone();
+                let had_edits = prev_st.has_intermediate_edits
+                    || self.solid_generation != prev_st.solid_generation;
                 sm.flanges.push(flange.clone());
                 match crate::sheet_metal::build_bent_3d_solid(&sm) {
-                    Ok(solid) => {
-                        self.active_sheet_metal = Some(sm);
+                    Ok(raw_solid) => {
+                        let new_raw_copy = raw_solid.deep_copy().ok();
+                        let mut solid = raw_solid;
+                        if had_edits {
+                            if let (Some(prev_raw), Some(cur)) =
+                                (prev_st.last_raw_solid.as_ref(), self.current_solid.as_ref())
+                            {
+                                if let Ok(removed) = prev_raw.cut(cur) {
+                                    if removed.mass_properties().volume_mm3 > 1e-3 {
+                                        if let Ok(cut_s) = solid.cut(&removed) {
+                                            solid = cut_s;
+                                        }
+                                    }
+                                }
+                                if let Ok(added) = cur.cut(prev_raw) {
+                                    if added.mass_properties().volume_mm3 > 1e-3 {
+                                        if let Ok(fused_s) = solid.fuse(&added) {
+                                            solid = fused_s;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.tnp_registry =
+                            crate::tnp::TnpRegistry::from_generated_solid(feat.id, &solid);
+                        self.tnp_advanced_inline = true;
                         self.set_solid(Some(solid));
+                        self.active_sheet_metal = Some(ActiveSheetMetalState {
+                            part: sm,
+                            last_raw_solid: new_raw_copy,
+                            solid_generation: self.solid_generation,
+                            has_intermediate_edits: had_edits,
+                        });
                     }
                     Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -3960,7 +4089,7 @@ impl EvalState {
                 }
             }
             FeatureKind::SheetUnfold { unfolded } => {
-                let Some(ref sm) = self.active_sheet_metal else {
+                let Some(ref prev_st) = self.active_sheet_metal else {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::NoBaseBody,
@@ -3968,7 +4097,17 @@ impl EvalState {
                     ));
                     return;
                 };
+                let sm = &prev_st.part;
+                let had_edits = prev_st.has_intermediate_edits
+                    || self.solid_generation != prev_st.solid_generation;
                 if *unfolded {
+                    if had_edits {
+                        self.diagnostics.push(FeatureDiagnostic::warning(
+                            feat.id,
+                            DiagCode::ReferenceUncertain,
+                            "Zwischengeschaltete 3D-Volumenaenderungen werden in der 2D-Blechabwicklung nicht rueckprojiziert",
+                        ));
+                    }
                     match crate::sheet_metal::compute_flat_pattern(sm) {
                         Ok(fp) => {
                             let pts: Vec<[f64; 2]> = fp.outer_contour.clone();
@@ -3978,7 +4117,15 @@ impl EvalState {
                                 sm.params.thickness_mm,
                                 false,
                             ) {
-                                Ok(flat_solid) => self.set_solid(Some(flat_solid)),
+                                Ok(flat_solid) => {
+                                    self.tnp_registry =
+                                        crate::tnp::TnpRegistry::from_generated_solid(
+                                            feat.id,
+                                            &flat_solid,
+                                        );
+                                    self.tnp_advanced_inline = true;
+                                    self.set_solid(Some(flat_solid));
+                                }
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -3992,7 +4139,32 @@ impl EvalState {
                     }
                 } else {
                     match crate::sheet_metal::build_bent_3d_solid(sm) {
-                        Ok(bent) => self.set_solid(Some(bent)),
+                        Ok(mut bent) => {
+                            if had_edits {
+                                if let (Some(prev_raw), Some(cur)) =
+                                    (prev_st.last_raw_solid.as_ref(), self.current_solid.as_ref())
+                                {
+                                    if let Ok(removed) = prev_raw.cut(cur) {
+                                        if removed.mass_properties().volume_mm3 > 1e-3 {
+                                            if let Ok(cut_s) = bent.cut(&removed) {
+                                                bent = cut_s;
+                                            }
+                                        }
+                                    }
+                                    if let Ok(added) = cur.cut(prev_raw) {
+                                        if added.mass_properties().volume_mm3 > 1e-3 {
+                                            if let Ok(fused_s) = bent.fuse(&added) {
+                                                bent = fused_s;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.tnp_registry =
+                                crate::tnp::TnpRegistry::from_generated_solid(feat.id, &bent);
+                            self.tnp_advanced_inline = true;
+                            self.set_solid(Some(bent));
+                        }
                         Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
                             DiagCode::InvalidParameter,
@@ -4010,17 +4182,21 @@ impl EvalState {
         face_id: u32,
         face_signature: Option<&FaceSignature>,
     ) -> Result<Option<ResolvedCylinder>, ()> {
-        if face_id == 0 && face_signature.is_none() {
+        let has_tnp = self
+            .tnp_face_refs
+            .get(&feat_id)
+            .is_some_and(|v| !v.is_empty());
+        let clean_sig = face_signature.filter(|s| !s.is_cleared());
+        if face_id == 0 && clean_sig.is_none() && !has_tnp {
             return Ok(None);
         }
         let mut pending_uncertain: Vec<(usize, f64)> = Vec::new();
-        let target_id = if let Some(sig) = face_signature {
-            let res = {
-                let Some(mesh) = self.get_or_build_resolve_mesh() else {
-                    return Ok(None);
-                };
-                resolve_faces(mesh, &[face_id], std::slice::from_ref(sig))
-            };
+        let target_id = if has_tnp || clean_sig.is_some() {
+            if self.get_or_build_resolve_mesh().is_none() {
+                return Ok(None);
+            }
+            let sigs: Vec<FaceSignature> = clean_sig.cloned().into_iter().collect();
+            let res = self.resolve_faces_for_feature(feat_id, &[face_id], &sigs);
             if !res.ambiguous.is_empty() {
                 self.diagnostics.push(FeatureDiagnostic::error(
                     feat_id,
@@ -4054,26 +4230,20 @@ impl EvalState {
             return Ok(None);
         };
         let Some(f) = mesh.faces.iter().find(|f| f.id == target_id) else {
-            if face_signature.is_some() {
-                self.diagnostics.push(FeatureDiagnostic::error(
-                    feat_id,
-                    DiagCode::MissingReference,
-                    format!("Zylinderfläche #{target_id} nicht gefunden"),
-                ));
-                return Err(());
-            }
-            return Ok(None);
+            self.diagnostics.push(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::MissingReference,
+                format!("Zylinderfläche #{target_id} nicht gefunden"),
+            ));
+            return Err(());
         };
         if !(f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder) {
-            if face_signature.is_some() {
-                self.diagnostics.push(FeatureDiagnostic::error(
-                    feat_id,
-                    DiagCode::InvalidParameter,
-                    format!("Aufgelöste Fläche #{target_id} ist keine Zylinderfläche"),
-                ));
-                return Err(());
-            }
-            return Ok(None);
+            self.diagnostics.push(FeatureDiagnostic::error(
+                feat_id,
+                DiagCode::InvalidParameter,
+                format!("Aufgelöste Fläche #{target_id} ist keine Zylinderfläche"),
+            ));
+            return Err(());
         }
         let Some((axis_ref, axis_dir, t_min, t_max)) =
             threads::cylinder_face_axial_interval(f, mesh)
@@ -4271,6 +4441,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
             }
             FeatureKind::Thread {
                 face_id,
+                face_signature,
                 plane,
                 x_mm,
                 y_mm,
@@ -4284,13 +4455,22 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 modeled_3d,
                 ..
             } => {
-                let face = if *face_id > 0 {
-                    mesh.faces
-                        .iter()
-                        .find(|f| f.id == *face_id && f.is_cylindrical)
-                } else {
-                    None
-                };
+                let resolved_fid =
+                    if let Some(sig) = face_signature.as_ref().filter(|s| !s.is_cleared()) {
+                        let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig));
+                        res.ids
+                            .first()
+                            .copied()
+                            .or_else(|| (*face_id > 0).then_some(*face_id))
+                    } else {
+                        (*face_id > 0).then_some(*face_id)
+                    };
+                let face = resolved_fid.and_then(|fid| {
+                    mesh.faces.iter().find(|f| {
+                        f.id == fid && (f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
+                    })
+                });
+                let eff_face_id = face.map(|f| f.id).unwrap_or(*face_id);
                 // Emit thread midpoint (center of threaded axial interval) so CAM's
                 // entry = axis_origin + 0.5 * depth * u matches the actual entry face!
                 let (origin, dir, resolved_len, resolved_internal) = if let Some(f) = face {
@@ -4382,7 +4562,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     .unwrap_or_else(|| (nominal_dia_mm - pitch_mm).max(0.5));
                 let eff_left_hand = *left_hand || designation.to_ascii_uppercase().contains("LH");
                 threads.push(DetectedThread::explicit(
-                    *face_id,
+                    eff_face_id,
                     designation,
                     *nominal_dia_mm,
                     *pitch_mm,
@@ -4462,6 +4642,7 @@ pub fn collect_resolved_explicit_threads_and_knurls(
             }
             FeatureKind::Knurl {
                 face_id,
+                face_signature,
                 plane,
                 pattern,
                 pitch_mm,
@@ -4469,13 +4650,22 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                 offset_mm,
                 ..
             } => {
-                let face = if *face_id > 0 {
-                    mesh.faces
-                        .iter()
-                        .find(|f| f.id == *face_id && f.is_cylindrical)
-                } else {
-                    None
-                };
+                let resolved_fid =
+                    if let Some(sig) = face_signature.as_ref().filter(|s| !s.is_cleared()) {
+                        let res = resolve_faces(mesh, &[*face_id], std::slice::from_ref(sig));
+                        res.ids
+                            .first()
+                            .copied()
+                            .or_else(|| (*face_id > 0).then_some(*face_id))
+                    } else {
+                        (*face_id > 0).then_some(*face_id)
+                    };
+                let face = resolved_fid.and_then(|fid| {
+                    mesh.faces.iter().find(|f| {
+                        f.id == fid && (f.is_cylindrical || f.surface_type == SurfaceKind::Cylinder)
+                    })
+                });
+                let eff_face_id = face.map(|f| f.id).unwrap_or(*face_id);
                 let (origin, dir, diameter) = if let Some(f) = face {
                     (
                         [
@@ -4496,7 +4686,13 @@ pub fn collect_resolved_explicit_threads_and_knurls(
                     (orig, pf.normal, 20.0)
                 };
                 knurls.push(DetectedKnurl::new(
-                    *face_id, *pattern, *pitch_mm, diameter, *length_mm, origin, dir,
+                    eff_face_id,
+                    *pattern,
+                    *pitch_mm,
+                    diameter,
+                    *length_mm,
+                    origin,
+                    dir,
                 ));
             }
             FeatureKind::MirrorBody { plane, fuse } if plane.is_valid() => {

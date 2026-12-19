@@ -101,7 +101,7 @@ fn find_occt() -> (PathBuf, PathBuf) {
         "Could not locate OpenCASCADE (OCCT) headers/libraries.\n\
          Install OpenCASCADE:\n\
          - macOS:   brew install opencascade\n\
-         - Ubuntu:  sudo apt install libocct-data-exchange-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev\n\
+         - Ubuntu:  sudo apt install libocct-data-exchange-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev libocct-ocaf-dev\n\
          - Windows: vcpkg install opencascade:x64-windows (and set OCCT_ROOT)\n\
          Or set OCCT_ROOT to your OpenCASCADE installation directory."
     );
@@ -129,6 +129,39 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/occt_bridge.cpp");
 
     let (inc_dir, lib_dir) = find_occt();
+
+    for required_hdr in ["IGESControl_Reader.hxx", "STEPCAFControl_Writer.hxx"] {
+        if !inc_dir.join(required_hdr).exists() {
+            panic!(
+                "Missing required OpenCASCADE header `{required_hdr}` in `{}`.\n\
+                 Ensure both Data Exchange and OCAF/XDE development packages are installed \
+                 (e.g. `sudo apt install libocct-data-exchange-dev libocct-ocaf-dev` on Ubuntu/Debian).",
+                inc_dir.display()
+            );
+        }
+    }
+    let uses_occt_78_de = lib_exists(&lib_dir, "TKDESTEP");
+    let iges_lib = if uses_occt_78_de {
+        "TKDEIGES"
+    } else {
+        "TKIGES"
+    };
+    if !lib_exists(&lib_dir, iges_lib) {
+        panic!(
+            "Missing required OpenCASCADE IGES library `{iges_lib}` in `{}` \
+             (install `libocct-data-exchange-dev`).",
+            lib_dir.display()
+        );
+    }
+    for required_xde in ["TKXCAF", "TKCAF", "TKLCAF", "TKCDF"] {
+        if !lib_exists(&lib_dir, required_xde) {
+            panic!(
+                "Missing required OpenCASCADE OCAF/XDE library `{required_xde}` in `{}` \
+                 (install `libocct-ocaf-dev`).",
+                lib_dir.display()
+            );
+        }
+    }
 
     let mut build = cxx_build::bridge("src/lib.rs");
     build
@@ -175,33 +208,32 @@ fn main() {
     }
 
     // OCCT 7.8+ renamed TKSTEP/TKSTL/TKIGES to TKDESTEP/TKDESTL/TKDEIGES (plus TKDE).
-    if lib_exists(&lib_dir, "TKDESTEP") {
+    if uses_occt_78_de {
         if lib_exists(&lib_dir, "TKDE") {
             println!("cargo:rustc-link-lib=dylib=TKDE");
         }
         println!("cargo:rustc-link-lib=dylib=TKDESTEP");
         println!("cargo:rustc-link-lib=dylib=TKDESTL");
-        if lib_exists(&lib_dir, "TKDEIGES") {
-            println!("cargo:rustc-link-lib=dylib=TKDEIGES");
-        }
+        println!("cargo:rustc-link-lib=dylib=TKDEIGES");
     } else {
         println!("cargo:rustc-link-lib=dylib=TKSTEP");
         println!("cargo:rustc-link-lib=dylib=TKSTEPBase");
         println!("cargo:rustc-link-lib=dylib=TKSTEPAttr");
         println!("cargo:rustc-link-lib=dylib=TKSTEP209");
         println!("cargo:rustc-link-lib=dylib=TKSTL");
-        if lib_exists(&lib_dir, "TKIGES") {
-            println!("cargo:rustc-link-lib=dylib=TKIGES");
-        }
+        println!("cargo:rustc-link-lib=dylib=TKIGES");
         if lib_exists(&lib_dir, "TKXDESTEP") {
             println!("cargo:rustc-link-lib=dylib=TKXDESTEP");
         }
     }
 
-    // OCCT XDE / OCAF libraries for flat named + colored AP214 assembly STEP export (STEPCAFControl_Writer).
-    for xde_lib in ["TKXCAF", "TKCAF", "TKLCAF", "TKCDF", "TKVCAF", "TKService"] {
-        if lib_exists(&lib_dir, xde_lib) {
-            println!("cargo:rustc-link-lib=dylib={xde_lib}");
+    // OCCT XDE / OCAF libraries for STEP AP214/AP242 XCAF & semantic PMI export (STEPCAFControl_Writer).
+    for xde_lib in ["TKXCAF", "TKCAF", "TKLCAF", "TKCDF"] {
+        println!("cargo:rustc-link-lib=dylib={xde_lib}");
+    }
+    for opt_xde_lib in ["TKVCAF", "TKService"] {
+        if lib_exists(&lib_dir, opt_xde_lib) {
+            println!("cargo:rustc-link-lib=dylib={opt_xde_lib}");
         }
     }
 }

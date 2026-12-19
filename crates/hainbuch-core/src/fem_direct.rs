@@ -325,6 +325,16 @@ pub fn solve_sparse_ldlt_spd(
     k: &SparseSymCsc,
     rhs: &[f64],
 ) -> Result<(Vec<f64>, f64, usize), String> {
+    if rhs.len() != k.n {
+        return Err(format!(
+            "Rechte Seite rhs (Länge {}) passt nicht zur Matrixdimension {}",
+            rhs.len(),
+            k.n
+        ));
+    }
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return Err("Rechte Seite rhs enthält nicht-endliche Werte (NaN/Inf)".into());
+    }
     let factor = SparseLdltFactor::factorize(k)?;
     if !factor.is_spd() {
         return Err(
@@ -338,6 +348,9 @@ pub fn solve_sparse_ldlt_spd(
     for i in 0..k.n {
         u[i] += du[i];
     }
+    if u.iter().any(|v| !v.is_finite()) {
+        return Err("LDL^T-Lösung enthält nicht-endliche Werte (NaN/Inf)".into());
+    }
     let ku = k.matvec(&u);
     let mut r_sq = 0.0;
     let mut b_sq = 0.0;
@@ -351,12 +364,25 @@ pub fn solve_sparse_ldlt_spd(
     } else {
         r_sq.sqrt()
     };
+    if !rel_res.is_finite() {
+        return Err("Nicht-endlicher relativer Residuenfehler in Sparse LDL^T".into());
+    }
     Ok((u, rel_res, factor.nnz_l))
 }
 
 /// Solves symmetric sparse linear system `K * u = f` directly via RCM-ordered Sparse $LDL^T$,
 /// returning `(solution, relative_residual_norm, nnz_l)`.
 pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64, usize), String> {
+    if rhs.len() != k.n {
+        return Err(format!(
+            "Rechte Seite rhs (Länge {}) passt nicht zur Matrixdimension {}",
+            rhs.len(),
+            k.n
+        ));
+    }
+    if rhs.iter().any(|v| !v.is_finite()) {
+        return Err("Rechte Seite rhs enthält nicht-endliche Werte (NaN/Inf)".into());
+    }
     let factor = SparseLdltFactor::factorize(k)?;
     let mut u = factor.solve(rhs);
     // One step of iterative refinement brings ill-conditioned thin-walled systems to ~1e-14 accuracy!
@@ -366,6 +392,9 @@ pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64
     for i in 0..k.n {
         u[i] += du[i];
     }
+    if u.iter().any(|v| !v.is_finite()) {
+        return Err("LDL^T-Lösung enthält nicht-endliche Werte (NaN/Inf)".into());
+    }
     let ku = k.matvec(&u);
     let mut r_sq = 0.0;
     let mut b_sq = 0.0;
@@ -379,6 +408,9 @@ pub fn solve_sparse_ldlt(k: &SparseSymCsc, rhs: &[f64]) -> Result<(Vec<f64>, f64
     } else {
         r_sq.sqrt()
     };
+    if !rel_res.is_finite() {
+        return Err("Nicht-endlicher relativer Residuenfehler in Sparse LDL^T".into());
+    }
     Ok((u, rel_res, factor.nnz_l))
 }
 
@@ -742,6 +774,11 @@ pub fn compute_tet4_quality_and_zz_error(
     let mut nodal_cnt = vec![0usize; nodes.len()];
 
     for (eidx, tet) in tets.iter().enumerate() {
+        if tet.iter().any(|&ni| ni >= nodes.len()) {
+            degen += 1;
+            min_sj = min_sj.min(0.0);
+            continue;
+        }
         let p = [nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]]];
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -755,9 +792,10 @@ pub fn compute_tet4_quality_and_zz_error(
         ];
         let det = cross[0] * e3[0] + cross[1] * e3[1] + cross[2] * e3[2];
         let denom = norm(e1) * norm(e2) * norm(e3);
-        let sj = if denom > 1e-18 {
-            // Regular equilateral tet has det/(l^3) = 1/sqrt(2); normalize by sqrt(2) -> 1.0 ideal
-            (det.abs() / denom * std::f64::consts::SQRT_2).min(1.0)
+        let sj = if denom > 1e-18 && det.is_finite() {
+            // Regular right-handed equilateral tet has det/(l^3) = +1/sqrt(2);
+            // preserve sign so inverted (negative-volume) tetrahedra yield sj < 0.
+            (det / denom * std::f64::consts::SQRT_2).clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -800,6 +838,9 @@ pub fn compute_tet4_quality_and_zz_error(
     let mut err_sq = 0.0;
     let mut ref_sq = 0.0;
     for (eidx, tet) in tets.iter().enumerate() {
+        if tet.iter().any(|&ni| ni >= nodal_avg.len()) {
+            continue;
+        }
         if let Some(&vm) = elem_von_mises_mpa.get(eidx) {
             let rec = 0.25
                 * (nodal_avg[tet[0]] + nodal_avg[tet[1]] + nodal_avg[tet[2]] + nodal_avg[tet[3]]);
@@ -1249,5 +1290,36 @@ mod tests {
         );
         assert!(md.contains("BESTANDEN"));
         assert!(pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    #[test]
+    fn sparse_ldlt_rejects_nan_inf_rhs_and_quality_detects_inverted_or_oob_tet() {
+        let k = SparseSymCsc::from_triplets(2, &[(0, 0, 4.0), (0, 1, -1.0), (1, 1, 3.0)]);
+        assert!(solve_sparse_ldlt(&k, &[f64::NAN, 1.0]).is_err());
+        assert!(solve_sparse_ldlt_spd(&k, &[1.0, f64::INFINITY]).is_err());
+        assert!(solve_sparse_ldlt(&k, &[1.0]).is_err());
+
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.8660254, 0.0],
+            [0.5, 0.2886751, 0.8164966],
+        ];
+        let q_pos = compute_tet4_quality_and_zz_error(&nodes, &[[0, 1, 2, 3]], &[100.0]);
+        assert!(
+            q_pos.min_scaled_jacobian > 0.95 && q_pos.degenerate_elements == 0,
+            "Right-handed equilateral tet must have sj ~ 1.0, got {:?}",
+            q_pos
+        );
+        // Inverted tet (swap nodes 1 and 2 -> negative determinant)
+        let q_inv = compute_tet4_quality_and_zz_error(&nodes, &[[0, 2, 1, 3]], &[100.0]);
+        assert!(
+            q_inv.min_scaled_jacobian < -0.95 && q_inv.degenerate_elements == 1,
+            "Inverted tet must report negative scaled Jacobian and degenerate=1, got {:?}",
+            q_inv
+        );
+        // Out-of-bounds tet node index must not panic
+        let q_oob = compute_tet4_quality_and_zz_error(&nodes, &[[0, 1, 2, 99]], &[100.0]);
+        assert_eq!(q_oob.degenerate_elements, 1);
     }
 }

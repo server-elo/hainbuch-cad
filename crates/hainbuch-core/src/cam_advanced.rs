@@ -69,8 +69,32 @@ pub struct AdaptiveClearingParams {
 pub fn generate_adaptive_trochoidal_pocket(
     p: &AdaptiveClearingParams,
 ) -> Result<Vec<ToolpathMove5Ax>, String> {
+    if ![
+        p.pocket_min_x,
+        p.pocket_max_x,
+        p.pocket_min_y,
+        p.pocket_max_y,
+        p.top_z_mm,
+        p.bottom_z_mm,
+        p.cutter_dia_mm,
+        p.max_engagement_deg,
+        p.axial_stepdown_mm,
+        p.helix_ramp_deg,
+        p.feed_mm_min,
+        p.safe_z_mm,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return Err("Nicht-endliche Adaptive-Clearing-Parameter".into());
+    }
     let r = 0.5 * p.cutter_dia_mm;
-    if r <= 0.05 || p.bottom_z_mm >= p.top_z_mm || p.axial_stepdown_mm <= 0.05 {
+    if r <= 0.05
+        || p.bottom_z_mm >= p.top_z_mm
+        || p.axial_stepdown_mm <= 0.05
+        || p.feed_mm_min <= 0.0
+        || p.safe_z_mm < p.top_z_mm
+    {
         return Err("Ungültige Adaptive-Clearing-Parameter".into());
     }
     let ix0 = p.pocket_min_x + r;
@@ -86,7 +110,11 @@ pub fn generate_adaptive_trochoidal_pocket(
 
     let mut moves = Vec::new();
     let depth = p.top_z_mm - p.bottom_z_mm;
-    let n_levels = (depth / p.axial_stepdown_mm).ceil().max(1.0) as usize;
+    let n_levels_f = (depth / p.axial_stepdown_mm).ceil().max(1.0);
+    if n_levels_f > 4096.0 || ((ix1 - ix0) / ae).ceil() > 4096.0 {
+        return Err("Adaptive-Clearing überschreitet zulässige Bahnanzahl".into());
+    }
+    let n_levels = n_levels_f as usize;
     let dz = depth / (n_levels as f64);
 
     let cx = 0.5 * (ix0 + ix1);
@@ -188,8 +216,30 @@ pub fn generate_rest_machining_corners(
     safe_z_mm: f64,
     feed_mm_min: f64,
 ) -> Result<Vec<ToolpathMove5Ax>, String> {
+    if ![
+        pocket_min[0],
+        pocket_min[1],
+        pocket_max[0],
+        pocket_max[1],
+        rough_dia_mm,
+        finish_dia_mm,
+        z_cut_mm,
+        safe_z_mm,
+        feed_mm_min,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || feed_mm_min <= 0.0
+    {
+        return Err("Ungültige Restmaterial-Parameter".into());
+    }
     if finish_dia_mm >= rough_dia_mm || finish_dia_mm <= 0.1 {
         return Err("Schlichtfräser muss kleiner als Schruppfräser sein".into());
+    }
+    if pocket_max[0] - pocket_min[0] <= rough_dia_mm + 0.1
+        || pocket_max[1] - pocket_min[1] <= rough_dia_mm + 0.1
+    {
+        return Err("Tasche ist kleiner als der Schruppfräserdurchmesser".into());
     }
     let r_rough = 0.5 * rough_dia_mm;
     let r_fin = 0.5 * finish_dia_mm;
@@ -305,6 +355,94 @@ fn interval_overlap(intervals: &[[f64; 2]], q0: f64, q1: f64) -> f64 {
     max_ov
 }
 
+/// Exact ray-vs-finite-3D-cylinder interval `[s_lo, s_hi]` along coordinate axis `axis_idx` (`0=X, 1=Y, 2=Z`),
+/// where `ray_orig[axis_idx] == 0.0` and the cylinder spans `[base, base + cyl_len * cyl_ax]` with radius `cyl_r`.
+fn ray_cylinder_interval(
+    ray_orig: [f64; 3],
+    axis_idx: usize,
+    base: [f64; 3],
+    cyl_ax: [f64; 3],
+    cyl_len: f64,
+    cyl_r: f64,
+) -> Option<[f64; 2]> {
+    if cyl_len <= 1e-9 || cyl_r <= 1e-9 {
+        return None;
+    }
+    let rel = [
+        ray_orig[0] - base[0],
+        ray_orig[1] - base[1],
+        ray_orig[2] - base[2],
+    ];
+    let d0 = rel[0] * cyl_ax[0] + rel[1] * cyl_ax[1] + rel[2] * cyl_ax[2];
+    let ak = cyl_ax[axis_idx];
+    let (slab_lo, slab_hi) = if ak.abs() <= 1e-12 {
+        if d0 < 0.0 || d0 > cyl_len {
+            return None;
+        }
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        let s0 = -d0 / ak;
+        let s1 = (cyl_len - d0) / ak;
+        (s0.min(s1), s0.max(s1))
+    };
+
+    let w0 = [
+        rel[0] - d0 * cyl_ax[0],
+        rel[1] - d0 * cyl_ax[1],
+        rel[2] - d0 * cyl_ax[2],
+    ];
+    let mut wk = [-ak * cyl_ax[0], -ak * cyl_ax[1], -ak * cyl_ax[2]];
+    wk[axis_idx] += 1.0;
+
+    let qa = (wk[0] * wk[0] + wk[1] * wk[1] + wk[2] * wk[2]).max(0.0);
+    let qb = 2.0 * (w0[0] * wk[0] + w0[1] * wk[1] + w0[2] * wk[2]);
+    let qc = (w0[0] * w0[0] + w0[1] * w0[1] + w0[2] * w0[2]) - cyl_r * cyl_r;
+
+    let (rad_lo, rad_hi) = if qa <= 1e-12 {
+        if qc <= 0.0 {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            return None;
+        }
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            return None;
+        }
+        let sd = disc.sqrt();
+        ((-qb - sd) / (2.0 * qa), (-qb + sd) / (2.0 * qa))
+    };
+
+    let lo = slab_lo.max(rad_lo);
+    let hi = slab_hi.min(rad_hi);
+    if hi > lo {
+        Some([lo, hi])
+    } else {
+        None
+    }
+}
+
+fn cylinder_aabb(
+    base: [f64; 3],
+    cyl_ax: [f64; 3],
+    cyl_len: f64,
+    cyl_r: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let end = [
+        base[0] + cyl_ax[0] * cyl_len,
+        base[1] + cyl_ax[1] * cyl_len,
+        base[2] + cyl_ax[2] * cyl_len,
+    ];
+    let mut bmin = [0.0; 3];
+    let mut bmax = [0.0; 3];
+    for j in 0..3 {
+        let ext = cyl_r * (1.0 - cyl_ax[j] * cyl_ax[j]).max(0.0).sqrt();
+        bmin[j] = base[j].min(end[j]) - ext;
+        bmax[j] = base[j].max(end[j]) + ext;
+    }
+    (bmin, bmax)
+}
+
 impl TriDexelStock {
     /// Creates a solid rectangular Tri-Dexel stock block at resolution `pitch_mm` (clamped for bounded RAM).
     pub fn new_box(min: [f64; 3], max: [f64; 3], requested_pitch_mm: f64) -> Self {
@@ -312,8 +450,13 @@ impl TriDexelStock {
         let sy = (max[1] - min[1]).max(0.1);
         let sz = (max[2] - min[2]).max(0.1);
         let max_span = sx.max(sy).max(sz);
+        let req_p = if requested_pitch_mm.is_finite() && requested_pitch_mm > 0.0 {
+            requested_pitch_mm
+        } else {
+            0.5
+        };
         // Keep each axis <= 240 cells while honoring <= 0.2 mm resolution on compact parts
-        let pitch = requested_pitch_mm.max(max_span / 240.0).max(0.05);
+        let pitch = req_p.max(max_span / 240.0).max(0.05);
         let nx = ((sx / pitch).ceil() as usize).clamp(2, 240);
         let ny = ((sy / pitch).ceil() as usize).clamp(2, 240);
         let nz = ((sz / pitch).ceil() as usize).clamp(2, 240);
@@ -419,117 +562,180 @@ impl TriDexelStock {
                     }
                 }
 
-                // 2. Check holder envelope above flute+shank against remaining Z-dexels
-                let h_base_z = pz + (tool.flute_length_mm + tool.shank_length_mm) * ax[2];
-                let h_top_z = h_base_z + tool.holder_length_mm * ax[2].abs();
-                let h_cx = px + (tool.flute_length_mm + tool.shank_length_mm) * ax[0];
-                let h_cy = py + (tool.flute_length_mm + tool.shank_length_mm) * ax[1];
-                let h_ix0 = (((h_cx - tool.holder_radius_mm - self.min[0]) / dx).floor() as isize)
-                    .clamp(0, (self.nx - 1) as isize) as usize;
-                let h_ix1 = (((h_cx + tool.holder_radius_mm - self.min[0]) / dx).ceil() as isize)
-                    .clamp(0, (self.nx - 1) as isize) as usize;
-                let h_iy0 = (((h_cy - tool.holder_radius_mm - self.min[1]) / dy).floor() as isize)
-                    .clamp(0, (self.ny - 1) as isize) as usize;
-                let h_iy1 = (((h_cy + tool.holder_radius_mm - self.min[1]) / dy).ceil() as isize)
-                    .clamp(0, (self.ny - 1) as isize) as usize;
-                'holder_check: for ix in h_ix0..=h_ix1 {
-                    let gx = self.min[0] + (ix as f64 + 0.5) * dx;
-                    for iy in h_iy0..=h_iy1 {
-                        let gy = self.min[1] + (iy as f64 + 0.5) * dy;
-                        if (gx - h_cx).hypot(gy - h_cy) <= tool.holder_radius_mm
-                            && interval_overlap(
-                                &self.z_dexels[ix * self.ny + iy],
-                                h_base_z,
-                                h_top_z,
-                            ) > 0.05
-                        {
-                            holder_hits += 1;
-                            break 'holder_check;
-                        }
+                // 2. Check shank + holder cylinders along true 3D tool axis `ax` against Z, X, and Y dexels
+                let check_cylinder_overlap = |stock: &Self,
+                                              base: [f64; 3],
+                                              len: f64,
+                                              rad: f64|
+                 -> bool {
+                    if len <= 1e-6 || rad <= 1e-6 {
+                        return false;
                     }
-                }
+                    let (cmin, cmax) = cylinder_aabb(base, ax, len, rad);
+                    if cmax[0] < stock.min[0]
+                        || cmin[0] > stock.max[0]
+                        || cmax[1] < stock.min[1]
+                        || cmin[1] > stock.max[1]
+                        || cmax[2] < stock.min[2]
+                        || cmin[2] > stock.max[2]
+                    {
+                        return false;
+                    }
+                    let ix0 = (((cmin[0] - stock.min[0]) / dx).floor() as isize)
+                        .clamp(0, (stock.nx - 1) as isize) as usize;
+                    let ix1 = (((cmax[0] - stock.min[0]) / dx).ceil() as isize)
+                        .clamp(0, (stock.nx - 1) as isize) as usize;
+                    let iy0 = (((cmin[1] - stock.min[1]) / dy).floor() as isize)
+                        .clamp(0, (stock.ny - 1) as isize) as usize;
+                    let iy1 = (((cmax[1] - stock.min[1]) / dy).ceil() as isize)
+                        .clamp(0, (stock.ny - 1) as isize) as usize;
+                    let iz0 = (((cmin[2] - stock.min[2]) / dz).floor() as isize)
+                        .clamp(0, (stock.nz - 1) as isize) as usize;
+                    let iz1 = (((cmax[2] - stock.min[2]) / dz).ceil() as isize)
+                        .clamp(0, (stock.nz - 1) as isize) as usize;
 
-                // 3. Cutter engagement / rapid collision across Z, X, and Y dexels
-                let r = tool.cutter_radius_mm;
-                let cut_z0 = pz;
-                let cut_z1 = pz + tool.flute_length_mm * ax[2].max(0.2);
-
-                let ix0 = (((px - r - self.min[0]) / dx).floor() as isize)
-                    .clamp(0, (self.nx - 1) as isize) as usize;
-                let ix1 = (((px + r - self.min[0]) / dx).ceil() as isize)
-                    .clamp(0, (self.nx - 1) as isize) as usize;
-                let iy0 = (((py - r - self.min[1]) / dy).floor() as isize)
-                    .clamp(0, (self.ny - 1) as isize) as usize;
-                let iy1 = (((py + r - self.min[1]) / dy).ceil() as isize)
-                    .clamp(0, (self.ny - 1) as isize) as usize;
-                let iz0 = (((cut_z0 - self.min[2]) / dz).floor() as isize)
-                    .clamp(0, (self.nz - 1) as isize) as usize;
-                let iz1 = (((cut_z1 - self.min[2]) / dz).ceil() as isize)
-                    .clamp(0, (self.nz - 1) as isize) as usize;
-
-                let mut hit_rapid_here = false;
-                for ix in ix0..=ix1 {
-                    let gx = self.min[0] + (ix as f64 + 0.5) * dx;
-                    for iy in iy0..=iy1 {
-                        let gy = self.min[1] + (iy as f64 + 0.5) * dy;
-                        if (gx - px).hypot(gy - py) <= r {
-                            if b.rapid {
-                                if interval_overlap(
-                                    &self.z_dexels[ix * self.ny + iy],
-                                    cut_z0,
-                                    cut_z1,
-                                ) > 0.05
+                    for ix in ix0..=ix1 {
+                        let gx = stock.min[0] + (ix as f64 + 0.5) * dx;
+                        for iy in iy0..=iy1 {
+                            let gy = stock.min[1] + (iy as f64 + 0.5) * dy;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([gx, gy, 0.0], 2, base, ax, len, rad)
+                            {
+                                if interval_overlap(&stock.z_dexels[ix * stock.ny + iy], s0, s1)
+                                    > 0.05
                                 {
-                                    hit_rapid_here = true;
+                                    return true;
                                 }
-                            } else {
-                                subtract_interval(
-                                    &mut self.z_dexels[ix * self.ny + iy],
-                                    cut_z0,
-                                    cut_z1,
-                                );
                             }
                         }
                     }
-                }
-                if !b.rapid {
-                    // Also subtract from X-dexels and Y-dexels for full 3D Tri-Dexel fidelity
                     for iy in iy0..=iy1 {
-                        let gy = self.min[1] + (iy as f64 + 0.5) * dy;
-                        let dy_c = (gy - py).abs();
-                        if dy_c <= r {
-                            let half_x = (r * r - dy_c * dy_c).max(0.0).sqrt();
-                            for iz in iz0..=iz1 {
-                                let gz = self.min[2] + (iz as f64 + 0.5) * dz;
-                                if gz >= cut_z0 && gz <= cut_z1 {
-                                    subtract_interval(
-                                        &mut self.x_dexels[iy * self.nz + iz],
-                                        px - half_x,
-                                        px + half_x,
-                                    );
+                        let gy = stock.min[1] + (iy as f64 + 0.5) * dy;
+                        for iz in iz0..=iz1 {
+                            let gz = stock.min[2] + (iz as f64 + 0.5) * dz;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([0.0, gy, gz], 0, base, ax, len, rad)
+                            {
+                                if interval_overlap(&stock.x_dexels[iy * stock.nz + iz], s0, s1)
+                                    > 0.05
+                                {
+                                    return true;
                                 }
                             }
                         }
                     }
                     for ix in ix0..=ix1 {
-                        let gx = self.min[0] + (ix as f64 + 0.5) * dx;
-                        let dx_c = (gx - px).abs();
-                        if dx_c <= r {
-                            let half_y = (r * r - dx_c * dx_c).max(0.0).sqrt();
-                            for iz in iz0..=iz1 {
-                                let gz = self.min[2] + (iz as f64 + 0.5) * dz;
-                                if gz >= cut_z0 && gz <= cut_z1 {
-                                    subtract_interval(
-                                        &mut self.y_dexels[ix * self.nz + iz],
-                                        py - half_y,
-                                        py + half_y,
-                                    );
+                        let gx = stock.min[0] + (ix as f64 + 0.5) * dx;
+                        for iz in iz0..=iz1 {
+                            let gz = stock.min[2] + (iz as f64 + 0.5) * dz;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([gx, 0.0, gz], 1, base, ax, len, rad)
+                            {
+                                if interval_overlap(&stock.y_dexels[ix * stock.nz + iz], s0, s1)
+                                    > 0.05
+                                {
+                                    return true;
                                 }
                             }
                         }
                     }
-                } else if hit_rapid_here {
-                    rapid_hits += 1;
+                    false
+                };
+
+                let holder_off = tool.flute_length_mm + tool.shank_length_mm;
+                let holder_base = [
+                    px + holder_off * ax[0],
+                    py + holder_off * ax[1],
+                    pz + holder_off * ax[2],
+                ];
+                let shank_base = [
+                    px + tool.flute_length_mm * ax[0],
+                    py + tool.flute_length_mm * ax[1],
+                    pz + tool.flute_length_mm * ax[2],
+                ];
+                let shank_collides = tool.shank_radius_mm > tool.cutter_radius_mm + 1e-4
+                    && check_cylinder_overlap(
+                        self,
+                        shank_base,
+                        tool.shank_length_mm,
+                        tool.shank_radius_mm,
+                    );
+                if shank_collides
+                    || check_cylinder_overlap(
+                        self,
+                        holder_base,
+                        tool.holder_length_mm,
+                        tool.holder_radius_mm,
+                    )
+                {
+                    holder_hits += 1;
+                }
+
+                // 3. Cutter engagement / rapid collision across Z, X, and Y dexels along 3D `ax`
+                let flute_base = [px, py, pz];
+                let r = tool.cutter_radius_mm;
+                let flen = tool.flute_length_mm;
+                let (cmin, cmax) = cylinder_aabb(flute_base, ax, flen, r);
+                if cmax[0] < self.min[0]
+                    || cmin[0] > self.max[0]
+                    || cmax[1] < self.min[1]
+                    || cmin[1] > self.max[1]
+                    || cmax[2] < self.min[2]
+                    || cmin[2] > self.max[2]
+                {
+                    continue;
+                }
+                let ix0 = (((cmin[0] - self.min[0]) / dx).floor() as isize)
+                    .clamp(0, (self.nx - 1) as isize) as usize;
+                let ix1 = (((cmax[0] - self.min[0]) / dx).ceil() as isize)
+                    .clamp(0, (self.nx - 1) as isize) as usize;
+                let iy0 = (((cmin[1] - self.min[1]) / dy).floor() as isize)
+                    .clamp(0, (self.ny - 1) as isize) as usize;
+                let iy1 = (((cmax[1] - self.min[1]) / dy).ceil() as isize)
+                    .clamp(0, (self.ny - 1) as isize) as usize;
+                let iz0 = (((cmin[2] - self.min[2]) / dz).floor() as isize)
+                    .clamp(0, (self.nz - 1) as isize) as usize;
+                let iz1 = (((cmax[2] - self.min[2]) / dz).ceil() as isize)
+                    .clamp(0, (self.nz - 1) as isize) as usize;
+
+                if b.rapid {
+                    if check_cylinder_overlap(self, flute_base, flen, r) {
+                        rapid_hits += 1;
+                    }
+                } else {
+                    for ix in ix0..=ix1 {
+                        let gx = self.min[0] + (ix as f64 + 0.5) * dx;
+                        for iy in iy0..=iy1 {
+                            let gy = self.min[1] + (iy as f64 + 0.5) * dy;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([gx, gy, 0.0], 2, flute_base, ax, flen, r)
+                            {
+                                subtract_interval(&mut self.z_dexels[ix * self.ny + iy], s0, s1);
+                            }
+                        }
+                    }
+                    for iy in iy0..=iy1 {
+                        let gy = self.min[1] + (iy as f64 + 0.5) * dy;
+                        for iz in iz0..=iz1 {
+                            let gz = self.min[2] + (iz as f64 + 0.5) * dz;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([0.0, gy, gz], 0, flute_base, ax, flen, r)
+                            {
+                                subtract_interval(&mut self.x_dexels[iy * self.nz + iz], s0, s1);
+                            }
+                        }
+                    }
+                    for ix in ix0..=ix1 {
+                        let gx = self.min[0] + (ix as f64 + 0.5) * dx;
+                        for iz in iz0..=iz1 {
+                            let gz = self.min[2] + (iz as f64 + 0.5) * dz;
+                            if let Some([s0, s1]) =
+                                ray_cylinder_interval([gx, 0.0, gz], 1, flute_base, ax, flen, r)
+                            {
+                                subtract_interval(&mut self.y_dexels[ix * self.nz + iz], s0, s1);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -633,6 +839,17 @@ pub fn validate_5axis_kinematics(
     let mut singularity_warnings = Vec::new();
 
     for (idx, m) in moves.iter().enumerate() {
+        if !m.x.is_finite()
+            || !m.y.is_finite()
+            || !m.z.is_finite()
+            || !m.axis.iter().all(|v| v.is_finite())
+        {
+            travel_violations.push(format!(
+                "Satz #{}: Nicht-endliche Koordinaten oder Werkzeugachse",
+                idx + 1
+            ));
+            continue;
+        }
         if m.x < model.x_limits_mm[0] || m.x > model.x_limits_mm[1] {
             travel_violations.push(format!(
                 "Satz #{}: X={:.2} mm außerhalb [{:.1}, {:.1}]",
@@ -680,6 +897,23 @@ pub fn validate_5axis_kinematics(
                 model.tilt_limits_deg[1]
             ));
         }
+        if tilt_deg > 1e-3 {
+            let c_deg = (m.axis[1] / al).atan2(m.axis[0] / al).to_degrees();
+            let c_lo = model.rotary_limits_deg[0] - 1e-6;
+            let c_hi = model.rotary_limits_deg[1] + 1e-6;
+            let c_ok = [c_deg, c_deg - 360.0, c_deg + 360.0]
+                .iter()
+                .any(|&cand| cand >= c_lo && cand <= c_hi);
+            if !c_ok {
+                travel_violations.push(format!(
+                    "Satz #{}: Rundachse C={:.1}° außerhalb [{:.1}°, {:.1}°]",
+                    idx + 1,
+                    c_deg,
+                    model.rotary_limits_deg[0],
+                    model.rotary_limits_deg[1]
+                ));
+            }
+        }
         if idx > 0 {
             let prev = moves[idx - 1];
             let p_tilt = (prev.axis[2]
@@ -689,8 +923,12 @@ pub fn validate_5axis_kinematics(
             .clamp(-1.0, 1.0)
             .acos()
             .to_degrees();
-            // Pole singularity check: fast azimuth flip when passing near Z-pole (tilt < 3 deg)
-            if tilt_deg < 3.0 && p_tilt > 0.5 && tilt_deg > 0.5 {
+            // Pole singularity check: fast azimuth flip when passing near Z-pole (min tilt < 3 deg)
+            if tilt_deg.min(p_tilt) < 3.0
+                && tilt_deg.max(p_tilt) < 15.0
+                && p_tilt > 1e-3
+                && tilt_deg > 1e-3
+            {
                 let c0 = prev.axis[1].atan2(prev.axis[0]).to_degrees();
                 let c1 = m.axis[1].atan2(m.axis[0]).to_degrees();
                 let mut dc = (c1 - c0).abs();
@@ -718,6 +956,23 @@ pub fn validate_5axis_kinematics(
     }
 }
 
+fn strip_nc_comments(line: &str) -> String {
+    let before_semi = line.split(';').next().unwrap_or("");
+    let mut out = String::with_capacity(before_semi.len());
+    let mut depth = 0usize;
+    for ch in before_semi.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Validates generated NC G-code syntax against strict controller parser rules
 /// (balanced comments, finite numeric words, no NaN/Inf, valid program termination).
 pub fn verify_nc_program_syntax(
@@ -732,28 +987,35 @@ pub fn verify_nc_program_syntax(
         if line.is_empty() {
             continue;
         }
-        if line.contains("NaN") || line.contains("inf") || line.contains("INF") {
-            errors.push(format!(
-                "Zeile {}: Ungültiger Zahlenwert (NaN/Inf)",
-                lineno + 1
-            ));
-        }
-        let open_p = line.matches('(').count();
-        let close_p = line.matches(')').count();
+        let before_semi = line.split(';').next().unwrap_or("");
+        let open_p = before_semi.matches('(').count();
+        let close_p = before_semi.matches(')').count();
         if open_p != close_p {
             errors.push(format!(
                 "Zeile {}: Unbalancierte Kommentar-Klammern",
                 lineno + 1
             ));
         }
-        if line.contains("M30") || line.contains("M02") || line.contains("END PGM") {
+        let code = strip_nc_comments(line);
+        let code_trim = code.trim();
+        if code_trim.is_empty() {
+            continue;
+        }
+        let code_lower = code_trim.to_ascii_lowercase();
+        if code_lower.contains("nan") || code_lower.contains("inf") {
+            errors.push(format!(
+                "Zeile {}: Ungültiger Zahlenwert (NaN/Inf)",
+                lineno + 1
+            ));
+        }
+        if code_trim.contains("M30") || code_trim.contains("M02") || code_trim.contains("END PGM") {
             has_end = true;
         }
-        if line.contains("G0")
-            || line.contains("G1")
-            || line.contains("G00")
-            || line.contains("G01")
-            || line.contains("L X")
+        if code_trim.contains("G0")
+            || code_trim.contains("G1")
+            || code_trim.contains("G00")
+            || code_trim.contains("G01")
+            || code_trim.contains("L X")
         {
             motion_blocks += 1;
         }

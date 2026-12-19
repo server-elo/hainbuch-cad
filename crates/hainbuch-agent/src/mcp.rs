@@ -241,6 +241,7 @@ impl McpServer {
                 | "cad_edit_feature"
                 | "cad_direct_edit"
                 | "cad_sheet_metal"
+                | "cad_convert_sheet_metal"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
         ) || toolbox_create_part
@@ -564,10 +565,28 @@ fn add_feature_schema_properties() -> Value {
         "emboss": { "type": "boolean", "default": false, "description": "true = raised 3D emboss, false = cut 3D engrave" },
         "plane_feature_id": { "type": "integer", "description": "Optional RefPlane feature ID for type='text_engrave'" },
         "both_sides": { "type": "boolean", "default": false, "description": "Symmetric thickening on both sides for type='thicken_surface'" },
-        "boundary_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Closed 3D boundary loop points [[x,y,z], ...] for type='fill_patch'" },
+        "boundary_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Closed 3D boundary loop points [[x,y,z], ...] for type='fill_patch' or 'boundary_patch_g2'" },
+        "interior_guides_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Optional interior 3D guide points [[x,y,z], ...] for type='boundary_patch_g2'" },
+        "support_face_id": { "type": "integer", "description": "Optional 1-based B-Rep support face ID for G1 tangent continuity in type='boundary_patch_g2'" },
+        "plane_origin_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Trimming plane origin [x,y,z] in mm for type='surface_trim'" },
+        "plane_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Trimming plane normal [nx,ny,nz] for type='surface_trim'" },
         "tolerance_mm": { "type": "number", "default": 0.001, "description": "Sewing tolerance in mm for type='surface_knit'" },
         "loop_a_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "First closed 3D profile loop [[x,y,z], ...] for type='ruled_surface'" },
-        "loop_b_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Second closed 3D profile loop [[x,y,z], ...] for type='ruled_surface'" }
+        "loop_b_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Second closed 3D profile loop [[x,y,z], ...] for type='ruled_surface'" },
+        "start_loop_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "Start closed 3D profile loop [[x,y,z], ...] for type='guide_loft'" },
+        "end_loop_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "End closed 3D profile loop [[x,y,z], ...] for type='guide_loft'" },
+        "guide_curve_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "3D guide rail points [[x,y,z], ...] for type='guide_loft'" },
+        "num_sections": { "type": "integer", "default": 8, "description": "Number of interpolated loft sections (3..=24) for type='guide_loft'" },
+        "twist_deg": { "type": "number", "default": 0.0, "description": "Axial twist angle in degrees for type='guide_loft'" },
+        "curve_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "3D path curve points [[x,y,z], ...] for type='curve_driven_pattern'" },
+        "count": { "type": "integer", "description": "Instance count (e.g. for circular_hole_pattern, circular_body_pattern, or curve_driven_pattern)" },
+        "align_tangent": { "type": "boolean", "default": true, "description": "Align pattern instances to 3D curve tangent for type='curve_driven_pattern'" },
+        "profile": { "type": "string", "description": "DIN/EN steel profile code for type='weldment_frame' (IPE80, IPE100, IPE120, HEA100, SHS40x40x3, SHS60x60x4, RHS80x40x3, L50x50x5, RoundTube48x3)" },
+        "members": { "type": "array", "items": { "type": "object" }, "description": "Structural frame members [{ start_mm: [x,y,z], end_mm: [x,y,z], roll_deg? }] for type='weldment_frame'" },
+        "miter_corners": { "type": "boolean", "default": true, "description": "Trim intersecting members with bisector miter joints for type='weldment_frame'" },
+        "schedule": { "type": "string", "description": "DIN 2605 / EN 10255 pipe schedule (DN15..DN100) for type='pipe_routing'" },
+        "waypoints_mm": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "3D pipe route centerline waypoints [[x,y,z], ...] in mm for type='pipe_routing'" },
+        "bend_radius_mm": { "type": "number", "description": "Optional custom centerline bend radius in mm for type='pipe_routing'" }
     });
     if let Value::Object(m) = core_props {
         props.extend(m);
@@ -716,7 +735,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_add_feature",
-            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], surface_knit [BRepBuilderAPI_Sewing watertight stitch], ruled_surface [developable ruled solid/shell between two 3D loops], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
+            "description": "Add a 3D modeling feature (extrude_boss, extrude_cut, revolve_boss, revolve_cut, sweep_profile [supports spine_points or spine_sketch_3d_id], hole_wizard [supports thread_designation, countersink_dia_mm, countersink_angle_deg, modeled_thread_3d], circular_hole_pattern, fillet, chamfer, asymmetric_chamfer, shell, loft_conic, multi_sketch_loft, mirror_body, sweep_pipe [supports spine_points or spine_sketch_3d_id], sketch_3d [lines, splines, helices], draft, linear_pattern, circular_body_pattern, rib, ref_axis, ref_point, boolean_combine, import_step, thread [ISO/DIN external & internal cosmetic or 3D helical], knurl [DIN 82 RAA/RGE/RBL/RBR], groove [DIN 76 relief / DIN 3771 O-Ring undercut], text_engrave [3D stroke engraving/embossing on plane or planar face], thicken_surface [thicken planar or curved face], fill_patch [fill 3D boundary loop into thickened solid], surface_knit [BRepBuilderAPI_Sewing watertight stitch], ruled_surface [developable ruled solid/shell between two 3D loops], surface_trim [trim solid/surface against 3D plane], surface_extend [extend selected face outward], boundary_patch_g2 [G2/G1 curvature-guided boundary patch solid], guide_loft [3D guide-rail loft with twist_deg], curve_driven_pattern [replicate body along 3D curve], weldment_frame [DIN/EN steel frame with mitered corners & cut list], pipe_routing [DIN 2605 3D pipe route with tangent-arc bends & YBC schedule], library_item [DIN/ISO norm template by item_id]). Automatically captures topological signatures and supports dry_run & auto_rollback_on_error.",
             "inputSchema": {
                 "type": "object",
                 "required": ["type"],
@@ -1365,12 +1384,14 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_convert_sheet_metal",
-            "description": "Converts the active 3D B-Rep solid (including imported STEP/IGES plates) into a parametric DIN 6935 SheetMetalPart by auto-detecting uniform wall thickness, base footprint, and through-holes, with optional 2D Laser-DXF export.",
+            "description": "Converts the active 3D B-Rep solid (including imported STEP/IGES plates) into a parametric DIN 6935 SheetMetalPart in the active document by auto-detecting uniform wall thickness, base footprint, and through-holes, with optional 2D Laser-DXF export.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "dxf_out_path": { "type": "string", "description": "Optional path to write the unfolded 2D Laser-DXF flat pattern" }
+                    "dxf_out_path": { "type": "string", "description": "Optional path to write the unfolded 2D Laser-DXF flat pattern" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "auto_rollback_on_error": { "type": "boolean", "default": true }
                 }
             }
         }),

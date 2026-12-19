@@ -747,6 +747,30 @@ impl PartDocument {
                     face_keys.push(k.clone());
                 }
             }
+            FeatureKind::Thread { face_id, .. }
+            | FeatureKind::Knurl { face_id, .. }
+            | FeatureKind::Groove { face_id, .. }
+                if *face_id > 0 =>
+            {
+                if let Some(k) = registry.face_id_to_key.get(face_id) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::TextEngrave {
+                face_id: Some(fid), ..
+            } if *fid > 0 => {
+                if let Some(k) = registry.face_id_to_key.get(fid) {
+                    face_keys.push(k.clone());
+                }
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id: Some(fid),
+                ..
+            } if *fid > 0 => {
+                if let Some(k) = registry.face_id_to_key.get(fid) {
+                    face_keys.push(k.clone());
+                }
+            }
             FeatureKind::RefPlane {
                 definition: Some(def),
                 ..
@@ -1727,12 +1751,80 @@ impl PartDocument {
                 *face_ids = replacement_face_ids.to_vec();
                 face_signatures.clear();
             }
-            FeatureKind::SketchOnFace { face_id, .. } => {
+            FeatureKind::SketchOnFace {
+                face_id,
+                face_signature,
+                ..
+            } => {
                 let Some(&fid) = replacement_face_ids.first() else {
                     return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
                 };
                 *face_id = fid;
+                *face_signature = FaceSignature::default();
             }
+            FeatureKind::TextEngrave {
+                face_id,
+                face_signature,
+                ..
+            } => {
+                let Some(&fid) = replacement_face_ids.first() else {
+                    return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                };
+                *face_id = Some(fid);
+                *face_signature = None;
+            }
+            FeatureKind::BoundaryPatchG2 {
+                support_face_id, ..
+            } => {
+                let Some(&fid) = replacement_face_ids.first() else {
+                    return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                };
+                *support_face_id = Some(fid);
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace {
+                    face_id,
+                    face_signature,
+                    ..
+                }
+                | RefPlaneDef::TangentToCylinder {
+                    face_id,
+                    face_signature,
+                    ..
+                } => {
+                    let Some(&fid) = replacement_face_ids.first() else {
+                        return Err("Bitte 1 Ersatz-Flaeche im 3D-Viewport waehlen".into());
+                    };
+                    *face_id = fid;
+                    *face_signature = FaceSignature::default();
+                }
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id,
+                    face1_signature,
+                    face2_id,
+                    face2_signature,
+                } => {
+                    if replacement_face_ids.len() < 2 {
+                        return Err(
+                            "Bitte 2 Ersatz-Flaechen fuer Mittelebene im 3D-Viewport waehlen"
+                                .into(),
+                        );
+                    }
+                    *face1_id = replacement_face_ids[0];
+                    *face2_id = replacement_face_ids[1];
+                    *face1_signature = FaceSignature::default();
+                    *face2_signature = FaceSignature::default();
+                }
+                _ => {
+                    return Err(format!(
+                        "Bezugsebene '{}' besitzt keine reparierbare Flaechenreferenz",
+                        label
+                    ));
+                }
+            },
             FeatureKind::Thread {
                 face_id,
                 face_signature,
@@ -2029,6 +2121,24 @@ impl PartDocument {
 
         // 1 cm³ = 1000 mm³
         let mass_grams = (mass_props.volume_mm3 / 1000.0) * self.material.density_g_cm3();
+
+        for up in &mut state.resolved_user_planes {
+            if let Some(fid) = up.feature_id {
+                if let Some(f) = self.features.iter().find(|n| n.id == fid) {
+                    up.name = f.name.clone();
+                }
+            }
+        }
+        for rg in &mut state.ref_geometry {
+            let (rg_id, rg_name) = match rg {
+                crate::eval::RefGeometry::Plane { id, name, .. }
+                | crate::eval::RefGeometry::Axis { id, name, .. }
+                | crate::eval::RefGeometry::Point { id, name, .. } => (*id, name),
+            };
+            if let Some(f) = self.features.iter().find(|n| n.id == rg_id) {
+                *rg_name = f.name.clone();
+            }
+        }
 
         let mut resolved_planes = Vec::with_capacity(6 + state.resolved_user_planes.len());
         for bp in BasePlane::ALL_SIX {

@@ -797,3 +797,182 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
     );
     assert!((out_a2.mass_props.volume_mm3 - out_a.mass_props.volume_mm3).abs() < 1.0);
 }
+
+#[test]
+fn tnp_seq5_repair_broken_sketch_on_face_and_sequential_double_split_unique_keys() {
+    use hainbuch_core::tnp::{TnpFaceKey, TnpResolutionOutcome, TnpResolutionPolicy};
+
+    // 1. BUG-04: SketchOnFace with stale non-matching FaceSignature (+Z Front) repaired onto +Y CapTop face
+    let mut doc = PartDocument::empty("RepairSketchOnFace");
+    let sk_base = doc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(50.0, 40.0),
+        },
+    );
+    let ext_base = doc.push_feature(
+        "BaseBlock",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_base,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let base_out = doc.rebuild(0.25);
+    let front_face = base_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.is_planar && f.normal[2] > 0.9)
+        .expect("front +Z face");
+    let top_fid = *base_out
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_base && k.role == TnpRole::CapTop)
+        .map(|(fid, _)| fid)
+        .expect("top +Y face id");
+
+    // Broken SketchOnFace: non-existent face_id 9999 and signature whose normal is +Z (after a simulated topology loss)
+    // Wait: make the old signature point along an oblique deleted chamfer normal [0, 0.707, 0.707] so it fails before repair!
+    let mut broken_sig = FaceSignature::from(front_face);
+    broken_sig.normal = [
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+    broken_sig.centroid = [999.0, 999.0, 999.0];
+
+    let sof_id = doc.push_feature(
+        "BrokenSof",
+        FeatureKind::SketchOnFace {
+            face_id: 9999,
+            face_signature: broken_sig,
+            fallback_plane: PlaneRef::new(BasePlane::Top, 0.0),
+            sketch: make_rect_sketch(12.0, 12.0),
+        },
+    );
+    doc.push_feature(
+        "TopBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sof_id,
+            depth_mm: 8.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let broken_out = doc.rebuild(0.25);
+    assert!(
+        broken_out.has_errors(),
+        "Broken SketchOnFace must fail before repair"
+    );
+
+    doc.repair_broken_reference(sof_id, &[top_fid], &[])
+        .expect("repair SketchOnFace to top_fid");
+    let repaired_out = doc.rebuild(0.25);
+    assert!(
+        !repaired_out.has_errors(),
+        "Repaired SketchOnFace must rebuild cleanly without stale FaceSignature mismatch: {:?}",
+        repaired_out.diagnostics
+    );
+    assert!(
+        (repaired_out.mass_props.bbox_max[1] - 28.0).abs() < 0.2,
+        "Expected boss on repaired +Y CapTop reaching Y=28 mm, got {:.2}",
+        repaired_out.mass_props.bbox_max[1]
+    );
+
+    // 2. BUG-05: Two sequential face-splitting slots on CapTop must produce 3 strictly unique TnpFaceKeys (0, 1, 2)
+    let mut sdoc = PartDocument::empty("SequentialDoubleSplit");
+    let s_sk = sdoc.push_feature(
+        "BaseSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: make_rect_sketch(90.0, 40.0),
+        },
+    );
+    let s_ext = sdoc.push_feature(
+        "Base",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: s_sk,
+            depth_mm: 20.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    // Slot 1 at X in [-20, -10] splits CapTop into 2 faces
+    let mut slot1_sk = Sketch2D::new();
+    slot1_sk.add_constrained_rect(-20.0, -25.0, 10.0, 50.0);
+    let sk_s1 = sdoc.push_feature(
+        "Slot1Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 20.0),
+            plane_feature_id: None,
+            sketch: slot1_sk,
+        },
+    );
+    sdoc.push_feature(
+        "Slot1Cut",
+        FeatureKind::ExtrudeCut {
+            sketch_id: sk_s1,
+            depth_mm: 6.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+    // Slot 2 at X in [10, 20] splits one of the already-split CapTop halves into a 3rd face!
+    let mut slot2_sk = Sketch2D::new();
+    slot2_sk.add_constrained_rect(10.0, -25.0, 10.0, 50.0);
+    let sk_s2 = sdoc.push_feature(
+        "Slot2Sk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 20.0),
+            plane_feature_id: None,
+            sketch: slot2_sk,
+        },
+    );
+    sdoc.push_feature(
+        "Slot2Cut",
+        FeatureKind::ExtrudeCut {
+            sketch_id: sk_s2,
+            depth_mm: 6.0,
+            through_all: false,
+            symmetric: false,
+            reverse: true,
+        },
+    );
+
+    let sout = sdoc.rebuild(0.25);
+    assert!(
+        !sout.has_errors(),
+        "double split errors: {:?}",
+        sout.diagnostics
+    );
+    let cap_keys: Vec<TnpFaceKey> = sout
+        .tnp_registry
+        .face_id_to_key
+        .values()
+        .filter(|k| k.feature_id == s_ext && k.role == TnpRole::CapTop)
+        .cloned()
+        .collect();
+    assert_eq!(cap_keys.len(), 3, "CapTop must split into 3 faces");
+    for k in &cap_keys {
+        match sout
+            .tnp_registry
+            .resolve_face_with_policy(k, TnpResolutionPolicy::ExactOne)
+        {
+            TnpResolutionOutcome::Resolved(ids) => assert_eq!(
+                ids.len(),
+                1,
+                "Sequential split TnpFaceKey {k:?} must resolve uniquely to 1 face"
+            ),
+            other => panic!(
+                "Sequential split TnpFaceKey {k:?} collided instead of resolving uniquely: {other:?}"
+            ),
+        }
+    }
+}

@@ -348,12 +348,138 @@ fn tool_for_op(tools: &[CamTool], op_index: u8) -> (f64, f64, f64) {
     }
 }
 
+fn tool_by_number_or_op(
+    tools: &[CamTool],
+    tool_num_opt: Option<u32>,
+    op_index: u8,
+) -> (f64, f64, f64) {
+    if let Some(tnum) = tool_num_opt {
+        if let Some(t) = tools.iter().find(|t| t.number == tnum) {
+            return (
+                t.diameter_mm * 0.5,
+                t.holder_diameter_mm * 0.5,
+                t.stickout_mm,
+            );
+        }
+    }
+    tool_for_op(tools, op_index)
+}
+
+fn sanitize_nc_comment_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '(' | ')' | ';' | '%' | '\r' | '\n' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Counts ray-triangle intersections from `orig` along unit `dir` (`t > 1e-4`) using
+/// Möller–Trumbore so blind-hole tapping axes always orient out of the open bore mouth.
+fn count_mesh_ray_hits(mesh: &RenderMesh, orig: [f64; 3], dir: [f64; 3]) -> usize {
+    let pos = &mesh.positions;
+    let idxs = &mesh.indices;
+    let mut hits = 0usize;
+    for tri in idxs.as_chunks::<3>().0 {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+            continue;
+        }
+        let a = [pos[ia][0] as f64, pos[ia][1] as f64, pos[ia][2] as f64];
+        let b = [pos[ib][0] as f64, pos[ib][1] as f64, pos[ib][2] as f64];
+        let c = [pos[ic][0] as f64, pos[ic][1] as f64, pos[ic][2] as f64];
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let h = vec3_cross(dir, e2);
+        let det = vec3_dot(e1, h);
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let s = [orig[0] - a[0], orig[1] - a[1], orig[2] - a[2]];
+        let u = inv_det * vec3_dot(s, h);
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = vec3_cross(s, e1);
+        let v = inv_det * vec3_dot(dir, q);
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = inv_det * vec3_dot(e2, q);
+        if t > 1e-4 {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// Orients a thread's unit axis `u` so `+u` points out of the open mouth of a blind bore
+/// rather than into the solid back wall (compensating for `canonical_unit` axis canonicalization).
+fn orient_tap_axis_toward_opening(
+    mesh: &RenderMesh,
+    origin: [f64; 3],
+    u: [f64; 3],
+    depth_mm: f64,
+) -> [f64; 3] {
+    if mesh.indices.len() < 3 {
+        return if u[1] < -0.5 {
+            [-u[0], -u[1], -u[2]]
+        } else {
+            u
+        };
+    }
+    let probe = 0.5 * depth_mm + 0.15;
+    let p_pos = [
+        origin[0] + u[0] * probe,
+        origin[1] + u[1] * probe,
+        origin[2] + u[2] * probe,
+    ];
+    let p_neg = [
+        origin[0] - u[0] * probe,
+        origin[1] - u[1] * probe,
+        origin[2] - u[2] * probe,
+    ];
+    let neg_u = [-u[0], -u[1], -u[2]];
+    let hits_pos = count_mesh_ray_hits(mesh, p_pos, u);
+    let hits_neg = count_mesh_ray_hits(mesh, p_neg, neg_u);
+    let pos_inside = hits_pos % 2 == 1;
+    let neg_inside = hits_neg % 2 == 1;
+    if (pos_inside && !neg_inside) || (hits_pos > 0 && hits_neg == 0) {
+        neg_u
+    } else if (!pos_inside && neg_inside) || (hits_neg > 0 && hits_pos == 0) {
+        u
+    } else if u[1] < -0.5 {
+        // Through-bore open on both ends: prefer +Y top-down 3-axis spindle orientation
+        neg_u
+    } else {
+        u
+    }
+}
+
 /// Checks machine envelope travel limits (exact convex AABB check), runs a continuous exact
 /// swept-capsule 2.5D height-field (64x64 dexel) stock-removal & collision simulation (ZERO
 /// max-step cap — handles vertical, diagonal, and arbitrarily long moves without gaps), checks
 /// tool-holder clearance against remaining stock, and checks continuous fixture/clamp collisions.
 pub fn validate_toolpath_safety(
     segments: &[ToolpathSegment],
+    tools: &[CamTool],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    env: MachineEnvelope,
+    fixtures: &[FixtureBox],
+) -> CamSafetyReport {
+    validate_toolpath_safety_with_tool_nums(
+        segments, None, tools, stock_min, stock_max, env, fixtures,
+    )
+}
+
+fn validate_toolpath_safety_with_tool_nums(
+    segments: &[ToolpathSegment],
+    seg_tool_nums: Option<&[u32]>,
     tools: &[CamTool],
     stock_min: [f64; 3],
     stock_max: [f64; 3],
@@ -399,7 +525,8 @@ pub fn validate_toolpath_safety(
             }
         }
 
-        let (r_tool, r_holder, stickout) = tool_for_op(tools, seg.op_index);
+        let tool_num_opt = seg_tool_nums.and_then(|nums| nums.get(idx).copied());
+        let (r_tool, r_holder, stickout) = tool_by_number_or_op(tools, tool_num_opt, seg.op_index);
 
         // Continuous fixture / clamp collision check (both cutter & tool holder cylinders)
         for fix in fixtures {
@@ -1341,28 +1468,39 @@ pub fn generate_cam_program(
     struct CamEmitter {
         gcode: String,
         segments: Vec<ToolpathSegment>,
+        seg_tool_nums: Vec<u32>,
+        active_tool_num: u32,
         cur_cad: [f64; 3],
         cut_len: f64,
         rapid_len: f64,
         cut_time_min: f64,
     }
     impl CamEmitter {
+        fn push_seg(&mut self, from_cad: [f32; 3], to_cad: [f32; 3], rapid: bool, op_index: u8) {
+            self.segments.push(ToolpathSegment {
+                from_cad,
+                to_cad,
+                rapid,
+                op_index,
+            });
+            self.seg_tool_nums.push(self.active_tool_num);
+        }
         fn move_to(&mut self, to_cad: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
             let d = ((to_cad[0] - self.cur_cad[0]).powi(2)
                 + (to_cad[1] - self.cur_cad[1]).powi(2)
                 + (to_cad[2] - self.cur_cad[2]).powi(2))
             .sqrt();
             if d > 1e-4 {
-                self.segments.push(ToolpathSegment {
-                    from_cad: [
+                self.push_seg(
+                    [
                         self.cur_cad[0] as f32,
                         self.cur_cad[1] as f32,
                         self.cur_cad[2] as f32,
                     ],
-                    to_cad: [to_cad[0] as f32, to_cad[1] as f32, to_cad[2] as f32],
+                    [to_cad[0] as f32, to_cad[1] as f32, to_cad[2] as f32],
                     rapid,
-                    op_index: op_idx,
-                });
+                    op_idx,
+                );
                 if rapid {
                     self.rapid_len += d;
                     self.cut_time_min += d / 12_000.0;
@@ -1403,16 +1541,16 @@ pub fn generate_cam_program(
                 + (to_cad[2] - self.cur_cad[2]).powi(2))
             .sqrt();
             if d > 1e-4 {
-                self.segments.push(ToolpathSegment {
-                    from_cad: [
+                self.push_seg(
+                    [
                         self.cur_cad[0] as f32,
                         self.cur_cad[1] as f32,
                         self.cur_cad[2] as f32,
                     ],
-                    to_cad: [to_cad[0] as f32, to_cad[1] as f32, to_cad[2] as f32],
+                    [to_cad[0] as f32, to_cad[1] as f32, to_cad[2] as f32],
                     rapid,
-                    op_index: op_idx,
-                });
+                    op_idx,
+                );
                 if rapid {
                     self.rapid_len += d;
                     self.cut_time_min += d / 12_000.0;
@@ -1438,17 +1576,20 @@ pub fn generate_cam_program(
     let mut em = CamEmitter {
         gcode: String::with_capacity(16 * 1024),
         segments: Vec::new(),
+        seg_tool_nums: Vec::new(),
+        active_tool_num: 1,
         cur_cad: [stock_min[0], safe_y, stock_min[2]],
         cut_len: 0.0,
         rapid_len: 0.0,
         cut_time_min: 0.0,
     };
 
+    let safe_part_name = sanitize_nc_comment_text(&part_doc.name);
     let _ = writeln!(em.gcode, "%");
     let _ = writeln!(
         em.gcode,
         "O1001 ({} - HAINBUCH CAM)",
-        part_doc.name.to_uppercase()
+        safe_part_name.to_uppercase()
     );
     let _ = writeln!(
         em.gcode,
@@ -1467,6 +1608,7 @@ pub fn generate_cam_program(
     // OP 1: 2.5D Planfräsen (Facing)
     if config.enable_facing && mp.volume_mm3 > 1.0 {
         let t1 = &tools[0];
+        em.active_tool_num = t1.number;
         let _ = writeln!(em.gcode, "\n(OP1: 2.5D PLANFRAESEN - {})", t1.name);
         let _ = writeln!(em.gcode, "T{:02} M06", t1.number);
         let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t1.number, safe_y);
@@ -1497,6 +1639,7 @@ pub fn generate_cam_program(
     // OP 2: 2.5D Kontur-Schruppen
     if config.enable_contour_25d && mp.volume_mm3 > 1.0 {
         let t2 = &tools[1];
+        em.active_tool_num = t2.number;
         let _ = writeln!(em.gcode, "\n(OP2: 2.5D KONTUR-SCHRUPPEN - {})", t2.name);
         let _ = writeln!(em.gcode, "T{:02} M06", t2.number);
         let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t2.number, safe_y);
@@ -1529,6 +1672,7 @@ pub fn generate_cam_program(
 
     // OP 3: Bohrzyklus (G83) grouped by distinct drill diameter + Helical Circular Interpolation for large bores
     let mut emitted_drill_holes: Vec<DetectedHole> = Vec::new();
+    let mut next_extra_tool_num = 7u32;
     if config.enable_drilling && !drill_holes.is_empty() {
         let mut group_keys: Vec<i32> = Vec::new();
         let mut grouped: Vec<Vec<DetectedHole>> = Vec::new();
@@ -1541,7 +1685,6 @@ pub fn generate_cam_program(
                 grouped.push(vec![h.clone()]);
             }
         }
-        let mut next_extra_tool_num = 7u32;
         let mut global_hole_no = 0usize;
         for (g_idx, grp) in grouped.into_iter().enumerate() {
             let d = (grp[0].diameter_mm * 10.0).round() / 10.0;
@@ -1570,6 +1713,7 @@ pub fn generate_cam_program(
                 d,
                 tool.name
             );
+            em.active_tool_num = tool.number;
             let _ = writeln!(em.gcode, "T{:02} M06", tool.number);
             let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", tool.number, safe_y);
             let _ = writeln!(em.gcode, "S{} M03", tool.rpm);
@@ -1588,18 +1732,18 @@ pub fn generate_cam_program(
                     global_hole_no,
                     h.diameter_mm
                 );
-                em.segments.push(ToolpathSegment {
-                    from_cad: [h.cx as f32, (h.top_y + 2.0) as f32, h.cz as f32],
-                    to_cad: [h.cx as f32, y_bot as f32, h.cz as f32],
-                    rapid: false,
-                    op_index: 3,
-                });
-                em.segments.push(ToolpathSegment {
-                    from_cad: [h.cx as f32, y_bot as f32, h.cz as f32],
-                    to_cad: [h.cx as f32, safe_y as f32, h.cz as f32],
-                    rapid: true,
-                    op_index: 3,
-                });
+                em.push_seg(
+                    [h.cx as f32, (h.top_y + 2.0) as f32, h.cz as f32],
+                    [h.cx as f32, y_bot as f32, h.cz as f32],
+                    false,
+                    3,
+                );
+                em.push_seg(
+                    [h.cx as f32, y_bot as f32, h.cz as f32],
+                    [h.cx as f32, safe_y as f32, h.cz as f32],
+                    true,
+                    3,
+                );
                 em.cut_len += h.depth_mm;
                 em.cut_time_min += h.depth_mm / (tool.feed_mm_min * 0.7).max(40.0);
                 em.cur_cad = [h.cx, safe_y, h.cz];
@@ -1612,6 +1756,7 @@ pub fn generate_cam_program(
     // OP 3B: Helical circular interpolation for large internal bores (> MAX_STANDARD_DRILL_DIA)
     if config.enable_drilling && !helical_bores.is_empty() {
         let t2 = &tools[1];
+        em.active_tool_num = t2.number;
         let _ = writeln!(
             em.gcode,
             "\n(OP3B: HELIX-ZIRKULARFRAESEN - {} GROSSE BOHRUNGEN MIT {})",
@@ -1677,15 +1822,15 @@ pub fn generate_cam_program(
             let len = (th.axis_dir[0].powi(2) + th.axis_dir[1].powi(2) + th.axis_dir[2].powi(2))
                 .sqrt()
                 .max(1e-9);
-            let mut u = [
+            let raw_u = [
                 th.axis_dir[0] / len,
                 th.axis_dir[1] / len,
                 th.axis_dir[2] / len,
             ];
-            if u[1] < -0.5 {
-                u = [-u[0], -u[1], -u[2]];
-            }
-            let is_tilted = u[1].abs() < 0.92;
+            let depth_mm = th.length_mm.clamp(2.0, 150.0);
+            let u = orient_tap_axis_toward_opening(mesh, th.axis_origin, raw_u, depth_mm);
+            // Note: u[1] < -0.92 is a bottom-up (-Y) blind bore, which ALSO requires 3+2 180-deg tilt!
+            let is_tilted = u[1] < 0.92;
             let mn_x = u[0];
             let mn_y = -u[2];
             let mn_z = u[1];
@@ -1701,7 +1846,6 @@ pub fn generate_cam_program(
                     rot_z_deg: 0.0,
                 }
             };
-            let depth_mm = th.length_mm.clamp(2.0, 150.0);
             let rpm = ((1000.0 * vc_tap) / (std::f64::consts::PI * th.nominal_dia_mm.max(1.0)))
                 .round()
                 .clamp(150.0, 2500.0) as u32;
@@ -1720,7 +1864,7 @@ pub fn generate_cam_program(
             };
             TapOp {
                 face_id: th.face_id,
-                designation: th.designation.clone(),
+                designation: sanitize_nc_comment_text(&th.designation),
                 pitch_mm: th.pitch_mm,
                 depth_mm,
                 left_hand: th.left_hand,
@@ -1740,6 +1884,7 @@ pub fn generate_cam_program(
 
     // OP 3C: Synchronized Rigid Tapping (G84 RH / G74 LH / CYCLE84 / CYCL DEF 207) grouped by (designation, left_hand)
     let mut emitted_tap_ops: Vec<TapOp> = Vec::new();
+    let mut extra_safety_tap_tools: Vec<CamTool> = Vec::new();
     if config.enable_drilling && !tap_ops.is_empty() {
         let mut tap_keys: Vec<(String, bool)> = Vec::new();
         let mut tap_groups: Vec<Vec<TapOp>> = Vec::new();
@@ -1752,10 +1897,31 @@ pub fn generate_cam_program(
                 tap_groups.push(vec![tap.clone()]);
             }
         }
+        let tap_base_tnum = next_extra_tool_num.max(16);
         let mut tap_idx_global = 0usize;
         for (g_idx, grp) in tap_groups.into_iter().enumerate() {
             let lead = &grp[0];
-            let tool_num: u32 = if g_idx == 0 { 6 } else { 15 + g_idx as u32 };
+            let tool_num: u32 = if g_idx == 0 {
+                6
+            } else {
+                tap_base_tnum + (g_idx as u32 - 1)
+            };
+            let est_dia = detected_threads
+                .iter()
+                .find(|t| sanitize_nc_comment_text(&t.designation) == lead.designation)
+                .map(|t| t.nominal_dia_mm)
+                .unwrap_or(8.0);
+            extra_safety_tap_tools.push(CamTool::with_material(
+                tool_num,
+                format!("Gewindebohrer {}", lead.designation),
+                ToolType::Drill,
+                est_dia,
+                3,
+                18.0,
+                lead.pitch_mm,
+                part_doc.material,
+            ));
+            em.active_tool_num = tool_num;
             let spindle_dir = if lead.left_hand { "M04" } else { "M03" };
             let tap_cycle = if lead.left_hand { "G74" } else { "G84" };
             let _ = writeln!(
@@ -1810,22 +1976,36 @@ pub fn generate_cam_program(
                     em.retract(safe_y, tap.feed_mm_min, 3);
                     let _ = writeln!(em.gcode, "G00 A0.0 B0.0 C0.0");
 
-                    let p_entry = [
-                        (tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
-                        (tap.cad_origin[1] + tap.cad_dir[1] * (0.5 * tap.depth_mm)) as f32,
-                        (tap.cad_origin[2] + tap.cad_dir[2] * (0.5 * tap.depth_mm)) as f32,
+                    let p_entry_f = [
+                        tap.cad_origin[0] + tap.cad_dir[0] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[1] + tap.cad_dir[1] * (0.5 * tap.depth_mm),
+                        tap.cad_origin[2] + tap.cad_dir[2] * (0.5 * tap.depth_mm),
                     ];
+                    let r_clear = config.stock_allowance_mm.max(0.0) + 2.0;
+                    let p_r_f = [
+                        p_entry_f[0] + tap.cad_dir[0] * r_clear,
+                        p_entry_f[1] + tap.cad_dir[1] * r_clear,
+                        p_entry_f[2] + tap.cad_dir[2] * r_clear,
+                    ];
+                    let p_safe_f = [p_r_f[0], safe_y.max(p_r_f[1]), p_r_f[2]];
+                    let p_safe = [p_safe_f[0] as f32, p_safe_f[1] as f32, p_safe_f[2] as f32];
+                    let p_r = [p_r_f[0] as f32, p_r_f[1] as f32, p_r_f[2] as f32];
                     let p_bottom = [
                         (tap.cad_origin[0] - tap.cad_dir[0] * (0.5 * tap.depth_mm)) as f32,
                         (tap.cad_origin[1] - tap.cad_dir[1] * (0.5 * tap.depth_mm)) as f32,
                         (tap.cad_origin[2] - tap.cad_dir[2] * (0.5 * tap.depth_mm)) as f32,
                     ];
-                    em.segments.push(ToolpathSegment {
-                        from_cad: p_entry,
-                        to_cad: p_bottom,
-                        rapid: false,
-                        op_index: 3,
-                    });
+                    let cur_pt = [
+                        em.cur_cad[0] as f32,
+                        em.cur_cad[1] as f32,
+                        em.cur_cad[2] as f32,
+                    ];
+                    em.push_seg(cur_pt, p_safe, true, 3);
+                    em.push_seg(p_safe, p_r, false, 3);
+                    em.push_seg(p_r, p_bottom, false, 3);
+                    em.push_seg(p_bottom, p_r, false, 3);
+                    em.push_seg(p_r, p_safe, true, 3);
+                    em.cur_cad = p_safe_f;
                 } else {
                     let cx = tap.cad_origin[0];
                     let cz = tap.cad_origin[2];
@@ -1845,18 +2025,18 @@ pub fn generate_cam_program(
                         if tap.left_hand { " LH" } else { "" }
                     );
                     let _ = writeln!(em.gcode, "G80");
-                    em.segments.push(ToolpathSegment {
-                        from_cad: [cx as f32, (tap.top_z_mc + 2.0) as f32, cz as f32],
-                        to_cad: [cx as f32, y_bot as f32, cz as f32],
-                        rapid: false,
-                        op_index: 3,
-                    });
-                    em.segments.push(ToolpathSegment {
-                        from_cad: [cx as f32, y_bot as f32, cz as f32],
-                        to_cad: [cx as f32, safe_y as f32, cz as f32],
-                        rapid: true,
-                        op_index: 3,
-                    });
+                    em.push_seg(
+                        [cx as f32, (tap.top_z_mc + 2.0) as f32, cz as f32],
+                        [cx as f32, y_bot as f32, cz as f32],
+                        false,
+                        3,
+                    );
+                    em.push_seg(
+                        [cx as f32, y_bot as f32, cz as f32],
+                        [cx as f32, safe_y as f32, cz as f32],
+                        true,
+                        3,
+                    );
                     em.cur_cad = [cx, safe_y, cz];
                 }
                 em.cut_len += tap.depth_mm * 2.0;
@@ -1869,6 +2049,7 @@ pub fn generate_cam_program(
     // OP 4: 3-Achs-Abzeilen (Parallel ball-mill raster with surface-normal offset & drop-cutter gouge protection)
     if config.enable_3axis_surface && !mesh.positions.is_empty() {
         let t3 = &tools[2];
+        em.active_tool_num = t3.number;
         let _ = writeln!(em.gcode, "\n(OP4: 3-ACHS SCHLICHT-ABZEILEN - {})", t3.name);
         let _ = writeln!(em.gcode, "T{:02} M06", t3.number);
         let _ = writeln!(em.gcode, "G43 H{:02} Z{:.3}", t3.number, safe_y);
@@ -1947,6 +2128,7 @@ pub fn generate_cam_program(
         .collect();
     if config.enable_5axis_indexed && !tilted_faces.is_empty() {
         let t5 = &tools[4];
+        em.active_tool_num = t5.number;
         let _ = writeln!(
             em.gcode,
             "\n(OP5: 5-ACHS ANSTELLUNG 3+2 - {} GENEIGTE FLAECHEN)",
@@ -2065,9 +2247,12 @@ pub fn generate_cam_program(
     let _ = writeln!(em.gcode, "%");
 
     // Safety validation: exact continuous swept-capsule 2.5D stock, holder, fixture & target-solid gouge checks
-    let mut safety = validate_toolpath_safety(
+    let mut safety_tools = tools.clone();
+    safety_tools.extend(extra_safety_tap_tools);
+    let mut safety = validate_toolpath_safety_with_tool_nums(
         &em.segments,
-        &tools,
+        Some(&em.seg_tool_nums),
+        &safety_tools,
         stock_min,
         stock_max,
         config.machine_envelope,
@@ -2137,7 +2322,8 @@ fn postprocess_gcode(
                 out,
                 "; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***"
             );
-            let _ = writeln!(out, "; WERKSTUECK: {}", part_name);
+            let safe_pname = sanitize_nc_comment_text(part_name);
+            let _ = writeln!(out, "; WERKSTUECK: {}", safe_pname);
             let _ = writeln!(out, "G54 G90 G17 G71");
             let siemens_drill_feed = tools
                 .get(3)
@@ -2368,10 +2554,17 @@ fn postprocess_gcode(
                     if let Some(h) = drill_holes.get(hole_idx) {
                         let peck = (h.depth_mm / 3.0).clamp(2.0, 6.0);
                         let retract = (safe_y - h.top_y).max(5.0);
+                        let line_feed = t
+                            .split_whitespace()
+                            .find_map(|tok| {
+                                tok.strip_prefix('F').and_then(|v| v.parse::<f64>().ok())
+                            })
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(drill_feed);
                         emit(&format!(
                             "CYCL DEF 200 BOHREN ~\n  Q200=+2.000 ~\n  Q201={:+.3} ~\n  Q206={:+.3} ~\n  Q202={:+.3} ~\n  Q203={:+.3} ~\n  Q204={:+.3}",
                             clean_zero(-h.depth_mm.abs()),
-                            clean_zero(drill_feed.abs()),
+                            clean_zero(line_feed.abs()),
                             clean_zero(peck.abs()),
                             clean_zero(h.top_y),
                             clean_zero(retract.abs())
@@ -3598,5 +3791,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn neg_x_blind_bore_tapping_orients_outward_and_sanitizes_nc_header() {
+        // Block X in [0, 40], Y in [0, 20], Z in [-20, 20] with a blind M8 bore entering at X = 0 (-X face)
+        let mut doc = PartDocument::empty("Spanndorn (Rev A)\nM03 S99999 ;%");
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_constrained_rect(0.0, -20.0, 40.0, 40.0);
+        let sk_id = doc.push_feature(
+            "BlockSk",
+            FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Block",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 20.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        // Right plane at offset 0.0 sits at X = 0 with normal +X pointing INTO the solid [0..40] block
+        doc.push_feature(
+            "BlindNegXM8",
+            FeatureKind::HoleWizard {
+                plane: crate::PlaneRef::new(crate::BasePlane::Right, 0.0),
+                x_mm: 0.0,
+                y_mm: 10.0,
+                diameter_mm: 6.8,
+                depth_mm: 14.0,
+                through_all: false,
+                counterbore_dia_mm: 0.0,
+                counterbore_depth_mm: 0.0,
+                thread_designation: Some("M8".into()),
+                countersink_dia_mm: 0.0,
+                countersink_angle_deg: 90.0,
+                modeled_thread_3d: false,
+            },
+        );
+        let out = doc.rebuild(0.3);
+        assert!(!out.has_errors(), "rebuild errors: {:?}", out.diagnostics);
+
+        let cam_iso = generate_cam_program(&doc, &out.mesh, &out.mass_props, &CamConfig::default());
+        // 1. Header comment sanitization: balanced single-line O1001 comment, no raw injected G-code line
+        let o_line = cam_iso
+            .gcode
+            .lines()
+            .find(|l| l.starts_with("O1001 "))
+            .expect("O1001 header");
+        assert_eq!(o_line.matches('(').count(), 1);
+        assert_eq!(o_line.matches(')').count(), 1);
+        assert!(
+            !cam_iso.gcode.lines().any(|l| l.trim() == "M03 S99999 ;%"),
+            "Unsanitized newline G-code injection must never appear in NC output"
+        );
+
+        // 2. -X blind bore G68.2 datum MUST sit at the X = 0 open mouth (NOT X = 14 blind bottom!)
+        let g68_line = cam_iso
+            .gcode
+            .lines()
+            .find(|l| l.starts_with("G68.2 ") && l.contains("GEWINDE"))
+            .expect("OP3C G68.2 tilted tapping plane");
+        let x_val: f64 = g68_line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix('X').and_then(|v| v.parse::<f64>().ok()))
+            .expect("G68.2 X coord");
+        assert!(
+            x_val.abs() < 0.5,
+            "Blind -X bore G68.2 entry X must sit at open X=0 face, got X={x_val:.3}"
+        );
+
+        let cam_siemens = generate_cam_program(
+            &doc,
+            &out.mesh,
+            &out.mass_props,
+            &CamConfig {
+                post_processor: PostProcessor::Siemens840D,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !cam_siemens
+                .gcode
+                .lines()
+                .any(|l| l.trim().starts_with("M03 S99999")),
+            "Siemens 840D header must sanitize part_name newlines"
+        );
     }
 }

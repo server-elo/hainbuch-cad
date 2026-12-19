@@ -628,6 +628,7 @@ fn apply_build(
     cache: RebuildCache,
     sec_mesh: Option<RenderMesh>,
     reset_section: Option<SectionConfig>,
+    purge_unreferenced_imports: bool,
 ) {
     clamp_rollback_count(&mut doc);
     let (json, stale) = {
@@ -646,19 +647,26 @@ fn apply_build(
             // Invalidate derived caches so exports never serve stale drawings or G-code for a prior part
             guard.last_drawing = None;
             guard.last_cam = None;
-            // Drop any private import temp dirs no longer referenced by active part or assembly paths
-            let mut referenced = HashSet::new();
-            collect_part_external_paths(&guard.doc, &mut referenced);
-            collect_assembly_external_paths(&guard.assembly, &mut referenced);
-            guard.import_temp_dirs.retain(|dir| {
-                let canon_dir = std::fs::canonicalize(dir.path()).ok();
-                referenced.iter().any(|p| {
-                    p.starts_with(dir.path())
-                        || canon_dir.as_ref().is_some_and(|cd| {
-                            std::fs::canonicalize(p).is_ok_and(|cp| cp.starts_with(cd))
-                        })
-                })
-            });
+            if purge_unreferenced_imports {
+                // Drop any private import temp dirs no longer referenced by active part or assembly paths
+                let mut referenced = HashSet::new();
+                collect_part_external_paths(&guard.doc, &mut referenced);
+                collect_assembly_external_paths(&guard.assembly, &mut referenced);
+                guard.import_temp_dirs.retain(|dir| {
+                    let canon_dir = std::fs::canonicalize(dir.path()).ok();
+                    referenced.iter().any(|p| {
+                        p.starts_with(dir.path())
+                            || canon_dir.as_ref().is_some_and(|cd| {
+                                std::fs::canonicalize(p).is_ok_and(|cp| cp.starts_with(cd))
+                            })
+                    })
+                });
+            } else {
+                const MAX_SESSION_IMPORT_DIRS: usize = 16;
+                while guard.import_temp_dirs.len() > MAX_SESSION_IMPORT_DIRS {
+                    guard.import_temp_dirs.remove(0);
+                }
+            }
         } else if guard.cache.is_empty() {
             guard.cache = cache;
         }
@@ -899,6 +907,26 @@ struct ImportJsonRequest {
     content_base64: String,
 }
 
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn handle_import(
     stream: &mut TcpStream,
     cors_origin: &str,
@@ -912,7 +940,7 @@ fn handle_import(
         .unwrap_or(false);
 
     let (raw_filename, payload_bytes) = if let (Some(fname), false) = (x_filename, is_json_ct) {
-        (fname.to_string(), body.to_vec())
+        (percent_decode_lossy(fname), body.to_vec())
     } else if let Ok(req) = serde_json::from_slice::<ImportJsonRequest>(body) {
         match decode_base64(&req.content_base64) {
             Ok(decoded) => (req.filename, decoded),
@@ -928,7 +956,7 @@ fn handle_import(
             }
         }
     } else if let Some(fname) = x_filename {
-        (fname.to_string(), body.to_vec())
+        (percent_decode_lossy(fname), body.to_vec())
     } else {
         json_error(
             stream,
@@ -1059,6 +1087,7 @@ fn handle_import(
         cache,
         sec_mesh,
         None,
+        true,
     );
 }
 
@@ -1527,10 +1556,20 @@ fn handle_client_with_timeout(
                 }
                 match req.op.as_str() {
                     "offset" => {
+                        if !req.value.is_finite() {
+                            json_error(
+                                &mut stream,
+                                co,
+                                "400 Bad Request",
+                                "invalid_sketch_op",
+                                "Offset value must be finite",
+                            );
+                            return;
+                        }
                         let d = if req.value.abs() < 1e-4 {
                             5.0
                         } else {
-                            req.value
+                            req.value.clamp(-5_000.0, 5_000.0)
                         };
                         req.sketch.offset_all(d);
                     }
@@ -1546,10 +1585,18 @@ fn handle_client_with_timeout(
                         }
                     }
                     "auto_relations" => {
-                        let tol = if req.value > 0.0 { req.value } else { 1.0 };
+                        let tol = if req.value.is_finite() && req.value > 0.0 {
+                            req.value.clamp(1e-4, 25.0)
+                        } else {
+                            1.0
+                        };
                         req.sketch.infer_relations(tol, 3.0);
                     }
                     _ => {}
+                }
+                if let Err(msg) = validate_sketch2d_dos_caps(&req.sketch) {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
                 }
                 let report = req.sketch.solve();
                 let resp = SketchSolveResponse {
@@ -1642,6 +1689,7 @@ fn handle_client_with_timeout(
                     cache,
                     sec_mesh,
                     None,
+                    false,
                 );
             }
             Err(err @ CoreError::UnsupportedVersion { .. }) => {
@@ -1678,6 +1726,7 @@ fn handle_client_with_timeout(
                 cache,
                 None,
                 Some(sec),
+                true,
             );
         }
         ("POST", "/api/preset/flange") => {
@@ -1695,6 +1744,7 @@ fn handle_client_with_timeout(
                 cache,
                 sec_mesh,
                 None,
+                true,
             );
         }
         ("POST", "/api/preset/collet") => {
@@ -1712,6 +1762,7 @@ fn handle_client_with_timeout(
                 cache,
                 sec_mesh,
                 None,
+                true,
             );
         }
         ("POST", "/api/preset/manifold") => {
@@ -1729,6 +1780,7 @@ fn handle_client_with_timeout(
                 cache,
                 sec_mesh,
                 None,
+                true,
             );
         }
         ("POST", "/api/preset/bracket") => {
@@ -1746,6 +1798,7 @@ fn handle_client_with_timeout(
                 cache,
                 sec_mesh,
                 None,
+                true,
             );
         }
         ("GET", "/api/export/step") => handle_export(&mut stream, co, &state, "step"),
@@ -1830,9 +1883,8 @@ fn handle_client_with_timeout(
             send_response(&mut stream, co, "200 OK", "application/json", "", &json);
         }
         ("POST", "/api/assembly/add-current-part") => {
-            let (seq, mut asm) = {
+            let candidate = {
                 let mut guard = lock_state(&state);
-                guard.asm_seq += 1;
                 let mut a = guard.assembly.clone();
                 let part = guard.doc.clone();
                 let offset_x = (a.components.len() as f64) * 35.0;
@@ -1848,7 +1900,19 @@ fn handle_client_with_timeout(
                     false,
                     col,
                 );
-                (guard.asm_seq, a)
+                if let Err(msg) = validate_assembly_dos_caps(&a) {
+                    Err(msg)
+                } else {
+                    guard.asm_seq += 1;
+                    Ok((guard.asm_seq, a))
+                }
+            };
+            let (seq, mut asm) = match candidate {
+                Ok(v) => v,
+                Err(msg) => {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
+                }
             };
             asm.exploded_factor = asm.exploded_factor.clamp(0.0, 2.5);
             let built = asm.solve_and_build(0.24);

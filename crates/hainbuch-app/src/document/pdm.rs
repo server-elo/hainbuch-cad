@@ -3,8 +3,14 @@
 //! commit history inside the Task Pane, and 1-click extraction of any past commit to drive
 //! the live 3D Geometric Revision Diff Viewport (`diff_overlay.rs`).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum Git blob size (64 MiB) buffered in memory when extracting a historical PDM revision.
+const MAX_PDM_BLOB_BYTES: usize = 64 * 1024 * 1024;
+static PDM_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// One historical Git-PDM revision entry for the active CAD document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +34,7 @@ pub struct PdmRepoStatus {
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .current_dir(cwd)
+        .arg("--no-pager")
         .args(args)
         .output()
         .map_err(|e| format!("git konnte nicht ausgefuehrt werden: {e}"))?;
@@ -50,12 +57,78 @@ fn repo_root_for(path: &Path) -> Option<PathBuf> {
         path.parent().unwrap_or(Path::new("."))
     };
     let root = run_git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
-    let trimmed = root.trim();
+    let trimmed = root.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         None
     } else {
         Some(PathBuf::from(trimmed))
     }
+}
+
+fn ensure_no_symlink_in_repo(canon_root: &Path, file_path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(file_path) {
+        if meta.file_type().is_symlink() {
+            return Err(
+                "Symlink-Dateien werden im Git-PDM aus Sicherheitsgruenden abgelehnt".into(),
+            );
+        }
+    }
+    let mut cur_opt = file_path.parent();
+    while let Some(cur) = cur_opt {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                return Err(
+                    "Symlink-Verzeichnisse werden im Git-PDM aus Sicherheitsgruenden abgelehnt"
+                        .into(),
+                );
+            }
+        }
+        if let Ok(canon_cur) = cur.canonicalize() {
+            if canon_cur == canon_root || !canon_cur.starts_with(canon_root) {
+                break;
+            }
+        }
+        cur_opt = cur.parent();
+    }
+    Ok(())
+}
+
+fn resolve_repo_relative_path(root: &Path, file_path: &Path) -> Result<String, String> {
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Repo-Pfad-Fehler: {e}"))?;
+    ensure_no_symlink_in_repo(&canon_root, file_path)?;
+    let canon_file = file_path
+        .canonicalize()
+        .map_err(|e| format!("Datei nicht gefunden: {e}"))?;
+    let rel_path = canon_file
+        .strip_prefix(&canon_root)
+        .map_err(|_| "Datei liegt ausserhalb des Git-PDM Repositories".to_string())?;
+    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() || rel.starts_with('-') {
+        return Err("Ungueltiger relativer Dateipfad fuer Git-PDM".into());
+    }
+    Ok(rel)
+}
+
+fn validate_git_ref_token(raw: &str, kind_label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!("Ungueltiger {kind_label} '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Initializes a local Git-PDM repository in `dir` with default local CAD author identity if unset.
@@ -84,30 +157,30 @@ pub fn inspect_pdm_for_file(file_path: &Path, limit: usize) -> PdmRepoStatus {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "main".into());
 
-    let rel = file_path
-        .canonicalize()
-        .ok()
-        .and_then(|p| {
-            root.canonicalize()
-                .ok()
-                .and_then(|r| p.strip_prefix(r).ok().map(|rp| rp.to_path_buf()))
-        })
-        .unwrap_or_else(|| file_path.to_path_buf());
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
     let lim_str = format!("-n{}", limit.clamp(1, 50));
 
     let log_res = if file_path.is_file() {
-        run_git(
-            &root,
-            &[
-                "log",
-                &lim_str,
-                "--pretty=format:%h%x1f%H%x1f%ad%x1f%s%x1f%D",
-                "--date=short",
-                "--",
-                &rel_str,
-            ],
-        )
+        match resolve_repo_relative_path(&root, file_path) {
+            Ok(rel_str) => run_git(
+                &root,
+                &[
+                    "log",
+                    &lim_str,
+                    "--pretty=format:%h%x1f%H%x1f%ad%x1f%s%x1f%D",
+                    "--date=short",
+                    "--",
+                    &rel_str,
+                ],
+            ),
+            Err(e) => {
+                return PdmRepoStatus {
+                    is_git_repo: true,
+                    branch,
+                    revisions: Vec::new(),
+                    last_error: Some(e),
+                };
+            }
+        }
     } else {
         run_git(
             &root,
@@ -165,28 +238,16 @@ pub fn commit_pdm_revision(
     if msg.is_empty() {
         return Err("Bitte eine Revisions-Beschreibung eingeben".into());
     }
-    let rel = file_path
-        .canonicalize()
-        .map_err(|e| format!("Datei nicht gefunden: {e}"))?
-        .strip_prefix(
-            root.canonicalize()
-                .map_err(|e| format!("Repo-Pfad-Fehler: {e}"))?,
-        )
-        .map_err(|_| "Datei liegt ausserhalb des Git-PDM Repositories".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = resolve_repo_relative_path(&root, file_path)?;
+    let validated_tag = match tag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(validate_git_ref_token(t, "Revisions-Tag")?),
+        None => None,
+    };
 
     run_git(&root, &["add", "--", &rel])?;
     let commit_out = run_git(&root, &["commit", "-m", msg, "--", &rel])?;
-    if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
-        // Strictly allow safe tag characters only
-        let clean_tag: String = t
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .collect();
-        if !clean_tag.is_empty() {
-            run_git(&root, &["tag", "-f", &clean_tag])?;
-        }
+    if let Some(clean_tag) = validated_tag {
+        run_git(&root, &["tag", "-f", &clean_tag])?;
     }
     let head = run_git(&root, &["rev-parse", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -202,47 +263,64 @@ pub fn extract_pdm_revision_to_temp(
 ) -> Result<PathBuf, String> {
     let root = repo_root_for(file_path)
         .ok_or_else(|| "Kein Git-PDM Repository fuer diese Datei gefunden".to_string())?;
-    let clean_hash: String = commit_hash
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .collect();
-    if clean_hash.is_empty() {
-        return Err("Ungueltiger Commit-Hash".into());
-    }
-    let rel = file_path
-        .canonicalize()
-        .map_err(|e| format!("Datei nicht gefunden: {e}"))?
-        .strip_prefix(
-            root.canonicalize()
-                .map_err(|e| format!("Repo-Pfad-Fehler: {e}"))?,
-        )
-        .map_err(|_| "Datei liegt ausserhalb des Git-PDM Repositories".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let clean_hash = validate_git_ref_token(commit_hash, "Commit-Hash")?;
+    let rel = resolve_repo_relative_path(&root, file_path)?;
 
     let spec = format!("{clean_hash}:{rel}");
     let out = Command::new("git")
         .current_dir(&root)
-        .args(["show", &spec])
+        .args(["--no-pager", "cat-file", "blob", &spec])
         .output()
-        .map_err(|e| format!("git show Fehler: {e}"))?;
+        .map_err(|e| format!("git cat-file Fehler: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("Revision '{clean_hash}' nicht lesbar: {err}"));
     }
+    if out.stdout.len() > MAX_PDM_BLOB_BYTES {
+        return Err(format!(
+            "Revision '{clean_hash}' ueberschreitet das Sicherheitslimit von 64 MiB"
+        ));
+    }
 
-    let ext = file_path
+    let raw_ext = file_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("hcad");
+    let safe_ext: String = raw_ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let ext = if safe_ext.is_empty() {
+        "hcad"
+    } else {
+        safe_ext.as_str()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PDM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
-        "hainbuch_pdm_{}_{}.{ext}",
+        "hainbuch_pdm_{}_{}_{}_{}.{ext}",
         clean_hash,
-        std::process::id()
+        std::process::id(),
+        nanos,
+        seq
     ));
-    std::fs::write(&tmp_path, &out.stdout)
-        .map_err(|e| format!("Temp-Revision schreiben fehlgeschlagen: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Temp-Revision erstellen fehlgeschlagen: {e}"))?;
+    if let Err(e) = f.write_all(&out.stdout) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Temp-Revision schreiben fehlgeschlagen: {e}"));
+    }
     Ok(tmp_path)
 }
 
@@ -317,6 +395,51 @@ mod tests {
         assert!(diff.removed_volume_mm3 < 100.0);
 
         let _ = std::fs::remove_file(&rev_a_tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_pdm_rejects_option_flag_injection_and_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("hainbuch_pdm_sec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        init_pdm_repo(&dir).expect("init pdm repo");
+
+        let part_path = dir.join("safe.hcpart");
+        PartDocument::empty("SafePart")
+            .save_to_file(&part_path)
+            .expect("save .hcpart");
+
+        // Leading-dash tag option injection must be rejected
+        assert!(
+            commit_pdm_revision(&part_path, "Attempt flag tag", Some("-d")).is_err(),
+            "leading-dash tag must be rejected"
+        );
+        commit_pdm_revision(&part_path, "Valid hcpart commit", Some("Rev1")).expect("valid commit");
+
+        // Leading-dash commit hash option injection must be rejected
+        assert!(
+            extract_pdm_revision_to_temp(&part_path, "--output=/tmp/pwn").is_err(),
+            "leading-dash hash must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("hainbuch_pdm_outside_{}.hcad", std::process::id()));
+            PartDocument::empty("Outside")
+                .save_to_file(&outside)
+                .unwrap();
+            let sym_path = dir.join("link.hcad");
+            std::os::unix::fs::symlink(&outside, &sym_path).unwrap();
+            assert!(
+                commit_pdm_revision(&sym_path, "Symlink commit", None).is_err(),
+                "symlink inside PDM repo must be rejected"
+            );
+            let _ = std::fs::remove_file(&outside);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

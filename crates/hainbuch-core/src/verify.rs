@@ -565,19 +565,50 @@ pub fn verify_part_engineering(
     }
 
     // 7. Deterministic DFM Manufacturability Check (minimum wall thickness & deep-hole L/D)
+    // Slice to active rollback_count and apply live parameter_bindings so rolled-back features
+    // never trigger false warnings and equation-driven thin walls/deep holes are accurately caught.
+    let active_limit = doc
+        .rollback_count
+        .unwrap_or(doc.features.len())
+        .min(doc.features.len());
+    let mut active_dfm_features: Vec<_> = doc.features[..active_limit].to_vec();
+    if !doc.parameter_bindings.is_empty() {
+        for b in &doc.parameter_bindings {
+            if let Ok(val) = crate::params::eval_expression(&b.expr, &out.resolved_parameters) {
+                if let Some(node) = active_dfm_features
+                    .iter_mut()
+                    .find(|f| f.id == b.feature_id)
+                {
+                    let _ = crate::document::apply_feature_field(&mut node.kind, &b.field, val);
+                }
+            }
+        }
+    }
     let mut thin_wall_issues: Vec<String> = Vec::new();
-    for feat in &doc.features {
+    for feat in &active_dfm_features {
         if feat.suppressed {
             continue;
         }
         match &feat.kind {
-            FeatureKind::Shell { thickness_mm, .. }
-                if *thickness_mm < spec.min_wall_thickness_mm =>
-            {
-                thin_wall_issues.push(format!(
-                    "Shell '{}' thickness {:.2} mm < min {:.2} mm",
-                    feat.name, thickness_mm, spec.min_wall_thickness_mm
-                ));
+            FeatureKind::Shell {
+                thickness_mm,
+                face_thickness_overrides,
+                ..
+            } => {
+                if *thickness_mm < spec.min_wall_thickness_mm {
+                    thin_wall_issues.push(format!(
+                        "Shell '{}' thickness {:.2} mm < min {:.2} mm",
+                        feat.name, thickness_mm, spec.min_wall_thickness_mm
+                    ));
+                }
+                for (fid, ov_t) in face_thickness_overrides {
+                    if *ov_t < spec.min_wall_thickness_mm {
+                        thin_wall_issues.push(format!(
+                            "Shell '{}' face #{} override thickness {:.2} mm < min {:.2} mm",
+                            feat.name, fid, ov_t, spec.min_wall_thickness_mm
+                        ));
+                    }
+                }
             }
             FeatureKind::SheetMetal { part }
                 if part.params.thickness_mm < spec.min_wall_thickness_mm =>
@@ -585,6 +616,24 @@ pub fn verify_part_engineering(
                 thin_wall_issues.push(format!(
                     "SheetMetal '{}' thickness {:.2} mm < min {:.2} mm",
                     feat.name, part.params.thickness_mm, spec.min_wall_thickness_mm
+                ));
+            }
+            FeatureKind::SheetBaseFlange { params, .. }
+                if params.thickness_mm < spec.min_wall_thickness_mm =>
+            {
+                thin_wall_issues.push(format!(
+                    "SheetBaseFlange '{}' thickness {:.2} mm < min {:.2} mm",
+                    feat.name, params.thickness_mm, spec.min_wall_thickness_mm
+                ));
+            }
+            FeatureKind::ThickenSurface { thickness_mm, .. }
+                if thickness_mm.abs() < spec.min_wall_thickness_mm =>
+            {
+                thin_wall_issues.push(format!(
+                    "ThickenSurface '{}' thickness {:.2} mm < min {:.2} mm",
+                    feat.name,
+                    thickness_mm.abs(),
+                    spec.min_wall_thickness_mm
                 ));
             }
             FeatureKind::HoleWizard {

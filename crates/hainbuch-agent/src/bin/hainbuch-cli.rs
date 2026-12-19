@@ -20,6 +20,7 @@
 
 use hainbuch_agent::{AgentSession, ToolResult};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_result(res: &ToolResult) -> ExitCode {
@@ -35,15 +36,57 @@ fn print_result(res: &ToolResult) -> ExitCode {
 }
 
 fn flag_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
-    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+    let eq_prefix = format!("{key}=");
+    for (idx, a) in args.iter().enumerate() {
+        if a == key {
+            return args.get(idx + 1).map(String::as_str);
+        }
+        if let Some(rest) = a.strip_prefix(&eq_prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn parse_f64_flag(args: &[String], key: &str) -> Result<Option<f64>, ToolResult> {
+    let Some(raw) = flag_val(args, key) else {
+        return Ok(None);
+    };
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(Some(v)),
+        _ => Err(ToolResult::err(
+            format!("Invalid numeric value '{raw}' for flag '{key}'"),
+            json!({ "flag": key, "value": raw }),
+        )),
+    }
 }
 
 fn has_flag(args: &[String], key: &str) -> bool {
     args.iter().any(|a| a == key)
 }
 
-fn open_session(path: &str) -> Result<AgentSession, ToolResult> {
+fn resolve_cli_workspace_root(args: &[String]) -> Option<PathBuf> {
+    if let Some(v) = flag_val(args, "--workspace-root") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var_os("HAINBUCH_WORKSPACE_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn new_cli_session(args: &[String]) -> AgentSession {
     let mut sess = AgentSession::default();
+    if let Some(root) = resolve_cli_workspace_root(args) {
+        sess.set_workspace_root(Some(root));
+    }
+    sess
+}
+
+fn open_session(path: &str, args: &[String]) -> Result<AgentSession, ToolResult> {
+    let mut sess = new_cli_session(args);
     let res = sess.call_tool("cad_open", &json!({ "path": path }));
     if res.is_error {
         Err(res)
@@ -92,7 +135,7 @@ fn main() -> ExitCode {
                 eprintln!("Usage: hainbuch-cli new <out.hcad|.hcproj>");
                 return ExitCode::FAILURE;
             };
-            let mut sess = AgentSession::default();
+            let mut sess = new_cli_session(&args);
             let mut new_args = json!({
                 "template": flag_val(&args, "--template").unwrap_or("empty"),
                 "name": flag_val(&args, "--name").unwrap_or("Part1"),
@@ -112,7 +155,7 @@ fn main() -> ExitCode {
                 eprintln!("Usage: hainbuch-cli inspect <file.hcad|.hcproj>");
                 return ExitCode::FAILURE;
             };
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool("cad_get_state", &json!({}))),
                 Err(e) => print_result(&e),
             }
@@ -129,7 +172,7 @@ fn main() -> ExitCode {
             } else {
                 "both"
             };
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_inspect_topology",
                     &json!({
@@ -158,7 +201,7 @@ fn main() -> ExitCode {
                 .unwrap_or(720);
             let ssaa = !has_flag(&args, "--no-ssaa");
             let annotate_ids = has_flag(&args, "--annotate-ids");
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_render_views",
                     &json!({
@@ -187,7 +230,7 @@ fn main() -> ExitCode {
             let min_fillet: f64 = flag_val(&args, "--min-fillet")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.5);
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_dfm_check",
                     &json!({
@@ -206,7 +249,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             };
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool("cad_featureworks", &json!({}))),
                 Err(e) => print_result(&e),
             }
@@ -222,7 +265,7 @@ fn main() -> ExitCode {
             let res: u64 = flag_val(&args, "--res")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8);
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_modal_analysis",
                     &json!({
@@ -255,7 +298,7 @@ fn main() -> ExitCode {
             if let Some(out_nc) = flag_val(&args, "--out") {
                 cam_args["output_path"] = json!(out_nc);
             }
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool("cad_cam_generate", &cam_args)),
                 Err(e) => print_result(&e),
             }
@@ -271,7 +314,7 @@ fn main() -> ExitCode {
             } else {
                 json!({ "output_path": out_file })
             };
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool("cad_export", &exp_args)),
                 Err(e) => print_result(&e),
             }
@@ -293,7 +336,7 @@ fn main() -> ExitCode {
             let fz: f64 = flag_val(&args, "--fz")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0);
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_run_fem",
                     &json!({
@@ -317,7 +360,7 @@ fn main() -> ExitCode {
                 .and_then(|s| s.to_str())
                 .unwrap_or("svg")
                 .to_ascii_lowercase();
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => print_result(&s.call_tool(
                     "cad_generate_drawing",
                     &json!({
@@ -336,7 +379,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             };
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => {
                     let res = s.call_tool("cad_direct_edit", &json!({ "action": "deep_heal" }));
                     if res.is_error {
@@ -394,7 +437,7 @@ fn main() -> ExitCode {
             if let Some(name) = flag_val(&args, "--name") {
                 de_args["name"] = json!(name);
             }
-            match open_session(path) {
+            match open_session(path, &args) {
                 Ok(mut s) => {
                     let res = s.call_tool("cad_direct_edit", &de_args);
                     if res.is_error {
@@ -434,7 +477,7 @@ fn main() -> ExitCode {
                     ));
                 }
             };
-            let mut sess = AgentSession::default();
+            let mut sess = new_cli_session(&args);
             let mut results = Vec::with_capacity(steps.len());
             let mut any_err = false;
             for (idx, step) in steps.iter().enumerate() {
@@ -467,26 +510,49 @@ fn main() -> ExitCode {
         }
         "verify" => {
             let Some(file) = args.get(1) else {
-                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--max-mass-kg KG]");
+                eprintln!("Usage: hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--min-mass-kg KG] [--max-mass-kg KG] [--workspace-root DIR]");
                 return ExitCode::FAILURE;
             };
-            let mut sess = match open_session(file) {
+            let min_wall = match parse_f64_flag(&args, "--min-wall") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let target_vol = match parse_f64_flag(&args, "--target-vol") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let vol_tol = match parse_f64_flag(&args, "--vol-tol-pct") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let min_mass = match parse_f64_flag(&args, "--min-mass-kg") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let max_mass = match parse_f64_flag(&args, "--max-mass-kg") {
+                Ok(v) => v,
+                Err(e) => return print_result(&e),
+            };
+            let mut sess = match open_session(file, &args) {
                 Ok(s) => s,
                 Err(e) => return print_result(&e),
             };
             let mut v_args = json!({
                 "verify_step_roundtrip": has_flag(&args, "--step-roundtrip"),
             });
-            if let Some(mw) = flag_val(&args, "--min-wall").and_then(|s| s.parse::<f64>().ok()) {
+            if let Some(mw) = min_wall {
                 v_args["min_wall_thickness_mm"] = json!(mw);
             }
-            if let Some(tv) = flag_val(&args, "--target-vol").and_then(|s| s.parse::<f64>().ok()) {
+            if let Some(tv) = target_vol {
                 v_args["target_volume_mm3"] = json!(tv);
             }
-            if let Some(vt) = flag_val(&args, "--vol-tol-pct").and_then(|s| s.parse::<f64>().ok()) {
+            if let Some(vt) = vol_tol {
                 v_args["volume_tolerance_pct"] = json!(vt);
             }
-            if let Some(mm) = flag_val(&args, "--max-mass-kg").and_then(|s| s.parse::<f64>().ok()) {
+            if let Some(mm) = min_mass {
+                v_args["min_mass_kg"] = json!(mm);
+            }
+            if let Some(mm) = max_mass {
                 v_args["max_mass_kg"] = json!(mm);
             }
             let res = sess.call_tool("cad_verify_engineering", &v_args);

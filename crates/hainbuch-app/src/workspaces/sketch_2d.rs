@@ -598,12 +598,13 @@ pub fn ui_sketch_canvas(
                     | SketchConstraint::HorizontalDistance { id, value, .. }
                     | SketchConstraint::VerticalDistance { id, value, .. } => {
                         let mut v = value;
-                        let r = ui.add(
-                            egui::DragValue::new(&mut v)
-                                .prefix(format!("D#{id}="))
-                                .suffix("mm")
-                                .speed(0.5)
-                                .range(0.1..=2000.0),
+                        let prefix = format!("D#{id}=");
+                        let r = crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut v,
+                            &prefix,
+                            0.5,
+                            0.1..=2000.0,
                         );
                         if r.changed() {
                             upd_dim = Some((id, v));
@@ -618,12 +619,13 @@ pub fn ui_sketch_canvas(
                     }
                     SketchConstraint::Radius { id, value, .. } => {
                         let mut dia = value * 2.0;
-                        let r = ui.add(
-                            egui::DragValue::new(&mut dia)
-                                .prefix(format!("Ø#{id}="))
-                                .suffix("mm")
-                                .speed(0.5)
-                                .range(0.2..=2000.0),
+                        let prefix = format!("Ø#{id}=");
+                        let r = crate::ui::i18n::drag_length_mm_prefixed(
+                            ui,
+                            &mut dia,
+                            &prefix,
+                            0.5,
+                            0.2..=2000.0,
                         );
                         if r.changed() {
                             upd_dim = Some((id, dia * 0.5));

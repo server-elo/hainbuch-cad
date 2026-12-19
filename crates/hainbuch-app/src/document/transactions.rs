@@ -86,6 +86,11 @@ impl DocumentController {
         self.active_tx.is_some()
     }
 
+    /// Returns `true` only when an open transaction has actually modified document state.
+    pub fn has_modified_transaction(&self) -> bool {
+        self.active_tx.as_ref().is_some_and(|tx| tx.modified)
+    }
+
     /// Starts an interactive editing transaction (e.g. when modifying an existing feature in
     /// PropertyManager). Repeated calls while already editing the same feature are idempotent.
     pub fn begin_transaction(&mut self, label: impl Into<String>, feature_id: Option<FeatureId>) {
@@ -145,6 +150,7 @@ impl DocumentController {
     }
 
     /// Marks the active transaction as modified without forcing a full 3D rebuild (e.g. metadata rename).
+    #[cfg(test)]
     pub fn mark_tx_modified_metadata(&mut self) {
         if let Some(ref mut tx) = self.active_tx {
             tx.modified = true;
@@ -265,10 +271,12 @@ impl DocumentController {
     }
 
     pub fn undo_step(&mut self) -> bool {
-        if self.active_tx.is_some() {
+        if self.has_modified_transaction() {
             self.rollback_transaction();
             return true;
         }
+        // Drop any idle unmodified PropertyManager transaction so Ctrl+Z pops real undo history
+        self.active_tx = None;
         if let Some(prev) = self.undo.undo(self.doc.clone()) {
             let lbl = self
                 .undo_labels
@@ -290,9 +298,11 @@ impl DocumentController {
             return 0;
         }
         let mut undone = 0usize;
-        if self.active_tx.is_some() {
+        if self.has_modified_transaction() {
             self.rollback_transaction();
             undone += 1;
+        } else {
+            self.active_tx = None;
         }
         while undone < count {
             if let Some(prev) = self.undo.undo(self.doc.clone()) {
@@ -665,5 +675,24 @@ mod tests {
         assert_eq!(ctrl.undo_labels.len(), 2);
         assert!(ctrl.undo_step());
         assert_eq!(ctrl.doc.features.len(), orig_len);
+    }
+
+    #[test]
+    fn unmodified_property_manager_transaction_never_traps_ctrl_z_undo() {
+        let mut ctrl = DocumentController::new(PartDocument::empty("TxUndoTest"));
+        ctrl.push_undo_labeled("Parameter H = 25");
+        ctrl.doc.set_parameter("H", "25", "mm", "Height");
+        ctrl.rebuild_no_autosave();
+        assert_eq!(ctrl.undo_labels.len(), 1);
+
+        // Simulate PropertyManager opening an idle unmodified transaction every frame
+        ctrl.begin_transaction("Bearbeiten: Feature", Some(1));
+        assert!(ctrl.in_transaction());
+        assert!(!ctrl.has_modified_transaction());
+
+        // Single Ctrl+Z must drop the unmodified transaction AND pop the real undo stack!
+        assert!(ctrl.undo_step());
+        assert!(ctrl.doc.parameters.is_empty());
+        assert!(!ctrl.undo.can_undo());
     }
 }

@@ -366,13 +366,14 @@ impl PendingFeatureCmd {
             ),
             PendingFeatureType::HoleWizard => {
                 let preselected_planar = mesh.and_then(|m| {
-                    selected_faces
-                        .iter()
-                        .rev()
-                        .find_map(|&fid| m.faces.iter().find(|f| f.id == fid && f.is_planar))
+                    selected_faces.iter().rev().find_map(|&fid| {
+                        m.faces
+                            .iter()
+                            .find(|f| f.id == fid && f.is_planar)
+                            .and_then(|f| Self::try_hole_plane_from_face(f).ok().map(|pl| (f, pl)))
+                    })
                 });
-                let (plane, x_mm, y_mm) = if let Some(fm) = preselected_planar {
-                    let pl = Self::hole_plane_from_face(fm);
+                let (plane, x_mm, y_mm) = if let Some((fm, pl)) = preselected_planar {
                     let (cx, cy) = Self::project_world_onto_plane(pl, fm.centroid, false);
                     (pl, cx, cy)
                 } else {
@@ -906,11 +907,11 @@ impl PendingFeatureCmd {
 
         let hole_pick_stage = if cmd_type == PendingFeatureType::HoleWizard {
             if let Some(m) = mesh {
-                if let Some(fm) = selected_faces
-                    .iter()
-                    .rev()
-                    .find_map(|&fid| m.faces.iter().find(|f| f.id == fid && f.is_planar))
-                {
+                if let Some(fm) = selected_faces.iter().rev().find_map(|&fid| {
+                    m.faces.iter().find(|f| {
+                        f.id == fid && f.is_planar && Self::try_hole_plane_from_face(f).is_ok()
+                    })
+                }) {
                     Some(HolePickStage::PlacePoint { face_id: fm.id })
                 } else {
                     Some(HolePickStage::SelectFace)
@@ -995,9 +996,13 @@ impl PendingFeatureCmd {
         }
     }
 
-    /// Computes a `PlaneRef` seated flush on a clicked planar 3D face with its normal
-    /// pointing **inward** (`-face.normal`) so `HoleWizard` drills cleanly into the solid.
-    pub fn hole_plane_from_face(face: &hainbuch_kernel::FaceInfo) -> PlaneRef {
+    /// Solves for an exact `PlaneRef` seated flush on a clicked planar 3D face (cardinal OR
+    /// single-axis tilted chamfer/draft/angled-plane face) with its normal pointing **inward**
+    /// (`-face.normal`) so `HoleWizard` drills strictly perpendicular into the solid.
+    ///
+    /// Returns `Err(...)` when the planar face has a compound tilt that `PlaneRef` cannot
+    /// represent within `< 2.5 deg` (`dot >= 0.999`), preventing off-axis or floating holes.
+    pub fn try_hole_plane_from_face(face: &hainbuch_kernel::FaceInfo) -> Result<PlaneRef, String> {
         let nx = -(face.normal[0] as f64);
         let ny = -(face.normal[1] as f64);
         let nz = -(face.normal[2] as f64);
@@ -1008,23 +1013,60 @@ impl PendingFeatureCmd {
             [0.0, -1.0, 0.0]
         };
 
-        let mut best_base = BasePlane::Bottom;
-        let mut best_dot = f64::NEG_INFINITY;
-        for bp in BasePlane::ALL_SIX {
-            let fnm = bp.frame().normal;
-            let d = fnm[0] * drill[0] + fnm[1] * drill[1] + fnm[2] * drill[2];
-            if d > best_dot {
-                best_dot = d;
-                best_base = bp;
-            }
-        }
-
-        let base_n = best_base.frame().normal;
         let cx = face.centroid[0] as f64;
         let cy = face.centroid[1] as f64;
         let cz = face.centroid[2] as f64;
-        let offset_mm = cx * base_n[0] + cy * base_n[1] + cz * base_n[2];
-        PlaneRef::new(best_base, (offset_mm * 1000.0).round() / 1000.0)
+
+        type HolePlaneCandidate = ((i64, f64), BasePlane, f64, f64, f64);
+        let mut best: Option<HolePlaneCandidate> = None;
+        for bp in BasePlane::ALL_SIX {
+            let bf = bp.frame();
+            let dn = drill[0] * bf.normal[0] + drill[1] * bf.normal[1] + drill[2] * bf.normal[2];
+            if dn <= 0.02 {
+                continue;
+            }
+            let dv = drill[0] * bf.v_axis[0] + drill[1] * bf.v_axis[1] + drill[2] * bf.v_axis[2];
+            let angle_deg = (-dv).atan2(dn).to_degrees();
+            let rot_n = PlaneRef::with_angle(bp, 0.0, angle_deg).to_frame().normal;
+            let align = rot_n[0] * drill[0] + rot_n[1] * drill[1] + rot_n[2] * drill[2];
+            let denom = bf.normal[0] * rot_n[0] + bf.normal[1] * rot_n[1] + bf.normal[2] * rot_n[2];
+            if denom.abs() <= 0.02 {
+                continue;
+            }
+            // PlaneRef::to_frame() applies .offset(offset_mm) along bp.normal BEFORE .rotated_around_u(angle_deg),
+            // so origin = bp.normal * offset_mm and (centroid - origin) . rot_n == 0 => offset_mm = (centroid . rot_n) / (bp.normal . rot_n).
+            let offset_mm = (cx * rot_n[0] + cy * rot_n[1] + cz * rot_n[2]) / denom;
+            if !offset_mm.is_finite() || offset_mm.abs() > 50_000.0 {
+                continue;
+            }
+            let align_rank = (align * 1e7).round() as i64;
+            let take = match best {
+                None => true,
+                Some(((best_rank, best_dn), _, _, _, _)) => {
+                    align_rank > best_rank || (align_rank == best_rank && dn > best_dn)
+                }
+            };
+            if take {
+                best = Some(((align_rank, dn), bp, offset_mm, angle_deg, align));
+            }
+        }
+
+        if let Some((_, best_base, offset_mm, angle_deg, align)) = best {
+            if align >= 0.999 {
+                let clean_off = (offset_mm * 10_000.0).round() / 10_000.0;
+                let clean_ang = if angle_deg.abs() < 1e-4 {
+                    0.0
+                } else {
+                    (angle_deg * 10_000.0).round() / 10_000.0
+                };
+                return Ok(PlaneRef::with_angle(best_base, clean_off, clean_ang));
+            }
+        }
+
+        Err(format!(
+            "Flaeche F{} ist mehrachsig geneigt - bitte 'Skizze auf Flaeche' + 'Linear ausgetragener Schnitt' fuer diese Raumlage verwenden.",
+            face.id
+        ))
     }
 
     fn project_world_onto_plane(
@@ -1052,7 +1094,7 @@ impl PendingFeatureCmd {
                 face.id
             ));
         }
-        let pl = Self::hole_plane_from_face(face);
+        let pl = Self::try_hole_plane_from_face(face)?;
         let (cx, cy) = Self::project_world_onto_plane(pl, face.centroid, false);
         if let FeatureKind::HoleWizard {
             plane, x_mm, y_mm, ..
@@ -2766,6 +2808,148 @@ mod tests {
         assert!(
             (removed - expected).abs() < 8.0,
             "expected blind hole volume ~{expected:.1} mm^3, removed {removed:.1} mm^3"
+        );
+    }
+
+    #[test]
+    fn hole_wizard_two_step_on_45_deg_chamfer_drills_perpendicular_and_rejects_compound_tilt() {
+        // 1. Build a 60 x 40 x 60 mm box with a 14 mm 45-degree edge chamfer on a top edge
+        let mut doc = PartDocument::empty("HoleChamfer45Test");
+        let mut sk = hainbuch_sketch::Sketch2D::default();
+        sk.add_rectangle(0.0, 0.0, 60.0, 60.0, false);
+        let sk_id = doc.push_feature(
+            "BaseSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "BaseExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sk_id,
+                depth_mm: 40.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut ctrl = DocumentController::new(doc);
+        // Find a top horizontal edge parallel to X or Z at y = 40
+        let top_edge_id = ctrl
+            .mesh
+            .edges
+            .iter()
+            .find(|e| (e.midpoint[1] - 40.0).abs() < 0.2 && e.length_mm > 50.0)
+            .expect("top box edge")
+            .id;
+        ctrl.doc.push_feature(
+            "TopChamfer14",
+            FeatureKind::Chamfer {
+                edge_ids: vec![top_edge_id],
+                edge_signatures: Vec::new(),
+                distance_mm: 14.0,
+            },
+        );
+        ctrl.rebuild_no_autosave();
+        let pre_hole_vol = ctrl.mass_props.volume_mm3;
+
+        // Locate the 45-degree planar chamfer face (0.5 < ny < 0.85)
+        let chamfer_face = ctrl
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.is_planar && f.normal[1] > 0.5 && f.normal[1] < 0.85)
+            .expect("45-deg planar chamfer face")
+            .clone();
+
+        let mut cmd = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::HoleWizard,
+            None,
+            &[],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        cmd.select_hole_face(&chamfer_face)
+            .expect("select 45-deg chamfer face");
+        let pf = cmd.hole_plane_frame().expect("chamfer hole frame");
+        let dot_inward = pf.normal[0] * (-(chamfer_face.normal[0] as f64))
+            + pf.normal[1] * (-(chamfer_face.normal[1] as f64))
+            + pf.normal[2] * (-(chamfer_face.normal[2] as f64));
+        assert!(
+            dot_inward > 0.9999,
+            "hole drill normal must be perpendicular (-face.normal) to 45-deg chamfer, got dot={dot_inward}"
+        );
+
+        // Place an off-centroid point along the chamfer face (shifted +12 mm along u_axis)
+        let off_pt = [
+            chamfer_face.centroid[0] + (pf.u_axis[0] as f32) * 12.0,
+            chamfer_face.centroid[1] + (pf.u_axis[1] as f32) * 12.0,
+            chamfer_face.centroid[2] + (pf.u_axis[2] as f32) * 12.0,
+        ];
+        if let FeatureKind::HoleWizard {
+            diameter_mm,
+            depth_mm,
+            through_all,
+            counterbore_dia_mm,
+            counterbore_depth_mm,
+            ..
+        } = &mut cmd.kind
+        {
+            *diameter_mm = 6.0;
+            *depth_mm = 10.0;
+            *through_all = false;
+            *counterbore_dia_mm = 0.0;
+            *counterbore_depth_mm = 0.0;
+        }
+        cmd.place_hole_point(off_pt, true)
+            .expect("place off-centroid point on 45-deg chamfer");
+        let world_center = cmd.hole_center_world().expect("hole world center");
+        let surface_dist = ((world_center[0] - chamfer_face.centroid[0]) * chamfer_face.normal[0]
+            + (world_center[1] - chamfer_face.centroid[1]) * chamfer_face.normal[1]
+            + (world_center[2] - chamfer_face.centroid[2]) * chamfer_face.normal[2])
+            .abs();
+        assert!(
+            surface_dist < 0.02,
+            "off-centroid hole start must lie flush on tilted chamfer face, got surface_dist={surface_dist}"
+        );
+
+        cmd.commit(&mut ctrl)
+            .expect("commit perpendicular chamfer hole");
+        let removed = pre_hole_vol - ctrl.mass_props.volume_mm3;
+        let expected = std::f64::consts::PI * 3.0 * 3.0 * 10.0;
+        assert!(
+            (removed - expected).abs() < 6.0,
+            "expected perpendicular blind hole volume ~{expected:.1} mm^3, removed {removed:.1} mm^3"
+        );
+
+        // 2. Compound 3-axis tilted face (1/sqrt(3), 1/sqrt(3), 1/sqrt(3)) must be rejected cleanly
+        let s3 = (1.0_f32 / 3.0_f32).sqrt();
+        let compound_face = hainbuch_kernel::FaceInfo {
+            id: 99,
+            is_planar: true,
+            is_cylindrical: false,
+            is_internal: false,
+            area_mm2: 100.0,
+            radius_mm: 0.0,
+            normal: [s3, s3, s3],
+            centroid: [10.0, 10.0, 10.0],
+            axis_origin: [0.0, 0.0, 0.0],
+            surface_type: hainbuch_kernel::SurfaceKind::Plane,
+            bbox_min: [0.0, 0.0, 0.0],
+            bbox_max: [20.0, 20.0, 20.0],
+            adjacency_hash: 0,
+        };
+        let mut cmd2 = PendingFeatureCmd::start_with_mesh(
+            PendingFeatureType::HoleWizard,
+            None,
+            &[],
+            &[],
+            Some(&ctrl.mesh),
+        );
+        assert!(
+            cmd2.select_hole_face(&compound_face).is_err(),
+            "compound 2-axis tilt not representable by PlaneRef must return Err instead of drilling off-axis"
         );
     }
 }

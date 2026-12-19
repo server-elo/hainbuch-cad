@@ -66,6 +66,18 @@ pub struct FaceSignature {
     pub adjacency_hash: u64,
 }
 
+impl FaceSignature {
+    /// Returns true when this signature has been explicitly cleared (e.g. via `repair_broken_reference`)
+    /// so face resolution relies directly on the newly bound raw `face_id` / TNP reference.
+    pub fn is_cleared(&self) -> bool {
+        !self.is_planar
+            && !self.is_cylindrical
+            && self.surface_type.is_none()
+            && self.area_mm2.is_none()
+            && vec3_norm(self.normal) < 1e-6
+    }
+}
+
 impl From<&FaceInfo> for FaceSignature {
     fn from(f: &FaceInfo) -> Self {
         Self {

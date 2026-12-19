@@ -986,3 +986,100 @@ fn mcp_v7_exports_3mf_step_ap242_pmi_and_urdf() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn convert_sheet_metal_commits_feature_and_edit_suppress_cascades_and_pipe_routing_edits() {
+    let base = PrivateTempDir::new("agent_audit_fixes").expect("temp dir");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Build a 120 x 80 x 2 mm flat plate via sketch + extrude, then convert to SheetMetal
+    let mut sess = AgentSession::new_empty("FlatPlate").with_workspace_root(Some(ws.clone()));
+    let sk = sess.call_tool(
+        "cad_add_sketch",
+        &json!({
+            "plane": "Top",
+            "entities": [{ "type": "rectangle", "cx": 0.0, "cy": 0.0, "width": 120.0, "height": 80.0 }]
+        }),
+    );
+    assert!(!sk.is_error, "sketch failed: {}", sk.payload);
+    let sk_id = sk.payload["feature_id"].as_u64().unwrap();
+    let boss = sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 2.0 }),
+    );
+    assert!(!boss.is_error, "boss failed: {}", boss.payload);
+
+    // 2. Suppressing parent sketch must cascade-suppress child extrude_boss cleanly without auto-rollback error
+    let sup = sess.call_tool(
+        "cad_edit_feature",
+        &json!({ "feature_id": sk_id, "action": "suppress" }),
+    );
+    assert!(
+        !sup.is_error,
+        "DAG cascade suppress failed: {}",
+        sup.payload
+    );
+    assert_eq!(
+        sup.payload["extra"]["cascaded_feature_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let unsup_sk = sess.call_tool(
+        "cad_edit_feature",
+        &json!({ "feature_id": sk_id, "action": "unsuppress" }),
+    );
+    assert!(!unsup_sk.is_error);
+    let boss_id = boss.payload["feature_id"].as_u64().unwrap();
+    let unsup_boss = sess.call_tool(
+        "cad_edit_feature",
+        &json!({ "feature_id": boss_id, "action": "unsuppress" }),
+    );
+    assert!(!unsup_boss.is_error);
+
+    // 3. cad_convert_sheet_metal must commit SheetMetal into self.doc AND create nested dxf_out_path directory
+    let conv = sess.call_tool(
+        "cad_convert_sheet_metal",
+        &json!({
+            "name": "ConvertedPlate",
+            "dxf_out_path": "nested/laser/flat.dxf"
+        }),
+    );
+    assert!(
+        !conv.is_error,
+        "cad_convert_sheet_metal failed: {}",
+        conv.payload
+    );
+    assert!(ws.join("nested/laser/flat.dxf").is_file());
+    assert!(
+        sess.doc
+            .features
+            .iter()
+            .any(|f| !f.suppressed && matches!(f.kind, FeatureKind::SheetMetal { .. })),
+        "cad_convert_sheet_metal must commit an active SheetMetal feature into self.doc"
+    );
+
+    // 4. PipeRouting set_fields via cad_edit_feature
+    let mut pipe_sess = AgentSession::new_empty("PipeEdit");
+    let pr = pipe_sess.call_tool(
+        "cad_add_feature",
+        &json!({ "type": "pipe_routing", "schedule": "DN25" }),
+    );
+    assert!(!pr.is_error, "pipe_routing add failed: {}", pr.payload);
+    let pr_id = pr.payload["feature_id"].as_u64().unwrap();
+    let pr_edit = pipe_sess.call_tool(
+        "cad_edit_feature",
+        &json!({
+            "feature_id": pr_id,
+            "action": "set_fields",
+            "fields": { "schedule": "DN40", "bend_radius_mm": 80.0 }
+        }),
+    );
+    assert!(
+        !pr_edit.is_error,
+        "pipe_routing set_fields failed: {}",
+        pr_edit.payload
+    );
+}

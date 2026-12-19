@@ -2302,3 +2302,134 @@ fn export_urdf_writes_valid_kinematic_tree_with_stl_meshes_and_joints() {
     assert!(xml.contains("<joint name="));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn tnp_bindings_distinguish_embedded_part_cache_keys_and_urdf_off_origin_joint_anchor() {
+    // BUG-01: Two identical PartDocuments differing ONLY in TNP face bindings must never share a cache key
+    let mut part_a = PartDocument::sample_hainbuch_flange();
+    let mut part_b = part_a.clone();
+    let fid = part_a.features[0].id;
+    part_a.bind_tnp_faces(
+        fid,
+        vec![crate::tnp::TnpFaceKey {
+            feature_id: fid,
+            role: crate::tnp::TnpRole::CapTop,
+            local_index: 0,
+            split_index: 0,
+        }],
+    );
+    part_b.bind_tnp_faces(
+        fid,
+        vec![crate::tnp::TnpFaceKey {
+            feature_id: fid,
+            role: crate::tnp::TnpRole::CapTop,
+            local_index: 0,
+            split_index: 1,
+        }],
+    );
+    let key_a = embedded_part_cache_key(&part_a).expect("key_a");
+    let key_b = embedded_part_cache_key(&part_b).expect("key_b");
+    assert_ne!(
+        key_a, key_b,
+        "Distinct TNP face bindings must produce distinct EmbeddedPart cache keys"
+    );
+
+    // BUG-12: URDF export with an off-origin revolute joint at X = 200 mm (0.200 m)
+    let make_box_part = |name: &str, w: f64, d: f64, h: f64| -> PartDocument {
+        let mut doc = PartDocument::empty(name);
+        let mut sk = hainbuch_sketch::Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, w, d, false);
+        let sid = doc.push_feature(
+            "Sk",
+            crate::FeatureKind::Sketch {
+                plane: crate::PlaneRef::new(crate::BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        doc.push_feature(
+            "Boss",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        doc
+    };
+    let mut asm = AssemblyDocument::empty("OffOriginArm");
+    let id_base = asm.add_part_component(
+        "Base",
+        "B-01",
+        make_box_part("Base", 220.0, 40.0, 20.0),
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.4, 0.4, 0.4],
+    );
+    let id_arm = asm.add_part_component(
+        "Arm",
+        "A-01",
+        make_box_part("Arm", 120.0, 30.0, 20.0),
+        [200.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        false,
+        [0.8, 0.2, 0.2],
+    );
+    let mid = asm.add_mate(
+        "ElbowPivot",
+        id_base,
+        id_arm,
+        MateKind::Revolute {
+            axis: MateAxis::Y,
+            axial_offset_mm: 0.0,
+        },
+    );
+    if let Some(m) = asm.mates.iter_mut().find(|m| m.id == mid) {
+        m.anchor_a = Some(MateAnchor::new([200.0, 20.0, 0.0], [0.0, 1.0, 0.0]));
+        m.anchor_b = Some(MateAnchor::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    }
+    let out = asm.solve_and_build(0.4);
+    let tmp_dir = std::env::temp_dir().join(format!("hainbuch_urdf_pivot_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let urdf_path = tmp_dir.join("off_origin.urdf");
+    out.export_urdf(&asm, &urdf_path).expect("URDF export");
+    let xml = std::fs::read_to_string(&urdf_path).expect("read URDF");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let joint_sec = xml.split("<joint ").nth(1).expect("revolute joint section");
+    let j_xyz_str = joint_sec
+        .split("<origin xyz=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("joint origin xyz");
+    let j_xyz: Vec<f64> = j_xyz_str
+        .split_whitespace()
+        .map(|v| v.parse::<f64>().unwrap())
+        .collect();
+    assert!(
+        (j_xyz[0] - 0.2).abs() < 1e-4 && (j_xyz[1] - 0.02).abs() < 1e-4 && j_xyz[2].abs() < 1e-4,
+        "Expected revolute joint origin at [0.200, 0.020, 0.000] m, got {:?}",
+        j_xyz
+    );
+    let arm_link_sec = xml
+        .split("<link name=\"arm\">")
+        .nth(1)
+        .expect("arm link section");
+    let vis_xyz_str = arm_link_sec
+        .split("<visual>")
+        .nth(1)
+        .and_then(|s| s.split("<origin xyz=\"").nth(1))
+        .and_then(|s| s.split('"').next())
+        .expect("arm visual origin xyz");
+    let vis_xyz: Vec<f64> = vis_xyz_str
+        .split_whitespace()
+        .map(|v| v.parse::<f64>().unwrap())
+        .collect();
+    assert!(
+        (vis_xyz[0] + 0.2).abs() < 1e-4 && (vis_xyz[1] + 0.02).abs() < 1e-4,
+        "Arm visual mesh must be shifted by -link_origin_m [-0.200, -0.020, 0.000], got {:?}",
+        vis_xyz
+    );
+}

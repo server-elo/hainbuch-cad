@@ -671,8 +671,26 @@ pub fn solve_multibody_contact_fem(
     let mut max_diag_k = 0.0_f64;
 
     for (body, node_offset) in [(&input.body_a, 0usize), (&input.body_b, na)] {
+        if !body.youngs_modulus_mpa.is_finite()
+            || body.youngs_modulus_mpa <= 0.0
+            || !body.poissons_ratio.is_finite()
+            || body.poissons_ratio <= -0.95
+            || body.poissons_ratio >= 0.495
+        {
+            return Err(format!(
+                "Invalid elastic constants (E, nu) on body '{}'",
+                body.name
+            ));
+        }
+        let n_body = body.nodes_mm.len();
         let d_mat = isotropic_d_matrix(body.youngs_modulus_mpa, body.poissons_ratio);
         for &tet in &body.tets {
+            if tet.iter().any(|&id| id >= n_body) {
+                return Err(format!(
+                    "Tet4 node index out of bounds on body '{}'",
+                    body.name
+                ));
+            }
             let pts = [
                 body.nodes_mm[tet[0]],
                 body.nodes_mm[tet[1]],
@@ -1084,6 +1102,72 @@ pub struct NBodyContactResult {
     pub dof_count: usize,
 }
 
+fn estimate_contact_patch_outward_normal(
+    body: &ContactBodyMesh,
+    contact_nodes: &HashSet<usize>,
+) -> Option<[f64; 3]> {
+    let n_nodes = body.nodes_mm.len();
+    // Map sorted triangle key -> (ordered_vertices, opp_vertex, count)
+    let mut face_counts: std::collections::HashMap<[usize; 3], ([usize; 3], usize, usize)> =
+        std::collections::HashMap::new();
+    const TET_FACES: [([usize; 3], usize); 4] = [
+        ([0, 1, 2], 3),
+        ([0, 1, 3], 2),
+        ([0, 2, 3], 1),
+        ([1, 2, 3], 0),
+    ];
+    for &tet in &body.tets {
+        if tet.iter().any(|&id| id >= n_nodes) {
+            continue;
+        }
+        for &(f_loc, opp_loc) in &TET_FACES {
+            let tri = [tet[f_loc[0]], tet[f_loc[1]], tet[f_loc[2]]];
+            let mut key = tri;
+            key.sort_unstable();
+            let opp = tet[opp_loc];
+            face_counts
+                .entry(key)
+                .and_modify(|e| e.2 += 1)
+                .or_insert((tri, opp, 1));
+        }
+    }
+    let mut sum_n = [0.0_f64; 3];
+    for (_key, (tri, opp, count)) in face_counts {
+        if count != 1 {
+            continue; // interior shared face
+        }
+        let touches = tri.iter().filter(|id| contact_nodes.contains(id)).count();
+        if touches < 2 {
+            continue;
+        }
+        let p0 = body.nodes_mm[tri[0]];
+        let p1 = body.nodes_mm[tri[1]];
+        let p2 = body.nodes_mm[tri[2]];
+        let po = body.nodes_mm[opp];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let mut nf = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let to_opp = [po[0] - p0[0], po[1] - p0[1], po[2] - p0[2]];
+        if nf[0] * to_opp[0] + nf[1] * to_opp[1] + nf[2] * to_opp[2] > 0.0 {
+            nf = [-nf[0], -nf[1], -nf[2]];
+        }
+        let w = if touches == 3 { 1.0 } else { 0.25 };
+        sum_n[0] += w * nf[0];
+        sum_n[1] += w * nf[1];
+        sum_n[2] += w * nf[2];
+    }
+    let len = (sum_n[0] * sum_n[0] + sum_n[1] * sum_n[1] + sum_n[2] * sum_n[2]).sqrt();
+    if len.is_finite() && len > 1e-9 {
+        Some([sum_n[0] / len, sum_n[1] / len, sum_n[2] / len])
+    } else {
+        None
+    }
+}
+
 fn body_bbox_and_centroid(nodes: &[[f64; 3]]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
@@ -1118,6 +1202,24 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
         if b.nodes_mm.len() < 4 || b.tets.is_empty() {
             return Err(format!(
                 "Body {} ('{}') has an invalid Tet4 mesh",
+                bi, b.name
+            ));
+        }
+        if !b.youngs_modulus_mpa.is_finite()
+            || b.youngs_modulus_mpa <= 0.0
+            || !b.poissons_ratio.is_finite()
+            || b.poissons_ratio <= -0.95
+            || b.poissons_ratio >= 0.495
+        {
+            return Err(format!(
+                "Body {} ('{}') has invalid elastic constants (E, nu)",
+                bi, b.name
+            ));
+        }
+        let nb_nodes = b.nodes_mm.len();
+        if b.tets.iter().any(|t| t.iter().any(|&id| id >= nb_nodes)) {
+            return Err(format!(
+                "Body {} ('{}') has Tet4 node index out of bounds",
                 bi, b.name
             ));
         }
@@ -1167,12 +1269,31 @@ pub fn solve_nbody_contact_fem(input: &NBodyContactInput) -> Result<NBodyContact
                 }
             }
             if !pairs.is_empty() {
+                let cnodes_i: HashSet<usize> = pairs.iter().map(|&(ni, _)| ni).collect();
+                let cnodes_j: HashSet<usize> = pairs.iter().map(|&(_, nj)| nj).collect();
+                let surf_ni = estimate_contact_patch_outward_normal(&input.bodies[bi], &cnodes_i);
+                let surf_nj = estimate_contact_patch_outward_normal(&input.bodies[bj], &cnodes_j);
                 let d = [cj[0] - ci[0], cj[1] - ci[1], cj[2] - ci[2]];
                 let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                let normal = if dl > 1e-9 {
-                    [d[0] / dl, d[1] / dl, d[2] / dl]
-                } else {
-                    [0.0, 1.0, 0.0]
+                let normal = match (surf_ni, surf_nj) {
+                    (Some(na), Some(nb)) => {
+                        let diff = [na[0] - nb[0], na[1] - nb[1], na[2] - nb[2]];
+                        let l = (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2]).sqrt();
+                        if l > 1e-6 {
+                            [diff[0] / l, diff[1] / l, diff[2] / l]
+                        } else {
+                            na
+                        }
+                    }
+                    (Some(na), None) => na,
+                    (None, Some(nb)) => [-nb[0], -nb[1], -nb[2]],
+                    (None, None) => {
+                        if dl > 1e-9 {
+                            [d[0] / dl, d[1] / dl, d[2] / dl]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        }
+                    }
                 };
                 interfaces_raw.push(DiscoveredInterface {
                     bi,
@@ -1705,6 +1826,9 @@ pub fn solve_nlgeom_fem(input: &NlgeomInput) -> Result<NlgeomResult, String> {
     }
     let mut elems = Vec::with_capacity(input.tets.len());
     for &tet in &input.tets {
+        if tet.iter().any(|&id| id >= n_nodes) {
+            return Err("Tet4 node index out of bounds in NLGEOM FEM".into());
+        }
         let pts = [
             input.nodes_mm[tet[0]],
             input.nodes_mm[tet[1]],

@@ -1482,24 +1482,37 @@ function sanitizeSvgPreview(rawSvg) {
   if (!svgEl || (svgEl.localName || svgEl.tagName || '').toLowerCase() !== 'svg') {
     return null;
   }
-  const forbiddenTags = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta']);
+  const forbiddenTags = new Set([
+    'script', 'foreignobject', 'iframe', 'object', 'embed', 'link', 'meta',
+    'base', 'style', 'animate', 'animatemotion', 'animatetransform', 'set',
+    'use', 'a', 'audio', 'video', 'canvas', 'applet',
+  ]);
   for (const el of Array.from(svgEl.querySelectorAll('*'))) {
     const tag = (el.localName || el.tagName || '').toLowerCase();
     if (forbiddenTags.has(tag)) {
       el.remove();
     }
   }
+  const urlAttrs = new Set([
+    'href', 'xlink:href', 'src', 'to', 'from', 'values',
+    'formaction', 'action', 'xlink:arcrole', 'xlink:role',
+  ]);
   const allNodes = [svgEl, ...Array.from(svgEl.querySelectorAll('*'))];
   for (const node of allNodes) {
     for (const attr of Array.from(node.attributes)) {
       const name = (attr.name || '').toLowerCase();
       const local = (attr.localName || attr.name || '').toLowerCase();
-      const val = attr.value.trim().toLowerCase();
+      const compactVal = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
       if (name.startsWith('on') || local.startsWith('on')) {
         node.removeAttribute(attr.name);
       } else if (
-        (name === 'href' || name === 'xlink:href' || local === 'href' || name === 'src' || local === 'src') &&
-        (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html'))
+        (urlAttrs.has(name) || urlAttrs.has(local)) &&
+        (compactVal.includes('javascript:') || compactVal.includes('vbscript:') || compactVal.includes('data:'))
+      ) {
+        node.removeAttribute(attr.name);
+      } else if (
+        (name === 'style' || local === 'style') &&
+        (compactVal.includes('url(') || compactVal.includes('expression(') || compactVal.includes('javascript:'))
       ) {
         node.removeAttribute(attr.name);
       }
@@ -1592,9 +1605,12 @@ grid.material.transparent = true;
 scene.add(grid);
 
 const PLANE_FRAMES = {
-  Front: { label: 'Ebene Vorne (XY)', u: new THREE.Vector3(1,0,0), v: new THREE.Vector3(0,1,0), n: new THREE.Vector3(0,0,1) },
-  Top:   { label: 'Ebene Oben (XZ)',  u: new THREE.Vector3(1,0,0), v: new THREE.Vector3(0,0,-1), n: new THREE.Vector3(0,1,0) },
-  Right: { label: 'Ebene Rechts (YZ)', u: new THREE.Vector3(0,0,-1), v: new THREE.Vector3(0,1,0), n: new THREE.Vector3(1,0,0) },
+  Front:  { label: 'Ebene Vorne (XY)',  u: new THREE.Vector3(1,0,0),  v: new THREE.Vector3(0,1,0),  n: new THREE.Vector3(0,0,1) },
+  Back:   { label: 'Ebene Hinten (XY)', u: new THREE.Vector3(-1,0,0), v: new THREE.Vector3(0,1,0),  n: new THREE.Vector3(0,0,-1) },
+  Top:    { label: 'Ebene Oben (XZ)',   u: new THREE.Vector3(1,0,0),  v: new THREE.Vector3(0,0,-1), n: new THREE.Vector3(0,1,0) },
+  Bottom: { label: 'Ebene Unten (XZ)',  u: new THREE.Vector3(1,0,0),  v: new THREE.Vector3(0,0,1),  n: new THREE.Vector3(0,-1,0) },
+  Right:  { label: 'Ebene Rechts (YZ)', u: new THREE.Vector3(0,0,-1), v: new THREE.Vector3(0,1,0),  n: new THREE.Vector3(1,0,0) },
+  Left:   { label: 'Ebene Links (YZ)',  u: new THREE.Vector3(0,0,1),  v: new THREE.Vector3(0,1,0),  n: new THREE.Vector3(-1,0,0) },
 };
 
 function frameOf(planeOrBase, angleDeg = 0) {
@@ -1804,7 +1820,14 @@ let sketchStartPid = null;
 let sketchCursorUV = null;
 let snapTarget = null;
 let polyDraftPts = [];
+let sketchUndoStack = [];
 let activePointerId = null;
+
+function pushSketchUndo() {
+  if (!sketchDoc) return;
+  sketchUndoStack.push(JSON.stringify(sketchDoc));
+  if (sketchUndoStack.length > 60) sketchUndoStack.shift();
+}
 
 // Inline Precision Input Popover controller (replaces window.prompt)
 let inlineCallback = null;
@@ -1907,8 +1930,11 @@ async function solveSketchLive() {
 
 async function runSketchOp(op, value = 0, entity_id = 0) {
   if (!sketchDoc) return;
+  const prevSnap = JSON.stringify(sketchDoc);
   const r = await fetch('/api/sketch/op', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sketch: sketchDoc, op, value, entity_id }) });
   if (r.ok) {
+    sketchUndoStack.push(prevSnap);
+    if (sketchUndoStack.length > 60) sketchUndoStack.shift();
     const data = await r.json();
     sketchDoc = data.sketch; solveReport = data.report;
     updateSolveBadge();
@@ -2170,11 +2196,12 @@ function highlightSelectedPlane() {
 }
 
 function selectWorkPlane(base, offset_mm, customLabel = null, angle_deg = 0) {
+  const safeBase = PLANE_FRAMES[base] ? base : 'Top';
   const offTxt = Math.abs(offset_mm) > 0.05 ? `${offset_mm >= 0 ? '+' : ''}${fmtDe(offset_mm, 1)} mm` : '';
   const angTxt = Math.abs(angle_deg) > 0.05 ? `${angle_deg >= 0 ? '+' : ''}${fmtDe(angle_deg, 1)}°` : '';
   const extra = [offTxt, angTxt].filter(Boolean).join(', ');
-  const label = customLabel || `${PLANE_FRAMES[base].label}${extra ? ` (${extra})` : ''}`;
-  selectedWorkPlane = { base, offset_mm, angle_deg, label };
+  const label = customLabel || `${PLANE_FRAMES[safeBase].label}${extra ? ` (${extra})` : ''}`;
+  selectedWorkPlane = { base: safeBase, offset_mm, angle_deg, label };
   highlightSelectedPlane();
   const btn = document.getElementById('btn-sketch-selected');
   btn.textContent = `Skizze auf ${selectedWorkPlane.label}`;
@@ -2196,7 +2223,7 @@ function enterSketchMode(planeRef) {
   sketchActive = true;
   sketchPlane = { angle_deg: 0, ...planeRef };
   sketchDoc = emptySketchDoc();
-  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = [];
+  solveReport = null; sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; sketchUndoStack = [];
   measureMode = false;
   document.getElementById('btn-measure').classList.remove('active');
   document.getElementById('btn-sketch-selected').classList.remove('visible');
@@ -2211,7 +2238,7 @@ function enterSketchMode(planeRef) {
 
 function exitSketchMode() {
   sketchActive = false; sketchDoc = null; solveReport = null;
-  sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; activePointerId = null;
+  sketchDrag = null; sketchStartUV = null; sketchStartPid = null; sketchCursorUV = null; snapTarget = null; polyDraftPts = []; sketchUndoStack = []; activePointerId = null;
   camera.up.set(0, 1, 0); controls.enabled = true;
   skCanvas.classList.remove('drawing');
   document.getElementById('app').classList.remove('sketch-on');
@@ -2350,6 +2377,7 @@ skCanvas.addEventListener('pointerdown', async e => {
       openInlineInput('Durchmesser Ø (mm):', String(Math.round(ent.Circle.radius * 2 * 10) / 10), async raw => {
         const d = parseFloat(raw.replace(',', '.'));
         if (d > 0.5) {
+          pushSketchUndo();
           ent.Circle.radius = d * 0.5;
           sketchDoc.constraints.push({ Radius: { id: sketchDoc.next_constraint_id++, circle: ent.Circle.id, value: d * 0.5 } });
           const cpt = getSketchPoint(ent.Circle.center); if (cpt) cpt.fixed = true;
@@ -2359,23 +2387,24 @@ skCanvas.addEventListener('pointerdown', async e => {
     } else if (ent.Rectangle) {
       openInlineInput('Rechteck B × H (mm):', `${ent.Rectangle.width}x${ent.Rectangle.height}`, async raw => {
         const m = parseMultiDim(raw);
-        if (m.length >= 2) { ent.Rectangle.width = m[0]; ent.Rectangle.height = m[1]; await solveSketchLive(); }
+        if (m.length >= 2) { pushSketchUndo(); ent.Rectangle.width = m[0]; ent.Rectangle.height = m[1]; await solveSketchLive(); }
       });
     } else if (ent.Slot) {
       openInlineInput('Langloch-Breite (mm):', String(ent.Slot.width), async raw => {
         const w = parseFloat(raw.replace(',', '.'));
-        if (w > 0.5) { ent.Slot.width = w; await solveSketchLive(); }
+        if (w > 0.5) { pushSketchUndo(); ent.Slot.width = w; await solveSketchLive(); }
       });
     } else if (ent.Ellipse) {
       openInlineInput('Ellipse Halbachsen Rx × Ry (mm):', `${ent.Ellipse.rx}x${ent.Ellipse.ry}`, async raw => {
         const m = parseMultiDim(raw);
-        if (m.length >= 2 && m[0] > 0.1 && m[1] > 0.1) { ent.Ellipse.rx = m[0]; ent.Ellipse.ry = m[1]; await solveSketchLive(); }
+        if (m.length >= 2 && m[0] > 0.1 && m[1] > 0.1) { pushSketchUndo(); ent.Ellipse.rx = m[0]; ent.Ellipse.ry = m[1]; await solveSketchLive(); }
       });
     } else if (ent.Line) {
       const a = getSketchPoint(ent.Line.start), b = getSketchPoint(ent.Line.end);
       openInlineInput('Linienlänge (mm):', Math.hypot(b.x - a.x, b.y - a.y).toFixed(1), async raw => {
         const val = parseFloat(raw.replace(',', '.'));
         if (val > 0.5) {
+          pushSketchUndo();
           sketchDoc.constraints.push({ Distance: { id: sketchDoc.next_constraint_id++, a: ent.Line.start, b: ent.Line.end, value: val } });
           await solveSketchLive();
         }
@@ -2448,6 +2477,7 @@ skCanvas.addEventListener('pointerup', async e => {
   activePointerId = null;
 
   if (sketchStartUV && sketchDrag) {
+    pushSketchUndo();
     const d = sketchDrag; sketchDrag = null; sketchStartUV = null;
     if (d.type === 'circle') {
       let cid = sketchStartPid;
@@ -2469,6 +2499,7 @@ skCanvas.addEventListener('pointerup', async e => {
 });
 
 async function commitPolygonToSketchDoc(pts) {
+  pushSketchUndo();
   const pids = pts.map(([x, y, existingPid], idx) => {
     if (existingPid != null) return existingPid;
     const pid = sketchDoc.next_entity_id++;
@@ -2653,7 +2684,7 @@ function manipSpecForFeature(f) {
     const fr = frameOf(k.plane);
     return {
       axisOrigin: planeToWorld(k.plane, k.x_mm, k.y_mm),
-      axisDir: fr.n.clone().negate().normalize(),
+      axisDir: fr.n.clone().normalize(),
       startVal: k.depth_mm,
       label: 'Bohrungstiefe',
       apply: v => { k.depth_mm = Math.max(1, Math.min(200, v)); },
@@ -2823,35 +2854,57 @@ function pushUndoSnapshot() {
   docRedoStack.length = 0;
   updateUndoButtons();
 }
-function undoDoc() {
+async function undoDoc() {
   if (!docUndoStack.length || !currentState?.doc) return;
-  docRedoStack.push(JSON.stringify(currentState.doc));
-  currentState.doc = JSON.parse(docUndoStack.pop());
+  const prevSnap = JSON.stringify(currentState.doc);
+  const restoredSnap = docUndoStack.pop();
+  docRedoStack.push(prevSnap);
+  currentState.doc = JSON.parse(restoredSnap);
   if (selectedFeatureId && !currentState.doc.features.some(f => f.id === selectedFeatureId)) selectedFeatureId = null;
   updateUndoButtons();
-  pushDocNow();
+  if (!(await pushDocNow())) {
+    docRedoStack.pop();
+    currentState.doc = JSON.parse(prevSnap);
+    updateUndoButtons();
+    await fetchState(false);
+  }
 }
-function redoDoc() {
+async function redoDoc() {
   if (!docRedoStack.length || !currentState?.doc) return;
-  docUndoStack.push(JSON.stringify(currentState.doc));
-  currentState.doc = JSON.parse(docRedoStack.pop());
+  const prevSnap = JSON.stringify(currentState.doc);
+  const restoredSnap = docRedoStack.pop();
+  docUndoStack.push(prevSnap);
+  currentState.doc = JSON.parse(restoredSnap);
   if (selectedFeatureId && !currentState.doc.features.some(f => f.id === selectedFeatureId)) selectedFeatureId = null;
   updateUndoButtons();
-  pushDocNow();
+  if (!(await pushDocNow())) {
+    docUndoStack.pop();
+    currentState.doc = JSON.parse(prevSnap);
+    updateUndoButtons();
+    await fetchState(false);
+  }
 }
 
 async function fetchState(fit = false) { updateScene(await (await fetch('/api/state')).json(), fit); }
 function schedulePushDoc() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(pushDocNow, 110); }
 async function pushDocNow() {
-  if (!currentState) return;
+  if (!currentState) return false;
   clampRollbackCount(currentState.doc);
   femReqSeq++;
   const reqSeq = ++docReqSeq;
   const r = await fetch('/api/doc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentState.doc) });
-  if (!r.ok || reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
+  if (!r.ok) {
+    try {
+      const err = await r.json();
+      if (err?.message) document.getElementById('pick-hud').textContent = `Fehler: ${err.message}`;
+    } catch {}
+    return false;
+  }
+  if (reqSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return true;
   const data = await r.json();
-  if (reqSeq !== docReqSeq) return;
+  if (reqSeq !== docReqSeq) return true;
   updateScene(data, false);
+  return true;
 }
 
 function featureIconSvg(kind) {
@@ -3793,11 +3846,22 @@ renderer.domElement.addEventListener('contextmenu', e => {
       }
       if (fmeta?.is_planar) {
         const [nx, ny, nz] = fmeta.normal, [cx, cy, cz] = fmeta.centroid;
-        let base = 'Top', off = cy;
-        if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) { base = 'Top'; off = cy; }
-        else if (Math.abs(nz) >= Math.abs(nx)) { base = 'Front'; off = cz; }
-        else { base = 'Right'; off = cx; }
+        let base = 'Top', off = cy, holeBase = 'Bottom', holeOff = -cy;
+        if (Math.abs(ny) >= Math.abs(nx) && Math.abs(ny) >= Math.abs(nz)) {
+          if (ny >= 0) { base = 'Top'; off = cy; holeBase = 'Bottom'; holeOff = -cy; }
+          else { base = 'Bottom'; off = -cy; holeBase = 'Top'; holeOff = cy; }
+        } else if (Math.abs(nz) >= Math.abs(nx)) {
+          if (nz >= 0) { base = 'Front'; off = cz; holeBase = 'Back'; holeOff = -cz; }
+          else { base = 'Back'; off = -cz; holeBase = 'Front'; holeOff = cz; }
+        } else {
+          if (nx >= 0) { base = 'Right'; off = cx; holeBase = 'Left'; holeOff = -cx; }
+          else { base = 'Left'; off = -cx; holeBase = 'Right'; holeOff = cx; }
+        }
         const roff = Math.round(off * 10) / 10;
+        const rHoleOff = Math.round(holeOff * 10) / 10;
+        const holePlane = { base: holeBase, offset_mm: rHoleOff, angle_deg: 0 };
+        const [rawHx, rawHy] = worldToPlaneUV(holePlane, new THREE.Vector3(cx, cy, cz));
+        const hx = Math.round(rawHx * 10) / 10, hy = Math.round(rawHy * 10) / 10;
         const lbl = `Fläche #${fid} (${fmtDe(roff, 1)} mm)`;
         showContextMenu(e.clientX, e.clientY, `Ebene Fläche #${fid}`, [
           { label: 'Auf Fläche skizzieren', key: 'S', action: () => { selectWorkPlane(base, roff, lbl); enterSketchMode(selectedWorkPlane); } },
@@ -3805,7 +3869,7 @@ renderer.domElement.addEventListener('contextmenu', e => {
           { label: 'Senkrecht auf Fläche blicken', action: () => { selectWorkPlane(base, roff, lbl); snapCameraNormalTo(selectedWorkPlane); } },
           { sep: true },
           { label: `Wandung (${selectedFaceIds.size} Fläche${selectedFaceIds.size > 1 ? 'n' : ''} öffnen)`, action: () => document.getElementById('btn-add-shell').click() },
-          { label: 'ISO-Bohrung auf Fläche', action: () => addFeature('Bohrung M10', { HoleWizard: { plane: { base, offset_mm: roff, angle_deg: 0 }, x_mm: 0, y_mm: 0, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } }) },
+          { label: 'ISO-Bohrung auf Fläche', action: () => addFeature('Bohrung M10', { HoleWizard: { plane: holePlane, x_mm: hx, y_mm: hy, diameter_mm: 10.5, depth_mm: 40, through_all: true, counterbore_dia_mm: 0, counterbore_depth_mm: 0 } }) },
           { sep: true },
           { label: 'Auswahl aufheben', key: 'Esc', action: clearGeometrySelection },
         ]);
@@ -3884,17 +3948,18 @@ document.getElementById('sk-quick-add').onclick = () => {
   if (sketchTool === 'rect') {
     openInlineInput('Rechteck B × H (mm):', '80x50', async raw => {
       const m = parseMultiDim(raw);
-      if (m.length >= 2) { sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: 0, cy: 0, width: m[0], height: m[1], construction: false } }); await solveSketchLive(); }
+      if (m.length >= 2) { pushSketchUndo(); sketchDoc.entities.push({ Rectangle: { id: sketchDoc.next_entity_id++, cx: 0, cy: 0, width: m[0], height: m[1], construction: false } }); await solveSketchLive(); }
     });
   } else if (sketchTool === 'slot') {
     openInlineInput('Langloch L × B (mm):', '40x14', async raw => {
       const m = parseMultiDim(raw);
-      if (m.length >= 2) { sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: -m[0]*0.5, y1: 0, x2: m[0]*0.5, y2: 0, width: m[1], construction: false } }); await solveSketchLive(); }
+      if (m.length >= 2) { pushSketchUndo(); sketchDoc.entities.push({ Slot: { id: sketchDoc.next_entity_id++, x1: -m[0]*0.5, y1: 0, x2: m[0]*0.5, y2: 0, width: m[1], construction: false } }); await solveSketchLive(); }
     });
   } else {
     openInlineInput('Kreis Ø (mm):', '60', async raw => {
       const d = parseFloat(raw.replace(',', '.'));
       if (d > 0.5) {
+        pushSketchUndo();
         const cid = sketchDoc.next_entity_id++, circleId = sketchDoc.next_entity_id++;
         sketchDoc.entities.push({ Point: { id: cid, x: 0, y: 0, fixed: true, construction: false } });
         sketchDoc.entities.push({ Circle: { id: circleId, center: cid, radius: d * 0.5, construction: false } });
@@ -3905,8 +3970,29 @@ document.getElementById('sk-quick-add').onclick = () => {
   }
 };
 document.getElementById('sk-undo').onclick = async () => {
-  if (polyDraftPts.length) polyDraftPts.pop();
-  else if (sketchDoc?.entities?.length) { sketchDoc.entities.pop(); await solveSketchLive(); }
+  if (polyDraftPts.length) {
+    polyDraftPts.pop();
+  } else if (sketchUndoStack.length) {
+    sketchDoc = JSON.parse(sketchUndoStack.pop());
+    await solveSketchLive();
+  } else if (sketchDoc?.entities?.length) {
+    const popped = sketchDoc.entities.pop();
+    const removedIds = new Set();
+    if (popped?.Circle) {
+      removedIds.add(popped.Circle.id);
+    } else if (popped?.Line) {
+      removedIds.add(popped.Line.id);
+    } else if (popped?.Point) {
+      removedIds.add(popped.Point.id);
+    }
+    if (removedIds.size && Array.isArray(sketchDoc.constraints)) {
+      sketchDoc.constraints = sketchDoc.constraints.filter(c => {
+        const body = Object.values(c || {})[0] || {};
+        return !['a', 'b', 'circle', 'line', 'l1', 'l2', 'point', 'p1', 'p2'].some(k => removedIds.has(body[k]));
+      });
+    }
+    await solveSketchLive();
+  }
 };
 document.getElementById('sk-finish-boss').onclick = () => commitSketchAndFeature('boss');
 document.getElementById('sk-finish-cut').onclick = () => commitSketchAndFeature('cut');
@@ -4128,6 +4214,16 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (scModal.classList.contains('visible')) { scModal.classList.remove('visible'); return; }
     if (ctxMenu.style.display === 'block') { hideContextMenu(); return; }
+    if (sketchActive) {
+      if (sketchStartUV || sketchDrag) {
+        sketchDrag = null; sketchStartUV = null; sketchStartPid = null; activePointerId = null;
+      } else if (polyDraftPts.length > 0) {
+        polyDraftPts = [];
+      } else {
+        exitSketchMode();
+      }
+      return;
+    }
     if (measureMode) { document.getElementById('btn-measure').click(); return; }
     clearGeometrySelection();
     return;
@@ -4577,13 +4673,21 @@ if (btnCadImport && inputCadImport) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
-        'X-Filename': file.name,
+        'X-Filename': encodeURIComponent(file.name),
       },
       body: buf,
     });
     if (!r.ok || myDocSeq !== docReqSeq || r.headers.get('X-Hainbuch-Stale') === '1') return;
     const data = await r.json();
     if (myDocSeq !== docReqSeq) return;
+    exitSketchMode();
+    hideContextMenu();
+    selectedFeatureId = null;
+    selectedFeatureIds.clear();
+    clearGeometrySelection();
+    docUndoStack.length = 0;
+    docRedoStack.length = 0;
+    updateUndoButtons();
     updateScene(data, true);
   };
 }

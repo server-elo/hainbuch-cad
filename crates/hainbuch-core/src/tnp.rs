@@ -178,18 +178,46 @@ impl TnpRegistry {
         let mut next = Self::new();
         let hist = result_solid.operation_history();
 
+        // Track maximum allocated split_index per (feature_id, role, local_index) across all
+        // input registries so sequential splitting operations never collide (e.g. splitting one
+        // half of an already-split face into 0/2 while the untouched sibling retains split_index=1).
+        let mut max_split: HashMap<(u32, TnpRole, u32), u32> = HashMap::new();
+        for k in prev_a
+            .face_id_to_key
+            .values()
+            .chain(prev_b.into_iter().flat_map(|b| b.face_id_to_key.values()))
+        {
+            let e = max_split
+                .entry((k.feature_id, k.role, k.local_index))
+                .or_insert(0);
+            *e = (*e).max(k.split_index);
+        }
+        let mut seen_src_a: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut seen_src_b: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
         for entry in &hist.entries {
-            if entry.out_face_id == 0 {
+            if entry.out_face_id == 0 || next.face_id_to_key.contains_key(&entry.out_face_id) {
                 continue;
             }
             let key = match entry.role {
                 FaceHistoryRole::FromInputA => {
                     if let Some(base_key) = prev_a.face_id_to_key.get(&entry.source_id) {
+                        let split_index = if entry.split_index == 0
+                            && seen_src_a.insert(entry.source_id)
+                        {
+                            base_key.split_index
+                        } else {
+                            let m = max_split
+                                .entry((base_key.feature_id, base_key.role, base_key.local_index))
+                                .or_insert(base_key.split_index);
+                            *m = m.saturating_add(1);
+                            *m
+                        };
                         TnpFaceKey {
                             feature_id: base_key.feature_id,
                             role: base_key.role,
                             local_index: base_key.local_index,
-                            split_index: base_key.split_index.saturating_add(entry.split_index),
+                            split_index,
                         }
                     } else {
                         TnpFaceKey {
@@ -203,11 +231,21 @@ impl TnpRegistry {
                 FaceHistoryRole::FromInputB => {
                     if let Some(b_reg) = prev_b {
                         if let Some(b_key) = b_reg.face_id_to_key.get(&entry.source_id) {
+                            let split_index =
+                                if entry.split_index == 0 && seen_src_b.insert(entry.source_id) {
+                                    b_key.split_index
+                                } else {
+                                    let m = max_split
+                                        .entry((b_key.feature_id, b_key.role, b_key.local_index))
+                                        .or_insert(b_key.split_index);
+                                    *m = m.saturating_add(1);
+                                    *m
+                                };
                             TnpFaceKey {
                                 feature_id: b_key.feature_id,
                                 role: b_key.role,
                                 local_index: b_key.local_index,
-                                split_index: b_key.split_index.saturating_add(entry.split_index),
+                                split_index,
                             }
                         } else {
                             TnpFaceKey {
@@ -233,7 +271,7 @@ impl TnpRegistry {
                     split_index: entry.split_index,
                 },
             };
-            next.face_id_to_key.entry(entry.out_face_id).or_insert(key);
+            next.face_id_to_key.insert(entry.out_face_id, key);
         }
 
         // Populate deterministic fallback keys for any remaining faces + derive canonical edge keys

@@ -84,7 +84,7 @@ fn global_cache() -> &'static Mutex<ContentCacheInner> {
 /// Canonical JSON serializer that preserves non-finite floats (`NaN`, `+Inf`, `-Inf`) as distinct
 /// tagged markers instead of collapsing them all to `null` (which `serde_json::to_value` does),
 /// and sorts map keys deterministically so `HashMap` fields always produce identical SHA-256 keys.
-mod canonical_serde {
+pub(crate) mod canonical_serde {
     use serde::ser::{
         self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
         SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
@@ -404,7 +404,7 @@ mod canonical_serde {
 
 /// Deterministic key-sorted JSON serializer so `HashMap` fields inside `PartDocument`
 /// (`tnp_face_refs`, `tnp_edge_refs`, `parameter_overrides`) always produce identical SHA-256 keys.
-fn write_canonical_json(val: &serde_json::Value, out: &mut String) {
+pub(crate) fn write_canonical_json(val: &serde_json::Value, out: &mut String) {
     match val {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
