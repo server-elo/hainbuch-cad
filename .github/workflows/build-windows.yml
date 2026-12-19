@@ -151,11 +151,25 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "9.0.0"
+              $ver = "10.0.0"
             }
           }
           Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
           & $makensis "/DPRODUCT_VERSION=$ver" installer\hainbuch-cad.nsi
+
+          # Optional Authenticode signing when WIN_CERT_P12 + WIN_CERT_PASSWORD secrets are configured
+          if ($env:WIN_CERT_P12 -and $env:WIN_CERT_PASSWORD) {
+            Write-Host "Authenticode signing Windows binaries & NSIS installer..."
+            $pfxPath = Join-Path $env:RUNNER_TEMP "hainbuch-win-cert.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_P12))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($signtool) {
+              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\Hainbuch-CAD-Setup.exe"
+            }
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "WIN_CERT_P12 not configured: skipping Authenticode signing (unsigned build)."
+          }
           Get-ChildItem dist\
 
       - name: Upload Windows artifacts
@@ -187,6 +201,10 @@ jobs:
 
       - name: Assemble portable Hainbuch CAD.app with bundled OCCT & Gmsh dylibs & DMG
         shell: bash
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
 
@@ -195,7 +213,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "9.0.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "10.0.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -436,13 +454,17 @@ jobs:
               "0 unrelocated/disallowed references, 0 missing Frameworks dylibs"
           )
 
+          sign_id = os.environ.get("APPLE_SIGNING_IDENTITY", "").strip() or "-"
+          sign_flags = ["--force", "--sign", sign_id]
+          if sign_id != "-":
+              sign_flags.extend(["--options", "runtime", "--timestamp"])
           for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
-              subprocess.check_call(["codesign", "--force", "--sign", "-", dylib])
+              subprocess.check_call(["codesign"] + sign_flags + [dylib])
           for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli", "hainbuch-web", "gmsh"]:
               exe_path = os.path.join(macos_dir, exe)
               if os.path.isfile(exe_path):
-                  subprocess.check_call(["codesign", "--force", "--sign", "-", exe_path])
-          subprocess.check_call(["codesign", "--force", "--deep", "--sign", "-", app_dir])
+                  subprocess.check_call(["codesign"] + sign_flags + [exe_path])
+          subprocess.check_call(["codesign", "--deep"] + sign_flags + [app_dir])
           PY
 
           mkdir -p "$DMG_STAGE"
@@ -788,11 +810,55 @@ jobs:
           tar -C dist -czf dist/Hainbuch-CAD-Linux-x86_64.tar.gz hainbuch-cad-linux-x86_64
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.tar.gz
 
+          # Build Debian/Ubuntu .deb package from the verified self-contained portable stage
+          DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "10.0.0")')
+          DEB_ROOT="dist/deb-pkg"
+          rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
+          mkdir -p \
+            "$DEB_ROOT/DEBIAN" \
+            "$DEB_ROOT/opt/hainbuch-cad" \
+            "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps"
+          cp -a "$STAGE/." "$DEB_ROOT/opt/hainbuch-cad/"
+          for tool in hainbuch-cad hainbuch-mcp hainbuch-cli hainbuch-web; do
+            ln -sf "/opt/hainbuch-cad/$tool" "$DEB_ROOT/usr/bin/$tool"
+          done
+          cp "$STAGE/HainbuchCAD.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/hainbuch-cad.png"
+          cat > "$DEB_ROOT/usr/share/applications/hainbuch-cad.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Hainbuch CAD
+          Comment=Cross-Platform Parametric 3D Mechanical CAD
+          Exec=/usr/bin/hainbuch-cad %f
+          Icon=hainbuch-cad
+          Terminal=false
+          Categories=Graphics;Engineering;3DGraphics;
+          MimeType=application/x-hainbuch-cad;
+          EOF
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: hainbuch-cad
+          Version: ${DEB_VER}
+          Section: science
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Hainbuch CAD Contributors <noreply@github.com>
+          Description: Cross-Platform Parametric 3D Mechanical CAD (Rust + OpenCASCADE)
+           Native parametric 3D mechanical CAD with B-Rep kernel, 2D/3D sketching,
+           Sheet Metal (DIN 6935), Structural Weldments, Technical Drawings (ISO 216),
+           Multiphysics FEM (Static/Thermal/Elastoplastic/NLGEOM/N-Body Contact),
+           STEP AP242 Semantic PMI, Offline Web CAD, and 33-tool AI-Agent MCP Server.
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
+          ls -lh dist/Hainbuch-CAD-Linux-x86_64.deb
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: hainbuch-cad-linux-x86_64
-          path: dist/Hainbuch-CAD-Linux-x86_64.tar.gz
+          path: |
+            dist/Hainbuch-CAD-Linux-x86_64.tar.gz
+            dist/Hainbuch-CAD-Linux-x86_64.deb
 
   release:
     needs: [build-windows, build-macos, build-linux]
@@ -846,7 +912,7 @@ jobs:
               "### Release Assets\n"
               "- **Windows x64:** `Hainbuch-CAD-Setup.exe` & `Hainbuch-CAD-Portable-Win64.zip`\n"
               "- **macOS Apple Silicon:** `Hainbuch-CAD-macOS-arm64.dmg`\n"
-              "- **Linux x86_64:** `Hainbuch-CAD-Linux-x86_64.tar.gz`\n"
+              "- **Linux x86_64:** `Hainbuch-CAD-Linux-x86_64.tar.gz` & `Hainbuch-CAD-Linux-x86_64.deb`\n"
               "- **Checksums:** `SHA256SUMS.txt`\n"
           )
 

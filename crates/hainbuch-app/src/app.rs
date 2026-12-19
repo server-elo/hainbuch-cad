@@ -20,14 +20,15 @@ use crate::ui::theme::{
 };
 use crate::ui::{CenterMode, LeftManagerTab, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
-    build_cosmetic_thread_rings, build_selection_breadcrumbs, draw_drag_gizmo,
-    draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs, draw_triad_gizmo,
-    draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
-    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, BreadcrumbAction,
-    CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand,
-    HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera,
-    PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter,
-    SketchPlaneHover, StandardView, TriadGizmoSpec, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_cosmetic_thread_rings, build_selection_breadcrumbs, compute_visual_3d_diff_from_path,
+    draw_drag_gizmo, draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs,
+    draw_triad_gizmo, draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh,
+    pick_ref_planes_all, pick_sketch_plane_target, plane_target_of, project_world_to_viewport,
+    BreadcrumbAction, CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec,
+    GestureCommand, HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState,
+    OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine,
+    SelectionFilter, SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState,
+    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use crate::workspaces::fem::FemAction;
 use crate::workspaces::EngineeringWorkspaces;
@@ -91,6 +92,8 @@ pub struct HainbuchCadApp {
     show_mass_modal: bool,
     show_profiler_modal: bool,
     show_featureworks_modal: bool,
+    visual_diff: Option<VisualDiffState>,
+    visual_diff_rev_counter: u64,
     featureworks_report: Option<hainbuch_core::featureworks::FeatureWorksReport>,
     show_library_modal: bool,
     show_view_popup: bool,
@@ -353,6 +356,8 @@ impl HainbuchCadApp {
             show_mass_modal: false,
             show_profiler_modal: false,
             show_featureworks_modal: false,
+            visual_diff: None,
+            visual_diff_rev_counter: 1_000_000,
             featureworks_report: None,
             show_library_modal: false,
             show_view_popup: false,
@@ -434,6 +439,8 @@ impl HainbuchCadApp {
             show_mass_modal: false,
             show_profiler_modal: false,
             show_featureworks_modal: false,
+            visual_diff: None,
+            visual_diff_rev_counter: 1_000_000,
             featureworks_report: None,
             show_library_modal: false,
             show_view_popup: false,
@@ -510,6 +517,7 @@ impl HainbuchCadApp {
         self.workspaces.drawing.drawing_out = None;
         self.featureworks_report = None;
         self.show_featureworks_modal = false;
+        self.visual_diff = None;
         self.section.clear();
         self.pending_cmd = None;
         self.measure_picks.clear();
@@ -2252,6 +2260,44 @@ impl HainbuchCadApp {
                     self.featureworks_report = None;
                 }
             }
+            RibbonAction::OpenVisualDiff => {
+                if let Some(ref cur_solid) = self.ctrl.solid {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Baseline-Revision fuer 3D-Diff waehlen (.hcad / .step)")
+                        .add_filter(
+                            "CAD-Revision",
+                            &["hcad", "step", "stp", "iges", "igs", "brep"],
+                        )
+                        .pick_file()
+                    {
+                        self.visual_diff_rev_counter = self.visual_diff_rev_counter.wrapping_add(1);
+                        match compute_visual_3d_diff_from_path(
+                            &self.ctrl.doc,
+                            cur_solid,
+                            &path,
+                            self.visual_diff_rev_counter,
+                        ) {
+                            Ok(diff) => {
+                                self.status_toast = format!(
+                                    "3D-Diff gegen '{}': +{:.0} mm3 (Gruen) / -{:.0} mm3 (Rot) | Delta={:+.1} g",
+                                    diff.baseline_label,
+                                    diff.added_volume_mm3,
+                                    diff.removed_volume_mm3,
+                                    diff.delta_mass_grams
+                                );
+                                self.visual_diff = Some(diff);
+                                self.center_mode = CenterMode::Viewport3D;
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("3D-Diff Fehler: {e}");
+                            }
+                        }
+                    }
+                } else {
+                    self.status_toast =
+                        "3D-Diff erfordert einen aktiven 3D-Koerper im Viewport".into();
+                }
+            }
             RibbonAction::ToggleLibraryModal => {
                 self.show_library_modal = !self.show_library_modal;
             }
@@ -3199,9 +3245,18 @@ impl HainbuchCadApp {
                 };
                 let cam_overlay_active = !cam_overlay_lines.is_empty();
 
+                let (diff_batches, effective_rev) = if let Some(ref diff) = self.visual_diff {
+                    (
+                        Some(std::sync::Arc::new(diff.build_gpu_batches())),
+                        diff.revision,
+                    )
+                } else {
+                    (None, display_rev)
+                };
+
                 let cb = CadViewportCallback {
                     mesh: display_mesh.clone(),
-                    revision: display_rev,
+                    revision: effective_rev,
                     ghost_mesh,
                     ghost_revision: ghost_rev,
                     ghost_color,
@@ -3211,7 +3266,7 @@ impl HainbuchCadApp {
                         .appearance_override_rgb
                         .unwrap_or_else(|| self.ctrl.doc.material.base_color()),
                     vertex_colors: None,
-                    instanced_batches: None,
+                    instanced_batches: diff_batches,
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,
@@ -3234,6 +3289,83 @@ impl HainbuchCadApp {
                 };
                 ui.painter()
                     .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+
+                // Floating Visual 3D Revision Diff HUD (Added=Green, Removed=Red, Unchanged=Gray)
+                let mut close_visual_diff = false;
+                if let Some(ref mut diff) = self.visual_diff {
+                    egui::Area::new(egui::Id::new("visual_3d_diff_hud_v10"))
+                        .fixed_pos(Pos2::new(rect.left() + 12.0, rect.bottom() - 88.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::window(ui.style())
+                                .fill(Color32::from_rgba_unmultiplied(248, 250, 253, 242))
+                                .stroke(Stroke::new(1.2_f32, CAD_BLUE))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(
+                                            egui::RichText::new(format!(
+                                                "3D-Revisionsvergleich vs. {}",
+                                                diff.baseline_label
+                                            ))
+                                            .color(CAD_NAVY),
+                                        );
+                                        ui.separator();
+                                        ui.colored_label(
+                                            CAD_GREEN,
+                                            format!("+{:.1} mm3", diff.added_volume_mm3),
+                                        );
+                                        ui.colored_label(
+                                            HAINBUCH_RED,
+                                            format!("-{:.1} mm3", diff.removed_volume_mm3),
+                                        );
+                                        ui.label(format!(
+                                            "Kern: {:.0} mm3 | Delta: {:+.0} mm3 ({:+.1} g)",
+                                            diff.unchanged_volume_mm3,
+                                            diff.delta_volume_mm3,
+                                            diff.delta_mass_grams
+                                        ));
+                                        if ui.small_button("Diff schliessen").clicked() {
+                                            close_visual_diff = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let mut changed_vis = false;
+                                        changed_vis |= ui
+                                            .checkbox(&mut diff.show_added, "Hinzugefuegt (Gruen)")
+                                            .changed();
+                                        changed_vis |= ui
+                                            .checkbox(&mut diff.show_removed, "Entfernt (Rot)")
+                                            .changed();
+                                        changed_vis |= ui
+                                            .checkbox(
+                                                &mut diff.show_unchanged,
+                                                "Unveraendert (Grau)",
+                                            )
+                                            .changed();
+                                        if changed_vis {
+                                            diff.revision = diff.revision.wrapping_add(1);
+                                        }
+                                        if let Some(ref rep) = diff.part_diff_report {
+                                            ui.separator();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Feature-Aenderungen: {} | Delta-Fl.: {:+}",
+                                                    rep.feature_changes.len(),
+                                                    rep.face_count_delta
+                                                ))
+                                                .small()
+                                                .color(CAD_MUTED),
+                                            );
+                                        }
+                                    });
+                                });
+                        });
+                }
+                if close_visual_diff {
+                    self.visual_diff = None;
+                    self.status_toast = "3D-Revisionsvergleich beendet".into();
+                }
 
                 // Interactive 3D Direct-Manipulation Drag-Handle Gizmos (Extrude depth, RefPlane offset, Section offset)
                 let gizmo_spec = if let Some(ref cmd) = self.pending_cmd {

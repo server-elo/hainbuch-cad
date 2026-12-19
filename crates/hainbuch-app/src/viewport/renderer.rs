@@ -4,6 +4,7 @@
 //! - Semi-transparent live Ghost Preview pass for pending PropertyManager features
 //! - Display modes: ShadedWithEdges, Shaded, Transparent, Wireframe
 
+use crate::viewport::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
@@ -1930,6 +1931,166 @@ impl InstanceRaw {
     pub fn identity(color_rgb: [f32; 3], instance_id: u32, flags: u32) -> Self {
         Self::from_pose([0.0; 3], [0.0; 3], color_rgb, instance_id, flags)
     }
+
+    /// Builds a coarse LOD bounding-box instance transforming the unit cube `[-0.5, 0.5]^3`
+    /// onto exact world AABB `[bmin, bmax]`.
+    pub fn from_aabb_box(
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        color_rgb: [f32; 3],
+        instance_id: u32,
+        flags: u32,
+    ) -> Self {
+        let center = Vec3::new(
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        );
+        let size = Vec3::new(
+            (bmax[0] - bmin[0]).max(0.1),
+            (bmax[1] - bmin[1]).max(0.1),
+            (bmax[2] - bmin[2]).max(0.1),
+        );
+        let model = Mat4::from_translation(center) * Mat4::from_scale(size);
+        let cols = model.to_cols_array_2d();
+        Self {
+            model_col0: cols[0],
+            model_col1: cols[1],
+            model_col2: cols[2],
+            model_col3: cols[3],
+            color_tint: [color_rgb[0], color_rgb[1], color_rgb[2], 1.0],
+            instance_id,
+            flags,
+            _pad: [0; 2],
+        }
+    }
+}
+
+/// 6-plane camera view frustum extracted via Gribb-Hartmann from a column-major `view_proj` matrix
+/// (wgpu NDC clip depth `z in [0, 1]`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrustumPlanes {
+    /// Plane equations `(nx, ny, nz, d)` pointing inward (`n . p + d >= 0` is inside).
+    pub planes: [[f32; 4]; 6],
+}
+
+impl FrustumPlanes {
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let raw = [
+            r3 + r0, // Left
+            r3 - r0, // Right
+            r3 + r1, // Bottom
+            r3 - r1, // Top
+            r2,      // Near (wgpu z >= 0)
+            r3 - r2, // Far  (wgpu z <= w)
+        ];
+        let mut planes = [[0.0_f32; 4]; 6];
+        for (i, p) in raw.iter().enumerate() {
+            let len = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt().max(1e-8);
+            planes[i] = [p.x / len, p.y / len, p.z / len, p.w / len];
+        }
+        Self { planes }
+    }
+
+    /// Exact positive-vertex AABB frustum test (`true` if AABB intersects or lies inside frustum).
+    pub fn aabb_visible(&self, bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { bmax[0] } else { bmin[0] };
+            let py = if p[1] >= 0.0 { bmax[1] } else { bmin[1] };
+            let pz = if p[2] >= 0.0 { bmax[2] } else { bmin[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Shared 24-vertex, 12-triangle unit cube `[-0.5, 0.5]^3` used for distance-based Coarse LOD batching.
+pub fn unit_cube_lod_mesh() -> Arc<RenderMesh> {
+    let faces_spec: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [0.5, -0.5, 0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-0.5, -0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, -0.5, 0.5],
+                [-0.5, -0.5, 0.5],
+            ],
+        ),
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut vert_face_ids = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (fi, (n, quad)) in faces_spec.iter().enumerate() {
+        let base = positions.len() as u32;
+        for &p in quad {
+            positions.push(p);
+            normals.push(*n);
+            vert_face_ids.push((fi + 1) as u32);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Arc::new(RenderMesh {
+        positions,
+        normals,
+        vert_face_ids,
+        indices,
+        edge_positions: Vec::new(),
+        edge_segment_ids: Vec::new(),
+        faces: Vec::new(),
+        edges: Vec::new(),
+    })
 }
 
 /// Deduplicated GPU-instanced mesh batch (1 shared vertex/index buffer + N instance transforms).
@@ -1940,11 +2101,14 @@ pub struct InstancedMeshBatch {
     pub instances: Vec<InstanceRaw>,
 }
 
-/// Live GPU instancing telemetry reported in the Assembly Workspace status bar.
+/// Live GPU instancing & Frustum/LOD telemetry reported in the Assembly Workspace status bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstancingStats {
     pub unique_meshes: usize,
     pub total_instances: usize,
+    pub visible_instances: usize,
+    pub culled_instances: usize,
+    pub lod_instances: usize,
     pub draw_calls_saved: usize,
     pub total_triangles_rendered: usize,
     pub unique_mesh_triangles: usize,
@@ -1952,6 +2116,7 @@ pub struct InstancingStats {
 
 /// Groups an `AssemblyBuildOutput` into GPU-instanced batches by `geometry_key` so identical
 /// parts (e.g. 50 DIN 912 bolts) render in a single `draw_indexed(0..idx, 0, 0..N)` GPU call.
+#[cfg(test)]
 pub fn build_instanced_assembly_batches(
     out: &hainbuch_core::assembly::AssemblyBuildOutput,
     asm: &hainbuch_core::assembly::AssemblyDocument,
@@ -2069,6 +2234,188 @@ pub fn build_instanced_assembly_batches(
     let stats = InstancingStats {
         unique_meshes,
         total_instances,
+        visible_instances: total_instances,
+        culled_instances: 0,
+        lod_instances: 0,
+        draw_calls_saved: total_instances.saturating_sub(unique_meshes),
+        total_triangles_rendered,
+        unique_mesh_triangles,
+    };
+    (batches, edge_only_mesh, stats)
+}
+
+/// Large-Assembly (1,000+ instances) GPU batcher with 6-plane Frustum Culling + distance-based
+/// Coarse LOD proxy switching: off-screen components are culled before GPU upload, and distant
+/// components (`dist > lod_distance_mm`) collapse into a single shared unit-cube LOD draw call.
+pub fn build_culled_lod_assembly_batches(
+    out: &hainbuch_core::assembly::AssemblyBuildOutput,
+    asm: &hainbuch_core::assembly::AssemblyDocument,
+    selected_comp: Option<u32>,
+    camera: &OrbitCamera,
+    aspect: f32,
+    lod_distance_mm: f32,
+    enable_culling: bool,
+) -> (Vec<InstancedMeshBatch>, RenderMesh, InstancingStats) {
+    let vp = camera.view_proj(aspect.max(0.1));
+    let frustum = FrustumPlanes::from_view_proj(vp);
+    let eye = camera.eye();
+
+    let colliding_ids: std::collections::HashSet<u32> = out
+        .collisions
+        .iter()
+        .filter(|c| c.report.interferes)
+        .flat_map(|c| [c.comp_a_id, c.comp_b_id])
+        .collect();
+
+    let mut batch_order: Vec<u64> = Vec::new();
+    let mut batch_map: std::collections::HashMap<u64, InstancedMeshBatch> =
+        std::collections::HashMap::new();
+    let mut lod_instances_vec: Vec<InstanceRaw> = Vec::new();
+    let mut edge_only_mesh = RenderMesh::default();
+
+    let mut total_instances = 0usize;
+    let mut visible_instances = 0usize;
+    let mut culled_instances = 0usize;
+    let mut lod_instances = 0usize;
+    let mut total_triangles_rendered = 0usize;
+
+    for comp in &out.components {
+        let has_local = comp
+            .local_mesh
+            .as_ref()
+            .is_some_and(|m| !m.positions.is_empty() && !m.indices.is_empty());
+        let has_world = !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty();
+        if !has_local && !has_world {
+            continue;
+        }
+        total_instances += 1;
+
+        // Compute world AABB (from world mesh vertices or local bbox shifted by translation)
+        let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        if !comp.mesh.positions.is_empty() {
+            for p in &comp.mesh.positions {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
+        } else if let Some(ref lm) = comp.local_mesh {
+            let t = [
+                comp.translation_mm[0] as f32,
+                comp.translation_mm[1] as f32,
+                comp.translation_mm[2] as f32,
+            ];
+            for p in &lm.positions {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k] + t[k]);
+                    bmax[k] = bmax[k].max(p[k] + t[k]);
+                }
+            }
+        }
+
+        if enable_culling && !frustum.aabb_visible(bmin, bmax) {
+            culled_instances += 1;
+            continue;
+        }
+        visible_instances += 1;
+
+        let center = Vec3::new(
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        );
+        let dist = eye.distance(center);
+        let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
+        let is_sel = selected_comp == Some(comp.id);
+        let raw_col = asm
+            .components
+            .iter()
+            .find(|c| c.id == comp.id)
+            .map(|c| c.color)
+            .unwrap_or(comp.color);
+        let col = if is_col {
+            [0.86, 0.14, 0.16]
+        } else if is_sel {
+            [
+                raw_col[0] * 0.55 + 0.09 * 0.45,
+                raw_col[1] * 0.55 + 0.42 * 0.45,
+                raw_col[2] * 0.55 + 0.88 * 0.45,
+            ]
+        } else {
+            raw_col
+        };
+        let flags = u32::from(is_sel) | (u32::from(is_col) << 1);
+
+        // Switch distant unselected components to Coarse LOD bounding-box batch
+        if lod_distance_mm > 0.0 && dist > lod_distance_mm && !is_sel {
+            lod_instances_vec.push(InstanceRaw::from_aabb_box(bmin, bmax, col, comp.id, flags));
+            lod_instances += 1;
+            total_triangles_rendered += 12;
+            continue;
+        }
+
+        edge_only_mesh
+            .edge_positions
+            .extend_from_slice(&comp.mesh.edge_positions);
+        for i in 0..comp.mesh.edge_positions.len() {
+            edge_only_mesh
+                .edge_segment_ids
+                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
+        }
+
+        if let Some(ref local_mesh) = comp.local_mesh {
+            let inst =
+                InstanceRaw::from_pose(comp.translation_mm, comp.rotation_deg, col, comp.id, flags);
+            let key = comp.geometry_key;
+            if let Some(existing) = batch_map.get_mut(&key) {
+                existing.instances.push(inst);
+            } else {
+                batch_order.push(key);
+                batch_map.insert(
+                    key,
+                    InstancedMeshBatch {
+                        geometry_key: key,
+                        local_mesh: Arc::clone(local_mesh),
+                        instances: vec![inst],
+                    },
+                );
+            }
+            total_triangles_rendered += local_mesh.indices.len() / 3;
+        } else {
+            let key = (comp.id as u64) | (1u64 << 62);
+            let inst = InstanceRaw::identity(col, comp.id, flags);
+            batch_order.push(key);
+            batch_map.insert(
+                key,
+                InstancedMeshBatch {
+                    geometry_key: key,
+                    local_mesh: Arc::new(comp.mesh.clone()),
+                    instances: vec![inst],
+                },
+            );
+            total_triangles_rendered += comp.mesh.indices.len() / 3;
+        }
+    }
+
+    let mut batches: Vec<InstancedMeshBatch> = batch_order
+        .into_iter()
+        .filter_map(|k| batch_map.remove(&k))
+        .collect();
+    if !lod_instances_vec.is_empty() {
+        batches.push(InstancedMeshBatch {
+            geometry_key: 0xC0A5_E000_0001_u64,
+            local_mesh: unit_cube_lod_mesh(),
+            instances: lod_instances_vec,
+        });
+    }
+    let unique_meshes = batches.len();
+    let unique_mesh_triangles: usize = batches.iter().map(|b| b.local_mesh.indices.len() / 3).sum();
+    let stats = InstancingStats {
+        unique_meshes,
+        total_instances,
+        visible_instances,
+        culled_instances,
+        lod_instances,
         draw_calls_saved: total_instances.saturating_sub(unique_meshes),
         total_triangles_rendered,
         unique_mesh_triangles,
@@ -2242,5 +2589,87 @@ mod tests {
         let lines = build_cosmetic_thread_rings(&[cosmetic, modeled]);
         // 2 ends * 27 segments (270 deg) + 2 axial witness lines = 56 segments for the cosmetic thread only
         assert_eq!(lines.len(), 56);
+    }
+
+    #[test]
+    fn large_1000_instance_assembly_frustum_culling_and_lod_collapses_draw_calls() {
+        use hainbuch_core::assembly::{
+            AssemblyBuildOutput, AssemblyDocument, AssemblySolveStatus, ComponentRenderData,
+        };
+        let cube = unit_cube_lod_mesh();
+        let mut components = Vec::with_capacity(1000);
+        // Build 1,000 instances on a 10x10x10 grid spanning [-500..1500] mm in X/Y/Z
+        let mut id = 1u32;
+        for iz in 0..10 {
+            for iy in 0..10 {
+                for ix in 0..10 {
+                    let tx = (ix as f64) * 200.0 - 500.0;
+                    let ty = (iy as f64) * 200.0 - 500.0;
+                    let tz = (iz as f64) * 200.0 - 500.0;
+                    components.push(ComponentRenderData {
+                        id,
+                        name: format!("Fastener_{id}"),
+                        part_number: "DIN912-M8".into(),
+                        mesh: RenderMesh::default(),
+                        local_mesh: Some(Arc::clone(&cube)),
+                        geometry_key: 42,
+                        color: [0.5, 0.55, 0.6],
+                        translation_mm: [tx, ty, tz],
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        mass_grams: 12.0,
+                        volume_mm3: 1500.0,
+                        interferes: false,
+                    });
+                    id += 1;
+                }
+            }
+        }
+        let out = AssemblyBuildOutput {
+            components,
+            collisions: Vec::new(),
+            bom: Vec::new(),
+            total_mass_grams: 12_000.0,
+            center_of_gravity_mm: [0.0, 0.0, 0.0],
+            min_clearance_mm: None,
+            solve_status: AssemblySolveStatus::FullyConstrained,
+            total_remaining_dof: 0,
+            dof_status: std::collections::HashMap::new(),
+            mate_diagnostics: Vec::new(),
+            mate_residual_mm: 0.0,
+            mate_angular_residual_deg: 0.0,
+            compound_solid: None,
+            exploded_compound_solid: None,
+            component_parts: Vec::new(),
+            in_context_resolved: Vec::new(),
+            diagnostics: Vec::new(),
+            elapsed_ms: 0.0,
+        };
+        let asm = AssemblyDocument::empty("Large1000Asm");
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::new(0.0, 0.0, 0.0);
+        cam.distance = 450.0;
+
+        let (batches, _edges, stats) =
+            build_culled_lod_assembly_batches(&out, &asm, None, &cam, 16.0 / 9.0, 700.0, true);
+        assert_eq!(stats.total_instances, 1000);
+        assert!(
+            stats.culled_instances > 100,
+            "Frustum culling should discard off-screen instances, culled={}",
+            stats.culled_instances
+        );
+        assert!(
+            stats.visible_instances > 0 && stats.visible_instances < 1000,
+            "Expected partial frustum visibility, visible={}",
+            stats.visible_instances
+        );
+        assert!(
+            stats.lod_instances > 0,
+            "Distant visible instances (>700 mm) must switch to coarse LOD batch"
+        );
+        assert!(
+            batches.len() <= 2,
+            "1,000 identical fasteners + coarse LOD batch must collapse to <= 2 GPU draw calls, got {}",
+            batches.len()
+        );
     }
 }

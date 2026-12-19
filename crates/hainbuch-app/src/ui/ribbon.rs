@@ -202,6 +202,7 @@ pub enum RibbonAction {
     ToggleMassModal,
     ToggleProfilerModal,
     ToggleFeatureWorksModal,
+    OpenVisualDiff,
     ToggleLibraryModal,
     OpenParameters,
     SaveNewConfiguration,
@@ -1816,6 +1817,19 @@ pub fn draw_command_ribbon(
                         .clicked()
                         {
                             action = RibbonAction::ToggleFeatureWorksModal;
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Measure,
+                            "3D-Diff (Revision)",
+                            false,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Visueller 3D-Revisionsvergleich gegen .hcad / .step (Gruen=Neu, Rot=Entfernt)")
+                        .clicked()
+                        {
+                            action = RibbonAction::OpenVisualDiff;
                         }
                         if draw_icon_button(
                             ui,

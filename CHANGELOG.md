@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v10.0.0] - 2026-12-19
+
+### Neu in v10.0.0 — Visueller 3D-Revisionsvergleich (Diff-Viewport), 1.000-Teile Baugruppen Frustum-Culling & LOD-Modus, Linux `.deb` + Signing-Hooks & Voll-Verifikation (Phase 5)
+- **Visueller 3D-Geometrie-Revisionsvergleich (`crates/hainbuch-app/src/viewport/diff_overlay.rs`)**: Echter OCCT-Boolescher 3D-Diff im Live-GPU-Viewport (`Hinzugefuegt = Aktuell \ Baseline` in Gruen, `Entfernt = Baseline \ Aktuell` in Rot, `Unveraendert` in Neutralgrau) mit schwebendem Diff-HUD (Ebenen-Schalter, ΔVolumen, ΔMasse, Feature-Diff-Zaehler) — direkt aus dem `Auswerten`-Ribbon (`3D-Diff (Revision)...`) fuer `.hcad`, `.step`, `.iges` und `.brep` aufrufbar.
+- **1.000-Teile Grossbaugruppen Frustum-Culling & Distanz-LOD (`crates/hainbuch-app/src/viewport/renderer.rs`, `workspaces/assembly.rs`)**: Exakte Gribb-Hartmann 6-Ebenen-Kamerapyramide (`FrustumPlanes::from_view_proj` + `aabb_visible`) und distanzabhaengiges Coarse-LOD-Batching (`build_culled_lod_assembly_batches` mit geteilter Einheitswuerfel-Proxy-Instanzierung in einem einzigen Draw-Call) inklusive Live-Telemetrie (`sichtbar / culled / LOD`) und Toggle-Steuerung im Baugruppen-Workspace (verifiziert fuer 1.000-Komponenten-Baugruppe in `<= 2` Draw-Calls).
+- **Plattformuebergreifende Distribution & Signing-Hooks (`.github/workflows/build-windows.yml`)**: Natives Linux-`.deb`-Paket (`Hainbuch-CAD-Linux-x86_64.deb` mit `/opt/hainbuch-cad`, `/usr/bin`-Symlinks, `.desktop` & 512px PNG-Icon) zusaetzlich zum portablen `.tar.gz`, sowie optional Secret-gesteuerte macOS-Developer-ID-Signierung (`APPLE_SIGNING_IDENTITY`) und Windows-Authenticode-Signierung (`WIN_CERT_P12`) mit sauberem Fallback.
+- **Abschluss-Benchmark (`bench27`) & `docs/ROADMAP.md`**: Vollstaendige End-to-End-Verifikation der Booleschen 3D-Diff-Volumenerhaltung (`Added + Unchanged == RevB`) und Roadmap-Abschluss `v8.1.0`–`v10.0.0`.
+
 ## [v9.0.0] - 2026-12-19
 
 ### Neu in v9.0.0 — Stahlbau-Schweisskonstruktionen (DIN/EN + Zuschnittliste), N-Koerper Coulomb-Kontakt-FEM, Grosse Verformung (`NLGEOM`) & Erweiterte Flaechenmodellierung (Phase 4)

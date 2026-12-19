@@ -299,3 +299,18 @@ Umfassender Ausbau von **Hainbuch CAD** in fünf geschlossenen Profi-CAD-Funktio
   - 3D-Elastoplastizitäts-Solver (`solve_elastoplastic_fem`, `run_elastoplastic_analysis`) mit Simo-Hughes-Radial-Return, konsistenter algorithmischer Tangente $D_{\text{alg}}$, RCM-Sparse-$LDL^T$-Faktor-Wiederverwendung und Newton-Raphson Load-Stepping sowie Mehrkörper-Kontakt-FEM (`Bonded` & Active-Set `FrictionlessCompressionOnly` + Schrauben-Vorspannkraft, `bench23`).
 - **Release 8.0.0 – Natives OCCT XCAF STEP-AP242 Semantic PMI, Surfacing (`SurfaceKnit`/`RuledSurface`), Blech-Hem/-Jog & Live-GPU-Zebra-/Krümmungsshader:**
   - Echte ISO-10303-242-Semantik-Entities (`FLATNESS_TOLERANCE`, `PERPENDICULARITY_TOLERANCE`, `DATUM`) via `XCAFDoc_DimTolTool` + `STEPCAFControl_Writer::SetDimTolMode(true)`, parametrisches `SurfaceKnit` & `RuledSurface`, 3D+2D DIN-6935 Blech-Umschlag (`SheetHemSpec`) & Z-Abkröpfung (`SheetJogSpec`) sowie Echtzeit-GPU-**Zebrastreifen** (`DisplayMode::ZebraStripes`) & **Krümmungsanalyse** (`DisplayMode::CurvatureAnalysis`, naga-verifiziert, `bench24`).
+
+---
+
+## Releases 8.1.0 – 10.0.0 – Vollständige Desktop-Parität, Stahlbau, NLGEOM/N-Körper-Kontakt, 3D-Diff & 1.000-Teile-LOD *(Umgesetzt)*
+
+- **Release 8.1.0 – Desktop-GUI-Parität für Multiphysik-FEM, Blech-Hem/-Jog, Surfacing, Zeichnung 2.2 & Baugruppen-Kontakt:**
+  - Vollständige nicht-blockierende Multiphysik-FEM-GUI (Thermik, Thermo-Mechanik, J2-Elastoplastizität mit Kraft-Verschiebungs-Kurve, Eigenwert-Beulen), DIN-6935-Hem/-Jog-Editor, `SurfaceKnit`/`RuledSurface`-Befehle, ISO-2553-Schweißsymbole/Stufenschnitt/Bruchansicht-UI sowie In-Context-Links & Kontakt-FEM direkt im Desktop-Baugruppen-Workspace.
+- **Release 8.2.0 – Interaktiver WYSIWYG-2D-Zeichnungs-Canvas & Live-3D-MBD-PMI-Overlay:**
+  - Priorisiertes Hit-Testing & 0,5-mm-gerastertes Ziehen von Maßen, Bezugszeichen, Schweißsymbolen und Ansichten, HLR-Endpunkt-/Mittellinien-Fang beim Bemaßen sowie Live-Projektion von 3D-MBD-PMI-Rahmen direkt auf B-Rep-Flächen im 3D-Viewport (`pmi_overlay.rs`).
+- **Release 8.3.0 – Generation-gesicherter Async-Worker, Interaktiver TNP-Reparatur-Assistent & FEM-Modularisierung:**
+  - Race-freier `AtomicU64`-Generation-Token im `BackgroundWorker` (inkl. nicht-blockierender HLR-Zeichnungserzeugung & Abbruch), 1-Klick-TNP-Referenz-Reparatur-Assistent (`repair_broken_reference`) im PropertyManager und Extraktion von `fem_nonlinear.rs`.
+- **Release 9.0.0 – DIN/EN-Stahlbau-Schweißkonstruktionen, N-Körper-Coulomb-Kontakt-FEM, Total-Lagrangian-`NLGEOM` & Erweiterte Flächenmodellierung:**
+  - `weldments.rs` (`IPE 80/100/120`, `HEA 100`, `SHS`, `RHS`, `L-Profil`, `Rohr 48.3x3.2`, 45°-Gehrung, Werkstatt-Zuschnittliste), automatischer N-Körper-Baugruppen-Kontakt mit Coulomb-Haft-/Gleitreibung (`solve_nbody_contact_fem`), Total-Lagrangian-3D-`NLGEOM` (`solve_nlgeom_fem` mit Membranversteifung) sowie native OCCT-Operationen `SurfaceTrim`, `SurfaceExtend` und `BoundaryPatchG2` (`bench25`/`bench26`).
+- **Release 10.0.0 – Visueller 3D-Revisionsvergleich, 1.000-Teile-Frustum-Culling/LOD & Portable Distribution (`.deb` + Signing-Hooks):**
+  - Echter OCCT-Boolescher 3D-Diff-Viewport (`diff_overlay.rs`: Grün=Hinzugefügt, Rot=Entfernt, Grau=Unverändert), Gribb-Hartmann 6-Ebenen-Frustum-Culling + distanzbasiertes Coarse-LOD-Instancing für 1.000-Teile-Baugruppen (`<= 2` Draw-Calls), natives Linux-`.deb`-Paket + optionale macOS/Windows-Code-Signing-Hooks (`bench27`).

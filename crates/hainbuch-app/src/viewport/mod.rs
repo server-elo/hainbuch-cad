@@ -1,6 +1,7 @@
 pub mod breadcrumbs;
 pub mod bvh;
 pub mod camera;
+pub mod diff_overlay;
 pub mod gestures;
 pub mod gizmos;
 pub mod heads_up;
@@ -14,6 +15,7 @@ pub mod view_cube;
 pub use breadcrumbs::{build_selection_breadcrumbs, draw_selection_breadcrumbs, BreadcrumbAction};
 pub use bvh::MeshBvh;
 pub use camera::{OrbitCamera, ProjectionMode, StandardView};
+pub use diff_overlay::{compute_visual_3d_diff_from_path, VisualDiffState};
 pub use gestures::{draw_mouse_gesture_wheel, GestureCommand, MouseGestureState};
 pub use gizmos::{draw_drag_gizmo, draw_triad_gizmo, DragGizmoSpec, TriadGizmoSpec};
 pub use heads_up::{draw_heads_up_toolbar, HeadsUpAction, HeadsUpState};
@@ -24,7 +26,7 @@ pub use picking::{
 };
 pub use pmi_overlay::{build_3d_pmi_anchors, draw_3d_pmi_overlay};
 pub use renderer::{
-    build_cosmetic_thread_rings, build_instanced_assembly_batches, CadGpuResources,
+    build_cosmetic_thread_rings, build_culled_lod_assembly_batches, CadGpuResources,
     CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats, PlaneRenderItem,
     STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };

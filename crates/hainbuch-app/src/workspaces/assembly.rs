@@ -6,7 +6,7 @@
 
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::viewport::{
-    build_instanced_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
+    build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
@@ -80,6 +80,8 @@ pub struct AssemblyWorkspaceState {
     pub gpu_selected_comp: Option<u32>,
     pub display_mode: DisplayMode,
     pub show_grid: bool,
+    pub frustum_culling_enabled: bool,
+    pub lod_distance_mm: f32,
 
     // Interactive 3D Face-Pick Mate Creator & Configurations
     pub mate_pick_mode: bool,
@@ -135,6 +137,8 @@ impl Default for AssemblyWorkspaceState {
             gpu_selected_comp: None,
             display_mode: DisplayMode::ShadedWithEdges,
             show_grid: true,
+            frustum_culling_enabled: true,
+            lod_distance_mm: 850.0,
             mate_pick_mode: false,
             picked_face_a: None,
             new_config_name: "Variante_1".into(),
@@ -208,8 +212,15 @@ impl AssemblyWorkspaceState {
             self.gpu_selected_comp = self.selected_comp;
             return;
         };
-        let (batches, edge_mesh, stats) =
-            build_instanced_assembly_batches(out, &self.assembly, self.selected_comp);
+        let (batches, edge_mesh, stats) = build_culled_lod_assembly_batches(
+            out,
+            &self.assembly,
+            self.selected_comp,
+            &self.preview_camera,
+            16.0 / 9.0,
+            self.lod_distance_mm,
+            self.frustum_culling_enabled,
+        );
         self.gpu_mesh = Arc::new(edge_mesh);
         self.gpu_instanced_batches = Arc::new(batches);
         self.instancing_stats = stats;
@@ -443,6 +454,7 @@ pub fn ui_assembly(
     }
 
     // Live Hardware-Accelerated wgpu 3D Colored Shaded Assembly Viewport (PBR + depth + explosion lines)
+    let mut need_gpu_rebuild = false;
     if let Some(ref out) = state.assembly_out {
         ui.separator();
         let hits = out
@@ -493,12 +505,34 @@ pub fn ui_assembly(
                 ui.colored_label(
                     CAD_BLUE,
                     format!(
-                        "GPU-Instancing: {} Inst. -> {} Draw-Calls ({} gespart)",
+                        "GPU-Instancing: {}/{} sichtbar ({} culled, {} LOD) -> {} Draw-Calls ({} gespart)",
+                        state.instancing_stats.visible_instances,
                         state.instancing_stats.total_instances,
+                        state.instancing_stats.culled_instances,
+                        state.instancing_stats.lod_instances,
                         state.instancing_stats.unique_meshes,
                         state.instancing_stats.draw_calls_saved
                     ),
                 );
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut state.frustum_culling_enabled, "Frustum-Culling")
+                .changed()
+            {
+                need_gpu_rebuild = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut state.lod_distance_mm)
+                        .prefix("LOD > ")
+                        .suffix(" mm")
+                        .speed(25.0)
+                        .range(0.0..=50_000.0),
+                )
+                .changed()
+            {
+                need_gpu_rebuild = true;
             }
             if !out.in_context_resolved.is_empty() {
                 let ok_links = out.in_context_resolved.iter().filter(|l| l.ok).count();
@@ -593,6 +627,9 @@ pub fn ui_assembly(
                 );
             }
         }
+    }
+    if need_gpu_rebuild {
+        state.rebuild_gpu_mesh();
     }
 
     ui.separator();

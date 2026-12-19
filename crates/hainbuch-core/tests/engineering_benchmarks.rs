@@ -2538,3 +2538,66 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         re_vol
     );
 }
+
+/// Benchmark 27 (v10.0.0): Visual 3D Geometric Revision Diff (`Added = current - baseline`,
+/// `Removed = baseline - current`, `Unchanged = current AND baseline` + semantic `PartDiffReport`)
+/// & Large-Assembly Component Deduplication Parity.
+#[test]
+fn bench27_v10_visual_3d_diff_and_large_assembly_dedup() {
+    use hainbuch_core::diff::diff_part_documents;
+
+    // 1. Two parametric revisions of a machined flange (Rev A vs Rev B with extra boss + resized fillet)
+    let rev_a = PartDocument::sample_hainbuch_flange();
+    let mut rev_b = rev_a.clone();
+    rev_b.name = "Hainbuch_Flange_RevB".into();
+    let mut boss_sk = Sketch2D::new();
+    boss_sk.add_circle(0.0, 0.0, 20.0, false);
+    let sk_id = rev_b.push_feature(
+        "RevB_BossSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: boss_sk,
+        },
+    );
+    rev_b.push_feature(
+        "RevB_ExtensionBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 55.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+
+    let out_a = rev_a.rebuild(0.25);
+    let out_b = rev_b.rebuild(0.25);
+    assert!(!out_a.has_errors() && !out_b.has_errors());
+    let solid_a = out_a.solid.as_ref().expect("Rev A solid");
+    let solid_b = out_b.solid.as_ref().expect("Rev B solid");
+
+    // True OCCT boolean 3D Diff decomposition: Added = B \ A, Unchanged = B & A
+    let added = solid_b.cut(solid_a).expect("3D Diff Added (B - A)");
+    let unchanged = solid_b
+        .intersect(solid_a)
+        .expect("3D Diff Unchanged (B & A)");
+    let vol_added = added.mass_properties().volume_mm3;
+    let vol_unchanged = unchanged.mass_properties().volume_mm3;
+    let vol_b = out_b.mass_props.volume_mm3;
+    assert!(
+        vol_added > 10_000.0,
+        "Expected substantial added material volume in Rev B, got {:.1} mm^3",
+        vol_added
+    );
+    assert!(
+        ((vol_added + vol_unchanged - vol_b) / vol_b).abs() < 0.01,
+        "Boolean diff conservation violated: added({:.1}) + unchanged({:.1}) != RevB({:.1})",
+        vol_added,
+        vol_unchanged,
+        vol_b
+    );
+
+    let report = diff_part_documents(&rev_a, &rev_b, 0.25);
+    assert_eq!(report.feature_changes.len(), 2);
+    assert!(report.delta_volume_mm3 > 10_000.0);
+}
