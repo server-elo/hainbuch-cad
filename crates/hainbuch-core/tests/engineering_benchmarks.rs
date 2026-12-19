@@ -2125,17 +2125,25 @@ fn bench25_weldment_steel_frame_cut_list_and_advanced_surfacing() {
         wmp.volume_mm3
     );
 
-    // Verify exact grouped Cut List: 2x 300 mm (45/45 deg) + 2x 400 mm (45/45 deg)
+    // Verify exact grouped Cut List from miter-trimmed B-Rep members:
+    // 2x 340.0 mm outer mitered length (300 mm centerline + 2*20 mm SHS40 half-width at 45/45 deg)
+    // 2x 440.0 mm outer mitered length (400 mm centerline + 2*20 mm SHS40 half-width at 45/45 deg)
     let cut_list = compute_weldment_cut_list(&spec, 7850.0);
     assert_eq!(cut_list.total_member_count, 4);
     assert_eq!(cut_list.items.len(), 2);
-    assert!((cut_list.total_length_mm - 1400.0).abs() < 1e-3);
+    assert!(
+        (cut_list.total_length_mm - 1560.0).abs() < 0.5,
+        "Miter-trimmed SHS40 400x300 outer saw cut length should be 1560.0 mm (2*340 + 2*440), got {:.2} mm",
+        cut_list.total_length_mm
+    );
+    assert!((cut_list.items[0].length_mm - 340.0).abs() < 0.2);
+    assert!((cut_list.items[1].length_mm - 440.0).abs() < 0.2);
     for item in &cut_list.items {
         assert_eq!(item.quantity, 2);
         assert!((item.start_cut_deg - 45.0).abs() < 0.5);
         assert!((item.end_cut_deg - 45.0).abs() < 0.5);
     }
-    let expected_mass_kg = (444.0 * 1e-6) * 1.4 * 7850.0; // A = 40^2 - 34^2 = 444 mm^2
+    let expected_mass_kg = (444.0 * 1e-6) * 1.4 * 7850.0; // Exact mitered volume = centerline * A (A = 444 mm^2)
     assert!(
         (cut_list.total_mass_kg - expected_mass_kg).abs() < 0.01,
         "Cut list mass {:.4} kg != analytical {:.4} kg",
@@ -2378,11 +2386,16 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
     })
     .expect("3-body Coulomb contact stick solve");
     assert_eq!(stick_res.body_count, 3);
+    assert!(stick_res.converged, "Stick contact solve must converge");
     assert_eq!(
         stick_res.interface_count, 2,
         "Expected 2 auto-discovered interfaces (Body0<->Body1 and Body1<->Body2)"
     );
     assert!(stick_res.total_active_pairs >= 16);
+    assert_eq!(
+        stick_res.total_sliding_pairs, 0,
+        "Stick regime (Fx = 1.2 kN < mu*Fn = 2.5 kN) must have 0 sliding pairs"
+    );
     assert!(
         stick_res.total_transmitted_normal_force_n > 18_000.0,
         "Expected ~20,000 N summed across both 10 kN interfaces, got {:.1} N",
@@ -2393,6 +2406,62 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         "Expected stick friction transmitting tangential shear across both interfaces, got {:.1} N",
         stick_res.total_transmitted_tangential_force_n
     );
+    for iface in &stick_res.interfaces {
+        assert!(
+            iface.tangential_force_n <= 0.25 * iface.normal_force_n + 1e-3,
+            "Coulomb friction cone violated in stick: Ft={:.2} > mu*Fn={:.2}",
+            iface.tangential_force_n,
+            0.25 * iface.normal_force_n
+        );
+    }
+
+    // Separated initial gap (g0 = +0.20 mm > 0) with uniform upward tensile load: MUST NOT pull separated bodies together!
+    let n1_gap: Vec<[f64; 3]> = n1.iter().map(|p| [p[0], p[1] + 0.20, p[2]]).collect();
+    let sep_top_nodes: Vec<usize> = n1_gap
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1] > 20.0)
+        .map(|(i, _)| i)
+        .collect();
+    let inv_sep_top = 1.0 / (sep_top_nodes.len() as f64);
+    let open_gap_res = solve_nbody_contact_fem(&NBodyContactInput {
+        bodies: vec![
+            ContactBodyMesh {
+                name: "BasePlate".into(),
+                nodes_mm: n0.clone(),
+                tets: t0.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+            ContactBodyMesh {
+                name: "SeparatedTop".into(),
+                nodes_mm: n1_gap,
+                tets: t1.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.3,
+                yield_strength_mpa: 650.0,
+            },
+        ],
+        contact_mode: ContactMode::FrictionalCompressionOnly { friction_mu: 0.25 },
+        contact_tolerance_mm: 0.5,
+        fixed_body_index: 0,
+        fixed_nodes: fixed_bottom.clone(),
+        fixed_dofs: vec![],
+        loaded_body_index: 1,
+        nodal_forces_n: sep_top_nodes
+            .iter()
+            .map(|&nid| (nid, [0.0, 25.0 * inv_sep_top, 0.0]))
+            .collect(),
+        bolt_pretension_n: 0.0,
+    })
+    .expect("2-body separated gap contact solve");
+    assert_eq!(
+        open_gap_res.total_active_pairs, 0,
+        "Initially separated bodies under tensile load must have 0 active contact pairs"
+    );
+    assert_eq!(open_gap_res.total_transmitted_normal_force_n, 0.0);
+    assert_eq!(open_gap_res.total_transmitted_tangential_force_n, 0.0);
 
     // Slip-regime shear (Fx = 6,000 N > mu * Fn = 2,500 N -> triggers Coulomb slip!)
     let slip_res = solve_nbody_contact_fem(&NBodyContactInput {
@@ -2435,10 +2504,25 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         bolt_pretension_n: 0.0,
     })
     .expect("3-body Coulomb contact slip solve");
+    assert!(slip_res.converged, "Slip contact solve must converge");
     assert!(
         slip_res.total_sliding_pairs > 0,
         "Expected Coulomb slip pairs when Fx=6kN > mu*Fn=2.5kN"
     );
+    assert!(
+        slip_res.max_displacement_mm > stick_res.max_displacement_mm * 5.0,
+        "Slip displacement {:.4} mm must exceed 5x stick displacement {:.4} mm",
+        slip_res.max_displacement_mm,
+        stick_res.max_displacement_mm
+    );
+    for iface in &slip_res.interfaces {
+        assert!(
+            (iface.tangential_force_n - 0.25 * iface.normal_force_n).abs() < 30.0,
+            "Sliding interface tangential friction {:.1} N must saturate at mu*Fn={:.1} N",
+            iface.tangential_force_n,
+            0.25 * iface.normal_force_n
+        );
+    }
 
     // 2. Total-Lagrangian Large-Deformation NLGEOM (doubly-clamped thin clip exhibits strong membrane stiffening when w > h)
     let (snodes, stets) = make_tet_box(0.0, 100.0, 0.0, 2.0, 0.0, 10.0, 10, 1, 1);
@@ -2456,11 +2540,11 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         .collect();
     let inv_mid = 1.0 / (mid_nodes.len() as f64);
     let nl = solve_nlgeom_fem(&NlgeomInput {
-        nodes_mm: snodes,
-        tets: stets,
+        nodes_mm: snodes.clone(),
+        tets: stets.clone(),
         youngs_modulus_mpa: 20_000.0,
         poissons_ratio: 0.33,
-        fixed_nodes: clamped_ends,
+        fixed_nodes: clamped_ends.clone(),
         fixed_dofs: vec![],
         nodal_forces_n: mid_nodes
             .iter()
@@ -2478,6 +2562,63 @@ fn bench26_nbody_frictional_contact_nlgeom_and_complex_step_ap242_torture() {
         nl.max_displacement_mm
     );
     assert!(nl.max_cauchy_von_mises_mpa > 50.0 && nl.max_cauchy_von_mises_mpa.is_finite());
+
+    // Verify EVERY deformed Tet4 element strictly preserves positive Jacobian ratio J = V_def / V_ref > 0
+    let tet_signed_vol6 = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| -> f64 {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let ad = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+        ab[0] * (ac[1] * ad[2] - ac[2] * ad[1]) - ab[1] * (ac[0] * ad[2] - ac[2] * ad[0])
+            + ab[2] * (ac[0] * ad[1] - ac[1] * ad[0])
+    };
+    let def_pos = |idx: usize, disps: &[[f64; 3]]| -> [f64; 3] {
+        [
+            snodes[idx][0] + disps[idx][0],
+            snodes[idx][1] + disps[idx][1],
+            snodes[idx][2] + disps[idx][2],
+        ]
+    };
+    for &tet in &stets {
+        let v0 = tet_signed_vol6(
+            snodes[tet[0]],
+            snodes[tet[1]],
+            snodes[tet[2]],
+            snodes[tet[3]],
+        );
+        let vd = tet_signed_vol6(
+            def_pos(tet[0], &nl.displacements_mm),
+            def_pos(tet[1], &nl.displacements_mm),
+            def_pos(tet[2], &nl.displacements_mm),
+            def_pos(tet[3], &nl.displacements_mm),
+        );
+        let j_ratio = vd / v0;
+        assert!(
+            j_ratio.is_finite() && j_ratio > 0.25,
+            "NLGEOM element inverted or collapsed: J = {:.6}",
+            j_ratio
+        );
+    }
+
+    // Severe crushing load forcing element inversion on a single clamped Tet4 must cleanly return Err (never NaN or inverted elements)
+    let crush_err = solve_nlgeom_fem(&NlgeomInput {
+        nodes_mm: vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [0.0, 10.0, 0.0],
+        ],
+        tets: vec![[0, 1, 2, 3]],
+        youngs_modulus_mpa: 1_000.0,
+        poissons_ratio: 0.3,
+        fixed_nodes: vec![0, 1, 2],
+        fixed_dofs: vec![],
+        nodal_forces_n: vec![(3, [0.0, -5_000_000.0, 0.0])],
+        num_load_steps: 2,
+    });
+    assert!(
+        crush_err.is_err(),
+        "Unphysical element-inverting crushing load must return Err instead of converging to det(F) <= 0"
+    );
 
     // 3. Complex Multi-Feature Housing STEP AP242 Semantic PMI Round-Trip Torture Test
     use hainbuch_core::drawing::{
@@ -2600,52 +2741,350 @@ fn bench27_v10_visual_3d_diff_and_large_assembly_dedup() {
     let report = diff_part_documents(&rev_a, &rev_b, 0.25);
     assert_eq!(report.feature_changes.len(), 2);
     assert!(report.delta_volume_mm3 > 10_000.0);
+
+    // 2. Multi-Component Assembly with Repeated Identical Parts + Patterns -> Content-Addressed geometry_key Deduplication
+    use hainbuch_core::assembly::AssemblyDocument;
+    use hainbuch_core::disk_cache::{clear_disk_cache, disk_cache_stats};
+    use std::collections::HashSet;
+
+    let make_din_pin = |doc_name: &str| -> PartDocument {
+        let mut pin = PartDocument::empty(doc_name);
+        let mut sk = Sketch2D::new();
+        sk.add_circle(0.0, 0.0, 6.0, false);
+        let sid = pin.push_feature(
+            "PinSketch",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        pin.push_feature(
+            "PinExtrude",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: 24.0,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        pin
+    };
+
+    let mut dedup_asm = AssemblyDocument::empty("Dedup_Fixture_Assembly");
+    dedup_asm.add_part_component(
+        "Grundflansch",
+        "HB-FLG-01",
+        rev_a,
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.72, 0.76, 0.80],
+    );
+    let pin1 = dedup_asm.add_part_component(
+        "Zylinderstift_A",
+        "DIN6325-12x24",
+        make_din_pin("Pin_Doc_1"),
+        [38.0, 10.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.45, 0.48, 0.52],
+    );
+    let pin2 = dedup_asm.add_part_component(
+        "Zylinderstift_B",
+        "DIN6325-12x24",
+        make_din_pin("Pin_Doc_2"),
+        [-60.0, 10.0, -20.0],
+        [0.0; 3],
+        true,
+        [0.45, 0.48, 0.52],
+    );
+    dedup_asm.add_part_component(
+        "Zylinderstift_C",
+        "DIN6325-12x24",
+        make_din_pin("Pin_Doc_3"),
+        [-60.0, 10.0, 20.0],
+        [0.0; 3],
+        true,
+        [0.45, 0.48, 0.52],
+    );
+    dedup_asm.add_circular_pattern(
+        "Stiftkranz_4x",
+        pin1,
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        4,
+        360.0,
+    );
+    dedup_asm.add_linear_pattern(
+        "Stiftreihe_3x",
+        pin2,
+        [20.0, 0.0, 0.0],
+        20.0,
+        3,
+        [0.0; 3],
+        0.0,
+        1,
+    );
+
+    // Total instances = 1 flange + 3 seed pins + 3 circular pattern clones + 2 linear pattern clones = 9
+    let full_dedup = dedup_asm.solve_and_build(0.35);
+    assert_eq!(full_dedup.components.len(), 9);
+    let unique_full_keys: HashSet<u64> = full_dedup
+        .components
+        .iter()
+        .map(|c| c.geometry_key)
+        .collect();
+    assert_eq!(
+        unique_full_keys.len(),
+        2,
+        "9 assembly instances built from 2 unique geometries must deduplicate to 2 geometry_keys, got {:?}",
+        unique_full_keys
+    );
+    assert!(unique_full_keys.len() < full_dedup.components.len());
+
+    let dedup_cache_dir =
+        std::env::temp_dir().join(format!("hainbuch_bench27_dedup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dedup_cache_dir);
+    let lw_dedup = dedup_asm.solve_and_build_lightweight(0.35, Some(&dedup_cache_dir));
+    assert_eq!(lw_dedup.components.len(), 9);
+    let unique_lw_keys: HashSet<u64> = lw_dedup.components.iter().map(|c| c.geometry_key).collect();
+    assert_eq!(unique_lw_keys.len(), 2);
+    assert!(unique_lw_keys.len() < lw_dedup.components.len());
+    let dstats = disk_cache_stats(&dedup_cache_dir);
+    assert_eq!(
+        dstats.entry_count, 2,
+        "Disk mesh cache must store only 2 unique SHA-256 mesh entries for 9 duplicate/patterned instances"
+    );
+    let _ = clear_disk_cache(&dedup_cache_dir);
+    let _ = std::fs::remove_dir_all(&dedup_cache_dir);
 }
 
 /// Benchmark 28 (v11.0.0): Persistent SHA-256 Disk Mesh Cache + Lightweight Large-Design-Review
 /// Assembly Reload & DIN 2605 / EN 10255 3D Pipe Routing with CNC YBC Bend Schedule.
 #[test]
 fn bench28_v11_disk_cache_lightweight_assembly_and_din2605_pipe_routing() {
-    use hainbuch_core::assembly::AssemblyDocument;
+    use hainbuch_core::assembly::{AssemblyDocument, MateAxis, MateKind};
     use hainbuch_core::disk_cache::{clear_disk_cache, disk_cache_stats};
     use hainbuch_core::routing::{
         compute_pipe_centerline_and_schedule, PipeRouteSpec, PipeScheduleKind,
     };
 
-    // 1. Persistent SHA-256 Disk Mesh Cache + Lightweight LDR Assembly
+    // 1. Persistent SHA-256 Disk Mesh Cache + Full Parity Between solve_and_build_lightweight & solve_and_build
+    //    on a mated assembly INCLUDING a rigid SubAssembly!
     let cache_dir =
         std::env::temp_dir().join(format!("hainbuch_bench28_ldr_cache_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
 
-    let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let mut sub_asm = AssemblyDocument::empty("Aufsatz_Unterbaugruppe");
+    let make_sub_block = |name: &str, w: f64, h: f64| -> PartDocument {
+        let mut p = PartDocument::empty(name);
+        let mut sk = Sketch2D::new();
+        sk.add_rectangle(0.0, 0.0, w, w, false);
+        let sid = p.push_feature(
+            "Sk",
+            FeatureKind::Sketch {
+                plane: PlaneRef::new(BasePlane::Top, 0.0),
+                plane_feature_id: None,
+                sketch: sk,
+            },
+        );
+        p.push_feature(
+            "Boss",
+            FeatureKind::ExtrudeBoss {
+                sketch_id: sid,
+                depth_mm: h,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        p
+    };
+    let sub_base = sub_asm.add_part_component(
+        "SubSockel",
+        "SUB-201",
+        make_sub_block("SubSockel", 24.0, 10.0),
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        true,
+        [0.50, 0.55, 0.60],
+    );
+    let sub_cap = sub_asm.add_part_component(
+        "SubDeckel",
+        "SUB-202",
+        make_sub_block("SubDeckel", 16.0, 8.0),
+        [0.0, 15.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.62, 0.66, 0.70],
+    );
+    sub_asm.add_mate(
+        "SubRigid",
+        sub_base,
+        sub_cap,
+        MateKind::Rigid {
+            offset_mm: [0.0, 10.0, 0.0],
+        },
+    );
+
+    let mut asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let root_flange_id = asm.components[0].id;
+    let rigid_sub_id = asm.add_subassembly_component(
+        "SensorAufsatz_Baugruppe",
+        "ASM-SENS-10",
+        sub_asm,
+        [75.0, 5.0, 0.0],
+        [0.0; 3],
+        false,
+        [0.55, 0.60, 0.66],
+    );
+    asm.add_mate(
+        "Flansch_SensorAufsatz_Mate",
+        root_flange_id,
+        rigid_sub_id,
+        MateKind::Rigid {
+            offset_mm: [80.0, 12.0, 0.0],
+        },
+    );
+    asm.add_mate(
+        "Schutzring_Verdrehsicherung",
+        root_flange_id,
+        asm.components[3].id,
+        MateKind::Angle {
+            axis: MateAxis::Y,
+            angle_deg: 0.0,
+        },
+    );
+
+    let full_out = asm.solve_and_build(0.35);
     let cold_out = asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
-    assert!(cold_out.components.len() >= 2);
+    assert_eq!(
+        cold_out.components.len(),
+        full_out.components.len(),
+        "LDR lightweight component count must match solve_and_build (including rigid SubAssembly)"
+    );
+    for (c_lw, c_full) in cold_out.components.iter().zip(full_out.components.iter()) {
+        assert_eq!(c_lw.id, c_full.id);
+        assert_eq!(c_lw.name, c_full.name);
+        for k in 0..3 {
+            assert!(
+                (c_lw.translation_mm[k] - c_full.translation_mm[k]).abs() < 1e-3,
+                "Component '{}' solved translation mismatch on axis {k}: LDR={:.4}, Full={:.4}",
+                c_full.name,
+                c_lw.translation_mm[k],
+                c_full.translation_mm[k]
+            );
+        }
+        assert!(
+            (c_lw.mass_grams - c_full.mass_grams).abs() < 0.5,
+            "Component '{}' mass mismatch: LDR={:.2}g, Full={:.2}g",
+            c_full.name,
+            c_lw.mass_grams,
+            c_full.mass_grams
+        );
+        assert!(!c_lw.mesh.positions.is_empty());
+    }
+    assert!(
+        ((cold_out.total_mass_grams - full_out.total_mass_grams) / full_out.total_mass_grams).abs()
+            < 1e-4,
+        "Total assembly mass mismatch: LDR={:.2}g vs Full={:.2}g",
+        cold_out.total_mass_grams,
+        full_out.total_mass_grams
+    );
+    for k in 0..3 {
+        assert!(
+            (cold_out.center_of_gravity_mm[k] - full_out.center_of_gravity_mm[k]).abs() < 0.05,
+            "Assembly CoG mismatch on axis {k}: LDR={:?} vs Full={:?}",
+            cold_out.center_of_gravity_mm,
+            full_out.center_of_gravity_mm
+        );
+    }
+    assert_eq!(
+        cold_out.bom.len(),
+        full_out.bom.len(),
+        "LDR BOM item count must match recursive solve_and_build BOM: LDR={:?} vs Full={:?}",
+        cold_out.bom,
+        full_out.bom
+    );
+    for (b_lw, b_full) in cold_out.bom.iter().zip(full_out.bom.iter()) {
+        assert_eq!(b_lw.part_number, b_full.part_number);
+        assert_eq!(b_lw.quantity, b_full.quantity);
+        assert!((b_lw.total_mass_grams - b_full.total_mass_grams).abs() < 0.5);
+    }
+
     let stats_after_cold = disk_cache_stats(&cache_dir);
     assert!(
-        stats_after_cold.entry_count >= 2 && stats_after_cold.total_bytes_on_disk > 0,
-        "Cold LDR run must persist compressed meshes on disk: {:?}",
+        stats_after_cold.entry_count >= 5 && stats_after_cold.total_bytes_on_disk > 0,
+        "Cold LDR run must persist all leaf parts (including SubAssembly children) on disk: {:?}",
         stats_after_cold
     );
 
     let warm_out = asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
-    assert_eq!(warm_out.components.len(), cold_out.components.len());
+    assert_eq!(warm_out.components.len(), full_out.components.len());
     assert!(
-        (warm_out.total_mass_grams - cold_out.total_mass_grams).abs() < 0.1,
-        "Warm LDR mass {:.2}g != cold {:.2}g",
+        (warm_out.total_mass_grams - full_out.total_mass_grams).abs() < 0.1,
+        "Warm LDR mass {:.2}g != full {:.2}g",
         warm_out.total_mass_grams,
-        cold_out.total_mass_grams
+        full_out.total_mass_grams
     );
     assert!(
         warm_out
             .diagnostics
             .iter()
             .any(|d| d.contains("Disk-Hits") && d.contains("/ 0 Misses")),
-        "Warm LDR reload must achieve 100% disk cache hits: {:?}",
+        "Warm LDR reload must achieve 100% disk cache hits (including rigid SubAssembly): {:?}",
         warm_out.diagnostics
     );
     for c in &warm_out.components {
         assert!(c.local_mesh.is_some());
     }
+
+    // Verify exploded_factor parity between solve_and_build_lightweight and solve_and_build
+    let mut exp_asm = asm.clone();
+    exp_asm.exploded_factor = 1.25;
+    let exp_full = exp_asm.solve_and_build(0.35);
+    let exp_lw = exp_asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
+    for (c_lw, c_full) in exp_lw.components.iter().zip(exp_full.components.iter()) {
+        for k in 0..3 {
+            assert!(
+                (c_lw.translation_mm[k] - c_full.translation_mm[k]).abs() < 1e-3,
+                "Exploded translation mismatch for '{}': LDR={:?}, Full={:?}",
+                c_full.name,
+                c_lw.translation_mm,
+                c_full.translation_mm
+            );
+        }
+    }
+
+    // Verify failed-rebuild parts are NEVER persisted into the disk cache
+    let entries_before_bad = disk_cache_stats(&cache_dir).entry_count;
+    let mut bad_part = make_sub_block("BrokenShellPart", 10.0, 10.0);
+    bad_part.push_feature(
+        "ImpossibleShell",
+        FeatureKind::Shell {
+            remove_face_ids: vec![999_999],
+            face_signatures: vec![],
+            thickness_mm: 25.0,
+            face_thickness_overrides: vec![],
+        },
+    );
+    let mut bad_asm = AssemblyDocument::empty("BadRebuildNoCache");
+    bad_asm.add_part_component(
+        "BrokenPart",
+        "ERR-001",
+        bad_part,
+        [0.0; 3],
+        [0.0; 3],
+        true,
+        [0.8, 0.2, 0.2],
+    );
+    let _ = bad_asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
+    assert_eq!(
+        disk_cache_stats(&cache_dir).entry_count,
+        entries_before_bad,
+        "PartDocument with rebuild errors must never be persisted into the SHA-256 disk mesh cache"
+    );
+
     let _ = clear_disk_cache(&cache_dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
 
@@ -2684,8 +3123,8 @@ fn bench28_v11_disk_cache_lightweight_assembly_and_din2605_pipe_routing() {
     let expected_vol = PipeScheduleKind::Dn25.cross_section_area_mm2() * sched.total_cut_length_mm;
     let actual_vol = pout.mass_props.volume_mm3;
     assert!(
-        ((actual_vol - expected_vol) / expected_vol).abs() < 0.06,
-        "DIN 2605 bent pipe volume {:.1} mm^3 diverges from analytical {:.1} mm^3",
+        ((actual_vol - expected_vol) / expected_vol).abs() < 0.015,
+        "Exact Line+Arc3Pt DIN 2605 bent pipe volume {:.1} mm^3 diverges >= 1.5% from analytical {:.1} mm^3",
         actual_vol,
         expected_vol
     );
@@ -2803,29 +3242,139 @@ fn bench29_v11_guide_loft_curve_pattern_g1_patch_and_project_curve() {
         );
     }
 
-    // 4. G1-tangent BoundaryPatchG2 anchored directly to a B-Rep support face
-    let base_box = hainbuch_kernel::BrepSolid::make_box([80.0, 20.0, 80.0], [-40.0, -20.0, -40.0])
-        .expect("base box");
-    let bmesh = base_box.tessellate(0.3, 0.3);
-    let top_fid = bmesh
+    // 4. G1-tangent BoundaryPatchG2 anchored directly to a curved R = 30 mm cylindrical support face
+    let r_cyl = 30.0_f64;
+    let th = 20.0_f64.to_radians();
+    let cyl_boundary = vec![
+        [r_cyl * (-th).cos(), 15.0, r_cyl * (-th).sin()],
+        [r_cyl * th.cos(), 15.0, r_cyl * th.sin()],
+        [r_cyl * th.cos(), 45.0, r_cyl * th.sin()],
+        [r_cyl * (-th).cos(), 45.0, r_cyl * (-th).sin()],
+    ];
+    let cyl_guides = vec![[33.5, 30.0, 0.0]];
+
+    let g1_patch = cyl
+        .make_g1_boundary_patch_on_face(cyl_fid, &cyl_boundary, &cyl_guides, 2.0)
+        .expect("G1 tangent boundary patch on curved R=30 cylinder");
+    assert!(g1_patch.validate_geometry_report().is_valid);
+    assert!(g1_patch.mass_properties().volume_mm3 > 800.0);
+
+    // Verify G1 surface normal alignment along the curved R = 30 mm cylinder boundary
+    let patch_mesh = g1_patch.tessellate(0.25, 0.2);
+    let base_g1_fid = patch_mesh
         .faces
         .iter()
-        .find(|f| f.normal[1] > 0.95)
+        .filter(|f| f.area_mm2 > 400.0)
+        .find(|f| {
+            patch_mesh
+                .positions
+                .iter()
+                .zip(patch_mesh.vert_face_ids.iter())
+                .any(|(p, &fid)| {
+                    fid == f.id
+                        && ((p[0] as f64).hypot(p[2] as f64) - r_cyl).abs() < 0.05
+                        && (p[1] as f64 - 15.0).abs() < 0.1
+                })
+        })
+        .expect("base G1 freeform face on R=30 cylinder")
+        .id;
+
+    let mut aligned_boundary_normals = 0usize;
+    for ((pos, norm), &fid) in patch_mesh
+        .positions
+        .iter()
+        .zip(patch_mesh.normals.iter())
+        .zip(patch_mesh.vert_face_ids.iter())
+    {
+        if fid != base_g1_fid {
+            continue;
+        }
+        let (x, y, z) = (pos[0] as f64, pos[1] as f64, pos[2] as f64);
+        let r = x.hypot(z);
+        if (r - r_cyl).abs() < 0.04
+            && ((y - 15.0).abs() < 0.2
+                || (y - 45.0).abs() < 0.2
+                || (z.atan2(x).abs() - th).abs() < 0.01)
+        {
+            let (cyl_nx, cyl_nz) = (x / r, z / r);
+            let nlen =
+                ((norm[0] as f64).powi(2) + (norm[1] as f64).powi(2) + (norm[2] as f64).powi(2))
+                    .sqrt();
+            if nlen > 0.5 {
+                let dot = ((norm[0] as f64) * cyl_nx + (norm[2] as f64) * cyl_nz) / nlen;
+                assert!(
+                    dot.abs() > 0.97,
+                    "G1 patch boundary normal {:?} at {:?} must align with cylinder radial normal ({:.3}, 0, {:.3}), |dot|={:.4}",
+                    norm,
+                    pos,
+                    cyl_nx,
+                    cyl_nz,
+                    dot.abs()
+                );
+                aligned_boundary_normals += 1;
+            }
+        }
+    }
+    assert!(
+        aligned_boundary_normals >= 8,
+        "Expected >= 8 sampled boundary vertices verifying G1 tangency on cylinder, got {}",
+        aligned_boundary_normals
+    );
+
+    // Also verify FeatureKind::BoundaryPatchG2 with support_face_id on a parametric cylinder PartDocument
+    let mut cyl_doc = PartDocument::empty("Cylindrical_G1_BoundaryPatch_Part");
+    let mut cyl_sk = Sketch2D::new();
+    cyl_sk.add_circle(0.0, 0.0, r_cyl, false);
+    let cyl_sk_id = cyl_doc.push_feature(
+        "CylSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: cyl_sk,
+        },
+    );
+    cyl_doc.push_feature(
+        "CylBoss60",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: cyl_sk_id,
+            depth_mm: 60.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let cyl_base_out = cyl_doc.rebuild(0.3);
+    assert!(!cyl_base_out.has_errors());
+    let base_cyl_vol = cyl_base_out.mass_props.volume_mm3;
+    let doc_cyl_fid = cyl_base_out
+        .mesh
+        .faces
+        .iter()
+        .find(|f| f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder)
         .map(|f| f.id)
-        .expect("top face");
-    let g1_patch = base_box
-        .make_g1_boundary_patch_on_face(
-            top_fid,
-            &[
-                [-25.0, 0.0, -20.0],
-                [25.0, 0.0, -20.0],
-                [25.0, 0.0, 20.0],
-                [-25.0, 0.0, 20.0],
-            ],
-            &[[0.0, 8.0, 0.0]],
-            3.0,
-        )
-        .expect("G1 tangent support-face boundary patch");
-    assert!(g1_patch.validate_geometry_report().is_valid);
-    assert!(g1_patch.mass_properties().volume_mm3 > 2_000.0);
+        .expect("PartDocument cylindrical face");
+    cyl_doc.push_feature(
+        "G1BlisterOnCyl",
+        FeatureKind::BoundaryPatchG2 {
+            boundary_3d: cyl_boundary,
+            interior_guides_3d: cyl_guides,
+            thickness_mm: 2.0,
+            support_face_id: Some(doc_cyl_fid),
+        },
+    );
+    let cyl_g1_out = cyl_doc.rebuild(0.3);
+    assert!(
+        !cyl_g1_out.has_errors(),
+        "BoundaryPatchG2 with curved cylindrical support_face_id failed: {:?}",
+        cyl_g1_out.diagnostics
+    );
+    let cyl_g1_solid = cyl_g1_out
+        .solid
+        .expect("fused cylindrical G1 BoundaryPatchG2 solid");
+    assert!(cyl_g1_solid.validate_geometry_report().is_valid);
+    assert!(
+        cyl_g1_out.mass_props.volume_mm3 > base_cyl_vol + 500.0,
+        "Fused G1 patch on cylinder must add volume: base={:.1}, fused={:.1}",
+        base_cyl_vol,
+        cyl_g1_out.mass_props.volume_mm3
+    );
 }

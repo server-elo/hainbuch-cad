@@ -15,7 +15,7 @@ pub mod view_cube;
 pub use breadcrumbs::{build_selection_breadcrumbs, draw_selection_breadcrumbs, BreadcrumbAction};
 pub use bvh::MeshBvh;
 pub use camera::{OrbitCamera, ProjectionMode, StandardView};
-pub use diff_overlay::{compute_visual_3d_diff_from_path, VisualDiffState};
+pub use diff_overlay::{compute_visual_3d_diff_with_solid, VisualDiffState};
 pub use gestures::{draw_mouse_gesture_wheel, GestureCommand, MouseGestureState};
 pub use gizmos::{draw_drag_gizmo, draw_triad_gizmo, DragGizmoSpec, TriadGizmoSpec};
 pub use heads_up::{draw_heads_up_toolbar, HeadsUpAction, HeadsUpState};

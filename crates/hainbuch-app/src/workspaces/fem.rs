@@ -1,7 +1,7 @@
 //! Structural 3D FEM Simulation Workspace (Conformal Tet4 Gmsh / Voxel Hex8 + Mesh Convergence)
 //! with 3D Viewport Face-Selection Binding for Fixed & Load Boundary Conditions.
 
-use crate::ui::i18n::t;
+use crate::ui::i18n::{active_unit_system, t};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
 use crate::viewport::SelectionEngine;
 use egui::RichText;
@@ -160,6 +160,7 @@ impl FemWorkspaceState {
         self.thermomech_out = None;
         self.buckling_out = None;
         self.elastoplastic_out = None;
+        self.nlgeom_out = None;
         self.selected_modal_mode = 0;
         self.show_modal_in_3d = false;
         self.show_3d_heatmap = false;
@@ -455,11 +456,14 @@ pub fn ui_fem(
                 );
                 ui.label("Lastschritte:");
                 ui.add(egui::Slider::new(&mut state.num_load_steps, 2..=12));
+                let unit = active_unit_system();
                 ui.label(
                     RichText::new(format!(
-                        "Streckgrenze Rp0.2 = {:.0} MPa, Et = {:.0} MPa",
-                        doc.material.yield_strength_mpa(),
-                        doc.material.youngs_modulus_mpa() * state.tangent_modulus_ratio
+                        "Streckgrenze Rp0.2 = {}, Et = {}",
+                        unit.format_stress_mpa(doc.material.yield_strength_mpa()),
+                        unit.format_stress_mpa(
+                            doc.material.youngs_modulus_mpa() * state.tangent_modulus_ratio
+                        )
                     ))
                     .small(),
                 );
@@ -586,6 +590,7 @@ pub fn ui_fem(
                 .strong(),
             );
         } else {
+            let unit = active_unit_system();
             egui::Grid::new("fem_res_grid_v3")
                 .striped(true)
                 .show(ui, |ui| {
@@ -594,12 +599,17 @@ pub fn ui_fem(
                     ui.end_row();
                     ui.strong("Max. Von-Mises-Spannung:");
                     ui.label(format!(
-                        "{:.2} MPa (Streckgrenze: {:.0} MPa)",
-                        r.max_von_mises_mpa, r.yield_strength_mpa
+                        "{} (Streckgrenze: {})",
+                        unit.format_stress_mpa(r.max_von_mises_mpa),
+                        unit.format_stress_mpa(r.yield_strength_mpa)
                     ));
                     ui.end_row();
                     ui.strong("Max. Verformung:");
-                    ui.label(format!("{:.5} mm", r.max_displacement_mm));
+                    ui.label(format!(
+                        "{:.5} {}",
+                        unit.display_from_mm(r.max_displacement_mm),
+                        unit.length_suffix()
+                    ));
                     ui.end_row();
                     ui.strong("Min. Sicherheitsfaktor:");
                     let col = if r.min_safety_factor >= 2.0 {
@@ -622,10 +632,10 @@ pub fn ui_fem(
                     ui.end_row();
                     ui.strong("Gleichgewicht (R + F = 0):");
                     ui.label(format!(
-                        "Reaktion ({:.1}, {:.1}, {:.1}) N | rel. Fehler {:.2e}",
-                        r.reaction_force_n[0],
-                        r.reaction_force_n[1],
-                        r.reaction_force_n[2],
+                        "Reaktion ({}, {}, {}) | rel. Fehler {:.2e}",
+                        unit.format_force_n(r.reaction_force_n[0]),
+                        unit.format_force_n(r.reaction_force_n[1]),
+                        unit.format_force_n(r.reaction_force_n[2]),
                         r.equilibrium_error_rel
                     ));
                     ui.end_row();
@@ -724,12 +734,17 @@ pub fn ui_fem(
                 ui.strong("Max. Verformung");
                 ui.strong("Sicherheit");
                 ui.end_row();
+                let unit = active_unit_system();
                 for l in &c.levels {
                     ui.label(format!("{}", l.grid_resolution));
                     ui.label(format!("{}", l.num_elements));
                     ui.label(format!("{}", l.num_dofs));
-                    ui.label(format!("{:.2} MPa", l.max_von_mises_mpa));
-                    ui.label(format!("{:.5} mm", l.max_displacement_mm));
+                    ui.label(unit.format_stress_mpa(l.max_von_mises_mpa));
+                    ui.label(format!(
+                        "{:.5} {}",
+                        unit.display_from_mm(l.max_displacement_mm),
+                        unit.length_suffix()
+                    ));
                     ui.label(format!("{:.2}x", l.min_safety_factor));
                     ui.end_row();
                 }
@@ -781,6 +796,7 @@ pub fn ui_fem(
                 ui.colored_label(HAINBUCH_RED, format!("Thermo-Mechanik-Fehler: {e}"));
             }
             Ok(tm) => {
+                let unit = active_unit_system();
                 egui::Grid::new("fem_tm_grid_v81")
                     .striped(true)
                     .show(ui, |ui| {
@@ -794,10 +810,14 @@ pub fn ui_fem(
                         ));
                         ui.end_row();
                         ui.strong("Max. Waermedehnung / Verformung:");
-                        ui.label(format!("{:.5} mm", tm.max_displacement_mm));
+                        ui.label(format!(
+                            "{:.5} {}",
+                            unit.display_from_mm(tm.max_displacement_mm),
+                            unit.length_suffix()
+                        ));
                         ui.end_row();
                         ui.strong("Max. Thermische Von-Mises-Spannung:");
-                        ui.label(format!("{:.2} MPa", tm.max_von_mises_mpa));
+                        ui.label(unit.format_stress_mpa(tm.max_von_mises_mpa));
                         ui.end_row();
                         ui.strong("Min. Sicherheitsfaktor:");
                         let col = if tm.min_safety_factor >= 2.0 {
@@ -845,9 +865,12 @@ pub fn ui_fem(
                         );
                         ui.end_row();
                         ui.strong("Max. Von-Mises / Verformung:");
+                        let unit = active_unit_system();
                         ui.label(format!(
-                            "{:.2} MPa | u_max = {:.5} mm",
-                            ep.max_von_mises_mpa, ep.max_displacement_mm
+                            "{} | u_max = {:.5} {}",
+                            unit.format_stress_mpa(ep.max_von_mises_mpa),
+                            unit.display_from_mm(ep.max_displacement_mm),
+                            unit.length_suffix()
                         ));
                         ui.end_row();
                         ui.strong("Plastische Dehnung (eps_p,eq):");
@@ -865,9 +888,12 @@ pub fn ui_fem(
                 if ep.load_disp_curve.len() >= 2 {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Last-Verschiebungs-Kurve (Lambda vs. u_max [mm]):")
-                            .small()
-                            .strong(),
+                        RichText::new(format!(
+                            "Last-Verschiebungs-Kurve (Lambda vs. u_max [{}]):",
+                            active_unit_system().length_suffix()
+                        ))
+                        .small()
+                        .strong(),
                     );
                     let plot_size = egui::vec2(320.0, 120.0);
                     let (rect, _) = ui.allocate_exact_size(plot_size, egui::Sense::hover());
@@ -920,17 +946,20 @@ pub fn ui_fem(
                 ui.colored_label(HAINBUCH_RED, format!("NLGEOM-Fehler: {e}"));
             }
             Ok(nl) => {
+                let unit = active_unit_system();
                 let col = if nl.converged { CAD_GREEN } else { CAD_AMBER };
                 ui.colored_label(
                     col,
                     format!(
-                        "Konvergiert: {} ({} Newton-It.) | u_NL = {:.4} mm vs. u_lin = {:.4} mm | Versteifungsfaktor = {:.3}x | s_Cauchy = {:.1} MPa ({} DOFs)",
+                        "Konvergiert: {} ({} Newton-It.) | u_NL = {:.4} {} vs. u_lin = {:.4} {} | Versteifungsfaktor = {:.3}x | s_Cauchy = {} ({} DOFs)",
                         if nl.converged { "JA" } else { "TEILWEISE" },
                         nl.total_newton_iterations,
-                        nl.max_displacement_mm,
-                        nl.linear_max_displacement_mm,
+                        unit.display_from_mm(nl.max_displacement_mm),
+                        unit.length_suffix(),
+                        unit.display_from_mm(nl.linear_max_displacement_mm),
+                        unit.length_suffix(),
                         nl.geometric_stiffening_ratio,
-                        nl.max_cauchy_von_mises_mpa,
+                        unit.format_stress_mpa(nl.max_cauchy_von_mises_mpa),
                         nl.dof_count
                     ),
                 );
@@ -951,6 +980,7 @@ pub fn ui_fem(
                 ui.colored_label(HAINBUCH_RED, format!("Beulanalyse-Fehler: {e}"));
             }
             Ok(b) => {
+                let unit = active_unit_system();
                 let col = if b.buckling_safe {
                     CAD_GREEN
                 } else {
@@ -959,10 +989,11 @@ pub fn ui_fem(
                 ui.colored_label(
                     col,
                     RichText::new(format!(
-                        "Kritischer Lastfaktor lambda_cr = {:.3} -> {} (Vorbeul-u = {:.5} mm, {} DOFs)",
+                        "Kritischer Lastfaktor lambda_cr = {:.3} -> {} (Vorbeul-u = {:.5} {}, {} DOFs)",
                         b.critical_load_factor,
                         if b.buckling_safe { "BEULSICHER (> 1.0)" } else { "BEULGEFAHR (<= 1.0)" },
-                        b.pre_buckling_max_disp_mm,
+                        unit.display_from_mm(b.pre_buckling_max_disp_mm),
+                        unit.length_suffix(),
                         b.dof_count
                     ))
                     .strong(),

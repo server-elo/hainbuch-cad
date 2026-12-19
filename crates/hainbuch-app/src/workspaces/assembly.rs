@@ -11,7 +11,7 @@ use crate::viewport::{
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
-use glam::{Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
     AssemblyComponent, AssemblyDocument, AssemblyMate, AssemblyPattern, AssemblySolveStatus,
@@ -84,6 +84,8 @@ pub struct AssemblyWorkspaceState {
     pub frustum_culling_enabled: bool,
     pub lod_distance_mm: f32,
     pub lightweight_ldr_mode: bool,
+    pub last_cull_view_proj: Option<[[f32; 4]; 4]>,
+    pub last_viewport_aspect: f32,
 
     // Interactive 3D Face-Pick Mate Creator & Configurations
     pub mate_pick_mode: bool,
@@ -142,6 +144,8 @@ impl Default for AssemblyWorkspaceState {
             frustum_culling_enabled: true,
             lod_distance_mm: 850.0,
             lightweight_ldr_mode: false,
+            last_cull_view_proj: None,
+            last_viewport_aspect: 16.0 / 9.0,
             mate_pick_mode: false,
             picked_face_a: None,
             new_config_name: "Variante_1".into(),
@@ -213,14 +217,17 @@ impl AssemblyWorkspaceState {
             self.instancing_stats = InstancingStats::default();
             self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
             self.gpu_selected_comp = self.selected_comp;
+            self.last_cull_view_proj = None;
             return;
         };
+        let aspect = self.last_viewport_aspect.clamp(0.2, 5.0);
+        let vp_arr = self.preview_camera.view_proj(aspect).to_cols_array_2d();
         let (batches, edge_mesh, stats) = build_culled_lod_assembly_batches(
             out,
             &self.assembly,
             self.selected_comp,
             &self.preview_camera,
-            16.0 / 9.0,
+            aspect,
             self.lod_distance_mm,
             self.frustum_culling_enabled,
         );
@@ -229,6 +236,7 @@ impl AssemblyWorkspaceState {
         self.instancing_stats = stats;
         self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
         self.gpu_selected_comp = self.selected_comp;
+        self.last_cull_view_proj = Some(vp_arr);
     }
 }
 
@@ -474,9 +482,9 @@ pub fn ui_assembly(
             let unit = active_unit_system();
             ui.label(
                 RichText::new(format!(
-                    "{}: {:.1} g",
+                    "{}: {}",
                     t("Gesamtmasse", "Total Mass"),
-                    out.total_mass_grams
+                    unit.format_mass_grams(out.total_mass_grams)
                 ))
                 .strong(),
             );
@@ -490,8 +498,10 @@ pub fn ui_assembly(
             ));
             ui.separator();
             ui.label(format!(
-                "Restfehler: {:.4} mm | {:.2}°",
-                out.mate_residual_mm, out.mate_angular_residual_deg
+                "Restfehler: {:.4} {} | {:.2}°",
+                unit.display_from_mm(out.mate_residual_mm),
+                unit.length_suffix(),
+                out.mate_angular_residual_deg
             ));
             ui.separator();
             let (st_txt, st_col) = match out.solve_status {
@@ -576,33 +586,25 @@ pub fn ui_assembly(
                 );
             }
         });
-
-        let clicked_pick = draw_assembly_3d_preview(
-            ui,
-            out,
-            &state.assembly,
-            state.gpu_mesh.clone(),
-            state.gpu_instanced_batches.clone(),
-            state.gpu_revision,
-            state.display_mode,
-            state.show_grid,
-            state.mate_pick_mode,
-            state.picked_face_a.as_ref(),
-            &mut state.preview_camera,
-        );
+    }
+    if state.assembly_out.is_some() {
+        let clicked_pick = draw_assembly_3d_preview(ui, state);
         if let Some(pick) = clicked_pick {
             if state.mate_pick_mode {
                 if let Some(first) = state.picked_face_a.take() {
                     if first.comp_id != pick.comp_id {
-                        let ca = out.components.iter().find(|c| c.id == first.comp_id);
-                        let cb = out.components.iter().find(|c| c.id == pick.comp_id);
-                        if let (Some(comp_a), Some(comp_b)) = (ca, cb) {
-                            match infer_mate_from_picked_faces(
-                                comp_a,
+                        let inferred = state.assembly_out.as_ref().and_then(|out| {
+                            let ca = out.components.iter().find(|c| c.id == first.comp_id)?;
+                            let cb = out.components.iter().find(|c| c.id == pick.comp_id)?;
+                            Some(infer_mate_from_picked_faces(
+                                ca,
                                 first.face_id,
-                                comp_b,
+                                cb,
                                 pick.face_id,
-                            ) {
+                            ))
+                        });
+                        if let Some(res) = inferred {
+                            match res {
                                 Ok((kind, anchor_a, anchor_b, label)) => {
                                     state.assembly.add_geometric_mate(
                                         label.clone(),
@@ -1527,13 +1529,14 @@ pub fn ui_assembly(
                                 2.0,
                                 state.contact_pretension_n,
                             );
+                            let unit = active_unit_system();
                             *status_toast = match &res {
                                 Ok(nr) => format!(
-                                    "N-Koerper Kontakt-FEM: {} Koerper, {} Interfaces | Fn={:.0} N | Ft={:.0} N",
+                                    "N-Koerper Kontakt-FEM: {} Koerper, {} Interfaces | Fn={} | Ft={}",
                                     nr.body_count,
                                     nr.interface_count,
-                                    nr.total_transmitted_normal_force_n,
-                                    nr.total_transmitted_tangential_force_n
+                                    unit.format_force_n(nr.total_transmitted_normal_force_n),
+                                    unit.format_force_n(nr.total_transmitted_tangential_force_n)
                                 ),
                                 Err(e) => format!("N-Koerper Kontakt-FEM Fehler: {e}"),
                             };
@@ -1545,19 +1548,21 @@ pub fn ui_assembly(
             if let Some(ref cres) = state.contact_result {
                 match cres {
                     Ok(cr) => {
+                        let unit = active_unit_system();
                         ui.colored_label(
                             CAD_GREEN,
                             format!(
-                                "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} It.) | Fn={:.0} N | Ft={:.0} N | p={:.2} MPa | u_max={:.5} mm | s_vM={:.1} MPa",
+                                "Kontakt-Ergebnis: {}/{} Paare aktiv ({} Gleit., {} It.) | Fn={} | Ft={} | p={} | u_max={:.5} {} | s_vM={}",
                                 cr.active_contact_pairs,
                                 cr.total_candidate_pairs,
                                 cr.sliding_contact_pairs,
                                 cr.active_set_iterations,
-                                cr.transmitted_normal_force_n,
-                                cr.transmitted_tangential_force_n,
-                                cr.mean_contact_pressure_mpa,
-                                cr.max_displacement_mm,
-                                cr.max_von_mises_mpa
+                                unit.format_force_n(cr.transmitted_normal_force_n),
+                                unit.format_force_n(cr.transmitted_tangential_force_n),
+                                unit.format_stress_mpa(cr.mean_contact_pressure_mpa),
+                                unit.display_from_mm(cr.max_displacement_mm),
+                                unit.length_suffix(),
+                                unit.format_stress_mpa(cr.max_von_mises_mpa)
                             ),
                         );
                     }
@@ -1569,18 +1574,19 @@ pub fn ui_assembly(
             if let Some(ref nres) = state.nbody_contact_result {
                 match nres {
                     Ok(nr) => {
+                        let unit = active_unit_system();
                         ui.colored_label(
                             CAD_BLUE,
                             format!(
-                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit.) | Fn={:.0} N | Ft={:.0} N | s_vM={:.1} MPa",
+                                "N-Koerper Kontakt ({} Koerper, {} Interfaces, {} DOFs): {} Paare aktiv ({} Gleit.) | Fn={} | Ft={} | s_vM={}",
                                 nr.body_count,
                                 nr.interface_count,
                                 nr.dof_count,
                                 nr.total_active_pairs,
                                 nr.total_sliding_pairs,
-                                nr.total_transmitted_normal_force_n,
-                                nr.total_transmitted_tangential_force_n,
-                                nr.max_von_mises_mpa
+                                unit.format_force_n(nr.total_transmitted_normal_force_n),
+                                unit.format_force_n(nr.total_transmitted_tangential_force_n),
+                                unit.format_stress_mpa(nr.max_von_mises_mpa)
                             ),
                         );
                     }
@@ -1617,15 +1623,49 @@ fn assembly_world_bbox(out: &AssemblyBuildOutput) -> Option<([f64; 3], [f64; 3])
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut any = false;
     for comp in &out.components {
-        for v in &comp.mesh.positions {
-            any = true;
-            for k in 0..3 {
-                let val = v[k] as f64;
-                if val < bmin[k] {
-                    bmin[k] = val;
+        if !comp.mesh.positions.is_empty() {
+            for v in &comp.mesh.positions {
+                any = true;
+                for k in 0..3 {
+                    let val = v[k] as f64;
+                    if val < bmin[k] {
+                        bmin[k] = val;
+                    }
+                    if val > bmax[k] {
+                        bmax[k] = val;
+                    }
                 }
-                if val > bmax[k] {
-                    bmax[k] = val;
+            }
+        } else if let Some(ref lm) = comp.local_mesh {
+            if !lm.positions.is_empty() {
+                any = true;
+                let mut lmin = [f32::INFINITY; 3];
+                let mut lmax = [f32::NEG_INFINITY; 3];
+                for p in &lm.positions {
+                    for k in 0..3 {
+                        lmin[k] = lmin[k].min(p[k]);
+                        lmax[k] = lmax[k].max(p[k]);
+                    }
+                }
+                let model = Mat4::from_translation(Vec3::new(
+                    comp.translation_mm[0] as f32,
+                    comp.translation_mm[1] as f32,
+                    comp.translation_mm[2] as f32,
+                )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
+                    * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
+                    * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
+                for cx in [lmin[0], lmax[0]] {
+                    for cy in [lmin[1], lmax[1]] {
+                        for cz in [lmin[2], lmax[2]] {
+                            let wp = model.transform_point3(Vec3::new(cx, cy, cz));
+                            bmin[0] = bmin[0].min(wp.x as f64);
+                            bmin[1] = bmin[1].min(wp.y as f64);
+                            bmin[2] = bmin[2].min(wp.z as f64);
+                            bmax[0] = bmax[0].max(wp.x as f64);
+                            bmax[1] = bmax[1].max(wp.y as f64);
+                            bmax[2] = bmax[2].max(wp.z as f64);
+                        }
+                    }
                 }
             }
         }
@@ -1706,20 +1746,11 @@ pub fn pick_assembly_face_ray(
 }
 
 /// Hardware-accelerated wgpu 3D shaded multi-color assembly viewport with
-/// full PBR lighting, depth buffering, orbit/pan/zoom, 3D face-picking, and explosion traces.
-#[allow(clippy::too_many_arguments)]
+/// full PBR lighting, depth buffering, orbit/pan/zoom, live frustum culling & LOD updates,
+/// 3D face-picking, and explosion traces.
 fn draw_assembly_3d_preview(
     ui: &mut egui::Ui,
-    out: &AssemblyBuildOutput,
-    asm: &AssemblyDocument,
-    gpu_mesh: Arc<RenderMesh>,
-    gpu_instanced_batches: Arc<Vec<InstancedMeshBatch>>,
-    gpu_revision: u64,
-    display_mode: DisplayMode,
-    show_grid: bool,
-    mate_pick_mode: bool,
-    picked_face_a: Option<&AssemblyFacePick>,
-    cam: &mut OrbitCamera,
+    state: &mut AssemblyWorkspaceState,
 ) -> Option<AssemblyFacePick> {
     let w = (ui.available_width() - 4.0).max(320.0);
     let h = (ui.available_height() * 0.54).clamp(320.0, 560.0);
@@ -1727,23 +1758,33 @@ fn draw_assembly_3d_preview(
     if resp.dragged() {
         let d = resp.drag_delta();
         if ui.input(|i| i.modifiers.shift) {
-            cam.pan(d.x, d.y, rect.height());
+            state.preview_camera.pan(d.x, d.y, rect.height());
         } else {
-            cam.orbit(d.x, d.y);
+            state.preview_camera.orbit(d.x, d.y);
         }
     }
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
     if resp.hovered() && scroll.abs() > 0.1 {
-        cam.zoom(scroll);
+        state.preview_camera.zoom(scroll);
     }
+
+    let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.2, 5.0);
+    state.last_viewport_aspect = aspect;
+    let vp = state.preview_camera.view_proj(aspect);
+    if (state.frustum_culling_enabled || state.lod_distance_mm > 0.0)
+        && state.last_cull_view_proj != Some(vp.to_cols_array_2d())
+    {
+        state.rebuild_gpu_mesh();
+    }
+
+    let out = state.assembly_out.as_ref()?;
 
     let mut clicked_pick: Option<AssemblyFacePick> = None;
     if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let u = (pos.x - rect.left()) / rect.width().max(1.0);
             let v = (pos.y - rect.top()) / rect.height().max(1.0);
-            let aspect_ray = rect.width() / rect.height().max(1.0);
-            let (ro, rd) = cam.screen_ray(u, v, aspect_ray);
+            let (ro, rd) = state.preview_camera.screen_ray(u, v, aspect);
             clicked_pick = pick_assembly_face_ray(out, ro, rd);
         }
     }
@@ -1764,24 +1805,21 @@ fn draw_assembly_3d_preview(
     bg.add_triangle(0, 2, 3);
     ui.painter().add(egui::Shape::mesh(bg));
 
-    let aspect = rect.width() / rect.height().max(1.0);
-    let vp = cam.view_proj(aspect);
-
     let cb = CadViewportCallback {
-        mesh: gpu_mesh,
-        revision: gpu_revision,
+        mesh: state.gpu_mesh.clone(),
+        revision: state.gpu_revision,
         ghost_mesh: None,
         ghost_revision: 0,
         ghost_color: [0.0; 4],
         view_proj: vp,
-        eye_pos: cam.eye().to_array(),
+        eye_pos: state.preview_camera.eye().to_array(),
         base_color: [0.65, 0.70, 0.76],
         vertex_colors: None,
-        instanced_batches: Some(gpu_instanced_batches),
-        instanced_revision: gpu_revision,
+        instanced_batches: Some(state.gpu_instanced_batches.clone()),
+        instanced_revision: state.gpu_revision,
         cap_color: [0.82, 0.20, 0.22],
-        display_mode,
-        show_grid,
+        display_mode: state.display_mode,
+        show_grid: state.show_grid,
         show_planes: false,
         plane_items: Vec::new(),
         plane_half_size: 100.0,
@@ -1811,7 +1849,7 @@ fn draw_assembly_3d_preview(
     );
 
     // Light 2D overlay: dashed explosion trace lines only when exploded view is active
-    if asm.exploded_factor > 0.01 {
+    if state.assembly.exploded_factor > 0.01 {
         let project = |p: [f32; 3]| -> Option<Pos2> {
             let c = vp * Vec4::new(p[0], p[1], p[2], 1.0);
             if c.w <= 1e-4 {
@@ -1824,7 +1862,7 @@ fn draw_assembly_3d_preview(
             ))
         };
         for (idx, comp) in out.components.iter().enumerate().skip(1) {
-            if let Some(orig) = asm.components.iter().find(|c| c.id == comp.id) {
+            if let Some(orig) = state.assembly.components.iter().find(|c| c.id == comp.id) {
                 let unexploded = [
                     orig.translation_mm[0] as f32,
                     orig.translation_mm[1] as f32,
@@ -1855,7 +1893,7 @@ fn draw_assembly_3d_preview(
         ))
     };
 
-    if let Some(pick_a) = picked_face_a {
+    if let Some(ref pick_a) = state.picked_face_a {
         if let Some(sp) = project_pt(pick_a.world_point) {
             painter.circle_filled(sp, 9.0, HAINBUCH_RED);
             painter.circle_stroke(sp, 9.0, Stroke::new(1.5_f32, Color32::WHITE));
@@ -1869,7 +1907,7 @@ fn draw_assembly_3d_preview(
         }
     }
 
-    let hint_text = if mate_pick_mode {
+    let hint_text = if state.mate_pick_mode {
         "3D-MATE-PICKING AKTIV: Flaeche A + Flaeche B anklicken fuer automatische Verknuepfung | Ziehen = Orbit"
     } else {
         "wgpu 3D Baugruppen-Ansicht (PBR + GPU-Instancing): Klick = Auswaehlen | Ziehen = Orbit | Shift+Ziehen = Pan | Scroll = Zoom"
@@ -1879,7 +1917,7 @@ fn draw_assembly_3d_preview(
         egui::Align2::LEFT_BOTTOM,
         hint_text,
         FontId::proportional(10.0),
-        if mate_pick_mode {
+        if state.mate_pick_mode {
             HAINBUCH_RED
         } else {
             CAD_NAVY

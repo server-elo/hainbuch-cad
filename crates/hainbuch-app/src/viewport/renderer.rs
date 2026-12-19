@@ -2294,7 +2294,7 @@ pub fn build_culled_lod_assembly_batches(
         }
         total_instances += 1;
 
-        // Compute world AABB (from world mesh vertices or local bbox shifted by translation)
+        // Compute world AABB (from world mesh vertices, or from local mesh transformed by full SE(3) pose)
         let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         if !comp.mesh.positions.is_empty() {
             for p in &comp.mesh.positions {
@@ -2304,15 +2304,32 @@ pub fn build_culled_lod_assembly_batches(
                 }
             }
         } else if let Some(ref lm) = comp.local_mesh {
-            let t = [
+            let mut lmin = [f32::INFINITY; 3];
+            let mut lmax = [f32::NEG_INFINITY; 3];
+            for p in &lm.positions {
+                for k in 0..3 {
+                    lmin[k] = lmin[k].min(p[k]);
+                    lmax[k] = lmax[k].max(p[k]);
+                }
+            }
+            let model = Mat4::from_translation(Vec3::new(
                 comp.translation_mm[0] as f32,
                 comp.translation_mm[1] as f32,
                 comp.translation_mm[2] as f32,
-            ];
-            for p in &lm.positions {
-                for k in 0..3 {
-                    bmin[k] = bmin[k].min(p[k] + t[k]);
-                    bmax[k] = bmax[k].max(p[k] + t[k]);
+            )) * Mat4::from_rotation_z(comp.rotation_deg[2].to_radians() as f32)
+                * Mat4::from_rotation_y(comp.rotation_deg[1].to_radians() as f32)
+                * Mat4::from_rotation_x(comp.rotation_deg[0].to_radians() as f32);
+            for cx in [lmin[0], lmax[0]] {
+                for cy in [lmin[1], lmax[1]] {
+                    for cz in [lmin[2], lmax[2]] {
+                        let wp = model.transform_point3(Vec3::new(cx, cy, cz));
+                        bmin[0] = bmin[0].min(wp.x);
+                        bmin[1] = bmin[1].min(wp.y);
+                        bmin[2] = bmin[2].min(wp.z);
+                        bmax[0] = bmax[0].max(wp.x);
+                        bmax[1] = bmax[1].max(wp.y);
+                        bmax[2] = bmax[2].max(wp.z);
+                    }
                 }
             }
         }
@@ -2675,5 +2692,71 @@ mod tests {
             "1,000 identical fasteners + coarse LOD batch must collapse to <= 2 GPU draw calls, got {}",
             batches.len()
         );
+    }
+
+    #[test]
+    fn rotated_local_mesh_component_is_not_falsely_frustum_culled() {
+        use hainbuch_core::assembly::{
+            AssemblyBuildOutput, AssemblyDocument, AssemblySolveStatus, ComponentRenderData,
+        };
+        // Beam extending along local +X [600..700], translated to (0, -650, 0) and rotated +90 deg
+        // around Z so its world tip lands right at (0, 0, 0) inside the camera frustum.
+        let beam = Arc::new(RenderMesh {
+            positions: vec![
+                [600.0, -5.0, -5.0],
+                [700.0, -5.0, -5.0],
+                [700.0, 5.0, -5.0],
+                [600.0, 5.0, 5.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..RenderMesh::default()
+        });
+        let comp = ComponentRenderData {
+            id: 1,
+            name: "RotatedBeam".into(),
+            part_number: "RB-1".into(),
+            mesh: RenderMesh::default(),
+            local_mesh: Some(beam),
+            geometry_key: 77,
+            color: [0.6, 0.6, 0.65],
+            translation_mm: [0.0, -650.0, 0.0],
+            rotation_deg: [0.0, 0.0, 90.0],
+            mass_grams: 100.0,
+            volume_mm3: 10_000.0,
+            interferes: false,
+        };
+        let out = AssemblyBuildOutput {
+            components: vec![comp],
+            collisions: Vec::new(),
+            bom: Vec::new(),
+            total_mass_grams: 100.0,
+            center_of_gravity_mm: [0.0, 0.0, 0.0],
+            min_clearance_mm: None,
+            solve_status: AssemblySolveStatus::FullyConstrained,
+            total_remaining_dof: 0,
+            dof_status: std::collections::HashMap::new(),
+            mate_diagnostics: Vec::new(),
+            mate_residual_mm: 0.0,
+            mate_angular_residual_deg: 0.0,
+            compound_solid: None,
+            exploded_compound_solid: None,
+            component_parts: Vec::new(),
+            in_context_resolved: Vec::new(),
+            diagnostics: Vec::new(),
+            elapsed_ms: 0.0,
+        };
+        let asm = AssemblyDocument::empty("RotCullTest");
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 120.0;
+
+        let (_batches, _edges, stats) =
+            build_culled_lod_assembly_batches(&out, &asm, None, &cam, 1.5, 5000.0, true);
+        assert_eq!(
+            stats.visible_instances, 1,
+            "Rotated component reaching camera target must remain visible under frustum culling"
+        );
+        assert_eq!(stats.culled_instances, 0);
     }
 }

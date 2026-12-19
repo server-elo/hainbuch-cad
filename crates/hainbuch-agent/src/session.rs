@@ -3554,6 +3554,7 @@ impl AgentSession {
                     .unwrap_or_else(|| self.doc.material.youngs_modulus_mpa() * et_ratio);
                 let num_load_steps = args
                     .get("num_load_steps")
+                    .or_else(|| args.get("load_steps"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(6) as usize;
                 return match hainbuch_core::fem::run_elastoplastic_analysis(
@@ -3583,6 +3584,7 @@ impl AgentSession {
             "nlgeom" | "large_deformation" | "geometric_nonlinear" => {
                 let num_load_steps = args
                     .get("num_load_steps")
+                    .or_else(|| args.get("load_steps"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(8) as usize;
                 return match hainbuch_core::fem::run_nlgeom_analysis(
@@ -3632,7 +3634,7 @@ impl AgentSession {
             other => {
                 return ToolResult::err(
                     format!(
-                        "Unknown analysis_type '{other}': expected 'static', 'thermal', 'thermomechanical', 'elastoplastic', or 'buckling'"
+                        "Unknown analysis_type '{other}': expected 'static', 'thermal', 'thermomechanical', 'elastoplastic', 'nlgeom', or 'buckling'"
                     ),
                     json!({ "analysis_type": other }),
                 );
@@ -4611,7 +4613,23 @@ impl AgentSession {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.28)
             .clamp(0.05, 2.0);
-        let mut build = asm.solve_and_build(defl);
+        let use_lightweight = args
+            .get("lightweight")
+            .and_then(|v| v.as_bool())
+            .or_else(|| args.get("use_disk_cache").and_then(|v| v.as_bool()))
+            .unwrap_or(false)
+            && !args
+                .get("run_nbody_contact")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && args.get("export_step_path").is_none()
+            && args.get("export_urdf_path").is_none()
+            && args.get("pick_mate_faces").is_none();
+        let mut build = if use_lightweight {
+            asm.solve_and_build_lightweight(defl, None)
+        } else {
+            asm.solve_and_build(defl)
+        };
 
         if let Some(pm) = args.get("pick_mate_faces").and_then(|v| v.as_object()) {
             let ca_id = pm.get("comp_a").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -4817,6 +4835,7 @@ impl AgentSession {
         let payload = json!({
             "ok": true,
             "assembly_name": asm_name,
+            "lightweight": use_lightweight,
             "active_configuration": active_configuration,
             "configurations": config_names,
             "solve_status": format!("{:?}", build.solve_status),

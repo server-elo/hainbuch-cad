@@ -409,6 +409,111 @@ fn extrude_hollow_rect(
         .map_err(|e| format!("Weldment {label} hollow cut failed: {e}"))
 }
 
+fn build_single_trimmed_member(
+    spec: &WeldmentFrameSpec,
+    idx: usize,
+    pad: f64,
+) -> Result<(BrepSolid, [f64; 3], f64, f64), String> {
+    let m = &spec.members[idx];
+    if !m.start_mm.iter().all(|v| v.is_finite())
+        || !m.end_mm.iter().all(|v| v.is_finite())
+        || !m.roll_deg.is_finite()
+    {
+        return Err(format!(
+            "WeldmentFrame Mitglied {} enthaelt nicht-endliche Koordinaten",
+            idx + 1
+        ));
+    }
+    let delta = vec_sub(m.end_mm, m.start_mm);
+    let len = vec_len(delta);
+    if len < 5.0 || len > 50_000.0 {
+        return Err(format!(
+            "WeldmentFrame Mitglied {} Laenge {:.2} mm muss in [5.0, 50000.0] mm liegen",
+            idx + 1,
+            len
+        ));
+    }
+    let axis = vec_norm(delta).ok_or_else(|| "Degenerate weldment member axis".to_string())?;
+    let start_miters = if spec.miter_corners {
+        find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
+    } else {
+        Vec::new()
+    };
+    let end_miters = if spec.miter_corners {
+        find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
+    } else {
+        Vec::new()
+    };
+
+    let mut c1 = start_miters
+        .iter()
+        .map(|(_, deg)| *deg)
+        .fold(0.0_f64, f64::max);
+    let mut c2 = end_miters
+        .iter()
+        .map(|(_, deg)| *deg)
+        .fold(0.0_f64, f64::max);
+
+    let ext_start = if !start_miters.is_empty() { pad } else { 0.0 };
+    let ext_end = if !end_miters.is_empty() { pad } else { 0.0 };
+    let origin = vec_add(m.start_mm, vec_scale(axis, -ext_start));
+    let total_len = len + ext_start + ext_end;
+    let frame = member_local_frame(origin, axis, m.roll_deg);
+
+    let mut solid = extrude_single_member(spec.profile, frame, total_len)?;
+    let mut trim_failed = false;
+    for (keep_n, _) in &start_miters {
+        match solid.trim_by_plane(m.start_mm, *keep_n) {
+            Ok(trimmed) => solid = trimmed,
+            Err(_) => {
+                trim_failed = true;
+                break;
+            }
+        }
+    }
+    if !trim_failed {
+        for (keep_n, _) in &end_miters {
+            match solid.trim_by_plane(m.end_mm, *keep_n) {
+                Ok(trimmed) => solid = trimmed,
+                Err(_) => {
+                    trim_failed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if trim_failed {
+        // Fall back to exact unpadded centerline segment rather than leaving untrimmed +pad overhang
+        let unpadded_frame = member_local_frame(m.start_mm, axis, m.roll_deg);
+        solid = extrude_single_member(spec.profile, unpadded_frame, len)?;
+        c1 = 0.0;
+        c2 = 0.0;
+    }
+    Ok((solid, axis, c1, c2))
+}
+
+fn trimmed_member_axial_span_mm(solid: &BrepSolid, axis: [f64; 3], fallback_len_mm: f64) -> f64 {
+    let mesh = solid.tessellate(0.05, 0.05);
+    if mesh.positions.is_empty() {
+        return fallback_len_mm;
+    }
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for p in &mesh.positions {
+        let t = (p[0] as f64) * axis[0] + (p[1] as f64) * axis[1] + (p[2] as f64) * axis[2];
+        if t.is_finite() {
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+        }
+    }
+    let span = max_t - min_t;
+    if span.is_finite() && span > 0.0 {
+        span
+    } else {
+        fallback_len_mm
+    }
+}
+
 /// Validates and builds the complete 3D B-Rep solid of a structural steel weldment frame,
 /// automatically applying exact corner miters where members meet.
 pub fn build_weldment_frame_solid(spec: &WeldmentFrameSpec) -> Result<BrepSolid, String> {
@@ -421,71 +526,8 @@ pub fn build_weldment_frame_solid(spec: &WeldmentFrameSpec) -> Result<BrepSolid,
 
     let pad = spec.profile.bounding_radius_mm();
     let mut built_members: Vec<BrepSolid> = Vec::with_capacity(spec.members.len());
-
-    for (idx, m) in spec.members.iter().enumerate() {
-        if !m.start_mm.iter().all(|v| v.is_finite())
-            || !m.end_mm.iter().all(|v| v.is_finite())
-            || !m.roll_deg.is_finite()
-        {
-            return Err(format!(
-                "WeldmentFrame Mitglied {} enthaelt nicht-endliche Koordinaten",
-                idx + 1
-            ));
-        }
-        let delta = vec_sub(m.end_mm, m.start_mm);
-        let len = vec_len(delta);
-        if len < 5.0 || len > 50_000.0 {
-            return Err(format!(
-                "WeldmentFrame Mitglied {} Laenge {:.2} mm muss in [5.0, 50000.0] mm liegen",
-                idx + 1,
-                len
-            ));
-        }
-        let axis = vec_norm(delta).ok_or_else(|| "Degenerate weldment member axis".to_string())?;
-        let start_miters = if spec.miter_corners {
-            find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
-        } else {
-            Vec::new()
-        };
-        let end_miters = if spec.miter_corners {
-            find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
-        } else {
-            Vec::new()
-        };
-
-        let ext_start = if !start_miters.is_empty() { pad } else { 0.0 };
-        let ext_end = if !end_miters.is_empty() { pad } else { 0.0 };
-        let origin = vec_add(m.start_mm, vec_scale(axis, -ext_start));
-        let total_len = len + ext_start + ext_end;
-        let frame = member_local_frame(origin, axis, m.roll_deg);
-
-        let mut solid = extrude_single_member(spec.profile, frame, total_len)?;
-        let mut trim_failed = false;
-        for (keep_n, _) in &start_miters {
-            match solid.trim_by_plane(m.start_mm, *keep_n) {
-                Ok(trimmed) => solid = trimmed,
-                Err(_) => {
-                    trim_failed = true;
-                    break;
-                }
-            }
-        }
-        if !trim_failed {
-            for (keep_n, _) in &end_miters {
-                match solid.trim_by_plane(m.end_mm, *keep_n) {
-                    Ok(trimmed) => solid = trimmed,
-                    Err(_) => {
-                        trim_failed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if trim_failed {
-            // Fall back to exact unpadded centerline segment rather than leaving untrimmed +pad overhang
-            let unpadded_frame = member_local_frame(m.start_mm, axis, m.roll_deg);
-            solid = extrude_single_member(spec.profile, unpadded_frame, len)?;
-        }
+    for idx in 0..spec.members.len() {
+        let (solid, _, _, _) = build_single_trimmed_member(spec, idx, pad)?;
         built_members.push(solid);
     }
 
@@ -498,8 +540,8 @@ pub fn build_weldment_frame_solid(spec: &WeldmentFrameSpec) -> Result<BrepSolid,
     Ok(acc)
 }
 
-/// Computes an accurate, grouped shop-floor Saw Cut List (item numbers, lengths, miter angles,
-/// quantities, unit & total steel mass) for `spec`.
+/// Computes an accurate, grouped shop-floor Saw Cut List (item numbers, true miter-trimmed
+/// outer blank lengths, miter angles, quantities, and exact B-Rep unit & total steel mass) for `spec`.
 pub fn compute_weldment_cut_list(
     spec: &WeldmentFrameSpec,
     density_kg_m3: f64,
@@ -510,66 +552,92 @@ pub fn compute_weldment_cut_list(
     } else {
         7850.0
     };
+    let pad = spec.profile.bounding_radius_mm();
 
     // Key: (length_tenths_mm, min_cut_tenths_deg, max_cut_tenths_deg)
+    // Entry: (sum_len_mm, a_min_deg, a_max_deg, sum_mass_kg, qty)
     type CutListKey = (i64, i64, i64);
-    type CutListEntry = (f64, f64, f64, usize);
+    type CutListEntry = (f64, f64, f64, f64, usize);
     let mut grouped: BTreeMap<CutListKey, CutListEntry> = BTreeMap::new();
     let mut total_length_mm = 0.0_f64;
     let mut total_mass_kg = 0.0_f64;
 
     for (idx, m) in spec.members.iter().enumerate() {
         let delta = vec_sub(m.end_mm, m.start_mm);
-        let len = vec_len(delta);
-        if !len.is_finite() || len < 1e-6 {
+        let centerline_len = vec_len(delta);
+        if !centerline_len.is_finite() || centerline_len < 1e-6 {
             continue;
         }
         let Some(axis) = vec_norm(delta) else {
             continue;
         };
-        let c1 = if spec.miter_corners {
-            find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
-                .into_iter()
-                .map(|(_, deg)| deg)
-                .fold(0.0_f64, f64::max)
-        } else {
-            0.0
-        };
-        let c2 = if spec.miter_corners {
-            find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
-                .into_iter()
-                .map(|(_, deg)| deg)
-                .fold(0.0_f64, f64::max)
-        } else {
-            0.0
-        };
+
+        let (trimmed_len_mm, c1, c2, member_mass_kg) =
+            if let Ok((trimmed_solid, m_axis, c1_deg, c2_deg)) =
+                build_single_trimmed_member(spec, idx, pad)
+            {
+                let mp = trimmed_solid.mass_properties();
+                let exact_mass_kg = if mp.volume_mm3.is_finite() && mp.volume_mm3 > 0.0 {
+                    (mp.volume_mm3 * 1e-9) * density
+                } else {
+                    area_m2 * (centerline_len * 1e-3) * density
+                };
+                let span_mm = trimmed_member_axial_span_mm(&trimmed_solid, m_axis, centerline_len);
+                (span_mm, c1_deg, c2_deg, exact_mass_kg)
+            } else {
+                let c1_deg = if spec.miter_corners {
+                    find_endpoint_miters(&spec.members, idx, m.start_mm, axis)
+                        .into_iter()
+                        .map(|(_, deg)| deg)
+                        .fold(0.0_f64, f64::max)
+                } else {
+                    0.0
+                };
+                let c2_deg = if spec.miter_corners {
+                    find_endpoint_miters(&spec.members, idx, m.end_mm, vec_scale(axis, -1.0))
+                        .into_iter()
+                        .map(|(_, deg)| deg)
+                        .fold(0.0_f64, f64::max)
+                } else {
+                    0.0
+                };
+                (
+                    centerline_len,
+                    c1_deg,
+                    c2_deg,
+                    area_m2 * (centerline_len * 1e-3) * density,
+                )
+            };
+
         let (a_min, a_max) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
         let key = (
-            (len * 10.0).round() as i64,
+            (trimmed_len_mm * 10.0).round() as i64,
             (a_min * 10.0).round() as i64,
             (a_max * 10.0).round() as i64,
         );
-        let entry = grouped.entry(key).or_insert((len, a_min, a_max, 0));
-        entry.3 += 1;
-        total_length_mm += len;
+        let entry = grouped.entry(key).or_insert((0.0, a_min, a_max, 0.0, 0));
+        entry.0 += trimmed_len_mm;
+        entry.3 += member_mass_kg;
+        entry.4 += 1;
+        total_length_mm += trimmed_len_mm;
+        total_mass_kg += member_mass_kg;
     }
 
     let mut items = Vec::with_capacity(grouped.len());
     let mut total_member_count = 0usize;
-    for (i, (_, (len_mm, c1, c2, qty))) in grouped.into_iter().enumerate() {
-        let unit_mass = area_m2 * (len_mm * 1e-3) * density;
-        let group_mass = unit_mass * (qty as f64);
-        total_mass_kg += group_mass;
+    for (i, (_, (sum_len_mm, c1, c2, group_mass_kg, qty))) in grouped.into_iter().enumerate() {
+        let mean_len_mm = sum_len_mm / (qty as f64);
+        let unit_mass = group_mass_kg / (qty as f64);
         total_member_count += qty;
         items.push(WeldmentCutListItem {
             item_no: i + 1,
             profile_label: spec.profile.label().to_string(),
-            length_mm: (len_mm * 10.0).round() / 10.0,
+            length_mm: (mean_len_mm * 10.0).round() / 10.0,
             start_cut_deg: (c1 * 10.0).round() / 10.0,
             end_cut_deg: (c2 * 10.0).round() / 10.0,
             quantity: qty,
             unit_mass_kg: unit_mass,
-            total_mass_kg: group_mass,
+            total_mass_kg: group_mass_kg,
         });
     }
 

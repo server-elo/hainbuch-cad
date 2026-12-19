@@ -4,7 +4,7 @@
 //! - Recursive sub-assembly depth limit to defeat nesting bombs.
 
 use crate::{PrivateTempDir, ServerState};
-use hainbuch_core::assembly::{AssemblyDocument, ComponentSource};
+use hainbuch_core::assembly::{AssemblyDocument, AssemblyPattern, ComponentSource};
 use hainbuch_core::{FeatureKind, PartDocument};
 use hainbuch_sketch::Sketch2D;
 use std::collections::HashSet;
@@ -115,6 +115,7 @@ fn validate_part_dos_caps_with_budget(
     }
     let mut part_sketch_entities = 0usize;
     let mut part_pattern_instances = 0usize;
+    let mut chained_pattern_product = 1usize;
 
     for feat in &doc.features {
         match &feat.kind {
@@ -154,13 +155,32 @@ fn validate_part_dos_caps_with_budget(
                     );
                 }
                 part_pattern_instances = part_pattern_instances.saturating_add(total as usize);
+                if !feat.suppressed && total > 1 {
+                    chained_pattern_product =
+                        chained_pattern_product.saturating_mul(total as usize);
+                }
             }
-            FeatureKind::CircularBodyPattern { count, .. }
-            | FeatureKind::CircularHolePattern { count, .. } => {
+            FeatureKind::CircularBodyPattern { count, .. } => {
                 if *count > 128 {
                     return Err("Circular pattern exceeds maximum count (128)".into());
                 }
                 part_pattern_instances = part_pattern_instances.saturating_add(*count as usize);
+                if !feat.suppressed && *count > 1 {
+                    chained_pattern_product =
+                        chained_pattern_product.saturating_mul(*count as usize);
+                }
+            }
+            FeatureKind::CircularHolePattern { count, .. } => {
+                if *count > 128 {
+                    return Err("Circular pattern exceeds maximum count (128)".into());
+                }
+                part_pattern_instances = part_pattern_instances.saturating_add(*count as usize);
+            }
+            FeatureKind::MirrorBody { .. } => {
+                part_pattern_instances = part_pattern_instances.saturating_add(2);
+                if !feat.suppressed {
+                    chained_pattern_product = chained_pattern_product.saturating_mul(2);
+                }
             }
             FeatureKind::SheetMetal { part } => {
                 if part.holes.len() > 512 {
@@ -205,14 +225,29 @@ fn validate_part_dos_caps_with_budget(
             }
             FeatureKind::CurveDrivenPattern {
                 curve_3d, count, ..
-            } if curve_3d.len() > 256 || *count > 64 => {
-                return Err("CurveDrivenPattern exceeds maximum point/count limit".into());
+            } => {
+                if curve_3d.len() > 256 || *count > 64 {
+                    return Err("CurveDrivenPattern exceeds maximum point/count limit".into());
+                }
+                part_pattern_instances = part_pattern_instances.saturating_add(*count as usize);
+                if !feat.suppressed && *count > 1 {
+                    chained_pattern_product =
+                        chained_pattern_product.saturating_mul(*count as usize);
+                }
             }
             FeatureKind::PipeRouting { spec } if spec.waypoints_mm.len() > 128 => {
                 return Err("PipeRouting exceeds maximum waypoint limit (128)".into());
             }
             _ => {}
         }
+    }
+
+    if part_pattern_instances > MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES
+        || chained_pattern_product > MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES
+    {
+        return Err(format!(
+            "PartDocument exceeds cumulative/chained pattern instance budget ({MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES})"
+        ));
     }
 
     if let Some(usage) = budget {
@@ -266,6 +301,36 @@ pub(crate) fn validate_assembly_dos_caps(asm: &AssemblyDocument) -> Result<(), S
             return Err(format!(
                 "Assembly exceeds global mate count limit ({MAX_GLOBAL_ASSEMBLY_MATES})"
             ));
+        }
+        if asm.patterns.len() > 64 {
+            return Err("Assembly exceeds maximum pattern count (64)".into());
+        }
+        for pat in &asm.patterns {
+            let pat_instances = match pat {
+                AssemblyPattern::Linear {
+                    count_1, count_2, ..
+                } => {
+                    if *count_1 > 128 || *count_2 > 128 {
+                        return Err(
+                            "Assembly Linear pattern exceeds maximum per-axis count (128)".into(),
+                        );
+                    }
+                    count_1.saturating_mul(*count_2)
+                }
+                AssemblyPattern::Circular { count, .. } => {
+                    if *count > 128 {
+                        return Err("Assembly Circular pattern exceeds maximum count (128)".into());
+                    }
+                    *count
+                }
+                AssemblyPattern::Mirror { .. } => 2,
+            };
+            usage.pattern_instances = usage.pattern_instances.saturating_add(pat_instances);
+            if usage.pattern_instances > MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES {
+                return Err(format!(
+                    "Assembly exceeds global cumulative pattern instance budget ({MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES})"
+                ));
+            }
         }
         for c in &asm.components {
             match &c.source {
@@ -369,6 +434,54 @@ mod tests {
             },
         );
         assert!(validate_part_dos_caps(&doc).is_err());
+
+        // Chained CurveDrivenPattern multiplication > 1024 must be rejected even when each count <= 64
+        let mut chained = PartDocument::empty("ChainedCurvePatterns");
+        let curve = vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+        chained.push_feature(
+            "CDP1",
+            FeatureKind::CurveDrivenPattern {
+                curve_3d: curve.clone(),
+                count: 40,
+                align_tangent: false,
+            },
+        );
+        chained.push_feature(
+            "CDP2",
+            FeatureKind::CurveDrivenPattern {
+                curve_3d: curve,
+                count: 40, // 40 * 40 = 1600 > 1024
+                align_tangent: false,
+            },
+        );
+        assert!(validate_part_dos_caps(&chained).is_err());
+
+        // Assembly patterns: per-pattern count > 128 and cumulative instances > 1024 must be rejected
+        let mut asm_over_single = AssemblyDocument::empty("OverSinglePat");
+        asm_over_single.patterns.push(AssemblyPattern::Circular {
+            id: 1,
+            name: "TooManyBolts".into(),
+            source_component_id: 1,
+            axis_origin: [0.0; 3],
+            axis_dir: [0.0, 1.0, 0.0],
+            count: 129,
+            total_angle_deg: 360.0,
+        });
+        assert!(validate_assembly_dos_caps(&asm_over_single).is_err());
+
+        let mut asm_over_total = AssemblyDocument::empty("OverTotalPats");
+        for pid in 1..=10 {
+            asm_over_total.patterns.push(AssemblyPattern::Circular {
+                id: pid,
+                name: format!("Ring{pid}"),
+                source_component_id: 1,
+                axis_origin: [0.0; 3],
+                axis_dir: [0.0, 1.0, 0.0],
+                count: 120, // 10 * 120 = 1200 > 1024
+                total_angle_deg: 360.0,
+            });
+        }
+        assert!(validate_assembly_dos_caps(&asm_over_total).is_err());
     }
 
     #[test]

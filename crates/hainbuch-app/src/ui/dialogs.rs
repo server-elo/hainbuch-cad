@@ -112,21 +112,19 @@ pub fn draw_dialogs(
                 ui.label(RichText::new(ctrl.doc.material.name()).strong());
                 ui.separator();
                 ui.label(format!(
-                    "{}: {:.2} g ({:.4} kg)",
+                    "{}: {}",
                     t("Masse", "Mass"),
-                    ctrl.mass_grams,
-                    ctrl.mass_grams / 1000.0
+                    unit.format_mass_grams(ctrl.mass_grams)
                 ));
                 ui.label(format!(
-                    "{}: {:.2} mm³ ({:.2} cm³)",
+                    "{}: {}",
                     t("Volumen", "Volume"),
-                    mp.volume_mm3,
-                    mp.volume_mm3 / 1000.0
+                    unit.format_volume_mm3(mp.volume_mm3)
                 ));
                 ui.label(format!(
-                    "{}: {:.2} mm²",
+                    "{}: {}",
                     t("Oberflaeche", "Surface Area"),
-                    mp.surface_area_mm2
+                    unit.format_area_mm2(mp.surface_area_mm2)
                 ));
                 ui.label(format!(
                     "{}: ({}, {}, {})",
@@ -638,16 +636,22 @@ pub fn draw_dialogs(
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("HAINBUCH CAD v{}", env!("CARGO_PKG_VERSION")))
-                        .strong()
-                        .size(16.0)
-                        .color(HAINBUCH_RED),
-                );
-                ui.label(t(
-                    "Parametrischer 3D-B-Rep CAD/FEM/CAM Desktop-Arbeitsplatz",
-                    "Parametric 3D B-Rep CAD/FEM/CAM Desktop Workstation",
-                ));
+                ui.horizontal(|ui| {
+                    crate::ui::icons::draw_hainbuch_brand_icon(ui, 40.0);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("HAINBUCH CAD v{}", env!("CARGO_PKG_VERSION")))
+                                .strong()
+                                .size(16.0)
+                                .color(HAINBUCH_RED),
+                        );
+                        ui.label(t(
+                            "Parametrischer 3D-B-Rep CAD/FEM/CAM Desktop-Arbeitsplatz",
+                            "Parametric 3D B-Rep CAD/FEM/CAM Desktop Workstation",
+                        ));
+                    });
+                });
                 ui.separator();
                 ui.label(RichText::new("Kernel: OpenCASCADE Technology (OCCT) + wgpu 3D").small().color(CAD_MUTED));
                 ui.label(

@@ -841,11 +841,11 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_run_fem",
-            "description": "Run 3D Finite Element Analysis: linear-static (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8), steady-state 3D thermal conduction (analysis_type='thermal'), coupled 3D thermo-mechanical thermal expansion & thermal stress (analysis_type='thermomechanical'), nonlinear J2 von Mises elastoplasticity with Newton-Raphson (analysis_type='elastoplastic'), or linear eigenvalue buckling (analysis_type='buckling'), with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids).",
+            "description": "Run 3D Finite Element Analysis: linear-static (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8), steady-state 3D thermal conduction (analysis_type='thermal'), coupled 3D thermo-mechanical thermal expansion & thermal stress (analysis_type='thermomechanical'), nonlinear J2 von Mises elastoplasticity with Newton-Raphson (analysis_type='elastoplastic'), geometrically nonlinear large-deformation Total-Lagrangian Green-Lagrange solver (analysis_type='nlgeom'), or linear eigenvalue buckling (analysis_type='buckling'), with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "thermomechanical", "elastoplastic", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), 'thermomechanical' (coupled 3D thermal field -> thermal expansion & stress), 'elastoplastic' (nonlinear J2 von Mises radial-return plasticity with Newton-Raphson), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
+                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "thermomechanical", "elastoplastic", "nlgeom", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), 'thermomechanical' (coupled 3D thermal field -> thermal expansion & stress), 'elastoplastic' (nonlinear J2 von Mises radial-return plasticity with Newton-Raphson), 'nlgeom' (geometrically nonlinear Total-Lagrangian Green-Lagrange large-deformation solver with stress stiffening K_T = K_mat + K_geo), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
                     "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 10 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
@@ -860,14 +860,16 @@ pub fn tool_definitions() -> Value {
                     "alpha_per_k": { "type": "number", "description": "Isotropic linear thermal expansion coefficient in 1/K (analysis_type='thermomechanical'); defaults to active material alpha" },
                     "tangent_modulus_ratio": { "type": "number", "default": 0.05, "description": "Post-yield bilinear tangent modulus ratio E_t / E (analysis_type='elastoplastic', default 0.05)" },
                     "tangent_modulus_mpa": { "type": "number", "description": "Optional explicit post-yield tangent modulus E_t in MPa (overrides tangent_modulus_ratio)" },
-                    "num_load_steps": { "type": "integer", "default": 6, "minimum": 1, "maximum": 20, "description": "Number of incremental Newton-Raphson load steps (analysis_type='elastoplastic')" },
+                    "num_load_steps": { "type": "integer", "default": 6, "minimum": 1, "maximum": 20, "description": "Number of incremental Newton-Raphson load steps (analysis_type='elastoplastic'|'nlgeom')" },
+                    "load_steps": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Alias for num_load_steps in nonlinear 'elastoplastic' and 'nlgeom' analyses" },
+                    "max_newton_iters": { "type": "integer", "default": 25, "minimum": 2, "maximum": 100, "description": "Maximum Newton-Raphson equilibrium iterations per load step (analysis_type='elastoplastic'|'nlgeom')" },
                     "num_modes": { "type": "integer", "default": 2, "minimum": 1, "maximum": 6, "description": "Number of buckling eigenmodes to extract (analysis_type='buckling')" }
                 }
             }
         }),
         json!({
             "name": "cad_assembly_run",
-            "description": "Build or inspect a multi-part 3D assembly (sample_chuck, custom components+mates+in_context_links, open .hcasm, or inspect active), resolve Top-Down In-Context cross-part links, run the 6-DOF Levenberg-Marquardt mate solver + OCCT collision check + GPU-instancing deduplication + BOM + mass/CoG, and optionally save .hcasm or export compound STEP.",
+            "description": "Build or inspect a multi-part 3D assembly (sample_chuck, custom components+mates+in_context_links, open .hcasm, or inspect active), resolve Top-Down In-Context cross-part links, run the 6-DOF Levenberg-Marquardt mate solver (full B-Rep or SHA-256 disk-cached Lightweight LDR mode) + OCCT collision check + optional N-body Coulomb frictional contact FEM + GPU-instancing deduplication + BOM + mass/CoG, and optionally save .hcasm or export compound STEP / URDF.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -908,6 +910,16 @@ pub fn tool_definitions() -> Value {
                             "face_b_id": { "type": "integer" }
                         }
                     },
+                    "lightweight": { "type": "boolean", "default": false, "description": "Enable Lightweight Large-Design-Review (LDR) assembly build backed by persistent SHA-256 disk mesh cache" },
+                    "use_disk_cache": { "type": "boolean", "default": false, "description": "Alias for lightweight: use persistent SHA-256 disk mesh cache for instant LDR assembly builds" },
+                    "run_nbody_contact": { "type": "boolean", "default": false, "description": "Run N-body multi-component assembly contact FEM (bonded, frictionless compression-only, or Coulomb frictional)" },
+                    "contact_mode": { "type": "string", "enum": ["bonded", "frictionless", "frictional"], "default": "bonded", "description": "Multi-body contact law when run_nbody_contact=true" },
+                    "friction_mu": { "type": "number", "default": 0.2, "description": "Coulomb friction coefficient mu when contact_mode='frictional'" },
+                    "fixed_body_index": { "type": "integer", "default": 0, "description": "0-based component body index for fixed support in N-body contact FEM" },
+                    "loaded_body_index": { "type": "integer", "description": "0-based component body index receiving external force_n in N-body contact FEM" },
+                    "force_n": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "External 3D load vector [Fx, Fy, Fz] in Newtons when run_nbody_contact=true" },
+                    "bolt_pretension_n": { "type": "number", "default": 0.0, "description": "Optional axial bolt preload in Newtons when run_nbody_contact=true" },
+                    "grid_resolution": { "type": "integer", "default": 5, "minimum": 4, "maximum": 12, "description": "Mesh grid resolution per body when run_nbody_contact=true" },
                     "deflection": { "type": "number", "default": 0.28 },
                     "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },
                     "export_step_path": { "type": "string", "description": "Optional path to export compound STEP" },

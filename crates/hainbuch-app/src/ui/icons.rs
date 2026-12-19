@@ -3117,6 +3117,91 @@ fn draw_ellipse(painter: &egui::Painter, center: Pos2, rx: f32, ry: f32, stroke:
     painter.add(Shape::closed_line(pts, stroke));
 }
 
+const APP_WINDOW_ICON_RGBA_64: &[u8; 64 * 64 * 4] = include_bytes!("app_icon_64x64.rgba");
+
+/// Returns the 64x64 RGBA OS window / taskbar / titlebar icon (TOPlus 3-segment white hexagonal
+/// clamp on Hainbuch Red `#D1121A`), pixel-identical to `HainbuchCAD.icns` / `.ico` / `.png`.
+pub fn app_window_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: APP_WINDOW_ICON_RGBA_64.to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
+/// Draws the Hainbuch CAD brand app icon badge (red rounded squircle + white 3-segment TOPlus
+/// hexagonal clamp with 120-degree radial slots, expansion relief grooves, and concentric collar)
+/// for the top menu bar and About dialog.
+pub fn draw_hainbuch_brand_icon(ui: &mut Ui, size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let painter = ui.painter();
+    let r = (size * 0.22).round().max(3.0) as u8;
+    let bg_dark = Color32::from_rgb(154, 10, 17);
+    let bg_red = HAINBUCH_RED;
+    let hi_border = Color32::from_rgba_unmultiplied(255, 255, 255, 58);
+
+    // Subtle bottom bezel + red squircle fill + soft inner highlight
+    let shadow_rect = rect.translate(Vec2::new(0.0, (size * 0.03).max(0.5)));
+    painter.rect_filled(shadow_rect.shrink(0.4), CornerRadius::same(r), bg_dark);
+    painter.rect_filled(rect.shrink(0.4), CornerRadius::same(r), bg_red);
+    painter.rect_stroke(
+        rect.shrink(0.9),
+        CornerRadius::same(r.saturating_sub(1)),
+        Stroke::new((size * 0.04).clamp(0.7_f32, 1.4_f32), hi_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // White hexagon body
+    let c = rect.center();
+    let hex_r = size * 0.355;
+    let mut hex_pts = Vec::with_capacity(6);
+    for k in 0..6 {
+        let ang = (k as f32 * 60.0 - 30.0).to_radians();
+        hex_pts.push(Pos2::new(c.x + hex_r * ang.cos(), c.y + hex_r * ang.sin()));
+    }
+    painter.add(Shape::convex_polygon(
+        hex_pts,
+        Color32::WHITE,
+        Stroke::new((size * 0.03).max(0.5_f32), Color32::WHITE),
+    ));
+
+    // Red radial clamping slots at 0, 120, 240 deg + partial relief grooves at 60, 180, 300 deg
+    let slot_w = (size * 0.058).max(1.15_f32);
+    for deg in [0.0_f32, 120.0_f32, 240.0_f32] {
+        let a = deg.to_radians();
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment(
+            [c + dir * (size * 0.11), c + dir * (hex_r * 1.05)],
+            Stroke::new(slot_w, bg_red),
+        );
+    }
+    if size >= 24.0 {
+        let groove_w = (size * 0.032).max(0.8_f32);
+        for deg in [60.0_f32, 180.0_f32, 300.0_f32] {
+            let a = deg.to_radians();
+            let dir = Vec2::new(a.cos(), a.sin());
+            let inner_p = c + dir * (hex_r * 0.69);
+            painter.line_segment(
+                [inner_p, c + dir * (hex_r * 1.02)],
+                Stroke::new(groove_w, bg_red),
+            );
+            painter.circle_filled(inner_p, groove_w * 0.72, bg_red);
+        }
+    }
+
+    // Concentric collar groove + central bore cutout
+    painter.circle_stroke(
+        c,
+        size * 0.172,
+        Stroke::new((size * 0.026).max(0.6_f32), bg_red),
+    );
+    painter.circle_filled(c, size * 0.132, bg_red);
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,8 +3248,33 @@ mod tests {
                     false,
                     "Schnittansicht",
                 );
+                let _ = draw_hainbuch_brand_icon(ui, 19.0);
+                let _ = draw_hainbuch_brand_icon(ui, 40.0);
             });
         });
+
+        let win_icon = app_window_icon();
+        assert_eq!(win_icon.width, 64);
+        assert_eq!(win_icon.height, 64);
+        assert_eq!(win_icon.rgba.len(), 64 * 64 * 4);
+        // Verify red background pixel inside squircle (e.g. (12, 12)) and white clamp pixel (e.g. (20, 32))
+        let bg_off = (12 * 64 + 12) * 4;
+        assert!(
+            win_icon.rgba[bg_off] > 170
+                && win_icon.rgba[bg_off + 1] < 60
+                && win_icon.rgba[bg_off + 3] == 255,
+            "expected Hainbuch Red background pixel at (12,12), got {:?}",
+            &win_icon.rgba[bg_off..bg_off + 4]
+        );
+        let clamp_off = (16 * 64 + 32) * 4;
+        assert!(
+            win_icon.rgba[clamp_off] > 230
+                && win_icon.rgba[clamp_off + 1] > 230
+                && win_icon.rgba[clamp_off + 2] > 230
+                && win_icon.rgba[clamp_off + 3] == 255,
+            "expected pure White clamp pixel at (32,16), got {:?}",
+            &win_icon.rgba[clamp_off..clamp_off + 4]
+        );
     }
 
     #[test]

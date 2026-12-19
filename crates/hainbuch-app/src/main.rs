@@ -33,6 +33,7 @@ fn main() -> eframe::Result<()> {
                 "Hainbuch CAD {} - Parametric 3D Mechanical CAD",
                 env!("CARGO_PKG_VERSION")
             ))
+            .with_icon(ui::icons::app_window_icon())
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1024.0, 640.0]),
         renderer: eframe::Renderer::Wgpu,

@@ -3761,15 +3761,23 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
         .find(|f| f.is_planar && f.normal[1] > 0.9)
         .expect("top face")
         .id;
-    let first_eid = base_out.mesh.edges.first().expect("edge").id;
+    let vert_eid = base_out
+        .mesh
+        .edges
+        .iter()
+        .find(|e| (e.bbox_max[1] - e.bbox_min[1]).abs() > 20.0)
+        .expect("vertical side edge")
+        .id;
 
     // Deliberately create a Fillet with an invalid/broken edge ID (9999) and Shell with invalid face ID (9999)
+    // Use radius_mm = 4.0 > thickness_mm = 2.0 on an orthogonal vertical edge so inner offset r_inner = +2.0 mm > 0
+    // across OCCT 7.6 (Linux) and OCCT 7.8 (macOS/Windows).
     let fil_id = doc.push_feature(
         "BrokenFillet",
         FeatureKind::Fillet {
             edge_ids: vec![9999],
             edge_signatures: vec![],
-            radius_mm: 2.0,
+            radius_mm: 4.0,
             radius_end_mm: None,
         },
     );
@@ -3778,7 +3786,7 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
         FeatureKind::Shell {
             remove_face_ids: vec![9999],
             face_signatures: vec![],
-            thickness_mm: 2.5,
+            thickness_mm: 2.0,
             face_thickness_overrides: vec![],
         },
     );
@@ -3786,7 +3794,7 @@ fn tnp_repair_wizard_rebinds_broken_fillet_and_shell_cleanly() {
     assert!(broken_out.has_errors(), "Invalid IDs must produce errors");
 
     // Repair both via TNP repair wizard API
-    doc.repair_broken_reference(fil_id, &[], &[first_eid])
+    doc.repair_broken_reference(fil_id, &[], &[vert_eid])
         .expect("repair fillet");
     doc.repair_broken_reference(sh_id, &[top_fid], &[])
         .expect("repair shell");

@@ -627,11 +627,36 @@ fn mcp_cad_run_fem_schema_and_analysis_type_validation() {
         "tangent_modulus_ratio",
         "tangent_modulus_mpa",
         "num_load_steps",
+        "load_steps",
+        "max_newton_iters",
         "num_modes",
     ] {
         assert!(
             props.contains_key(key),
             "cad_run_fem inputSchema missing property '{key}'"
+        );
+    }
+    let fem_modes = props["analysis_type"]["enum"]
+        .as_array()
+        .expect("analysis_type enum");
+    assert!(
+        fem_modes.iter().any(|v| v.as_str() == Some("nlgeom")),
+        "cad_run_fem analysis_type enum must include 'nlgeom'"
+    );
+
+    let asm_tool = tools
+        .as_array()
+        .expect("tool_definitions array")
+        .iter()
+        .find(|t| t["name"] == "cad_assembly_run")
+        .expect("cad_assembly_run tool definition");
+    let asm_props = asm_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("cad_assembly_run properties object");
+    for key in ["run_nbody_contact", "lightweight", "use_disk_cache"] {
+        assert!(
+            asm_props.contains_key(key),
+            "cad_assembly_run inputSchema missing property '{key}'"
         );
     }
 

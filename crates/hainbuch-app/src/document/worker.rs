@@ -1,6 +1,8 @@
 //! Non-blocking background engineering worker thread for heavy FEM & Mesh Convergence computations.
 //! Keeps the desktop egui / wgpu UI running smoothly at 60+ FPS while Gmsh / PCG solves run.
 
+use crate::document::pdm::cleanup_pdm_temp_file;
+use crate::viewport::{compute_visual_3d_diff_with_solid, VisualDiffState};
 use hainbuch_core::drawing::{generate_drawing, DrawingDocument, DrawingOutput};
 use hainbuch_core::fem::{
     run_buckling_analysis, run_elastoplastic_analysis, run_fem_analysis, run_mesh_convergence,
@@ -13,6 +15,7 @@ use hainbuch_core::fem_physics::{
 };
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -63,6 +66,11 @@ pub enum BackgroundResult {
         doc_name: String,
         mesh_revision: u64,
         output: Box<DrawingOutput>,
+    },
+    Visual3dDiff {
+        doc_name: String,
+        mesh_revision: u64,
+        result: Result<VisualDiffState, String>,
     },
 }
 
@@ -446,6 +454,64 @@ impl BackgroundWorker {
         Ok(())
     }
 
+    /// Runs a 3D OCCT boolean revision diff off the UI thread and automatically removes any
+    /// private Git-PDM temporary checkout file once loaded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_visual_3d_diff(
+        &mut self,
+        current_doc: PartDocument,
+        mesh_revision: u64,
+        current_solid: &BrepSolid,
+        baseline_path: PathBuf,
+        baseline_label: String,
+        diff_revision: u64,
+        cleanup_temp_path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if self.is_busy() && self.active_label.as_deref() != Some("3D-Revisionsvergleich") {
+            if let Some(ref tp) = cleanup_temp_path {
+                cleanup_pdm_temp_file(tp);
+            }
+            return Err("Hintergrund-Berechnung laeuft bereits".into());
+        }
+        let solid_copy = match current_solid.deep_copy() {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ref tp) = cleanup_temp_path {
+                    cleanup_pdm_temp_file(tp);
+                }
+                return Err(e.to_string());
+            }
+        };
+        let doc_name = current_doc.name.clone();
+        let (job_gen, gen_arc) = self.next_generation();
+        let (tx, rx) = mpsc::channel();
+        self.active_label = Some("3D-Revisionsvergleich".into());
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = compute_visual_3d_diff_with_solid(
+                &current_doc,
+                Some(&solid_copy),
+                &baseline_path,
+                baseline_label,
+                diff_revision,
+            );
+            if let Some(ref tp) = cleanup_temp_path {
+                cleanup_pdm_temp_file(tp);
+            }
+            if gen_arc.load(Ordering::Acquire) == job_gen {
+                let _ = tx.send((
+                    job_gen,
+                    BackgroundResult::Visual3dDiff {
+                        doc_name,
+                        mesh_revision,
+                        result,
+                    },
+                ));
+            }
+        });
+        Ok(())
+    }
+
     /// Atomically invalidates any in-flight background worker generation so stale results are ignored.
     pub fn cancel_current(&mut self) {
         self.gen_counter.fetch_add(1, Ordering::AcqRel);
@@ -516,7 +582,8 @@ mod tests {
             )
             .expect("submit fresh drawing");
         let mut got = None;
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if let Some(res) = worker.poll_result() {
                 got = Some(res);
                 break;

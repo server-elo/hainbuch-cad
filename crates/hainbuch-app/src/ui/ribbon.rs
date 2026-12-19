@@ -276,6 +276,8 @@ pub fn draw_command_ribbon(
         .frame(menubar_frame)
         .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
+                crate::ui::icons::draw_hainbuch_brand_icon(ui, 19.0);
+                ui.add_space(3.0);
                 ui.label(
                     RichText::new(format!("HAINBUCH CAD {}", env!("CARGO_PKG_VERSION")))
                         .strong()

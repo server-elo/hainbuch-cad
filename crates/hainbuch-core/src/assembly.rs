@@ -24,9 +24,7 @@ const EXACT_CLEARANCE_RADIUS_MM: f64 = 50.0;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SolidCacheKey {
     EmbeddedPart {
-        h1: u64,
-        h2: u64,
-        len: usize,
+        sha256: String,
     },
     StepFile {
         path: PathBuf,
@@ -107,24 +105,21 @@ pub fn assembly_solid_cache_stats() -> (usize, u64, u64) {
     }
 }
 
-/// Deterministic 128-bit double-FNV1a hash over canonical byte slices (no random seed).
-fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for &b in bytes {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_mul(0x00000100000001b3);
-        h2 ^= (b as u64).wrapping_add(0x9e);
+fn u64_from_sha256_hex(hex: &str) -> u64 {
+    let prefix = if hex.len() >= 16 { &hex[..16] } else { hex };
+    let v = u64::from_str_radix(prefix, 16).unwrap_or(1);
+    if v == 0 {
+        1
+    } else {
+        v
     }
-    (h1, h2)
 }
 
-fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
-    // Hash strictly the geometry-determining state (including TNP face/edge bindings and using
-    // canonical map-sorted + NaN/Inf-preserving serialization) so identical parts with different
-    // document names or display materials share the B-Rep cache & GPU instancing batches, while
-    // distinct TNP bindings or non-finite parameters never collide.
+/// Computes a deterministic 256-bit SHA-256 content-addressed fingerprint over all
+/// geometry-determining fields of a `PartDocument` (features, global parameters,
+/// parameter bindings, rollback count, sorted `tnp_face_refs`, sorted `tnp_edge_refs`,
+/// and external `ImportedStep` file metadata).
+fn embedded_part_geometry_sha256(part: &PartDocument) -> String {
     let mut tnp_faces: Vec<(&crate::FeatureId, &Vec<crate::tnp::TnpFaceKey>)> =
         part.tnp_face_refs.iter().collect();
     tnp_faces.sort_by_key(|(fid, _)| **fid);
@@ -132,20 +127,24 @@ fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
         part.tnp_edge_refs.iter().collect();
     tnp_edges.sort_by_key(|(fid, _)| **fid);
 
-    let val = crate::cache::canonical_serde::to_canonical_value(&(
+    let mut canonical = String::with_capacity(512);
+    match crate::cache::canonical_serde::to_canonical_value(&(
         &part.features,
         &part.parameters,
         &part.parameter_bindings,
         part.rollback_count,
         tnp_faces,
         tnp_edges,
-    ))
-    .ok()?;
-    let mut canonical = String::with_capacity(512);
-    crate::cache::write_canonical_json(&val, &mut canonical);
+    )) {
+        Ok(val) => crate::cache::write_canonical_json(&val, &mut canonical),
+        Err(err) => canonical.push_str(&format!(
+            "__non_serializable:{err}:{:?}:{:?}",
+            part.name, part.features
+        )),
+    }
     let mut bytes = canonical.into_bytes();
     // Mix external file metadata for any unsuppressed ImportedStep features so modifying an
-    // external STEP file on disk immediately invalidates cached EmbeddedPart solids!
+    // external STEP file on disk immediately invalidates cached EmbeddedPart solids & meshes!
     for feat in &part.features {
         if feat.suppressed {
             continue;
@@ -170,11 +169,34 @@ fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
             }
         }
     }
-    let (h1, h2) = hash_bytes_128(&bytes);
+    crate::drawing::sha256_hex(&bytes)
+}
+
+fn step_file_geometry_sha256(path: &Path) -> String {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(b"STEP_FILE|");
+    bytes.extend_from_slice(canon.to_string_lossy().as_bytes());
+    if let Ok(meta) = std::fs::metadata(path) {
+        bytes.extend_from_slice(b"|META:");
+        bytes.extend_from_slice(&meta.len().to_le_bytes());
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        bytes.extend_from_slice(&secs.to_le_bytes());
+        bytes.extend_from_slice(&nanos.to_le_bytes());
+    } else {
+        bytes.extend_from_slice(b"|MISSING");
+    }
+    crate::drawing::sha256_hex(&bytes)
+}
+
+fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
     Some(SolidCacheKey::EmbeddedPart {
-        h1,
-        h2,
-        len: bytes.len(),
+        sha256: embedded_part_geometry_sha256(part),
     })
 }
 
@@ -3752,10 +3774,19 @@ impl AssemblyDocument {
         linear_deflection: f64,
         cache_dir: Option<&Path>,
     ) -> AssemblyBuildOutput {
-        let t0 = Instant::now();
         let dir = cache_dir
             .map(PathBuf::from)
             .unwrap_or_else(crate::disk_cache::default_disk_cache_dir);
+        self.solve_and_build_lightweight_inner(linear_deflection, &dir)
+            .output
+    }
+
+    fn solve_and_build_lightweight_inner(
+        &self,
+        linear_deflection: f64,
+        dir: &Path,
+    ) -> LwSolveInnerResult {
+        let t0 = Instant::now();
         let mut diagnostics = Vec::new();
         let mut working_asm_owned: Option<AssemblyDocument> = None;
         let in_context_resolved = if !self.in_context_links.is_empty() {
@@ -3781,140 +3812,335 @@ impl AssemblyDocument {
             mate_angular_residual_deg,
         } = self.solve_flattened_kinematics(&flattened, &mut diagnostics);
 
+        #[derive(Clone)]
+        struct LwBuiltComp {
+            id: ComponentId,
+            root_comp_id: ComponentId,
+            is_pattern_instance: bool,
+            name: String,
+            bom_name: String,
+            part_number: String,
+            material_name: String,
+            color: [f32; 3],
+            display_translation: [f64; 3],
+            assembled_translation: [f64; 3],
+            rotation_deg: [f64; 3],
+            mass_grams: f64,
+            volume_mm3: f64,
+            center_of_mass: [f64; 3],
+            bbox_min: [f64; 3],
+            bbox_max: [f64; 3],
+            sub_bom: Option<Vec<BomItem>>,
+            geometry_key: u64,
+            local_mesh: Option<std::sync::Arc<RenderMesh>>,
+            world_mesh: RenderMesh,
+        }
+
         let mut disk_hits = 0usize;
         let mut disk_misses = 0usize;
-        let mut render_components: Vec<ComponentRenderData> = Vec::new();
-        let mut comp_world_cogs: HashMap<ComponentId, [f64; 3]> = HashMap::new();
-        let mut comp_mat_names: HashMap<ComponentId, String> = HashMap::new();
-        let mut bom_map: HashMap<(String, String), BomItem> = HashMap::new();
-        let mut total_mass_grams = 0.0_f64;
-        let mut weighted_cog = [0.0_f64; 3];
+        let mut built: Vec<LwBuiltComp> = Vec::new();
+        let active_count = solved_comps.len();
+        let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
 
-        for comp in solved_comps {
-            let (fp_str, geom_key, density_g_cm3, mat_name) = match comp.source {
+        for (ord, comp) in solved_comps.iter().enumerate() {
+            let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
+            let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
+            let is_exploded = exp_f > 1e-4 && !comp.fixed;
+            let display_t = if is_exploded {
+                let sign = if solved_t[1] >= 0.0 { 1.0 } else { -1.0 };
+                let rank = if active_count > 1 {
+                    (ord as f64) * 28.0
+                } else {
+                    0.0
+                };
+                [
+                    solved_t[0],
+                    solved_t[1] + sign * exp_f * (22.0 + rank),
+                    solved_t[2],
+                ]
+            } else {
+                solved_t
+            };
+
+            match comp.source {
                 ComponentSource::EmbeddedPart(part) => {
-                    let k = embedded_part_cache_key(part);
-                    let gk = k
-                        .as_ref()
-                        .map(hash_solid_cache_key)
-                        .unwrap_or(comp.id as u64);
-                    let fp = k
-                        .map(|sk| format!("emb:{sk:?}"))
-                        .unwrap_or_else(|| format!("emb_id:{}", comp.id));
-                    (
-                        fp,
-                        gk,
-                        part.material.density_g_cm3(),
-                        part.material.name().to_string(),
-                    )
+                    let sha = embedded_part_geometry_sha256(part);
+                    let fp_str = format!("emb_sha256:{sha}");
+                    let geom_key = u64_from_sha256_hex(&sha);
+                    let density_g_cm3 = part.material.density_g_cm3();
+                    let mat_name = part.material.name().to_string();
+
+                    let (local_mesh, mp) = if let Some(hit) =
+                        crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
+                    {
+                        disk_hits += 1;
+                        (std::sync::Arc::new(hit.mesh), hit.mass_props)
+                    } else {
+                        disk_misses += 1;
+                        let part_out = part.rebuild(linear_deflection);
+                        for d in &part_out.diagnostics {
+                            diagnostics.push(format!("{}: {}", comp.display_name, d.message));
+                        }
+                        let cacheable = !part_out.has_errors()
+                            && part_out.solid.is_some()
+                            && !part_out.mesh.positions.is_empty();
+                        if part_out.solid.is_none() || part_out.mesh.positions.is_empty() {
+                            continue;
+                        }
+                        if cacheable {
+                            let _ = crate::disk_cache::store_cached_mesh_entry(
+                                dir,
+                                &fp_str,
+                                linear_deflection,
+                                part_out.mass_props,
+                                &part_out.mesh,
+                            );
+                        }
+                        (std::sync::Arc::new(part_out.mesh), part_out.mass_props)
+                    };
+
+                    let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
+                    let world_mesh = transform_render_mesh_pose(&local_mesh, display_t, solved_r);
+                    let world_cog = v3_add(
+                        solved_t,
+                        Quat::from_euler_xyz_deg(solved_r).rot_vec(mp.center_of_mass),
+                    );
+                    let (w_min, w_max) =
+                        transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+
+                    built.push(LwBuiltComp {
+                        id: comp.id,
+                        root_comp_id: comp.root_comp_id,
+                        is_pattern_instance: false,
+                        name: comp.display_name.clone(),
+                        bom_name: comp.bom_name.clone(),
+                        part_number: comp.part_number.clone(),
+                        material_name: mat_name,
+                        color: comp.color,
+                        display_translation: display_t,
+                        assembled_translation: solved_t,
+                        rotation_deg: solved_r,
+                        mass_grams: mass_g,
+                        volume_mm3: mp.volume_mm3,
+                        center_of_mass: world_cog,
+                        bbox_min: w_min,
+                        bbox_max: w_max,
+                        sub_bom: None,
+                        geometry_key: geom_key,
+                        local_mesh: Some(local_mesh),
+                        world_mesh,
+                    });
                 }
                 ComponentSource::StepFile { path } => {
                     let mat = comp.material.unwrap_or(MaterialKind::AlloySteel42CrMo4);
-                    let k = step_file_cache_key(path);
-                    let gk = k
-                        .as_ref()
-                        .map(hash_solid_cache_key)
-                        .unwrap_or(comp.id as u64);
-                    let fp = k
-                        .map(|sk| format!("step:{sk:?}"))
-                        .unwrap_or_else(|| format!("step_path:{}", path.display()));
-                    (fp, gk, mat.density_g_cm3(), mat.name().to_string())
+                    let sha = step_file_geometry_sha256(path);
+                    let fp_str = format!("step_sha256:{sha}");
+                    let geom_key = u64_from_sha256_hex(&sha);
+                    let density_g_cm3 = mat.density_g_cm3();
+                    let mat_name = mat.name().to_string();
+
+                    let (local_mesh, mp) = if let Some(hit) =
+                        crate::disk_cache::load_cached_mesh_entry(dir, &fp_str, linear_deflection)
+                    {
+                        disk_hits += 1;
+                        (std::sync::Arc::new(hit.mesh), hit.mass_props)
+                    } else {
+                        disk_misses += 1;
+                        match crate::import_cad_file(path) {
+                            Ok(s) => {
+                                let mp = s.mass_properties();
+                                let m = s.tessellate(linear_deflection, 0.25);
+                                if m.positions.is_empty() {
+                                    continue;
+                                }
+                                let _ = crate::disk_cache::store_cached_mesh_entry(
+                                    dir,
+                                    &fp_str,
+                                    linear_deflection,
+                                    mp,
+                                    &m,
+                                );
+                                (std::sync::Arc::new(m), mp)
+                            }
+                            Err(e) => {
+                                diagnostics
+                                    .push(format!("{}: STEP-Fehler ({e})", comp.display_name));
+                                continue;
+                            }
+                        }
+                    };
+
+                    let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
+                    let world_mesh = transform_render_mesh_pose(&local_mesh, display_t, solved_r);
+                    let world_cog = v3_add(
+                        solved_t,
+                        Quat::from_euler_xyz_deg(solved_r).rot_vec(mp.center_of_mass),
+                    );
+                    let (w_min, w_max) =
+                        transform_aabb(mp.bbox_min, mp.bbox_max, solved_t, solved_r);
+
+                    built.push(LwBuiltComp {
+                        id: comp.id,
+                        root_comp_id: comp.root_comp_id,
+                        is_pattern_instance: false,
+                        name: comp.display_name.clone(),
+                        bom_name: comp.bom_name.clone(),
+                        part_number: comp.part_number.clone(),
+                        material_name: mat_name,
+                        color: comp.color,
+                        display_translation: display_t,
+                        assembled_translation: solved_t,
+                        rotation_deg: solved_r,
+                        mass_grams: mass_g,
+                        volume_mm3: mp.volume_mm3,
+                        center_of_mass: world_cog,
+                        bbox_min: w_min,
+                        bbox_max: w_max,
+                        sub_bom: None,
+                        geometry_key: geom_key,
+                        local_mesh: Some(local_mesh),
+                        world_mesh,
+                    });
                 }
-                ComponentSource::SubAssembly(_) => continue,
-            };
-
-            let (local_mesh, mp) = if let Some(hit) =
-                crate::disk_cache::load_cached_mesh_entry(&dir, &fp_str, linear_deflection)
-            {
-                disk_hits += 1;
-                (std::sync::Arc::new(hit.mesh), hit.mass_props)
-            } else {
-                disk_misses += 1;
-                let (mesh, mp) = match comp.source {
-                    ComponentSource::EmbeddedPart(part) => {
-                        let out = part.rebuild(linear_deflection);
-                        (out.mesh, out.mass_props)
+                ComponentSource::SubAssembly(sub) => {
+                    let sub_res = if sub.exploded_factor.abs() > 1e-4 {
+                        let mut sub_unexploded = (**sub).clone();
+                        sub_unexploded.exploded_factor = 0.0;
+                        sub_unexploded.solve_and_build_lightweight_inner(linear_deflection, dir)
+                    } else {
+                        sub.solve_and_build_lightweight_inner(linear_deflection, dir)
+                    };
+                    let sub_out = sub_res.output;
+                    disk_hits += sub_res.disk_hits;
+                    disk_misses += sub_res.disk_misses;
+                    for d in sub_out.diagnostics {
+                        if !d.starts_with("Lightweight LDR-Cache:") {
+                            diagnostics.push(format!("{} > {}", comp.display_name, d));
+                        }
                     }
-                    ComponentSource::StepFile { path } => match crate::import_cad_file(path) {
-                        Ok(s) => {
-                            let mp = s.mass_properties();
-                            let m = s.tessellate(linear_deflection, 0.35);
-                            (m, mp)
-                        }
-                        Err(e) => {
-                            diagnostics.push(format!("{}: STEP-Fehler ({e})", comp.display_name));
-                            continue;
-                        }
-                    },
-                    ComponentSource::SubAssembly(_) => continue,
-                };
-                let _ = crate::disk_cache::store_cached_mesh_entry(
-                    &dir,
-                    &fp_str,
-                    linear_deflection,
-                    mp,
-                    &mesh,
-                );
-                (std::sync::Arc::new(mesh), mp)
-            };
+                    if sub_out.components.is_empty() {
+                        continue;
+                    }
 
-            let solved_t = *pos.get(&comp.id).unwrap_or(&comp.translation_mm);
-            let solved_r = *rot.get(&comp.id).unwrap_or(&comp.rotation_deg);
-            let mass_g = (mp.volume_mm3 / 1000.0) * density_g_cm3;
-            let world_mesh = transform_render_mesh_pose(&local_mesh, solved_t, solved_r);
-            let world_cog = v3_add(
-                solved_t,
-                Quat::from_euler_xyz_deg(solved_r).rot_vec(mp.center_of_mass),
-            );
-            total_mass_grams += mass_g;
-            for k in 0..3 {
-                weighted_cog[k] += world_cog[k] * mass_g;
+                    let merged_local = merge_component_meshes(&sub_out.components);
+                    let local_mesh_arc = std::sync::Arc::new(merged_local);
+                    let mut sub_sig = String::from("SUBASM");
+                    for sc in &sub_out.components {
+                        sub_sig.push_str(&format!(
+                            "|{}:{:.6},{:.6},{:.6}:{:.6},{:.6},{:.6}",
+                            sc.geometry_key,
+                            sc.translation_mm[0],
+                            sc.translation_mm[1],
+                            sc.translation_mm[2],
+                            sc.rotation_deg[0],
+                            sc.rotation_deg[1],
+                            sc.rotation_deg[2]
+                        ));
+                    }
+                    let geom_key =
+                        u64_from_sha256_hex(&crate::drawing::sha256_hex(sub_sig.as_bytes()));
+
+                    let bom_vol_mm3: f64 = sub_out
+                        .bom
+                        .iter()
+                        .map(|b| b.volume_cm3 * (b.quantity as f64) * 1000.0)
+                        .sum();
+                    let sub_vol_mm3 = if bom_vol_mm3 > 0.0 {
+                        bom_vol_mm3
+                    } else {
+                        sub_out.components.iter().map(|c| c.volume_mm3).sum()
+                    };
+                    let world_cog = if sub_out.total_mass_grams > 1e-6 {
+                        v3_add(
+                            solved_t,
+                            Quat::from_euler_xyz_deg(solved_r)
+                                .rot_vec(sub_out.center_of_gravity_mm),
+                        )
+                    } else {
+                        solved_t
+                    };
+                    let (w_min, w_max) =
+                        transform_aabb(sub_res.bbox_min, sub_res.bbox_max, solved_t, solved_r);
+                    let world_mesh =
+                        transform_render_mesh_pose(&local_mesh_arc, display_t, solved_r);
+
+                    built.push(LwBuiltComp {
+                        id: comp.id,
+                        root_comp_id: comp.root_comp_id,
+                        is_pattern_instance: false,
+                        name: comp.display_name.clone(),
+                        bom_name: comp.bom_name.clone(),
+                        part_number: comp.part_number.clone(),
+                        material_name: MaterialKind::AlloySteel42CrMo4.name().to_string(),
+                        color: comp.color,
+                        display_translation: display_t,
+                        assembled_translation: solved_t,
+                        rotation_deg: solved_r,
+                        mass_grams: sub_out.total_mass_grams,
+                        volume_mm3: sub_vol_mm3,
+                        center_of_mass: world_cog,
+                        bbox_min: w_min,
+                        bbox_max: w_max,
+                        sub_bom: Some(sub_out.bom),
+                        geometry_key: geom_key,
+                        local_mesh: Some(local_mesh_arc),
+                        world_mesh,
+                    });
+                }
             }
-            comp_world_cogs.insert(comp.id, world_cog);
-            comp_mat_names.insert(comp.id, mat_name.clone());
-            let entry = bom_map
-                .entry((comp.part_number.to_string(), comp.display_name.to_string()))
-                .or_insert_with(|| BomItem {
-                    item_no: 0,
-                    part_number: comp.part_number.to_string(),
-                    name: comp.display_name.to_string(),
-                    material: mat_name,
-                    quantity: 0,
-                    unit_mass_grams: mass_g,
-                    total_mass_grams: 0.0,
-                    volume_cm3: mp.volume_mm3 / 1000.0,
-                });
-            entry.quantity += 1;
-            entry.total_mass_grams += mass_g;
-
-            render_components.push(ComponentRenderData {
-                id: comp.id,
-                name: comp.display_name.to_string(),
-                part_number: comp.part_number.to_string(),
-                mesh: world_mesh,
-                local_mesh: Some(local_mesh),
-                geometry_key: geom_key,
-                color: comp.color,
-                translation_mm: solved_t,
-                rotation_deg: solved_r,
-                mass_grams: mass_g,
-                volume_mm3: mp.volume_mm3,
-                interferes: false,
-            });
         }
 
-        // Fast GPU-instanced pattern expansion without OCCT solid copies
-        let mut next_id = render_components
+        // Fast GPU-instanced pattern expansion (Linear, Circular, Mirror) including propagated patterns
+        let mut next_pattern_comp_id: ComponentId = built
             .iter()
-            .map(|c| c.id)
+            .map(|b| b.id)
+            .chain(active_asm.components.iter().map(|c| c.id))
             .max()
             .unwrap_or(0)
-            .saturating_add(1000);
-        for pat in &active_asm.patterns {
+            .saturating_add(1);
+
+        let all_patterns: Vec<AssemblyPattern> = active_asm
+            .patterns
+            .iter()
+            .cloned()
+            .chain(
+                flattened.propagated_patterns.into_iter().map(
+                    |(pat, anchor_info)| match anchor_info {
+                        Some((anc_id, init_pose)) => {
+                            let solved_pose = Pose3D {
+                                t: *pos.get(&anc_id).unwrap_or(&init_pose.t),
+                                q: rot
+                                    .get(&anc_id)
+                                    .map(|r| Quat::from_euler_xyz_deg(*r))
+                                    .unwrap_or(init_pose.q),
+                            };
+                            let dq = solved_pose.q.mul(init_pose.q.conjugate()).normalized();
+                            let dt = v3_sub(solved_pose.t, dq.rot_vec(init_pose.t));
+                            transform_pattern_world(&pat, Pose3D { t: dt, q: dq })
+                        }
+                        None => pat,
+                    },
+                ),
+            )
+            .collect();
+
+        for pat in &all_patterns {
+            let src_id = pat.source_component_id();
+            let src_indices: Vec<usize> = built
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    !b.is_pattern_instance && (b.id == src_id || b.root_comp_id == src_id)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if src_indices.is_empty() {
+                continue;
+            }
+
             match pat {
                 AssemblyPattern::Linear {
                     name,
-                    source_component_id,
                     dir_1,
                     count_1,
                     step_1_mm,
@@ -3923,73 +4149,90 @@ impl AssemblyDocument {
                     step_2_mm,
                     ..
                 } => {
-                    let Some(src) = render_components
-                        .iter()
-                        .find(|c| c.id == *source_component_id)
-                        .cloned()
-                    else {
+                    if !step_1_mm.is_finite()
+                        || !step_2_mm.is_finite()
+                        || !dir_1.iter().all(|v| v.is_finite())
+                        || !dir_2.iter().all(|v| v.is_finite())
+                        || v3_dot(*dir_1, *dir_1) <= 1e-12
+                        || (*count_2 > 1 && v3_dot(*dir_2, *dir_2) <= 1e-12)
+                    {
+                        diagnostics.push(format!(
+                            "Lineares Muster '{name}': ungültige Richtung oder Abstand – übersprungen."
+                        ));
                         continue;
-                    };
-                    let src_cog = comp_world_cogs
-                        .get(&src.id)
-                        .copied()
-                        .unwrap_or(src.translation_mm);
-                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
+                    }
+                    let c1 = (*count_1).clamp(1, 128);
+                    let c2 = (*count_2).clamp(1, 128);
+                    if c1.saturating_mul(c2) > 128 {
+                        diagnostics.push(format!(
+                            "Lineares Muster '{name}': Instanzanzahl ({c1} × {c2}) überschreitet Limit 128 – übersprungen."
+                        ));
+                        continue;
+                    }
                     let d1 = v3_norm(*dir_1);
-                    let d2 = v3_norm(*dir_2);
-                    let c1 = (*count_1).clamp(1, 50);
-                    let c2 = (*count_2).clamp(1, 50);
-                    let mut inst = 1usize;
+                    let d2 = if c2 > 1 { v3_norm(*dir_2) } else { [0.0; 3] };
+                    let mut inst_num = 1usize;
+                    let mut appended: Vec<LwBuiltComp> = Vec::new();
                     for i2 in 0..c2 {
                         for i1 in 0..c1 {
                             if i1 == 0 && i2 == 0 {
                                 continue;
                             }
-                            inst += 1;
-                            let off = [
-                                d1[0] * (i1 as f64) * (*step_1_mm)
-                                    + d2[0] * (i2 as f64) * (*step_2_mm),
-                                d1[1] * (i1 as f64) * (*step_1_mm)
-                                    + d2[1] * (i2 as f64) * (*step_2_mm),
-                                d1[2] * (i1 as f64) * (*step_1_mm)
-                                    + d2[2] * (i2 as f64) * (*step_2_mm),
+                            inst_num += 1;
+                            let s1 = (i1 as f64) * (*step_1_mm);
+                            let s2 = (i2 as f64) * (*step_2_mm);
+                            let offset = [
+                                d1[0] * s1 + d2[0] * s2,
+                                d1[1] * s1 + d2[1] * s2,
+                                d1[2] * s1 + d2[2] * s2,
                             ];
-                            let new_t = v3_add(src.translation_mm, off);
-                            let inst_cog = v3_add(src_cog, off);
-                            let mut cloned = src.clone();
-                            cloned.id = next_id;
-                            next_id = next_id.saturating_add(1);
-                            cloned.name = format!("{} [{} #{}]", src.name, name, inst);
-                            cloned.translation_mm = new_t;
-                            if let Some(ref lm) = cloned.local_mesh {
-                                cloned.mesh =
-                                    transform_render_mesh_pose(lm, new_t, cloned.rotation_deg);
-                            }
-                            total_mass_grams += cloned.mass_grams;
-                            for k in 0..3 {
-                                weighted_cog[k] += inst_cog[k] * cloned.mass_grams;
-                            }
-                            let entry = bom_map
-                                .entry((src.part_number.clone(), src.name.clone()))
-                                .or_insert_with(|| BomItem {
-                                    item_no: 0,
+                            for &si in &src_indices {
+                                let src = &built[si];
+                                let id = next_pattern_comp_id;
+                                next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                                let new_display_t = v3_add(src.display_translation, offset);
+                                let new_assembled_t = v3_add(src.assembled_translation, offset);
+                                let world_mesh = match &src.local_mesh {
+                                    Some(lm) => transform_render_mesh_pose(
+                                        lm,
+                                        new_display_t,
+                                        src.rotation_deg,
+                                    ),
+                                    None => transform_render_mesh_pose(
+                                        &src.world_mesh,
+                                        offset,
+                                        [0.0; 3],
+                                    ),
+                                };
+                                appended.push(LwBuiltComp {
+                                    id,
+                                    root_comp_id: src.root_comp_id,
+                                    is_pattern_instance: true,
+                                    name: format!("{} [{} #{}]", src.name, name, inst_num),
+                                    bom_name: src.bom_name.clone(),
                                     part_number: src.part_number.clone(),
-                                    name: src.name.clone(),
-                                    material: src_mat.clone(),
-                                    quantity: 0,
-                                    unit_mass_grams: src.mass_grams,
-                                    total_mass_grams: 0.0,
-                                    volume_cm3: src.volume_mm3 / 1000.0,
+                                    material_name: src.material_name.clone(),
+                                    color: src.color,
+                                    display_translation: new_display_t,
+                                    assembled_translation: new_assembled_t,
+                                    rotation_deg: src.rotation_deg,
+                                    mass_grams: src.mass_grams,
+                                    volume_mm3: src.volume_mm3,
+                                    center_of_mass: v3_add(src.center_of_mass, offset),
+                                    bbox_min: v3_add(src.bbox_min, offset),
+                                    bbox_max: v3_add(src.bbox_max, offset),
+                                    sub_bom: src.sub_bom.clone(),
+                                    geometry_key: src.geometry_key,
+                                    local_mesh: src.local_mesh.clone(),
+                                    world_mesh,
                                 });
-                            entry.quantity += 1;
-                            entry.total_mass_grams += cloned.mass_grams;
-                            render_components.push(cloned);
+                            }
                         }
                     }
+                    built.extend(appended);
                 }
                 AssemblyPattern::Circular {
                     name,
-                    source_component_id,
                     axis_origin,
                     axis_dir,
                     count,
@@ -4002,75 +4245,82 @@ impl AssemblyDocument {
                         || !total_angle_deg.is_finite()
                         || total_angle_deg.abs() > 360.0
                     {
+                        diagnostics.push(format!(
+                            "Kreismuster '{name}': ungültige Drehachse oder Gesamtwinkel – übersprungen."
+                        ));
                         continue;
                     }
-                    let Some(src) = render_components
-                        .iter()
-                        .find(|c| c.id == *source_component_id)
-                        .cloned()
-                    else {
+                    let cnt = (*count).clamp(1, 128);
+                    if cnt <= 1 {
                         continue;
-                    };
-                    let src_cog = comp_world_cogs
-                        .get(&src.id)
-                        .copied()
-                        .unwrap_or(src.translation_mm);
-                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
+                    }
                     let ax = v3_norm(*axis_dir);
-                    let n = (*count).clamp(1, 64);
-                    if n <= 1 {
-                        continue;
-                    }
                     let denom = if (total_angle_deg.abs() - 360.0).abs() > 1e-4 {
-                        (n - 1) as f64
+                        (cnt - 1) as f64
                     } else {
-                        n as f64
+                        cnt as f64
                     };
                     let step_rad = total_angle_deg.to_radians() / denom;
-                    for i in 1..n {
+                    let mut appended: Vec<LwBuiltComp> = Vec::new();
+                    for i in 1..cnt {
                         let theta = step_rad * (i as f64);
                         let q_rot =
                             Quat::from_rotvec([ax[0] * theta, ax[1] * theta, ax[2] * theta]);
                         let delta_t = v3_sub(*axis_origin, q_rot.rot_vec(*axis_origin));
-                        let new_t = v3_add(delta_t, q_rot.rot_vec(src.translation_mm));
-                        let new_rot = q_rot
-                            .mul(Quat::from_euler_xyz_deg(src.rotation_deg))
-                            .normalized()
-                            .to_euler_xyz_deg();
-                        let inst_cog = v3_add(delta_t, q_rot.rot_vec(src_cog));
-                        let mut cloned = src.clone();
-                        cloned.id = next_id;
-                        next_id = next_id.saturating_add(1);
-                        cloned.name = format!("{} [{} #{}]", src.name, name, i + 1);
-                        cloned.translation_mm = new_t;
-                        cloned.rotation_deg = new_rot;
-                        if let Some(ref lm) = cloned.local_mesh {
-                            cloned.mesh = transform_render_mesh_pose(lm, new_t, new_rot);
-                        }
-                        total_mass_grams += cloned.mass_grams;
-                        for k in 0..3 {
-                            weighted_cog[k] += inst_cog[k] * cloned.mass_grams;
-                        }
-                        let entry = bom_map
-                            .entry((src.part_number.clone(), src.name.clone()))
-                            .or_insert_with(|| BomItem {
-                                item_no: 0,
+                        let delta_euler = q_rot.to_euler_xyz_deg();
+                        for &si in &src_indices {
+                            let src = &built[si];
+                            let id = next_pattern_comp_id;
+                            next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                            let inst_display_t =
+                                v3_add(delta_t, q_rot.rot_vec(src.display_translation));
+                            let inst_assembled_t =
+                                v3_add(delta_t, q_rot.rot_vec(src.assembled_translation));
+                            let inst_rot = q_rot
+                                .mul(Quat::from_euler_xyz_deg(src.rotation_deg))
+                                .normalized()
+                                .to_euler_xyz_deg();
+                            let inst_cog = v3_add(delta_t, q_rot.rot_vec(src.center_of_mass));
+                            let (w_min, w_max) =
+                                transform_aabb(src.bbox_min, src.bbox_max, delta_t, delta_euler);
+                            let world_mesh = match &src.local_mesh {
+                                Some(lm) => {
+                                    transform_render_mesh_pose(lm, inst_display_t, inst_rot)
+                                }
+                                None => transform_render_mesh_pose(
+                                    &src.world_mesh,
+                                    delta_t,
+                                    delta_euler,
+                                ),
+                            };
+                            appended.push(LwBuiltComp {
+                                id,
+                                root_comp_id: src.root_comp_id,
+                                is_pattern_instance: true,
+                                name: format!("{} [{} #{}]", src.name, name, i + 1),
+                                bom_name: src.bom_name.clone(),
                                 part_number: src.part_number.clone(),
-                                name: src.name.clone(),
-                                material: src_mat.clone(),
-                                quantity: 0,
-                                unit_mass_grams: src.mass_grams,
-                                total_mass_grams: 0.0,
-                                volume_cm3: src.volume_mm3 / 1000.0,
+                                material_name: src.material_name.clone(),
+                                color: src.color,
+                                display_translation: inst_display_t,
+                                assembled_translation: inst_assembled_t,
+                                rotation_deg: inst_rot,
+                                mass_grams: src.mass_grams,
+                                volume_mm3: src.volume_mm3,
+                                center_of_mass: inst_cog,
+                                bbox_min: w_min,
+                                bbox_max: w_max,
+                                sub_bom: src.sub_bom.clone(),
+                                geometry_key: src.geometry_key,
+                                local_mesh: src.local_mesh.clone(),
+                                world_mesh,
                             });
-                        entry.quantity += 1;
-                        entry.total_mass_grams += cloned.mass_grams;
-                        render_components.push(cloned);
+                        }
                     }
+                    built.extend(appended);
                 }
                 AssemblyPattern::Mirror {
                     name,
-                    source_component_id,
                     plane_origin,
                     plane_normal,
                     ..
@@ -4079,56 +4329,122 @@ impl AssemblyDocument {
                         || !plane_normal.iter().all(|v| v.is_finite())
                         || v3_dot(*plane_normal, *plane_normal) <= 1e-12
                     {
+                        diagnostics.push(format!(
+                            "Spiegelmuster '{name}': ungültige Spiegelebene – übersprungen."
+                        ));
                         continue;
                     }
-                    let Some(src) = render_components
-                        .iter()
-                        .find(|c| c.id == *source_component_id)
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    let src_cog = comp_world_cogs
-                        .get(&src.id)
-                        .copied()
-                        .unwrap_or(src.translation_mm);
-                    let src_mat = comp_mat_names.get(&src.id).cloned().unwrap_or_default();
                     let n = v3_norm(*plane_normal);
-                    let mir_t = reflect_point(src.translation_mm, *plane_origin, n);
-                    let mir_cog = reflect_point(src_cog, *plane_origin, n);
-                    let mir_mesh = reflect_render_mesh(&src.mesh, *plane_origin, n);
-                    let mut cloned = src.clone();
-                    cloned.id = next_id;
-                    next_id = next_id.saturating_add(1);
-                    cloned.name = format!("{} [{} Spiegel]", src.name, name);
-                    cloned.translation_mm = mir_t;
-                    cloned.local_mesh = None;
-                    cloned.geometry_key = 0;
-                    cloned.mesh = mir_mesh;
-                    total_mass_grams += cloned.mass_grams;
-                    for k in 0..3 {
-                        weighted_cog[k] += mir_cog[k] * cloned.mass_grams;
-                    }
-                    let entry = bom_map
-                        .entry((src.part_number.clone(), src.name.clone()))
-                        .or_insert_with(|| BomItem {
-                            item_no: 0,
+                    let mut appended: Vec<LwBuiltComp> = Vec::new();
+                    for &si in &src_indices {
+                        let src = &built[si];
+                        let id = next_pattern_comp_id;
+                        next_pattern_comp_id = next_pattern_comp_id.saturating_add(1);
+                        let mir_display_t =
+                            reflect_point(src.display_translation, *plane_origin, n);
+                        let mir_assembled_t =
+                            reflect_point(src.assembled_translation, *plane_origin, n);
+                        let mir_cog = reflect_point(src.center_of_mass, *plane_origin, n);
+                        let mir_mesh = reflect_render_mesh(&src.world_mesh, *plane_origin, n);
+                        let (w_min, w_max) =
+                            reflect_aabb(src.bbox_min, src.bbox_max, *plane_origin, n);
+                        appended.push(LwBuiltComp {
+                            id,
+                            root_comp_id: src.root_comp_id,
+                            is_pattern_instance: true,
+                            name: format!("{} [{}]", src.name, name),
+                            bom_name: src.bom_name.clone(),
                             part_number: src.part_number.clone(),
-                            name: src.name.clone(),
-                            material: src_mat,
-                            quantity: 0,
-                            unit_mass_grams: src.mass_grams,
-                            total_mass_grams: 0.0,
-                            volume_cm3: src.volume_mm3 / 1000.0,
+                            material_name: src.material_name.clone(),
+                            color: src.color,
+                            display_translation: mir_display_t,
+                            assembled_translation: mir_assembled_t,
+                            rotation_deg: src.rotation_deg,
+                            mass_grams: src.mass_grams,
+                            volume_mm3: src.volume_mm3,
+                            center_of_mass: mir_cog,
+                            bbox_min: w_min,
+                            bbox_max: w_max,
+                            sub_bom: src.sub_bom.clone(),
+                            geometry_key: (id as u64) ^ 0x9E37_79B9_7F4A_7C15,
+                            local_mesh: None,
+                            world_mesh: mir_mesh,
                         });
-                    entry.quantity += 1;
-                    entry.total_mass_grams += cloned.mass_grams;
-                    render_components.push(cloned);
+                    }
+                    built.extend(appended);
                 }
             }
         }
 
-        let center_of_gravity_mm = if total_mass_grams > 1e-9 {
+        let mut total_mass_grams = 0.0_f64;
+        let mut weighted_cog = [0.0_f64; 3];
+        let mut asm_bbox_min = [f64::INFINITY; 3];
+        let mut asm_bbox_max = [f64::NEG_INFINITY; 3];
+        let mut bom_order: Vec<(String, String, String)> = Vec::new();
+        let mut bom_map: HashMap<(String, String, String), (usize, f64, f64)> = HashMap::new();
+        let mut render_components: Vec<ComponentRenderData> = Vec::with_capacity(built.len());
+
+        for b in built {
+            total_mass_grams += b.mass_grams;
+            for k in 0..3 {
+                weighted_cog[k] += b.center_of_mass[k] * b.mass_grams;
+                asm_bbox_min[k] = asm_bbox_min[k].min(b.bbox_min[k]);
+                asm_bbox_max[k] = asm_bbox_max[k].max(b.bbox_max[k]);
+            }
+
+            if let Some(ref sub_items) = b.sub_bom {
+                for item in sub_items {
+                    let key = (
+                        item.part_number.clone(),
+                        item.name.clone(),
+                        item.material.clone(),
+                    );
+                    if !bom_map.contains_key(&key) {
+                        bom_order.push(key.clone());
+                    }
+                    let entry =
+                        bom_map
+                            .entry(key)
+                            .or_insert((0, item.unit_mass_grams, item.volume_cm3));
+                    entry.0 += item.quantity;
+                }
+            } else {
+                let key = (
+                    b.part_number.clone(),
+                    b.bom_name.clone(),
+                    b.material_name.clone(),
+                );
+                if !bom_map.contains_key(&key) {
+                    bom_order.push(key.clone());
+                }
+                let entry = bom_map
+                    .entry(key)
+                    .or_insert((0, b.mass_grams, b.volume_mm3 / 1000.0));
+                entry.0 += 1;
+            }
+
+            render_components.push(ComponentRenderData {
+                id: b.id,
+                name: b.name,
+                part_number: b.part_number,
+                mesh: b.world_mesh,
+                local_mesh: b.local_mesh,
+                geometry_key: b.geometry_key,
+                color: b.color,
+                translation_mm: b.display_translation,
+                rotation_deg: b.rotation_deg,
+                mass_grams: b.mass_grams,
+                volume_mm3: b.volume_mm3,
+                interferes: false,
+            });
+        }
+
+        if !asm_bbox_min[0].is_finite() {
+            asm_bbox_min = [0.0; 3];
+            asm_bbox_max = [0.0; 3];
+        }
+
+        let center_of_gravity_mm = if total_mass_grams > 1e-6 {
             [
                 weighted_cog[0] / total_mass_grams,
                 weighted_cog[1] / total_mass_grams,
@@ -4137,44 +4453,178 @@ impl AssemblyDocument {
         } else {
             [0.0; 3]
         };
-        let mut bom: Vec<BomItem> = bom_map.into_values().collect();
-        bom.sort_by(|a, b| a.part_number.cmp(&b.part_number));
-        for (i, item) in bom.iter_mut().enumerate() {
-            item.item_no = i + 1;
-        }
+        let bom: Vec<BomItem> = bom_order
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let (qty, unit_m, vol_cm3) = bom_map[&key];
+                BomItem {
+                    item_no: i + 1,
+                    part_number: key.0,
+                    name: key.1,
+                    material: key.2,
+                    quantity: qty,
+                    unit_mass_grams: unit_m,
+                    total_mass_grams: unit_m * (qty as f64),
+                    volume_cm3: vol_cm3,
+                }
+            })
+            .collect();
+
         diagnostics.push(format!(
-            "Lightweight LDR-Cache: {disk_hits} Disk-Hits / {disk_misses} Misses ({} Instanzen)",
-            render_components.len()
+            "Lightweight LDR-Cache: {disk_hits} Disk-Hits / {disk_misses} Misses ({} Instanzen, BBox [{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}] mm)",
+            render_components.len(),
+            asm_bbox_min[0],
+            asm_bbox_min[1],
+            asm_bbox_min[2],
+            asm_bbox_max[0],
+            asm_bbox_max[1],
+            asm_bbox_max[2],
         ));
 
-        AssemblyBuildOutput {
-            components: render_components,
-            collisions: Vec::new(),
-            bom,
-            total_mass_grams,
-            center_of_gravity_mm,
-            min_clearance_mm: None,
-            solve_status,
-            total_remaining_dof,
-            dof_status,
-            mate_diagnostics,
-            mate_residual_mm,
-            mate_angular_residual_deg,
-            compound_solid: None,
-            exploded_compound_solid: None,
-            component_parts: Vec::new(),
-            in_context_resolved,
-            diagnostics,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        LwSolveInnerResult {
+            output: AssemblyBuildOutput {
+                components: render_components,
+                collisions: Vec::new(),
+                bom,
+                total_mass_grams,
+                center_of_gravity_mm,
+                min_clearance_mm: None,
+                solve_status,
+                total_remaining_dof,
+                dof_status,
+                mate_diagnostics,
+                mate_residual_mm,
+                mate_angular_residual_deg,
+                compound_solid: None,
+                exploded_compound_solid: None,
+                component_parts: Vec::new(),
+                in_context_resolved,
+                diagnostics,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+            disk_hits,
+            disk_misses,
+            bbox_min: asm_bbox_min,
+            bbox_max: asm_bbox_max,
         }
     }
 }
 
+struct LwSolveInnerResult {
+    output: AssemblyBuildOutput,
+    disk_hits: usize,
+    disk_misses: usize,
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+}
+
 fn hash_solid_cache_key(key: &SolidCacheKey) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
-    h.finish()
+    match key {
+        SolidCacheKey::EmbeddedPart { sha256 } => u64_from_sha256_hex(sha256),
+        SolidCacheKey::StepFile {
+            path,
+            file_len,
+            mtime_secs,
+            mtime_nanos,
+        } => {
+            let tag = format!(
+                "STEP_KEY|{}|{file_len}|{mtime_secs}|{mtime_nanos}",
+                path.display()
+            );
+            u64_from_sha256_hex(&crate::drawing::sha256_hex(tag.as_bytes()))
+        }
+    }
+}
+
+fn merge_component_meshes(comps: &[ComponentRenderData]) -> RenderMesh {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut vert_face_ids = Vec::new();
+    let mut indices = Vec::new();
+    let mut edge_positions = Vec::new();
+    let mut edge_segment_ids = Vec::new();
+    let mut faces = Vec::new();
+    let mut next_face_offset = 0u32;
+    let mut next_edge_offset = 0u32;
+
+    for c in comps {
+        let m = &c.mesh;
+        let v_base = positions.len() as u32;
+        let max_fid = m
+            .faces
+            .iter()
+            .map(|f| f.id)
+            .chain(m.vert_face_ids.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let max_eid = m.edge_segment_ids.iter().copied().max().unwrap_or(0);
+
+        positions.extend_from_slice(&m.positions);
+        normals.extend_from_slice(&m.normals);
+        if m.vert_face_ids.len() == m.positions.len() {
+            vert_face_ids.extend(
+                m.vert_face_ids
+                    .iter()
+                    .map(|&id| id.saturating_add(next_face_offset)),
+            );
+        } else {
+            vert_face_ids.resize(positions.len(), 0);
+        }
+        indices.extend(m.indices.iter().map(|&idx| idx + v_base));
+
+        edge_positions.extend_from_slice(&m.edge_positions);
+        edge_segment_ids.extend(
+            m.edge_segment_ids
+                .iter()
+                .map(|&id| id.saturating_add(next_edge_offset)),
+        );
+
+        for f in &m.faces {
+            let mut nf = f.clone();
+            nf.id = nf.id.saturating_add(next_face_offset);
+            faces.push(nf);
+        }
+
+        next_face_offset = next_face_offset.saturating_add(max_fid).saturating_add(1);
+        next_edge_offset = next_edge_offset.saturating_add(max_eid).saturating_add(1);
+    }
+
+    RenderMesh {
+        positions,
+        normals,
+        vert_face_ids,
+        indices,
+        edge_positions,
+        edge_segment_ids,
+        faces,
+        edges: Vec::new(),
+    }
+}
+
+fn reflect_aabb(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    plane_origin: [f64; 3],
+    unit_normal: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let mut w_min = [f64::INFINITY; 3];
+    let mut w_max = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        let x = if ix == 0 { bbox_min[0] } else { bbox_max[0] };
+        for iy in 0..2 {
+            let y = if iy == 0 { bbox_min[1] } else { bbox_max[1] };
+            for iz in 0..2 {
+                let z = if iz == 0 { bbox_min[2] } else { bbox_max[2] };
+                let p = reflect_point([x, y, z], plane_origin, unit_normal);
+                for k in 0..3 {
+                    w_min[k] = w_min[k].min(p[k]);
+                    w_max[k] = w_max[k].max(p[k]);
+                }
+            }
+        }
+    }
+    (w_min, w_max)
 }
 
 /// Rigidly transforms an untransformed part-local `RenderMesh` into assembly world space using the
@@ -4230,8 +4680,33 @@ fn transform_render_mesh_pose(
                 ]),
             );
             let n = q.rot_vec([f.normal[0] as f64, f.normal[1] as f64, f.normal[2] as f64]);
+            let ao = v3_add(
+                translation_mm,
+                q.rot_vec([
+                    f.axis_origin[0] as f64,
+                    f.axis_origin[1] as f64,
+                    f.axis_origin[2] as f64,
+                ]),
+            );
+            let (bmin, bmax) = transform_aabb(
+                [
+                    f.bbox_min[0] as f64,
+                    f.bbox_min[1] as f64,
+                    f.bbox_min[2] as f64,
+                ],
+                [
+                    f.bbox_max[0] as f64,
+                    f.bbox_max[1] as f64,
+                    f.bbox_max[2] as f64,
+                ],
+                translation_mm,
+                rotation_deg,
+            );
             nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
             nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+            nf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            nf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            nf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
             nf
         })
         .collect();
@@ -4324,9 +4799,25 @@ fn reflect_render_mesh(
                 plane_origin,
                 unit_normal,
             );
+            let (bmin, bmax) = reflect_aabb(
+                [
+                    f.bbox_min[0] as f64,
+                    f.bbox_min[1] as f64,
+                    f.bbox_min[2] as f64,
+                ],
+                [
+                    f.bbox_max[0] as f64,
+                    f.bbox_max[1] as f64,
+                    f.bbox_max[2] as f64,
+                ],
+                plane_origin,
+                unit_normal,
+            );
             nf.centroid = [c[0] as f32, c[1] as f32, c[2] as f32];
             nf.normal = [n[0] as f32, n[1] as f32, n[2] as f32];
             nf.axis_origin = [ao[0] as f32, ao[1] as f32, ao[2] as f32];
+            nf.bbox_min = [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32];
+            nf.bbox_max = [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32];
             nf
         })
         .collect();

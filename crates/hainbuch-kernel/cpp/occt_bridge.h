@@ -281,6 +281,12 @@ std::unique_ptr<ShapeHandle> make_sweep_pipe_bspline(
     double outer_r,
     double inner_r);
 
+std::unique_ptr<ShapeHandle> make_sweep_pipe_wire_segments(
+    rust::Slice<const uint8_t> seg_types,
+    rust::Slice<const double> seg_pts_xyz,
+    double outer_radius,
+    double inner_radius);
+
 std::unique_ptr<ShapeHandle> make_sweep_polygon_bspline(
     rust::Slice<const double> flat_xyz,
     rust::Slice<const double> flat_profile_2d);

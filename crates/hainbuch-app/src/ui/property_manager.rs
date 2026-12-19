@@ -7,7 +7,7 @@
 
 use crate::commands::{HolePickStage, PendingFeatureCmd, Sketch3DCreateMode};
 use crate::document::DocumentController;
-use crate::ui::i18n::{drag_length_mm, t};
+use crate::ui::i18n::{active_unit_system, drag_length_mm, t};
 use crate::ui::icons::{draw_icon_button, draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
     CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_PANEL_BG,
@@ -3792,13 +3792,14 @@ fn draw_feature_kind_editor(
                     });
             });
             if let Ok((_, rep)) = compute_pipe_centerline_and_schedule(spec, 7850.0) {
+                let unit = active_unit_system();
                 ui.separator();
                 ui.label(
                     RichText::new(format!(
-                        "{}: {:.1} mm | {:.2} kg | {} {}",
+                        "{}: {} | {} | {} {}",
                         t("Zuschnittlaenge", "Cut Length"),
-                        rep.total_cut_length_mm,
-                        rep.total_mass_kg,
+                        unit.format_length(rep.total_cut_length_mm),
+                        unit.format_mass_grams(rep.total_mass_kg * 1000.0),
                         rep.bend_count,
                         t("Boegen (CNC YBC)", "Bends (CNC YBC)")
                     ))
@@ -3808,12 +3809,12 @@ fn draw_feature_kind_editor(
                 for b in &rep.bends {
                     ui.label(
                         RichText::new(format!(
-                            "B{}: Y={:.1} mm | B={:+.1} deg | C={:.1} deg | R={:.1} mm",
+                            "B{}: Y={} | B={:+.1} deg | C={:.1} deg | R={}",
                             b.bend_no,
-                            b.feed_y_mm,
+                            unit.format_length(b.feed_y_mm),
                             b.rotation_b_deg,
                             b.bend_c_deg,
-                            b.bend_radius_mm
+                            unit.format_length(b.bend_radius_mm)
                         ))
                         .small()
                         .color(CAD_MUTED),

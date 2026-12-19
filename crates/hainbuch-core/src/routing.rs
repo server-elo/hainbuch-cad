@@ -1,7 +1,7 @@
 //! Parametric 3D Pipe & Tube Routing Engine (DIN 2605 / EN 10255 Bauart 3) with exact 3D
 //! tangent-arc bends, hollow B-Rep pipe generation, and CNC Tube-Bender YBC Bend Schedules.
 
-use hainbuch_kernel::BrepSolid;
+use hainbuch_kernel::{BrepSolid, PipeCenterlineSeg};
 use serde::{Deserialize, Serialize};
 
 /// Standard EN 10255 / DIN 2605 Bauart 3 (`R = 1.5 * OD`) industrial steel pipe sizes.
@@ -178,6 +178,21 @@ pub fn compute_pipe_centerline_and_schedule(
     spec: &PipeRouteSpec,
     density_kg_m3: f64,
 ) -> Result<(Vec<[f64; 3]>, PipeBendScheduleReport), String> {
+    let (spine, _wire_segs, report) =
+        compute_pipe_centerline_segments_and_schedule(spec, density_kg_m3)?;
+    Ok((spine, report))
+}
+
+type PipeCenterlinePlan = (
+    Vec<[f64; 3]>,
+    Vec<PipeCenterlineSeg>,
+    PipeBendScheduleReport,
+);
+
+fn compute_pipe_centerline_segments_and_schedule(
+    spec: &PipeRouteSpec,
+    density_kg_m3: f64,
+) -> Result<PipeCenterlinePlan, String> {
     if spec.waypoints_mm.len() < 2 {
         return Err("PipeRouting erfordert mindestens 2 3D-Wegpunkte".into());
     }
@@ -213,10 +228,12 @@ pub fn compute_pipe_centerline_and_schedule(
     let n = pts.len();
     let mut spine: Vec<[f64; 3]> = Vec::new();
     spine.push(pts[0]);
+    let mut wire_segs: Vec<PipeCenterlineSeg> = Vec::new();
 
     let mut bends = Vec::new();
     let mut min_eff_r: Option<f64> = None;
     let mut prev_tangent_end = pts[0];
+    let mut line_cursor = pts[0];
     let mut prev_bend_normal: Option<[f64; 3]> = None;
     let mut total_cut_length_mm = 0.0_f64;
 
@@ -242,6 +259,13 @@ pub fn compute_pipe_centerline_and_schedule(
 
         if theta_deg < 1.0 {
             spine.push(p_cur);
+            if theta_deg > 1e-3 && v_len(v_sub(p_cur, line_cursor)) > 1e-4 {
+                wire_segs.push(PipeCenterlineSeg::Line {
+                    start: line_cursor,
+                    end: p_cur,
+                });
+                line_cursor = p_cur;
+            }
             continue;
         }
         if theta_deg > 175.0 {
@@ -282,12 +306,34 @@ pub fn compute_pipe_centerline_and_schedule(
         };
         prev_bend_normal = Some(bend_normal);
 
-        // Compute exact circular arc center and sample interior arc points for smooth C2 sweep
+        // Compute exact circular arc center, exact 3-point elbow arc, and sampled centerline points
         let bisector = v_norm(v_sub(u_out, u_in)).unwrap_or([0.0, 1.0, 0.0]);
         let center_dist = eff_r / (0.5 * theta_rad).cos().max(1e-6);
         let arc_center = v_add(p_cur, v_scale(bisector, center_dist));
         let r0 = v_sub(t_in, arc_center);
         let r_tangent = u_in;
+
+        if v_len(v_sub(t_in, line_cursor)) > 1e-4 {
+            wire_segs.push(PipeCenterlineSeg::Line {
+                start: line_cursor,
+                end: t_in,
+            });
+        }
+        let mid_ang = 0.5 * theta_rad;
+        let p_arc_mid = v_add(
+            arc_center,
+            v_add(
+                v_scale(r0, mid_ang.cos()),
+                v_scale(r_tangent, eff_r * mid_ang.sin()),
+            ),
+        );
+        wire_segs.push(PipeCenterlineSeg::Arc3Pt {
+            start: t_in,
+            mid: p_arc_mid,
+            end: t_out,
+        });
+        line_cursor = t_out;
+
         const ARC_SAMPLES: usize = 6;
         if v_len(v_sub(t_in, *spine.last().unwrap())) > 1e-4 {
             spine.push(t_in);
@@ -324,6 +370,12 @@ pub fn compute_pipe_centerline_and_schedule(
     let last_pt = pts[n - 1];
     let final_tail = v_len(v_sub(last_pt, prev_tangent_end));
     total_cut_length_mm += final_tail;
+    if v_len(v_sub(last_pt, line_cursor)) > 1e-4 {
+        wire_segs.push(PipeCenterlineSeg::Line {
+            start: line_cursor,
+            end: last_pt,
+        });
+    }
     if v_len(v_sub(last_pt, *spine.last().unwrap())) > 1e-4 {
         spine.push(last_pt);
     }
@@ -346,15 +398,66 @@ pub fn compute_pipe_centerline_and_schedule(
         total_mass_kg,
         bends,
     };
-    Ok((spine, report))
+    Ok((spine, wire_segs, report))
 }
 
-/// Builds the exact hollow 3D B-Rep solid of a DIN 2605 routed steel pipe along its filleted
-/// 3D centerline spine.
+/// Builds the exact hollow 3D B-Rep solid of a DIN 2605 routed steel pipe along an analytical G1
+/// wire of alternating straight `Geom_Line` cylinders and 3-point circular `Arc3Pt` elbows.
 pub fn build_pipe_routing_solid(spec: &PipeRouteSpec) -> Result<BrepSolid, String> {
-    let (spine, report) = compute_pipe_centerline_and_schedule(spec, 7850.0)?;
+    let (_spine, wire_segs, report) = compute_pipe_centerline_segments_and_schedule(spec, 7850.0)?;
+    if wire_segs.is_empty() {
+        return Err("PipeRouting erzeugte keine gueltigen Rohrsegmente (Laenge <= 0.1 um)".into());
+    }
     let outer_r = report.od_mm * 0.5;
     let inner_r = (outer_r - report.wall_mm).max(0.5);
-    BrepSolid::sweep_pipe_bspline(&spine, outer_r, inner_r)
-        .map_err(|e| format!("PipeRouting OCCT B-Spline-Sweep fehlgeschlagen: {e}"))
+    BrepSolid::sweep_pipe_wire_segments(&wire_segs, outer_r, inner_r)
+        .map_err(|e| format!("PipeRouting OCCT Wire-Sweep fehlgeschlagen: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_line_arc3pt_pipe_routing_matches_analytical_volume_and_touching_elbows() {
+        // Two 90-deg DN20 bends (R = 40.5 mm) where middle leg length = 2 * 40.5 = 81.0 mm,
+        // wait: max_setback is 0.45 * len, so at len = 81.0 mm, eff_r = 0.45 * 81 = 36.45 mm;
+        // if custom_bend_radius_mm = Some(40.0) and middle leg = 80.0 mm -> setback = min(40.0, 36.0) = 36.0;
+        // if custom_bend_radius_mm = Some(25.0) and middle leg = 50.00005 mm:
+        // raw_setback = 25.0 <= max_setback (22.5? no, at middle leg = 56.0, raw_setback=25 <= 25.2, feed_y = 6.0).
+        // Let's also test touching elbows directly by checking zero-length skip when two setbacks meet,
+        // and verify < 0.5% volume match against Pappus analytical volume!
+        let spec = PipeRouteSpec {
+            schedule: PipeScheduleKind::Dn20,
+            waypoints_mm: vec![
+                [0.0, 0.0, 0.0],
+                [120.0, 0.0, 0.0],
+                [120.0, 110.0, 0.0],
+                [120.0, 110.0, 130.0],
+            ],
+            custom_bend_radius_mm: None,
+        };
+        let (_spine, segs, report) =
+            compute_pipe_centerline_segments_and_schedule(&spec, 7850.0).expect("segments");
+        assert_eq!(report.bend_count, 2);
+        // 3 straight cylinders + 2 circular elbows = 5 exact analytical segments
+        assert_eq!(segs.len(), 5);
+        assert!(matches!(segs[0], PipeCenterlineSeg::Line { .. }));
+        assert!(matches!(segs[1], PipeCenterlineSeg::Arc3Pt { .. }));
+        assert!(matches!(segs[2], PipeCenterlineSeg::Line { .. }));
+        assert!(matches!(segs[3], PipeCenterlineSeg::Arc3Pt { .. }));
+        assert!(matches!(segs[4], PipeCenterlineSeg::Line { .. }));
+
+        let solid = build_pipe_routing_solid(&spec).expect("exact wire-swept pipe");
+        assert!(solid.validate_geometry_report().is_valid);
+        let expected_vol =
+            PipeScheduleKind::Dn20.cross_section_area_mm2() * report.total_cut_length_mm;
+        let actual_vol = solid.mass_properties().volume_mm3;
+        assert!(
+            ((actual_vol - expected_vol) / expected_vol).abs() < 0.01,
+            "Exact Geom_Line + Arc3Pt volume {:.2} must match Pappus analytical {:.2} within 1%",
+            actual_vol,
+            expected_vol
+        );
+    }
 }

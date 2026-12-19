@@ -21,15 +21,15 @@ use crate::ui::theme::{
 };
 use crate::ui::{CenterMode, LeftManagerTab, PanelVisibility, RibbonTab, ViewportTool};
 use crate::viewport::{
-    build_cosmetic_thread_rings, build_selection_breadcrumbs, compute_visual_3d_diff_from_path,
-    draw_drag_gizmo, draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs,
-    draw_triad_gizmo, draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh,
-    pick_ref_planes_all, pick_sketch_plane_target, plane_target_of, project_world_to_viewport,
-    BreadcrumbAction, CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec,
-    GestureCommand, HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState,
-    OrbitCamera, PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine,
-    SelectionFilter, SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState,
-    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_cosmetic_thread_rings, build_selection_breadcrumbs, draw_drag_gizmo,
+    draw_heads_up_toolbar, draw_mouse_gesture_wheel, draw_selection_breadcrumbs, draw_triad_gizmo,
+    draw_view_cube, effective_viewport_planes, pick_marquee, pick_mesh_bvh, pick_ref_planes_all,
+    pick_sketch_plane_target, plane_target_of, project_world_to_viewport, BreadcrumbAction,
+    CadGpuResources, CadViewportCallback, DisplayMode, DragGizmoSpec, GestureCommand,
+    HeadsUpAction, HeadsUpState, MarqueeMode, MeshBvh, MouseGestureState, OrbitCamera,
+    PlaneRenderItem, PlaneTarget, SectionViewManager, SelectionEngine, SelectionFilter,
+    SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState, STUDIO_BG_BOTTOM,
+    STUDIO_BG_TOP,
 };
 use crate::workspaces::fem::FemAction;
 use crate::workspaces::EngineeringWorkspaces;
@@ -527,6 +527,7 @@ impl HainbuchCadApp {
         self.featureworks_report = None;
         self.show_featureworks_modal = false;
         self.visual_diff = None;
+        self.task_pane.reset_pdm_state();
         self.section.clear();
         self.pending_cmd = None;
         self.measure_picks.clear();
@@ -2311,31 +2312,38 @@ impl HainbuchCadApp {
             RibbonAction::OpenVisualDiff => {
                 if let Some(ref cur_solid) = self.ctrl.solid {
                     if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Baseline-Revision fuer 3D-Diff waehlen (.hcad / .step)")
+                        .set_title(
+                            "Baseline-Revision fuer 3D-Diff waehlen (.hcad / .hcproj / .step)",
+                        )
                         .add_filter(
                             "CAD-Revision",
-                            &["hcad", "hcpart", "step", "stp", "iges", "igs", "brep"],
+                            &[
+                                "hcad", "hcpart", "hcproj", "json", "step", "stp", "iges", "igs",
+                                "brep", "brp",
+                            ],
                         )
                         .pick_file()
                     {
                         self.visual_diff_rev_counter = self.visual_diff_rev_counter.wrapping_add(1);
-                        match compute_visual_3d_diff_from_path(
-                            &self.ctrl.doc,
+                        let baseline_label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Baseline")
+                            .to_string();
+                        match self.worker.submit_visual_3d_diff(
+                            self.ctrl.doc.clone(),
+                            self.ctrl.mesh_revision,
                             cur_solid,
-                            &path,
+                            path,
+                            baseline_label.clone(),
                             self.visual_diff_rev_counter,
+                            None,
                         ) {
-                            Ok(diff) => {
-                                self.status_toast = format!(
-                                    "3D-Diff gegen '{}': +{:.0} mm3 (Gruen) / -{:.0} mm3 (Rot) | Delta={:+.1} g",
-                                    diff.baseline_label,
-                                    diff.added_volume_mm3,
-                                    diff.removed_volume_mm3,
-                                    diff.delta_mass_grams
-                                );
-                                self.visual_diff_mesh_rev = self.ctrl.mesh_revision;
-                                self.visual_diff = Some(diff);
+                            Ok(()) => {
                                 self.center_mode = CenterMode::Viewport3D;
+                                self.status_toast = format!(
+                                    "3D-Revisionsvergleich gegen '{baseline_label}' wird im Hintergrund berechnet..."
+                                );
                             }
                             Err(e) => {
                                 self.status_toast = format!("3D-Diff Fehler: {e}");
@@ -3702,6 +3710,7 @@ impl HainbuchCadApp {
                                 .stroke(Stroke::new(1.2_f32, CAD_BLUE))
                                 .inner_margin(egui::Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
+                                    let unit = self.panels.unit_system;
                                     ui.horizontal(|ui| {
                                         ui.strong(
                                             egui::RichText::new(format!(
@@ -3713,17 +3722,29 @@ impl HainbuchCadApp {
                                         ui.separator();
                                         ui.colored_label(
                                             CAD_GREEN,
-                                            format!("+{:.1} mm3", diff.added_volume_mm3),
+                                            format!(
+                                                "+{}",
+                                                unit.format_volume_mm3(diff.added_volume_mm3)
+                                            ),
                                         );
                                         ui.colored_label(
                                             HAINBUCH_RED,
-                                            format!("-{:.1} mm3", diff.removed_volume_mm3),
+                                            format!(
+                                                "-{}",
+                                                unit.format_volume_mm3(diff.removed_volume_mm3)
+                                            ),
                                         );
+                                        let sign_vol =
+                                            if diff.delta_volume_mm3 >= 0.0 { "+" } else { "" };
+                                        let sign_mass =
+                                            if diff.delta_mass_grams >= 0.0 { "+" } else { "" };
                                         ui.label(format!(
-                                            "Kern: {:.0} mm3 | Delta: {:+.0} mm3 ({:+.1} g)",
-                                            diff.unchanged_volume_mm3,
-                                            diff.delta_volume_mm3,
-                                            diff.delta_mass_grams
+                                            "Kern: {} | Delta: {}{} ({}{})",
+                                            unit.format_volume_mm3(diff.unchanged_volume_mm3),
+                                            sign_vol,
+                                            unit.format_volume_mm3(diff.delta_volume_mm3),
+                                            sign_mass,
+                                            unit.format_mass_grams(diff.delta_mass_grams)
                                         ));
                                         if ui.small_button("Diff schliessen").clicked() {
                                             close_visual_diff = true;
@@ -5716,6 +5737,38 @@ impl eframe::App for HainbuchCadApp {
                             "2D-Zeichnung (OCCT HLR) im Hintergrund aktualisiert".into();
                     }
                 }
+                BackgroundResult::Visual3dDiff {
+                    doc_name,
+                    mesh_revision,
+                    result,
+                } => {
+                    if doc_name == self.ctrl.doc.name && mesh_revision == self.ctrl.mesh_revision {
+                        match result {
+                            Ok(diff) => {
+                                let unit = self.panels.unit_system;
+                                let sign_mass = if diff.delta_mass_grams >= 0.0 {
+                                    "+"
+                                } else {
+                                    ""
+                                };
+                                self.status_toast = format!(
+                                    "3D-Diff gegen '{}': +{} (Gruen) / -{} (Rot) | Delta={}{}",
+                                    diff.baseline_label,
+                                    unit.format_volume_mm3(diff.added_volume_mm3),
+                                    unit.format_volume_mm3(diff.removed_volume_mm3),
+                                    sign_mass,
+                                    unit.format_mass_grams(diff.delta_mass_grams)
+                                );
+                                self.visual_diff_mesh_rev = mesh_revision;
+                                self.visual_diff = Some(diff);
+                                self.center_mode = CenterMode::Viewport3D;
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("3D-Diff Fehler: {e}");
+                            }
+                        }
+                    }
+                }
             }
         }
         if self.worker.is_busy() {
@@ -5883,6 +5936,7 @@ impl eframe::App for HainbuchCadApp {
                     Ok(part_doc) => {
                         let label = spec.display_name();
                         self.clear_analysis_overlays_keep_temp_dir();
+                        self.cleanup_project_temp_dir();
                         self.center_mode = CenterMode::Viewport3D;
                         self.ribbon_tab = RibbonTab::Features;
                         self.tree_state.selected_feature = None;
@@ -6012,27 +6066,26 @@ impl eframe::App for HainbuchCadApp {
                         Ok(tmp_path) => {
                             self.visual_diff_rev_counter =
                                 self.visual_diff_rev_counter.wrapping_add(1);
-                            match compute_visual_3d_diff_from_path(
-                                &self.ctrl.doc,
+                            let baseline_label = format!("Git {label}");
+                            match self.worker.submit_visual_3d_diff(
+                                self.ctrl.doc.clone(),
+                                self.ctrl.mesh_revision,
                                 cur_solid,
-                                &tmp_path,
+                                tmp_path.clone(),
+                                baseline_label.clone(),
                                 self.visual_diff_rev_counter,
+                                Some(tmp_path),
                             ) {
-                                Ok(mut diff) => {
-                                    diff.baseline_label = format!("Git {label}");
-                                    self.status_toast = format!(
-                                        "3D-Diff vs. Git {label}: +{:.0} mm3 / -{:.0} mm3",
-                                        diff.added_volume_mm3, diff.removed_volume_mm3
-                                    );
-                                    self.visual_diff_mesh_rev = self.ctrl.mesh_revision;
-                                    self.visual_diff = Some(diff);
+                                Ok(()) => {
                                     self.center_mode = CenterMode::Viewport3D;
+                                    self.status_toast = format!(
+                                        "3D-Revisionsvergleich vs. {baseline_label} wird im Hintergrund berechnet..."
+                                    );
                                 }
                                 Err(e) => {
                                     self.status_toast = format!("3D-Diff Fehler: {e}");
                                 }
                             }
-                            let _ = std::fs::remove_file(&tmp_path);
                         }
                         Err(e) => {
                             self.status_toast = format!("Git-PDM Extraktions-Fehler: {e}");
@@ -6808,6 +6861,9 @@ mod tests {
             &[],
             &[],
         ));
+        app.workspaces.fem.nlgeom_out = Some(Err("stale".into()));
+        app.task_pane.pdm_loaded = true;
+        app.task_pane.pdm_tag_name = "v1.0".into();
         let temp_dir = create_unique_project_extract_dir();
         assert!(temp_dir.is_dir());
         app.set_project_temp_dir(temp_dir.clone());
@@ -6817,6 +6873,9 @@ mod tests {
         assert!(app.workspaces.fem.fem_out.is_none());
         assert!(app.workspaces.fem.fem_conv.is_none());
         assert!(app.workspaces.fem.modal_out.is_none());
+        assert!(app.workspaces.fem.nlgeom_out.is_none());
+        assert!(!app.task_pane.pdm_loaded);
+        assert!(app.task_pane.pdm_tag_name.is_empty());
         assert!(!app.workspaces.fem.show_3d_heatmap);
         assert!(!app.workspaces.fem.show_modal_in_3d);
         assert!(app.workspaces.fem.cached_vertex_stress.is_none());

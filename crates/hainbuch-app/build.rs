@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-changed=../../assets/HainbuchCAD.ico");
     #[cfg(windows)]
     {
         let pkg_ver = env!("CARGO_PKG_VERSION");

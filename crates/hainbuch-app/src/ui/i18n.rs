@@ -55,12 +55,70 @@ impl UnitSystem {
     }
 
     /// Formats a length value given in millimeters into the active unit system.
-    #[allow(dead_code)]
     pub fn format_length(self, mm: f64) -> String {
         let v = self.display_from_mm(mm);
         match self {
             UnitSystem::Mm => format!("{v:.2} mm"),
             UnitSystem::Inch => format!("{v:.3} in"),
+        }
+    }
+
+    /// Formats a surface area given in `mm^2` into `mm²` (`MMGS`) or `in²` (`IPS`, `1 in² = 645.16 mm²`).
+    pub fn format_area_mm2(self, mm2: f64) -> String {
+        match self {
+            UnitSystem::Mm => format!("{mm2:.2} mm²"),
+            UnitSystem::Inch => format!("{:.4} in²", mm2 / 645.16),
+        }
+    }
+
+    /// Formats a volume given in `mm^3` into `mm³`/`cm³` (`MMGS`) or `in³` (`IPS`, `1 in³ = 16387.064 mm³`).
+    pub fn format_volume_mm3(self, mm3: f64) -> String {
+        match self {
+            UnitSystem::Mm => {
+                if mm3.abs() >= 1000.0 {
+                    format!("{:.2} cm³", mm3 / 1000.0)
+                } else {
+                    format!("{mm3:.1} mm³")
+                }
+            }
+            UnitSystem::Inch => format!("{:.4} in³", mm3 / 16_387.064),
+        }
+    }
+
+    /// Formats a mass given in grams into `g`/`kg` (`MMGS`) or `lb` (`IPS`, `1 lb = 453.59237 g`).
+    pub fn format_mass_grams(self, g: f64) -> String {
+        match self {
+            UnitSystem::Mm => {
+                if g.abs() >= 1000.0 {
+                    format!("{:.3} kg", g / 1000.0)
+                } else {
+                    format!("{g:.2} g")
+                }
+            }
+            UnitSystem::Inch => format!("{:.4} lb", g / 453.59237),
+        }
+    }
+
+    /// Formats a force given in Newtons into `N` (`MMGS`) or `lbf` (`IPS`, `1 N = 0.22480894 lbf`).
+    pub fn format_force_n(self, n: f64) -> String {
+        match self {
+            UnitSystem::Mm => format!("{n:.1} N"),
+            UnitSystem::Inch => format!("{:.2} lbf", n * 0.22480894),
+        }
+    }
+
+    /// Formats a mechanical stress given in `MPa` into `MPa` (`MMGS`) or `psi`/`ksi` (`IPS`, `1 MPa = 145.03774 psi`).
+    pub fn format_stress_mpa(self, mpa: f64) -> String {
+        match self {
+            UnitSystem::Mm => format!("{mpa:.2} MPa"),
+            UnitSystem::Inch => {
+                let psi = mpa * 145.03774;
+                if psi.abs() >= 1000.0 {
+                    format!("{:.2} ksi", psi / 1000.0)
+                } else {
+                    format!("{psi:.1} psi")
+                }
+            }
         }
     }
 
@@ -370,6 +428,27 @@ mod tests {
         assert!((stored_mm - 38.1).abs() < 1e-12);
         assert!((inch.display_from_mm(stored_mm) - 1.5).abs() < 1e-12);
         assert_eq!(inch.toggle(), UnitSystem::Mm);
+    }
+
+    #[test]
+    fn unit_system_formats_area_volume_mass_force_and_stress_in_mmgs_and_ips() {
+        assert_eq!(UnitSystem::Mm.format_area_mm2(645.16), "645.16 mm²");
+        assert_eq!(UnitSystem::Inch.format_area_mm2(645.16), "1.0000 in²");
+
+        assert_eq!(UnitSystem::Mm.format_volume_mm3(500.0), "500.0 mm³");
+        assert_eq!(UnitSystem::Mm.format_volume_mm3(16_387.064), "16.39 cm³");
+        assert_eq!(UnitSystem::Inch.format_volume_mm3(16_387.064), "1.0000 in³");
+
+        assert_eq!(UnitSystem::Mm.format_mass_grams(453.59237), "453.59 g");
+        assert_eq!(UnitSystem::Mm.format_mass_grams(2500.0), "2.500 kg");
+        assert_eq!(UnitSystem::Inch.format_mass_grams(453.59237), "1.0000 lb");
+
+        assert_eq!(UnitSystem::Mm.format_force_n(100.0), "100.0 N");
+        assert_eq!(UnitSystem::Inch.format_force_n(100.0), "22.48 lbf");
+
+        assert_eq!(UnitSystem::Mm.format_stress_mpa(250.0), "250.00 MPa");
+        assert_eq!(UnitSystem::Inch.format_stress_mpa(2.0), "290.1 psi");
+        assert_eq!(UnitSystem::Inch.format_stress_mpa(250.0), "36.26 ksi");
     }
 
     #[test]

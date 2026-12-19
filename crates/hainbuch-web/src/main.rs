@@ -32,6 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const FAVICON_ICO: &[u8] = include_bytes!("../../../assets/HainbuchCAD.ico");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/HainbuchCAD.png");
 const THREE_MODULE_JS: &str = include_str!("../web/vendor/three/three.module.js");
 const ORBIT_CONTROLS_JS: &str =
     include_str!("../web/vendor/three/addons/controls/OrbitControls.js");
@@ -1458,6 +1460,12 @@ fn handle_client_with_timeout(
                 "",
                 INDEX_HTML.as_bytes(),
             );
+        }
+        ("GET", "/favicon.ico") => {
+            send_response(&mut stream, co, "200 OK", "image/x-icon", "", FAVICON_ICO);
+        }
+        ("GET", "/icon.png") => {
+            send_response(&mut stream, co, "200 OK", "image/png", "", APP_ICON_PNG);
         }
         ("GET", "/vendor/three/three.module.js") => {
             send_response(
@@ -3053,6 +3061,33 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/export/obj"));
         assert!(INDEX_HTML.contains("/api/export/gltf"));
         assert!(INDEX_HTML.contains("/api/import"));
+        assert!(INDEX_HTML.contains("hb-clamp-mask"));
+        assert!(INDEX_HTML.contains("/favicon.ico"));
+        assert!(INDEX_HTML.contains("/icon.png"));
+    }
+
+    #[test]
+    fn http_get_favicon_ico_and_icon_png_serve_hainbuch_clamp_icons() {
+        let ico_resp = http_get("/favicon.ico");
+        assert_eq!(ico_resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            ico_resp.headers.get("content-type").map(String::as_str),
+            Some("image/x-icon")
+        );
+        assert!(ico_resp.body.len() > 10_000);
+        // ICO magic header: 00 00 01 00 and 7 multi-size entries
+        assert_eq!(&ico_resp.body[..6], &[0, 0, 1, 0, 7, 0]);
+
+        let png_resp = http_get("/icon.png");
+        assert_eq!(png_resp.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(
+            png_resp.headers.get("content-type").map(String::as_str),
+            Some("image/png")
+        );
+        assert_eq!(
+            &png_resp.body[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
     }
 
     #[test]
@@ -3320,5 +3355,76 @@ mod tests {
             guard.doc.rollback_count
         };
         assert_eq!(stored_rc, Some(2));
+    }
+
+    #[test]
+    fn http_post_doc_and_assembly_return_400_on_curve_driven_and_assembly_pattern_dos_caps() {
+        use hainbuch_core::assembly::AssemblyPattern;
+
+        let isolated = Arc::new(Mutex::new(build_initial_state()));
+
+        // 1. POST /api/doc with chained CurveDrivenPattern exceeding global instance budget -> 400
+        let mut bad_doc = PartDocument::sample_hainbuch_flange();
+        let curve = vec![[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [80.0, 0.0, 0.0]];
+        bad_doc.push_feature(
+            "CDP_A",
+            FeatureKind::CurveDrivenPattern {
+                curve_3d: curve.clone(),
+                count: 40,
+                align_tangent: false,
+            },
+        );
+        bad_doc.push_feature(
+            "CDP_B",
+            FeatureKind::CurveDrivenPattern {
+                curve_3d: curve,
+                count: 40, // 40 * 40 = 1600 > 1024
+                align_tangent: false,
+            },
+        );
+        let doc_payload = serde_json::to_vec(&bad_doc).expect("serialize bad_doc");
+        let doc_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/doc",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &doc_payload,
+        );
+        assert_eq!(
+            doc_resp.status_line,
+            "HTTP/1.1 400 Bad Request",
+            "CurveDrivenPattern DoS cap breach must return 400, body={}",
+            String::from_utf8_lossy(&doc_resp.body)
+        );
+
+        // 2. POST /api/assembly with asm.patterns exceeding global instance budget -> 400
+        let mut bad_asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+        for pid in 1..=10 {
+            bad_asm.patterns.push(AssemblyPattern::Linear {
+                id: 100 + pid,
+                name: format!("BoltGrid{pid}"),
+                source_component_id: 1,
+                dir_1: [1.0, 0.0, 0.0],
+                step_1_mm: 15.0,
+                count_1: 12,
+                dir_2: [0.0, 0.0, 1.0],
+                step_2_mm: 15.0,
+                count_2: 10, // 120 per pattern * 10 = 1200 > 1024
+            });
+        }
+        let asm_payload = serde_json::to_vec(&bad_asm).expect("serialize bad_asm");
+        let asm_resp = send_http(
+            &isolated,
+            "POST",
+            "/api/assembly",
+            |_| "Content-Type: application/json\r\n".to_string(),
+            &asm_payload,
+        );
+        assert_eq!(
+            asm_resp.status_line,
+            "HTTP/1.1 400 Bad Request",
+            "asm.patterns DoS cap breach must return 400, body={}",
+            String::from_utf8_lossy(&asm_resp.body)
+        );
     }
 }

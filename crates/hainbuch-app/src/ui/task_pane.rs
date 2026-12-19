@@ -207,6 +207,13 @@ impl TaskPaneState {
         self.refresh_dir();
     }
 
+    /// Resets document-bound Git-PDM status when switching or creating CAD documents.
+    pub fn reset_pdm_state(&mut self) {
+        self.pdm_loaded = false;
+        self.pdm_status = PdmRepoStatus::default();
+        self.pdm_tag_name.clear();
+    }
+
     /// Returns built-in Design Library items matching `self.library_filter` (case-insensitive).
     pub fn filtered_library_items(&self) -> Vec<DesignLibraryItem> {
         let q = self.library_filter.trim().to_ascii_lowercase();

@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v11.0.1] - 2026-12-19
+
+### Neu in v11.0.1 — 61+ Stabilitaets- & Qualitaets-Fixes, Neues TOPlus-Spannkopf-App-Icon, Interaktive 2-Schritt-Bohrungsplatzierung, Echte 2D-PCurve-`G1`-Patches, Exaktes Linie+Bogen-Rohr-Routing, LDR-Kinematik-Paritaet, Async-Git-PDM-3D-Diff, Volle IPS-Einheiten & CI-Signing
+- **Neues TOPlus-Rot/Weiss-Spannkopf-Marken-Icon (`assets/HainbuchCAD.*`, `ui/icons.rs`, `hainbuch-web`)**: Komplett neues hochaufloesendes App-Icon-Set (`.ico`, `.icns`, `512px` `.png`, prozedurales HiDPI-Fenster-/Ribbon-/About-Emblem und Offline-Web-Favicon) im markanten Hainbuch-TOPlus-Sechskant-Spannkopf-Design.
+- **Interaktive 2-Schritt-Mausplatzierung im Bohrungsassistenten (`feature_cmd.rs`, `app.rs`, `property_manager.rs`)**: Schritt 1 waehlt jede beliebige planare 3D-B-Rep-Flaeche (inkl. exakter `PlaneRef::with_angle`-Aufloesung auf um 45° geneigten Fasen/Schraegen), Schritt 2 zeigt ein Live-3D-Fadenkreuz mit `u`/`v`-Koordinaten in `MMGS`/`IPS` und setzt das Bohrungszentrum per Mausklick senkrecht zur gewaehlten Flaeche (sauber integriert mit Escape-Abbruch, Marquee-Sperre und Tab-/Werkzeugwechsel).
+- **Kernel- & Geometrie-Haertung (`occt_bridge.cpp`, `routing.rs`, `weldments.rs`)**:
+  - **Echte 2D-PCurve `GeomAbs_G1`-Randflaechen (`make_g1_boundary_patch_on_face`)**: Konstruktion verifizierter 2D-Oberflaechen-PCurves (`BRepLib::BuildCurve3d` + `Add(edge, support_face, GeomAbs_G1)`) fuer tangential stetige Stuetzflaechen-Uebergaenge.
+  - **Exaktes Linie+Kreisbogen-Rohrleitungs-Routing (`routing.rs`)**: Exakte analytische Tangentenboegen (Gerade + Kreisbogen ohne Sehnen-Abflachung) inkl. geometrischer Mindestradien-/Schenkellaengen-Validierung.
+- **Lightweight-LDR-Kinematik, Sub-Assembly-Paritaet & Disk-Cache-Haertung (`disk_cache.rs`, `assembly.rs`, `viewport/renderer.rs`)**:
+  - Volle 6-DOF-Kinematik-, Komponentenmuster-, Explosions- und Sub-Assembly-Paritaet in `solve_and_build_lightweight`, gehaertete SHA-256-Schluessel + Groessen-/LRU-Eviction im persistenten Disk-Cache sowie Live-Kamera-Frustum-Culling mit dynamischem Viewport-Seitenverhaeltnis und exakter rotierter 8-Ecken-Welt-AABB bei Orbit/Pan/Zoom.
+- **Asynchroner Git-PDM-3D-Diff & Privates Temp-Verzeichnis (`pdm.rs`, `diff_overlay.rs`, `worker.rs`, `app.rs`)**: Nicht-blockierende Hintergrund-Berechnung (`BackgroundWorker::submit_visual_3d_diff`) ohne Dreifach-OCCT-Rebuild, `.hcproj`-Diff-Unterstuetzung, `--follow`-Dateihistorie nach Umbenennung, Git-LFS-Zeiger-Erkennung, Schutz bestehender Release-Tags (kein `git tag -f`), private `0o700`-Temp-Verzeichnisse und automatischer PDM-/Overlay-Reset beim Dokumentwechsel.
+- **N-Koerper-Coulomb-Kontakt- & `NLGEOM`-FEM-Guards (`fem_nonlinear.rs`, `workspaces/fem.rs`, `mcp.rs`)**: Numerische Konvergenz- und Singularitaets-Waechter fuer N-Koerper-Reibkontakt und Total-Lagrangian-`NLGEOM`, vollstaendiger `nlgeom_out`-Reset sowie 100 % synchronisierte MCP-JSON-Schemata (`cad_run_fem` mit `"nlgeom"`/`load_steps`/`max_newton_iters`, `cad_assembly_run` mit `run_nbody_contact`/`lightweight`/`use_disk_cache`).
+- **Vollstaendige IPS-Ingenieureinheiten, Web-DoS-Schutz & CI-Code-Signing (`ui/i18n.rs`, `hainbuch-web/src/security.rs`, `build-windows.yml`)**: Durchgaengige `IPS`-Formatierung fuer Flaeche (`in²`), Volumen (`in³`), Masse (`lb`), Kraft (`lbf`) und Spannung (`psi`/`ksi`); verkettete `CurveDrivenPattern`- und `asm.patterns`-DoS-Budgets (`HTTP 400`); sowie vor-NSIS `.exe`- + Installer-Authenticode-Signierung unter Windows und temporaere Keychain-Import-/Cleanup-Pipeline fuer macOS `codesign`.
+
 ## [v11.0.0] - 2026-12-19
 
 ### Neu in v11.0.0 — Persistenter SHA-256 Disk-Mesh-Cache (LDR), Pro-Surfacing (`G1`-Patch / `GuideLoft` / `CurveDrivenPattern` / `ProjectCurveOnFace`), Eingebautes Git-PDM, DIN-2605-Rohrleitungs-Routing, DE/EN- & IPS-Ausbau & Modularisierung

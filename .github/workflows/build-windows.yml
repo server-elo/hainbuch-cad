@@ -134,6 +134,9 @@ jobs:
 
       - name: Build Windows Setup Installer (NSIS)
         shell: pwsh
+        env:
+          WIN_CERT_P12: ${{ secrets.WIN_CERT_P12 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
@@ -151,24 +154,47 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "11.0.0"
+              $ver = "11.0.1"
             }
           }
-          Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
-          & $makensis "/DPRODUCT_VERSION=$ver" installer\hainbuch-cad.nsi
 
-          # Optional Authenticode signing when WIN_CERT_P12 + WIN_CERT_PASSWORD secrets are configured
+          # Optional Authenticode signing when WIN_CERT_P12 + WIN_CERT_PASSWORD secrets are configured:
+          # sign staged Windows .exe binaries BEFORE packaging/makensis, and sign Hainbuch-CAD-Setup.exe AFTER makensis.
           if ($env:WIN_CERT_P12 -and $env:WIN_CERT_PASSWORD) {
-            Write-Host "Authenticode signing Windows binaries & NSIS installer..."
             $pfxPath = Join-Path $env:RUNNER_TEMP "hainbuch-win-cert.pfx"
-            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_P12))
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-            if ($signtool) {
-              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\Hainbuch-CAD-Setup.exe"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_P12))
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($signtool) {
+                Write-Host "Authenticode signing staged Windows .exe binaries..."
+                $stagedExes = @(
+                  "dist\HainbuchCAD\HainbuchCAD.exe",
+                  "dist\HainbuchCAD\hainbuch-mcp.exe",
+                  "dist\HainbuchCAD\hainbuch-cli.exe",
+                  "dist\HainbuchCAD\hainbuch-web.exe"
+                ) | Where-Object { Test-Path $_ }
+                foreach ($exe in $stagedExes) {
+                  & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+                }
+                Compress-Archive -Path "dist\HainbuchCAD\*" -DestinationPath "dist\Hainbuch-CAD-Portable-Win64.zip" -Force
+              } else {
+                Write-Warning "signtool.exe not found in Windows SDK; proceeding without Authenticode signing."
+              }
+
+              Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
+              & $makensis "/DPRODUCT_VERSION=$ver" installer\hainbuch-cad.nsi
+
+              if ($signtool) {
+                Write-Host "Authenticode signing NSIS installer dist\Hainbuch-CAD-Setup.exe..."
+                & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\Hainbuch-CAD-Setup.exe"
+              }
+            } finally {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
             }
-            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           } else {
             Write-Host "WIN_CERT_P12 not configured: skipping Authenticode signing (unsigned build)."
+            Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
+            & $makensis "/DPRODUCT_VERSION=$ver" installer\hainbuch-cad.nsi
           }
           Get-ChildItem dist\
 
@@ -208,12 +234,51 @@ jobs:
         run: |
           set -euo pipefail
 
+          CERT_P12_PATH=""
+          SIGN_KEYCHAIN=""
+          cleanup_signing() {
+            if [[ -n "$SIGN_KEYCHAIN" ]]; then
+              security delete-keychain "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+            fi
+            if [[ -n "$CERT_P12_PATH" ]]; then
+              rm -f "$CERT_P12_PATH" || true
+            fi
+          }
+          trap cleanup_signing EXIT
+
+          if [[ -n "${APPLE_CERT_P12:-}" && -n "${APPLE_CERT_PASSWORD:-}" ]]; then
+            echo "Importing Apple Developer ID certificate into temporary macOS signing keychain..."
+            CERT_P12_PATH="${RUNNER_TEMP:-/tmp}/apple-cert.p12"
+            SIGN_KEYCHAIN="${RUNNER_TEMP:-/tmp}/hainbuch-signing.keychain-db"
+            KEYCHAIN_PWD="$(uuidgen)"
+            python3 -c 'import base64, os, sys; open(sys.argv[1], "wb").write(base64.b64decode(os.environ["APPLE_CERT_P12"]))' "$CERT_P12_PATH"
+            chmod 600 "$CERT_P12_PATH"
+            rm -f "$SIGN_KEYCHAIN"
+            security create-keychain -p "$KEYCHAIN_PWD" "$SIGN_KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$SIGN_KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PWD" "$SIGN_KEYCHAIN"
+            security import "$CERT_P12_PATH" -k "$SIGN_KEYCHAIN" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$SIGN_KEYCHAIN"
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r line; do
+              kc="$(echo "$line" | sed -E 's/^[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/')"
+              if [[ -n "$kc" ]]; then
+                EXISTING_KEYCHAINS+=("$kc")
+              fi
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$SIGN_KEYCHAIN" "${EXISTING_KEYCHAINS[@]}"
+            if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+              APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$SIGN_KEYCHAIN" | awk -F'"' '/"/ {print $2; exit}')"
+              export APPLE_SIGNING_IDENTITY
+            fi
+          fi
+
           VER=""
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v?(.+)$ ]]; then
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.1")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -285,6 +350,8 @@ jobs:
                 <string>Hainbuch CAD Part</string>
                 <key>CFBundleTypeRole</key>
                 <string>Editor</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>HainbuchCAD.icns</string>
                 <key>CFBundleTypeExtensions</key>
                 <array>
                   <string>hcad</string>
@@ -819,7 +886,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.1")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb

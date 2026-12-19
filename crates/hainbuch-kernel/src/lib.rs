@@ -585,6 +585,13 @@ mod ffi {
             inner_r: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn make_sweep_pipe_wire_segments(
+            seg_types: &[u8],
+            seg_pts_xyz: &[f64],
+            outer_radius: f64,
+            inner_radius: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn make_sweep_polygon_bspline(
             flat_xyz: &[f64],
             flat_profile_2d: &[f64],
@@ -947,6 +954,23 @@ pub enum KernelErrorCode {
 pub struct KernelError {
     pub code: KernelErrorCode,
     pub message: String,
+}
+
+pub type KernelResult<T> = Result<T, KernelError>;
+
+/// Exact 3D pipe centerline segment (`Line` or 3-point circular elbow `Arc3Pt`)
+/// for G1 analytical pipe wire sweeps (`BrepSolid::sweep_pipe_wire_segments`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PipeCenterlineSeg {
+    Line {
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    Arc3Pt {
+        start: [f64; 3],
+        mid: [f64; 3],
+        end: [f64; 3],
+    },
 }
 
 pub(crate) fn parse_kernel_message(raw: &str) -> KernelError {
@@ -2026,6 +2050,45 @@ impl BrepSolid {
         }
         Ok(Self {
             inner: ffi::make_sweep_pipe_bspline(&flat, outer_r, inner_r)?,
+        })
+    }
+
+    /// Sweeps a circular solid or hollow pipe along an exact G1 wire of alternating 3D lines
+    /// (`Geom_Line`) and 3-point circular elbow arcs (`GC_MakeArcOfCircle`) via `BRepOffsetAPI_MakePipeShell`.
+    pub fn sweep_pipe_wire_segments(
+        segments: &[PipeCenterlineSeg],
+        outer_radius: f64,
+        inner_radius: f64,
+    ) -> KernelResult<Self> {
+        let mut seg_types = Vec::with_capacity(segments.len());
+        let mut seg_pts_xyz = Vec::with_capacity(segments.len() * 9);
+        for seg in segments {
+            match *seg {
+                PipeCenterlineSeg::Line { start, end } => {
+                    seg_types.push(0u8);
+                    seg_pts_xyz.extend_from_slice(&start);
+                    seg_pts_xyz.extend_from_slice(&[
+                        0.5 * (start[0] + end[0]),
+                        0.5 * (start[1] + end[1]),
+                        0.5 * (start[2] + end[2]),
+                    ]);
+                    seg_pts_xyz.extend_from_slice(&end);
+                }
+                PipeCenterlineSeg::Arc3Pt { start, mid, end } => {
+                    seg_types.push(1u8);
+                    seg_pts_xyz.extend_from_slice(&start);
+                    seg_pts_xyz.extend_from_slice(&mid);
+                    seg_pts_xyz.extend_from_slice(&end);
+                }
+            }
+        }
+        Ok(Self {
+            inner: ffi::make_sweep_pipe_wire_segments(
+                &seg_types,
+                &seg_pts_xyz,
+                outer_radius,
+                inner_radius,
+            )?,
         })
     }
 
@@ -7196,5 +7259,212 @@ mod tests {
         );
         let _ = std::fs::remove_file(&pmi_path);
         assert_eq!(bad_pmi.unwrap_err().code, KernelErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn g1_boundary_patch_on_curved_cylinder_aligns_boundary_normals() {
+        let r_cyl = 30.0_f64;
+        let cyl = BrepSolid::make_cylinder(r_cyl, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("R=30 cylinder");
+        let cyl_mesh = cyl.tessellate(0.3, 0.3);
+        let cyl_fid = cyl_mesh
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cylindrical face")
+            .id;
+
+        let th = 20.0_f64.to_radians();
+        let boundary = [
+            [r_cyl * (-th).cos(), 15.0, r_cyl * (-th).sin()],
+            [r_cyl * th.cos(), 15.0, r_cyl * th.sin()],
+            [r_cyl * th.cos(), 45.0, r_cyl * th.sin()],
+            [r_cyl * (-th).cos(), 45.0, r_cyl * (-th).sin()],
+        ];
+        // Bulge center outward to R = 33.5 mm while enforcing G1 tangency on all 4 cylinder edges
+        let patch = cyl
+            .make_g1_boundary_patch_on_face(cyl_fid, &boundary, &[[33.5, 30.0, 0.0]], 2.0)
+            .expect("G1 boundary patch on R=30 cylinder");
+        let audit = patch.validate_geometry_report();
+        assert!(
+            audit.is_valid,
+            "cylindrical G1 patch must be valid B-Rep: {:?}",
+            audit.issues
+        );
+        assert!(patch.mass_properties().volume_mm3 > 800.0);
+
+        let mesh = patch.tessellate(0.25, 0.2);
+        // Locate the base G1 filled freeform face (area > 400 mm^2, boundary sitting on r ~= 30.0 mm)
+        let base_fid = mesh
+            .faces
+            .iter()
+            .filter(|f| f.area_mm2 > 400.0)
+            .find(|f| {
+                mesh.positions
+                    .iter()
+                    .zip(mesh.vert_face_ids.iter())
+                    .any(|(p, &fid)| {
+                        fid == f.id
+                            && ((p[0] as f64).hypot(p[2] as f64) - r_cyl).abs() < 0.05
+                            && (p[1] as f64 - 15.0).abs() < 0.1
+                    })
+            })
+            .expect("base G1 freeform face on cylinder")
+            .id;
+
+        let mut checked_boundary_verts = 0usize;
+        for ((pos, norm), &fid) in mesh
+            .positions
+            .iter()
+            .zip(mesh.normals.iter())
+            .zip(mesh.vert_face_ids.iter())
+        {
+            if fid != base_fid {
+                continue;
+            }
+            let x = pos[0] as f64;
+            let y = pos[1] as f64;
+            let z = pos[2] as f64;
+            let r = x.hypot(z);
+            if (r - r_cyl).abs() < 0.04
+                && ((y - 15.0).abs() < 0.2
+                    || (y - 45.0).abs() < 0.2
+                    || (z.atan2(x).abs() - th).abs() < 0.01)
+            {
+                let cyl_nx = x / r;
+                let cyl_nz = z / r;
+                let nlen = ((norm[0] as f64).powi(2)
+                    + (norm[1] as f64).powi(2)
+                    + (norm[2] as f64).powi(2))
+                .sqrt();
+                if nlen > 0.5 {
+                    let dot = ((norm[0] as f64) * cyl_nx + (norm[2] as f64) * cyl_nz) / nlen;
+                    assert!(
+                        dot.abs() > 0.97,
+                        "G1 boundary normal {:?} at {:?} must align with cylinder radial normal ({:.3}, 0, {:.3}), |dot|={:.4}",
+                        norm,
+                        pos,
+                        cyl_nx,
+                        cyl_nz,
+                        dot.abs()
+                    );
+                    checked_boundary_verts += 1;
+                }
+            }
+        }
+        assert!(
+            checked_boundary_verts >= 6,
+            "expected >= 6 boundary vertices on G1 cylinder face, checked {checked_boundary_verts}"
+        );
+    }
+
+    #[test]
+    fn sweep_pipe_wire_segments_builds_exact_g1_hollow_elbow_route() {
+        // Straight 40 mm along +X -> 90-deg circular elbow R=20 into +Y -> Straight 40 mm along +Y
+        let r_bend = 20.0_f64;
+        let c45 = std::f64::consts::FRAC_1_SQRT_2;
+        let segs = [
+            PipeCenterlineSeg::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [40.0, 0.0, 0.0],
+            },
+            PipeCenterlineSeg::Arc3Pt {
+                start: [40.0, 0.0, 0.0],
+                mid: [40.0 + r_bend * c45, r_bend * (1.0 - c45), 0.0],
+                end: [40.0 + r_bend, r_bend, 0.0],
+            },
+            PipeCenterlineSeg::Line {
+                start: [60.0, 20.0, 0.0],
+                end: [60.0, 60.0, 0.0],
+            },
+        ];
+        let outer_r = 6.0;
+        let inner_r = 4.0;
+        let pipe = BrepSolid::sweep_pipe_wire_segments(&segs, outer_r, inner_r)
+            .expect("hollow G1 line+arc pipe sweep");
+        assert!(pipe.validate_geometry_report().is_valid);
+
+        let centerline_len = 40.0 + 0.5 * std::f64::consts::PI * r_bend + 40.0;
+        let expected_vol =
+            std::f64::consts::PI * (outer_r * outer_r - inner_r * inner_r) * centerline_len;
+        let actual_vol = pipe.mass_properties().volume_mm3;
+        assert!(
+            ((actual_vol - expected_vol) / expected_vol).abs() < 0.01,
+            "expected hollow pipe volume {:.1} mm^3, got {:.1} mm^3",
+            expected_vol,
+            actual_vol
+        );
+    }
+
+    #[test]
+    fn guide_loft_aligns_opposite_winding_and_project_curve_filters_trimmed_uv() {
+        // 1. Opposite-wound start/end squares along a 90-deg curved guide must not pinch to zero
+        let start_ccw = [
+            [-6.0, -6.0, 0.0],
+            [6.0, -6.0, 0.0],
+            [6.0, 6.0, 0.0],
+            [-6.0, 6.0, 0.0],
+        ];
+        // Intentionally wound CW in YZ end plane at (40, 0, 40)
+        let end_cw = [
+            [40.0, -6.0, 34.0],
+            [40.0, -6.0, 46.0],
+            [40.0, 6.0, 46.0],
+            [40.0, 6.0, 34.0],
+        ];
+        let guide = [
+            [0.0, 0.0, 0.0],
+            [
+                40.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2),
+                0.0,
+                40.0 * std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            [40.0, 0.0, 40.0],
+        ];
+        let elbow = BrepSolid::make_guide_loft(&start_ccw, &end_cw, &guide, 10, 20.0)
+            .expect("opposite-wound curved guide loft");
+        assert!(elbow.validate_geometry_report().is_valid);
+        assert!(elbow.mass_properties().volume_mm3 > 5_000.0);
+
+        // 2. Curve-driven pattern records complete batch TNP face history
+        let seed = BrepSolid::make_box([6.0, 6.0, 6.0], [-3.0, -3.0, -3.0]).expect("seed");
+        let pat = seed
+            .curve_driven_pattern(
+                &[[0.0, 0.0, 0.0], [20.0, 10.0, 0.0], [40.0, 0.0, 0.0]],
+                3,
+                true,
+            )
+            .expect("curve pattern");
+        assert_eq!(pat.operation_history().entries.len(), 18);
+
+        // 3. project_curve_on_face clips to trimmed face UV bounds and rejects out-of-face curves
+        let cyl = BrepSolid::make_cylinder(20.0, 40.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cyl H=40");
+        let cyl_fid = cyl
+            .tessellate(0.3, 0.3)
+            .faces
+            .iter()
+            .find(|f| f.surface_type == SurfaceKind::Cylinder)
+            .expect("cyl face")
+            .id;
+        // Curve partially outside [0, 40] (y = 20 -> y = 60) must clip at y <= 40
+        let clipped = cyl
+            .project_curve_on_face(cyl_fid, &[[30.0, 20.0, 0.0], [30.0, 60.0, 0.0]])
+            .expect("clipped projection");
+        assert!(clipped.len() >= 2);
+        for p in &clipped {
+            assert!(
+                p[1] >= -1e-3 && p[1] <= 40.0 + 1e-3,
+                "projected point {:?} escaped cylinder height [0, 40]",
+                p
+            );
+        }
+        // Curve completely outside cylinder height (y = 80..100) must fail with OperationFailed
+        assert_eq!(
+            cyl.project_curve_on_face(cyl_fid, &[[30.0, 80.0, 0.0], [30.0, 100.0, 0.0]])
+                .expect_err("completely out-of-face curve must fail")
+                .code,
+            KernelErrorCode::OperationFailed
+        );
     }
 }

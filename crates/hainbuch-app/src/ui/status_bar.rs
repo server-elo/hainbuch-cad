@@ -272,9 +272,11 @@ pub fn draw_status_bar(
 
                     ui.label(
                         RichText::new(format!(
-                            "{:.3} kg | {:.1} cm³ | {}F/{}E | {:.1} ms",
-                            ctrl.mass_grams / 1000.0,
-                            ctrl.mass_props.volume_mm3 / 1000.0,
+                            "{} | {} | {}F/{}E | {:.1} ms",
+                            panels.unit_system.format_mass_grams(ctrl.mass_grams),
+                            panels
+                                .unit_system
+                                .format_volume_mm3(ctrl.mass_props.volume_mm3),
                             ctrl.mass_props.num_faces,
                             ctrl.mass_props.num_edges,
                             ctrl.rebuild_ms,

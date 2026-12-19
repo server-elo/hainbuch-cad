@@ -131,6 +131,63 @@ fn validate_git_ref_token(raw: &str, kind_label: &str) -> Result<String, String>
     Ok(trimmed.to_string())
 }
 
+/// Creates a fresh private (`0o700` on Unix) temporary directory for extracted Git-PDM blobs
+/// so CAD geometry is never written directly into world-listable `/tmp`.
+fn create_private_pdm_temp_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = PDM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("hainbuch_pdm_priv_{pid}_{seq}_{nanos:09}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Privates PDM-Temp-Verzeichnis konnte nicht erstellt werden: {e}"
+                    ))
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Privates PDM-Temp-Verzeichnis konnte nicht erstellt werden: {e}"
+                    ))
+                }
+            }
+        }
+    }
+    Err("Privates PDM-Temp-Verzeichnis konnte nach 64 Versuchen nicht reserviert werden".into())
+}
+
+/// Removes an extracted Git-PDM temporary revision file and its private `0o700` wrapper directory.
+pub fn cleanup_pdm_temp_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        if parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("hainbuch_pdm_priv_"))
+        {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
 /// Initializes a local Git-PDM repository in `dir` with default local CAD author identity if unset.
 pub fn init_pdm_repo(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Verzeichnis-Fehler: {e}"))?;
@@ -165,6 +222,7 @@ pub fn inspect_pdm_for_file(file_path: &Path, limit: usize) -> PdmRepoStatus {
                 &root,
                 &[
                     "log",
+                    "--follow",
                     &lim_str,
                     "--pretty=format:%h%x1f%H%x1f%ad%x1f%s%x1f%D",
                     "--date=short",
@@ -240,14 +298,23 @@ pub fn commit_pdm_revision(
     }
     let rel = resolve_repo_relative_path(&root, file_path)?;
     let validated_tag = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => Some(validate_git_ref_token(t, "Revisions-Tag")?),
+        Some(t) => {
+            let clean = validate_git_ref_token(t, "Revisions-Tag")?;
+            let ref_name = format!("refs/tags/{clean}");
+            if run_git(&root, &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok() {
+                return Err(format!(
+                    "Revisions-Tag '{clean}' existiert bereits - bitte einen neuen Tag-Namen waehlen"
+                ));
+            }
+            Some(clean)
+        }
         None => None,
     };
 
     run_git(&root, &["add", "--", &rel])?;
     let commit_out = run_git(&root, &["commit", "-m", msg, "--", &rel])?;
     if let Some(clean_tag) = validated_tag {
-        run_git(&root, &["tag", "-f", &clean_tag])?;
+        run_git(&root, &["tag", &clean_tag])?;
     }
     let head = run_git(&root, &["rev-parse", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -281,6 +348,12 @@ pub fn extract_pdm_revision_to_temp(
             "Revision '{clean_hash}' ueberschreitet das Sicherheitslimit von 64 MiB"
         ));
     }
+    if out
+        .stdout
+        .starts_with(b"version https://git-lfs.github.com/spec/v1")
+    {
+        return Err("Git-LFS-Zeigerdatei erkannt - bitte zuerst 'git lfs pull' ausfuehren".into());
+    }
 
     let raw_ext = file_path
         .extension()
@@ -295,18 +368,8 @@ pub fn extract_pdm_revision_to_temp(
     } else {
         safe_ext.as_str()
     };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = PDM_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "hainbuch_pdm_{}_{}_{}_{}.{ext}",
-        clean_hash,
-        std::process::id(),
-        nanos,
-        seq
-    ));
+    let priv_dir = create_private_pdm_temp_dir()?;
+    let tmp_path = priv_dir.join(format!("rev_{clean_hash}.{ext}"));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -314,11 +377,15 @@ pub fn extract_pdm_revision_to_temp(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("Temp-Revision erstellen fehlgeschlagen: {e}"))?;
+    let mut f = match opts.open(&tmp_path) {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&priv_dir);
+            return Err(format!("Temp-Revision erstellen fehlgeschlagen: {e}"));
+        }
+    };
     if let Err(e) = f.write_all(&out.stdout) {
-        let _ = std::fs::remove_file(&tmp_path);
+        cleanup_pdm_temp_file(&tmp_path);
         return Err(format!("Temp-Revision schreiben fehlgeschlagen: {e}"));
     }
     Ok(tmp_path)
@@ -327,7 +394,7 @@ pub fn extract_pdm_revision_to_temp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::viewport::compute_visual_3d_diff_from_path;
+    use crate::viewport::diff_overlay::compute_visual_3d_diff_from_path;
     use hainbuch_core::{BasePlane, FeatureKind, PartDocument, PlaneRef};
     use hainbuch_sketch::Sketch2D;
 
@@ -394,7 +461,7 @@ mod tests {
         );
         assert!(diff.removed_volume_mm3 < 100.0);
 
-        let _ = std::fs::remove_file(&rev_a_tmp);
+        cleanup_pdm_temp_file(&rev_a_tmp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
