@@ -1819,6 +1819,7 @@ std::unique_ptr<ShapeHandle> split_face_shape(
 
         // Compute the exact 1D intersection curve(s) lying on the selected target face
         BRepAlgoAPI_Section sec(target_face, split_face_tool, Standard_False);
+        sec.SetNonDestructive(Standard_True);
         sec.ComputePCurveOn1(Standard_True);
         sec.Approximation(Standard_True);
         sec.Build();
@@ -4310,8 +4311,14 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
         TopoDS_Shape flat = flatten_shape(shape.shape);
 
         Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        if (app.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAFApp_Application::GetApplication returned null");
+        }
         Handle(TDocStd_Document) doc;
         app->NewDocument("MDTV-XCAF", doc);
+        if (doc.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
+        }
         struct DocCloser {
             Handle(XCAFApp_Application) app;
             Handle(TDocStd_Document) doc;
@@ -4329,6 +4336,9 @@ void export_step_file(const ShapeHandle& shape, rust::Str path) {
         } doc_guard{app, doc};
 
         Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        if (shape_tool.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF ShapeTool is null");
+        }
         // makeAssembly = Standard_False keeps single or multi-body flat compounds as a single
         // clean named part (zero anonymous nested sub-assemblies in SolidWorks).
         TDF_Label part_label = shape_tool->AddShape(flat, Standard_False);
@@ -4404,8 +4414,14 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             stem_from_path(p, "Hainbuch_Assembly"));
 
         Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        if (app.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAFApp_Application::GetApplication returned null");
+        }
         Handle(TDocStd_Document) doc;
         app->NewDocument("MDTV-XCAF", doc);
+        if (doc.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF NewDocument failed");
+        }
 
         struct DocCloser {
             Handle(XCAFApp_Application) app;
@@ -4425,6 +4441,9 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
 
         Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
         Handle(XCAFDoc_ColorTool) color_tool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+        if (shape_tool.IsNull() || color_tool.IsNull()) {
+            throw std::runtime_error("E_IO|OCCT XCAF ShapeTool or ColorTool is null");
+        }
 
         TDF_Label root_label = shape_tool->NewShape();
         TDataStd_Name::Set(root_label, TCollection_ExtendedString(root_name.c_str(), Standard_True));
@@ -5435,6 +5454,7 @@ HlrProjectionResult section_slice_2d(
         TopoDS_Face plane_face = BRepBuilderAPI_MakeFace(pln, -half_span, half_span, -half_span, half_span).Face();
 
         BRepAlgoAPI_Section sec(shape.shape, plane_face, false);
+        sec.SetNonDestructive(Standard_True);
         sec.Approximation(true);
         sec.Build();
         if (!sec.IsDone()) {

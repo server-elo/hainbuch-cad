@@ -617,42 +617,36 @@ pub fn solve_linear_buckling(
     }
     let neg_kg = SparseSymCsc::from_triplets(n_dof, &neg_kg_triplets);
 
-    // Step 3: Extract largest positive eigenvalues mu of K^{-1} (-K_G) via K-orthogonal subspace power iteration.
-    // Note: mu = 1 / lambda_cr -> largest positive mu gives the SMALLEST positive critical buckling load factor!
+    // Step 3: Extract largest positive eigenvalues mu of K^{-1} (-K_G) via a K-orthonormal
+    // Lanczos / Krylov subspace + symmetric Jacobi Rayleigh-Ritz diagonalization.
+    // Unlike single-vector power iteration, Krylov Rayleigh-Ritz handles STRONGLY INDEFINITE
+    // (-K_G) (e.g. transverse bending or torsion where |mu_neg| >= mu_pos) cleanly and always
+    // finds the exact smallest positive compressive buckling load factor lambda_cr = 1 / mu_pos!
     let target_modes = input.num_modes.clamp(1, 6);
-    let mut modes: Vec<BucklingMode> = Vec::new();
-    let mut prev_k_vecs: Vec<(Vec<f64>, Vec<f64>)> = Vec::new(); // (phi_i, K * phi_i)
+    let free_count = n_dof.saturating_sub(fixed_dofs.len());
+    let subspace_dim = free_count.min((target_modes * 6).max(24)).min(48);
 
-    for mode_idx in 0..target_modes {
-        // Deterministic pseudo-random starting vector on free DOFs
-        let mut v = vec![0.0_f64; n_dof];
-        let mut seed: u64 =
-            0x9E37_79B9_7F4A_7C15 ^ (mode_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        for (i, slot) in v.iter_mut().enumerate() {
-            if fixed_dofs.contains(&i) {
-                continue;
-            }
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = ((seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
-            *slot = u;
-        }
+    // Build K-orthonormal Krylov basis V = [v_0, v_1, ..., v_{m-1}] with KV = [K*v_0, ...]
+    let mut basis_v: Vec<Vec<f64>> = Vec::with_capacity(subspace_dim);
+    let mut basis_kv: Vec<Vec<f64>> = Vec::with_capacity(subspace_dim);
 
-        // K-orthogonalize against previously found modes and K-normalize
-        let k_orth_norm = |vec_v: &mut [f64], prev: &[(Vec<f64>, Vec<f64>)]| -> Option<Vec<f64>> {
-            for (phi, kphi) in prev {
-                let proj: f64 = vec_v.iter().zip(kphi).map(|(a, b)| a * b).sum();
-                for (vi, pi) in vec_v.iter_mut().zip(phi) {
-                    *vi -= proj * pi;
+    let k_orth_norm =
+        |vec_v: &mut [f64], prev_v: &[Vec<f64>], prev_kv: &[Vec<f64>]| -> Option<Vec<f64>> {
+            // Double classical Gram-Schmidt in the K-inner product for full numerical orthogonality
+            for _pass in 0..2 {
+                for (phi, kphi) in prev_v.iter().zip(prev_kv.iter()) {
+                    let proj: f64 = vec_v.iter().zip(kphi).map(|(a, b)| a * b).sum();
+                    for (vi, pi) in vec_v.iter_mut().zip(phi) {
+                        *vi -= proj * pi;
+                    }
                 }
-            }
-            for &fd in &fixed_dofs {
-                vec_v[fd] = 0.0;
+                for &fd in &fixed_dofs {
+                    vec_v[fd] = 0.0;
+                }
             }
             let kv = k_mat.matvec(vec_v);
             let knorm_sq: f64 = vec_v.iter().zip(&kv).map(|(a, b)| a * b).sum();
-            if !knorm_sq.is_finite() || knorm_sq <= 1e-30 {
+            if !knorm_sq.is_finite() || knorm_sq <= 1e-28 {
                 return None;
             }
             let inv = 1.0 / knorm_sq.sqrt();
@@ -662,44 +656,163 @@ pub fn solve_linear_buckling(
             Some(kv.into_iter().map(|x| x * inv).collect())
         };
 
-        let Some(mut kv) = k_orth_norm(&mut v, &prev_k_vecs) else {
-            break;
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_random_vec = || -> Vec<f64> {
+        let mut v = vec![0.0_f64; n_dof];
+        for (i, slot) in v.iter_mut().enumerate() {
+            if fixed_dofs.contains(&i) {
+                continue;
+            }
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *slot = ((seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
+        }
+        v
+    };
+
+    let mut cur = next_random_vec();
+    if let Some(kv0) = k_orth_norm(&mut cur, &basis_v, &basis_kv) {
+        basis_v.push(cur);
+        basis_kv.push(kv0);
+    }
+    while basis_v.len() < subspace_dim {
+        let last = basis_v.last().unwrap();
+        let rhs_g = neg_kg.matvec(last);
+        let mut w = factor.solve(&rhs_g);
+        for &fd in &fixed_dofs {
+            w[fd] = 0.0;
+        }
+        let next_kv = match k_orth_norm(&mut w, &basis_v, &basis_kv) {
+            Some(kv) => Some((w, kv)),
+            None => {
+                // Invariant subspace hit: restart with a fresh deterministic random vector
+                let mut r = next_random_vec();
+                k_orth_norm(&mut r, &basis_v, &basis_kv).map(|kv| (r, kv))
+            }
         };
-
-        let mut mu = 0.0_f64;
-        for _iter in 0..80 {
-            let rhs_g = neg_kg.matvec(&v);
-            let mut w = factor.solve(&rhs_g);
-            for &fd in &fixed_dofs {
-                w[fd] = 0.0;
+        match next_kv {
+            Some((v_new, kv_new)) => {
+                basis_v.push(v_new);
+                basis_kv.push(kv_new);
             }
-            // Rayleigh quotient mu = (v^T (-K_G) v) / (v^T K v) = v^T * rhs_g (since v^T K v == 1)
-            let mu_new: f64 = v.iter().zip(&rhs_g).map(|(a, b)| a * b).sum();
-            let Some(kw) = k_orth_norm(&mut w, &prev_k_vecs) else {
-                break;
-            };
-            let diff = (mu_new - mu).abs();
-            v = w;
-            kv = kw;
-            mu = mu_new;
-            if diff <= 1e-9 * mu.abs().max(1e-12) {
-                break;
+            None => break,
+        }
+    }
+
+    let m = basis_v.len();
+    if m == 0 {
+        return Err("Failed to build buckling Krylov subspace".into());
+    }
+
+    // Form projected symmetric matrix H[i][j] = v_i^T (-K_G) v_j (m x m)
+    let neg_kg_v: Vec<Vec<f64>> = basis_v.iter().map(|v| neg_kg.matvec(v)).collect();
+    let mut h_mat = vec![vec![0.0_f64; m]; m];
+    for i in 0..m {
+        for j in i..m {
+            let val: f64 = basis_v[i]
+                .iter()
+                .zip(&neg_kg_v[j])
+                .map(|(a, b)| a * b)
+                .sum();
+            h_mat[i][j] = val;
+            h_mat[j][i] = val;
+        }
+    }
+
+    // Symmetric Jacobi eigendecomposition of H = Q * diag(mu) * Q^T
+    let mut q_mat = vec![vec![0.0_f64; m]; m];
+    for (i, row) in q_mat.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    let max_sweeps = 60 * m * m.max(1);
+    for _ in 0..max_sweeps {
+        let mut p = 0usize;
+        let mut q = 0usize;
+        let mut max_off = 0.0_f64;
+        for (i, row) in h_mat.iter().enumerate() {
+            for (j, &val) in row.iter().enumerate().skip(i + 1) {
+                let a = val.abs();
+                if a > max_off {
+                    max_off = a;
+                    p = i;
+                    q = j;
+                }
             }
         }
-
-        if mu.is_finite() && mu > 1e-12 {
-            let lambda_cr = 1.0 / mu;
-            // Normalize mode shape to unit max displacement for visualization
-            let max_amp = v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max).max(1e-12);
-            let mode_shape = v.iter().map(|x| x / max_amp).collect();
-            prev_k_vecs.push((v, kv));
-            modes.push(BucklingMode {
-                load_factor: lambda_cr,
-                mode_shape,
-            });
-        } else {
+        if max_off <= 1e-14 {
             break;
         }
+        let app = h_mat[p][p];
+        let aqq = h_mat[q][q];
+        let apq = h_mat[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        h_mat[p][p] = app - t * apq;
+        h_mat[q][q] = aqq + t * apq;
+        h_mat[p][q] = 0.0;
+        h_mat[q][p] = 0.0;
+        for k in 0..m {
+            if k == p || k == q {
+                continue;
+            }
+            let hkp = h_mat[k][p];
+            let hkq = h_mat[k][q];
+            h_mat[k][p] = c * hkp - s * hkq;
+            h_mat[p][k] = h_mat[k][p];
+            h_mat[k][q] = s * hkp + c * hkq;
+            h_mat[q][k] = h_mat[k][q];
+        }
+        for row in &mut q_mat {
+            let rkp = row[p];
+            let rkq = row[q];
+            row[p] = c * rkp - s * rkq;
+            row[q] = s * rkp + c * rkq;
+        }
+    }
+
+    // Collect strictly positive eigenvalues mu = 1 / lambda_cr (compressive buckling modes)
+    let mut pos_eigs: Vec<(f64, usize)> = (0..m)
+        .filter_map(|i| {
+            let mu = h_mat[i][i];
+            (mu.is_finite() && mu > 1e-12).then_some((mu, i))
+        })
+        .collect();
+    // Largest positive mu corresponds to SMALLEST positive critical buckling load factor lambda_cr
+    pos_eigs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut modes: Vec<BucklingMode> = Vec::new();
+    for (mu, eig_col) in pos_eigs.into_iter().take(target_modes) {
+        let mut phi = vec![0.0_f64; n_dof];
+        for r in 0..m {
+            let coeff = q_mat[r][eig_col];
+            if coeff.abs() < 1e-18 {
+                continue;
+            }
+            for (dst, &vr) in phi.iter_mut().zip(&basis_v[r]) {
+                *dst += coeff * vr;
+            }
+        }
+        for &fd in &fixed_dofs {
+            phi[fd] = 0.0;
+        }
+        let max_amp = phi
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-12);
+        let mode_shape = phi.into_iter().map(|x| x / max_amp).collect();
+        modes.push(BucklingMode {
+            load_factor: 1.0 / mu,
+            mode_shape,
+        });
     }
 
     if modes.is_empty() {
@@ -1019,5 +1132,41 @@ mod tests {
             p_fine > 0.95 * p_euler && p_fine < p_coarse,
             "Refined Tet4 buckling {p_fine:.0} N must converge downward from {p_coarse:.0} N toward Euler {p_euler:.0} N"
         );
+    }
+
+    #[test]
+    fn linear_buckling_handles_indefinite_bending_stress_field() {
+        // Transverse tip load on a cantilever creates symmetric tension (top) + compression (bottom),
+        // making -K_G strictly indefinite (+mu / -mu pairs). Krylov Rayleigh-Ritz must still extract
+        // the exact positive compressive buckling load factor (lateral-torsional buckling)!
+        let (nodes, tets) = make_box_tet4_mesh(100.0, 20.0, 4.0, 10, 2, 1);
+        let fixed_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let tip_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[0] - 100.0).abs() < 1e-6)
+            .map(|(i, _)| i)
+            .collect();
+        let f_y = -100.0 / (tip_nodes.len() as f64);
+        let res = solve_linear_buckling(&BucklingAnalysisInput {
+            nodes_mm: nodes,
+            tets,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.30,
+            fixed_nodes,
+            nodal_forces_n: tip_nodes
+                .iter()
+                .map(|&nid| (nid, [0.0, f_y, 0.0]))
+                .collect(),
+            num_modes: 2,
+        })
+        .expect("indefinite bending buckling must find positive mode");
+        assert!(res.critical_load_factor.is_finite() && res.critical_load_factor > 0.0);
+        assert!(!res.modes.is_empty());
     }
 }

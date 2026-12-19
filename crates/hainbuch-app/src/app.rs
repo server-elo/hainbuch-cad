@@ -1114,6 +1114,14 @@ impl HainbuchCadApp {
             },
         };
 
+        // Clear any stale TNP binding before re-hosting; re-bind cleanly if targeting a planar face
+        self.ctrl.doc.tnp_face_refs.remove(&fid);
+        if matches!(target, SketchPlaneTarget::PlanarFace(_)) {
+            self.ctrl
+                .doc
+                .auto_bind_tnp_for_feature(fid, &self.ctrl.tnp_registry);
+        }
+
         self.ctrl
             .push_undo_snapshot_labeled(pre_snapshot, format!("Skizzenebene aendern (#{fid})"));
         self.ctrl.rebuild();

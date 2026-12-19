@@ -684,6 +684,7 @@ pub fn draw_property_manager_contents(
         egui::ScrollArea::vertical()
             .id_salt("existing_prop_scroll")
             .show(ui, |ui| {
+                let mut refs_changed = false;
                 if let Some(node) = ctrl.doc.feature_mut(fid) {
                     ui.horizontal(|ui| {
                         ui.label("Name:");
@@ -692,6 +693,7 @@ pub fn draw_property_manager_contents(
                         }
                     });
                     ui.add_space(4.0);
+                    let prev_refs = node.kind.explicit_topo_ref_ids();
                     if draw_feature_kind_editor(
                         ui,
                         &mut node.kind,
@@ -705,6 +707,9 @@ pub fn draw_property_manager_contents(
                         last_heal.as_ref(),
                     ) {
                         mutated = true;
+                        if node.kind.explicit_topo_ref_ids() != prev_refs {
+                            refs_changed = true;
+                        }
                     }
                     if matches!(node.kind, FeatureKind::SheetMetal { .. }) {
                         ui.add_space(4.0);
@@ -722,6 +727,12 @@ pub fn draw_property_manager_contents(
                             action = PropertyAction::ExportSheetMetalDxf(fid);
                         }
                     }
+                }
+                if refs_changed {
+                    // Clear stale TNP keys whenever user changes face/edge references in PropertyManager
+                    // so the rebuild never snaps back to the old TNP target!
+                    ctrl.doc.tnp_face_refs.remove(&fid);
+                    ctrl.doc.tnp_edge_refs.remove(&fid);
                 }
 
                 // Dependency inspection panel (DAG parents & children)

@@ -1633,11 +1633,11 @@ var<uniform> pu: PickUniforms;
 struct PickVsIn {
     @location(0) pos: vec3<f32>,
     @location(2) face_id: u32,
-    @location(4) m0: vec4<f32>,
-    @location(5) m1: vec4<f32>,
-    @location(6) m2: vec4<f32>,
-    @location(7) m3: vec4<f32>,
-    @location(8) instance_id: u32,
+    @location(6) m0: vec4<f32>,
+    @location(7) m1: vec4<f32>,
+    @location(8) m2: vec4<f32>,
+    @location(9) m3: vec4<f32>,
+    @location(10) instance_id: u32,
 };
 
 struct PickVsOut {

@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.0.1] - 2026-12-19
+
+### Fixed
+- **P0 Security & TNP Hardening:**
+  - **MCP `cad_diff_models` Sandbox Enforcement (`crates/hainbuch-agent/src/session.rs`):** Both `compare_path` and inline `compare_doc` now run `canonicalize_part_paths_in_place` + feature-count DoS caps before calling `diff_part_documents()`.
+  - **MCP `cad_edit_feature` & Desktop TNP Binding Integrity (`session.rs`, `app.rs`, `property_manager.rs`, `document.rs`, `eval.rs`):** Auto-binding now runs strictly for newly created features (never re-binding edited features against post-tree indices); editing face/edge selections in `change_sketch_plane`, `PropertyManager`, or `cad_edit_feature` clears stale `tnp_face_refs`/`tnp_edge_refs`; `compute_feature_chain_hash` now hashes TNP bindings so `RebuildCache` never serves stale solids.
+  - **Per-Op TNP Propagation & Error-Restore Protection (`eval.rs`, `document.rs`):** Multi-boolean features (`HoleWizard`, `CircularHolePattern`, multi-profile `ExtrudeBoss`/`ExtrudeCut`) now advance `TnpRegistry` on every intermediate kernel op (`step_tnp_on_solid`), and failed features restoring `base` (`restore_solid_unchanged`) never bump `solid_generation` or corrupt upstream provenance; deleted TNP keys with empty fallback signatures report `MissingReference` instead of falling back to stale raw IDs.
+  - **OCCT XCAF Null `Handle` Checks & Non-Destructive Sectioning (`occt_bridge.cpp`):** Added strict `.IsNull()` guards on `app`, `doc`, `shape_tool`, and `color_tool` in both STEP export paths, plus `BRepAlgoAPI_Section::SetNonDestructive(Standard_True)`.
+  - **Deterministic `tnp_seq7` Regression Test (`tnp_edit_sequences.rs`):** Eliminated `HashMap`-order non-determinism and bound Fillet/Shell against their actual pre-feature registries (verified 40/40 deterministic runs).
+- **Bidirectional Unit Parser & GD&T Precision (`crates/hainbuch-app/src/ui/i18n.rs`, `drawing.rs`, `manager_tabs.rs`):**
+  - Added `.update_while_editing(false)` to `drag_length_mm_precision` so typing `"25.4 mm"` never spikes 1000× on the first `'m'` or triggers per-keystroke OCCT rebuilds.
+  - Added `drag_length_mm_precision(..., decimals_mm = 3)` for micron-level GD&T tolerances (`0.005 mm` / `0.0002 in`).
+  - Hardened fraction parsing so `"1 - 1/2 in"` works cleanly while arithmetic expressions like `"100-20/2"` never misparse as `110`.
+- **ISO 286-1:2010 Table & Formula Accuracy (`crates/hainbuch-core/src/iso286.rs`):**
+  - Added all 22 official ISO 286-1 sub-bands above 50 mm for `r` and `s` (e.g. `Ø500 s6 = +252/+292 µm`).
+  - Corrected ISO 286-1 Table 3 hole `Delta`/`ES` formulas for `K/M/N/P/R/S` including `IT5` (`IT4_UM`), `P8/R8/S8` (no `Delta` at `IT8`), and `K9+`/`N9+` (`ES = 0` above 3 mm, e.g. `Ø30 N9 = 0/-52 µm`).
+- **Live FEM Direct Sparse $LDL^T$ & Indefinite Buckling Solver (`fem.rs`, `fem_physics.rs`):**
+  - Wired `fem_direct::solve_sparse_ldlt` directly into `fem.rs::solve_pcg_linear` for meshes up to 3,600 DOFs (machine-precision direct solve in live FEM with automatic PCG fallback for larger meshes).
+  - Upgraded `solve_linear_buckling` to a $K$-orthonormal Krylov / Lanczos subspace + symmetric Jacobi Rayleigh-Ritz eigensolver handling strongly indefinite `-K_G` (bending/torsion) cleanly.
+- **Renderer, Live Sync & Installer P1 Fixes:**
+  - Moved `INSTANCED_ID_PICK_SHADER` instance attributes to `@location(6..10)` (eliminating collision with `MeshVertex` `@location(4..5)`), switched `live_sync_watcher.rs` sequence updates to atomic `fetch_max`, and updated NSIS to 64-bit `SetRegView 64` in `.onInit`/`un.onInit` with `6.0.1` fallback.
+
+---
+
 ## [v6.0.0] - 2026-12-19
 
 ### Added

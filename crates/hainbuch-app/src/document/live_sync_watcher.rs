@@ -42,7 +42,7 @@ fn poll_live_sync_once(
     if from_mcp && env.seq > known {
         let new_seq = env.seq;
         if tx.send(env).is_ok() {
-            watch_seq.store(new_seq, Ordering::Release);
+            watch_seq.fetch_max(new_seq, Ordering::AcqRel);
             WatchPollOutcome::Delivered
         } else {
             WatchPollOutcome::ChannelClosed
@@ -130,7 +130,7 @@ impl LiveSyncBridge {
         if let Ok(new_seq) =
             live_sync::publish_to(&self.path, LiveSyncSource::Gui, event, false, doc, min_seq)
         {
-            self.last_seq.store(new_seq, Ordering::Release);
+            self.last_seq.fetch_max(new_seq, Ordering::AcqRel);
         }
     }
 
@@ -151,7 +151,7 @@ impl LiveSyncBridge {
             assembly,
             min_seq,
         ) {
-            self.last_seq.store(new_seq, Ordering::Release);
+            self.last_seq.fetch_max(new_seq, Ordering::AcqRel);
         }
     }
 }

@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-agent"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "glam",
  "hainbuch-core",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-app"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-core"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "criterion",
  "flate2",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-kernel"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "cxx",
  "cxx-build",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-sketch"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "hainbuch-web"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "hainbuch-core",
  "hainbuch-kernel",

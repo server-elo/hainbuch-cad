@@ -13,6 +13,9 @@ const DIA_UPPER_BOUNDS: [f64; 13] = [
     3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0, 315.0, 400.0, 500.0,
 ];
 
+/// Standard ISO 286-1 IT4 values in µm (used for exact `Delta = IT5 - IT4` on hole zones K..S).
+const IT4_UM: [i32; 13] = [3, 4, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20];
+
 /// Standard ISO 286-1 IT tolerance values in micrometers (µm) for grades IT5..=IT12.
 /// Indexed by `[grade - 5][band_idx]`.
 const IT_TABLE_UM: [[i32; 13]; 8] = [
@@ -48,13 +51,40 @@ const SHAFT_ES_F: [i32; 13] = [
 ];
 const SHAFT_ES_G: [i32; 13] = [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20];
 
-/// Shaft lower fundamental deviations `ei` (positive, in µm) for `k` (IT4..7), `m`, `n`, `p`, `r`, `s`.
+/// Shaft lower fundamental deviations `ei` (positive, in µm) for `k` (IT4..7), `m`, `n`, `p`.
 const SHAFT_EI_K: [i32; 13] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5];
 const SHAFT_EI_M: [i32; 13] = [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23];
 const SHAFT_EI_N: [i32; 13] = [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40];
 const SHAFT_EI_P: [i32; 13] = [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68];
-const SHAFT_EI_R: [i32; 13] = [10, 15, 19, 23, 28, 34, 41, 51, 63, 77, 94, 108, 126];
-const SHAFT_EI_S: [i32; 13] = [14, 19, 23, 28, 35, 43, 53, 71, 92, 122, 158, 190, 232];
+
+/// ISO 286-1 Table 2 fine sub-band upper bounds (mm) for shaft zones `r` and `s` (subdivided above 50 mm).
+const SUB_DIA_UPPER_BOUNDS: [f64; 22] = [
+    3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 65.0, 80.0, 100.0, 120.0, 140.0, 160.0, 180.0, 200.0, 225.0,
+    250.0, 280.0, 315.0, 355.0, 400.0, 450.0, 500.0,
+];
+/// Exact ISO 286-1 Table 2 shaft `ei` (µm) for zone `r` across all 22 sub-bands `(0..500] mm`.
+const SHAFT_EI_R_SUB: [i32; 22] = [
+    10, 15, 19, 23, 28, 34, 41, 43, 51, 54, 63, 65, 68, 77, 80, 84, 94, 98, 108, 114, 126, 132,
+];
+/// Exact ISO 286-1 Table 2 shaft `ei` (µm) for zone `s` across all 22 sub-bands `(0..500] mm`.
+const SHAFT_EI_S_SUB: [i32; 22] = [
+    14, 19, 23, 28, 35, 43, 53, 59, 71, 79, 92, 100, 108, 122, 130, 140, 158, 170, 190, 208, 232,
+    252,
+];
+
+fn sub_diameter_band_index(nominal_mm: f64) -> Result<usize, String> {
+    if !nominal_mm.is_finite() || nominal_mm <= 0.0 || nominal_mm > 500.0 {
+        return Err(format!(
+            "ISO-286-Nenndurchmesser muss in (0, 500] mm liegen (erhalten: {nominal_mm})"
+        ));
+    }
+    for (idx, &upper) in SUB_DIA_UPPER_BOUNDS.iter().enumerate() {
+        if nominal_mm <= upper {
+            return Ok(idx);
+        }
+    }
+    Ok(SUB_DIA_UPPER_BOUNDS.len() - 1)
+}
 
 /// Whether an ISO 286 tolerance zone applies to a hole (uppercase) or a shaft (lowercase).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,11 +274,13 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
                 (ei + it, ei)
             }
             "r" => {
-                let ei = SHAFT_EI_R[band] as f64;
+                let sub = sub_diameter_band_index(nominal_mm)?;
+                let ei = SHAFT_EI_R_SUB[sub] as f64;
                 (ei + it, ei)
             }
             "s" => {
-                let ei = SHAFT_EI_S[band] as f64;
+                let sub = sub_diameter_band_index(nominal_mm)?;
+                let ei = SHAFT_EI_S_SUB[sub] as f64;
                 (ei + it, ei)
             }
             other => {
@@ -258,13 +290,27 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
             }
         },
         Iso286FeatureKind::Hole => {
-            // ISO 286-1 Delta term for holes K, M, N, P, R, S at grades IT <= 8:
-            // Delta = IT_n - IT_{n-1}
-            let delta = if parsed.grade <= 8 && parsed.grade >= 6 {
-                it - iso286_it_um(nominal_mm, parsed.grade - 1)?
+            // Exact ISO 286-1 Table 3 Delta = IT_n - IT_{n-1}:
+            // - Applies to K, M, N for grades IT3..=IT8 (including IT5 via IT4_UM)
+            // - Applies to P, R, S ONLY for grades IT3..=IT7 (NOT IT8!)
+            let it_prev = if parsed.grade == 5 {
+                IT4_UM[band] as f64
+            } else if parsed.grade >= 6 {
+                iso286_it_um(nominal_mm, parsed.grade - 1)?
             } else {
                 0.0
             };
+            let delta_kmn = if (5..=8).contains(&parsed.grade) {
+                it - it_prev
+            } else {
+                0.0
+            };
+            let delta_prs = if (5..=7).contains(&parsed.grade) {
+                it - it_prev
+            } else {
+                0.0
+            };
+            let sub = sub_diameter_band_index(nominal_mm)?;
             match parsed.letter.as_str() {
                 "H" => (it, 0.0),
                 "G" => {
@@ -285,27 +331,37 @@ pub fn evaluate_iso286(nominal_mm: f64, zone: &str) -> Result<Iso286Deviation, S
                 }
                 "JS" => (0.5 * it, -0.5 * it),
                 "K" => {
-                    let es = -(SHAFT_EI_K[band] as f64) + delta;
+                    let es = if parsed.grade <= 8 {
+                        -(SHAFT_EI_K[band] as f64) + delta_kmn
+                    } else {
+                        0.0
+                    };
                     (es, es - it)
                 }
                 "M" => {
-                    let es = -(SHAFT_EI_M[band] as f64) + delta;
+                    let es = -(SHAFT_EI_M[band] as f64) + delta_kmn;
                     (es, es - it)
                 }
                 "N" => {
-                    let es = -(SHAFT_EI_N[band] as f64) + delta;
+                    let es = if parsed.grade <= 8 {
+                        -(SHAFT_EI_N[band] as f64) + delta_kmn
+                    } else if nominal_mm > 3.0 {
+                        0.0
+                    } else {
+                        -(SHAFT_EI_N[band] as f64)
+                    };
                     (es, es - it)
                 }
                 "P" => {
-                    let es = -(SHAFT_EI_P[band] as f64) + delta;
+                    let es = -(SHAFT_EI_P[band] as f64) + delta_prs;
                     (es, es - it)
                 }
                 "R" => {
-                    let es = -(SHAFT_EI_R[band] as f64) + delta;
+                    let es = -(SHAFT_EI_R_SUB[sub] as f64) + delta_prs;
                     (es, es - it)
                 }
                 "S" => {
-                    let es = -(SHAFT_EI_S[band] as f64) + delta;
+                    let es = -(SHAFT_EI_S_SUB[sub] as f64) + delta_prs;
                     (es, es - it)
                 }
                 other => {
@@ -457,5 +513,37 @@ mod tests {
         let callout = format_drawing_iso286_callout(30.0, "H7").expect("callout");
         assert!(callout.contains("+0.021") && callout.contains("+0.000"));
         assert!(format_drawing_iso286_callout(30.0, "±0.1").is_none());
+    }
+
+    #[test]
+    fn iso286_sub_bands_and_table3_hole_delta_rules_match_standard() {
+        // ISO 286-1 Table 2 sub-band (450..500] mm: Ø500 s6 = +252 / +292 µm
+        let s500 = evaluate_iso286(500.0, "s6").expect("500 s6");
+        assert!((s500.lower_um - 252.0).abs() < 1e-6);
+        assert!((s500.upper_um - 292.0).abs() < 1e-6);
+
+        // ISO 286-1 Table 2 sub-band (65..80] mm vs (50..65] mm for s6: +59 vs +53 µm
+        assert!((evaluate_iso286(60.0, "s6").unwrap().lower_um - 53.0).abs() < 1e-6);
+        assert!((evaluate_iso286(70.0, "s6").unwrap().lower_um - 59.0).abs() < 1e-6);
+
+        // ISO 286-1 Table 3: Ø30 N9 has ES = 0, EI = -52 µm (NOT -15/-67)
+        let n9 = evaluate_iso286(30.0, "N9").expect("30 N9");
+        assert!((n9.upper_um - 0.0).abs() < 1e-6);
+        assert!((n9.lower_um - (-52.0)).abs() < 1e-6);
+
+        // ISO 286-1 Table 3: Ø30 K9 has ES = 0, EI = -52 µm
+        let k9 = evaluate_iso286(30.0, "K9").expect("30 K9");
+        assert!((k9.upper_um - 0.0).abs() < 1e-6);
+        assert!((k9.lower_um - (-52.0)).abs() < 1e-6);
+
+        // ISO 286-1 Table 3: Ø30 P8 has NO Delta -> ES = -22, EI = -55 µm
+        let p8 = evaluate_iso286(30.0, "P8").expect("30 P8");
+        assert!((p8.upper_um - (-22.0)).abs() < 1e-6);
+        assert!((p8.lower_um - (-55.0)).abs() < 1e-6);
+
+        // ISO 286-1 Table 3: Ø30 K5 includes Delta = IT5(9) - IT4(6) = +3 -> ES = -2 + 3 = +1, EI = -8 µm
+        let k5 = evaluate_iso286(30.0, "K5").expect("30 K5");
+        assert!((k5.upper_um - 1.0).abs() < 1e-6);
+        assert!((k5.lower_um - (-8.0)).abs() < 1e-6);
     }
 }

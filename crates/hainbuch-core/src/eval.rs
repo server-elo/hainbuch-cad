@@ -186,6 +186,7 @@ pub(crate) struct EvalState {
     pub(crate) last_face_count: usize,
     pub(crate) last_edge_count: usize,
     pub(crate) tnp_registry: crate::tnp::TnpRegistry,
+    pub(crate) tnp_advanced_inline: bool,
     pub(crate) tnp_face_refs: HashMap<FeatureId, Vec<crate::tnp::TnpFaceKey>>,
     pub(crate) tnp_edge_refs: HashMap<FeatureId, Vec<crate::tnp::TnpEdgeKey>>,
     pub(crate) active_sheet_metal: Option<crate::sheet_metal::SheetMetalPart>,
@@ -218,6 +219,7 @@ impl EvalState {
             last_face_count: 0,
             last_edge_count: 0,
             tnp_registry: crate::tnp::TnpRegistry::new(),
+            tnp_advanced_inline: false,
             tnp_face_refs,
             tnp_edge_refs,
             active_sheet_metal: None,
@@ -243,8 +245,25 @@ impl EvalState {
         }
     }
 
+    /// Advances `tnp_registry` immediately after a single kernel op inside a multi-op feature
+    /// (`HoleWizard`, `CircularHolePattern`, multi-profile `ExtrudeBoss`/`ExtrudeCut`) so
+    /// intermediate face IDs are never aliased across multiple sequential booleans.
+    fn step_tnp_on_solid(&mut self, feat_id: FeatureId, had_solid: bool, solid: &BrepSolid) {
+        if !had_solid {
+            self.tnp_registry = crate::tnp::TnpRegistry::from_generated_solid(feat_id, solid);
+        } else {
+            self.tnp_registry = crate::tnp::TnpRegistry::propagate_operation(
+                feat_id,
+                &self.tnp_registry,
+                None,
+                solid,
+            );
+        }
+        self.tnp_advanced_inline = true;
+    }
+
     /// Resolves face references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
-    /// falling back to geometric `FaceSignature` only when no TNP keys are bound.
+    /// falling back to geometric `FaceSignature` only when no TNP keys are bound or signatures exist.
     fn resolve_faces_for_feature(
         &mut self,
         feat_id: FeatureId,
@@ -267,12 +286,12 @@ impl EvalState {
                         }
                     }
                 }
-                if !ids.is_empty() && missing.is_empty() {
+                if (!ids.is_empty() && missing.is_empty()) || sigs.is_empty() {
                     return Resolution {
                         ids,
                         uncertain: Vec::new(),
                         ambiguous: Vec::new(),
-                        missing: Vec::new(),
+                        missing,
                     };
                 }
             }
@@ -282,7 +301,7 @@ impl EvalState {
     }
 
     /// Resolves edge references for `feat_id` via OCCT `BRepTools_History` TNP keys FIRST,
-    /// falling back to geometric `EdgeSignature` only when no TNP keys are bound.
+    /// falling back to geometric `EdgeSignature` only when no TNP keys are bound or signatures exist.
     fn resolve_edges_for_feature(
         &mut self,
         feat_id: FeatureId,
@@ -305,12 +324,12 @@ impl EvalState {
                         }
                     }
                 }
-                if !ids.is_empty() && missing.is_empty() {
+                if (!ids.is_empty() && missing.is_empty()) || sigs.is_empty() {
                     return Resolution {
                         ids,
                         uncertain: Vec::new(),
                         ambiguous: Vec::new(),
-                        missing: Vec::new(),
+                        missing,
                     };
                 }
             }
@@ -325,9 +344,14 @@ impl EvalState {
         self.solid_generation = self.solid_generation.wrapping_add(1);
     }
 
+    /// Restores the unchanged base solid after a failed feature WITHOUT bumping `solid_generation`
+    /// so `advance_tnp_after_feature` is never replayed on stale pre-feature history.
+    fn restore_solid_unchanged(&mut self, solid: BrepSolid) {
+        self.current_solid = Some(solid);
+    }
+
     fn take_solid(&mut self) -> Option<BrepSolid> {
         self.cached_mesh = None;
-        self.solid_generation = self.solid_generation.wrapping_add(1);
         self.current_solid.take()
     }
 
@@ -378,6 +402,7 @@ impl EvalState {
             last_face_count: self.last_face_count,
             last_edge_count: self.last_edge_count,
             tnp_registry: self.tnp_registry.clone(),
+            tnp_advanced_inline: false,
             tnp_face_refs: self.tnp_face_refs.clone(),
             tnp_edge_refs: self.tnp_edge_refs.clone(),
             active_sheet_metal: self.active_sheet_metal.clone(),
@@ -399,9 +424,15 @@ impl Default for PartDocument {
     }
 }
 
-pub(crate) fn compute_feature_chain_hash(prev_hash: u64, feat: &FeatureNode) -> Option<u64> {
+pub(crate) fn compute_feature_chain_hash(
+    prev_hash: u64,
+    feat: &FeatureNode,
+    tnp_faces: Option<&[crate::tnp::TnpFaceKey]>,
+    tnp_edges: Option<&[crate::tnp::TnpEdgeKey]>,
+) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let bytes = serde_json::to_vec(&(feat.id, feat.suppressed, &feat.kind)).ok()?;
+    let bytes =
+        serde_json::to_vec(&(feat.id, feat.suppressed, &feat.kind, tnp_faces, tnp_edges)).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     CACHE_FORMAT.hash(&mut hasher);
     prev_hash.hash(&mut hasher);
@@ -603,18 +634,23 @@ impl EvalState {
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         for part in solids {
-                            let next_solid = match self.take_solid() {
-                                None => Some(part),
+                            match self.take_solid() {
+                                None => {
+                                    self.step_tnp_on_solid(feat.id, false, &part);
+                                    self.set_solid(Some(part));
+                                }
                                 Some(prev) => match prev.fuse(&part) {
-                                    Ok(fused) => Some(fused),
+                                    Ok(fused) => {
+                                        self.step_tnp_on_solid(feat.id, true, &fused);
+                                        self.set_solid(Some(fused));
+                                    }
                                     Err(e) => {
                                         self.diagnostics
                                             .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                        Some(prev)
+                                        self.restore_solid_unchanged(prev);
                                     }
                                 },
-                            };
-                            self.set_solid(next_solid);
+                            }
                         }
                     }
                 } else {
@@ -671,15 +707,24 @@ impl EvalState {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
+                        let mut mutated = false;
                         for tool in tools {
                             match acc.cut(&tool) {
-                                Ok(cut_res) => acc = cut_res,
+                                Ok(cut_res) => {
+                                    self.step_tnp_on_solid(feat.id, true, &cut_res);
+                                    acc = cut_res;
+                                    mutated = true;
+                                }
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
                             }
                         }
-                        self.set_solid(Some(acc));
+                        if mutated {
+                            self.set_solid(Some(acc));
+                        } else {
+                            self.restore_solid_unchanged(acc);
+                        }
                     } else {
                         self.diagnostics.push(FeatureDiagnostic::error(
                             feat.id,
@@ -752,9 +797,14 @@ impl EvalState {
                         *depth_mm
                     };
                     let mut acc = base;
+                    let mut hole_mutated = false;
                     match BrepSolid::extrude_circle(frame, [*x_mm, *y_mm], r, d, *through_all) {
                         Ok(hole) => match acc.cut(&hole) {
-                            Ok(res) => acc = res,
+                            Ok(res) => {
+                                self.step_tnp_on_solid(feat.id, true, &res);
+                                acc = res;
+                                hole_mutated = true;
+                            }
                             Err(e) => self
                                 .diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -772,7 +822,11 @@ impl EvalState {
                             false,
                         ) {
                             Ok(cb) => match acc.cut(&cb) {
-                                Ok(res) => acc = res,
+                                Ok(res) => {
+                                    self.step_tnp_on_solid(feat.id, true, &res);
+                                    acc = res;
+                                    hole_mutated = true;
+                                }
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -802,7 +856,11 @@ impl EvalState {
                                 true,
                             ) {
                                 Ok(csk) => match acc.cut(&csk) {
-                                    Ok(res) => acc = res,
+                                    Ok(res) => {
+                                        self.step_tnp_on_solid(feat.id, true, &res);
+                                        acc = res;
+                                        hole_mutated = true;
+                                    }
                                     Err(e) => self
                                         .diagnostics
                                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -861,7 +919,11 @@ impl EvalState {
                                 true,
                                 left_hand,
                             ) {
-                                Ok(res) => acc = res,
+                                Ok(res) => {
+                                    self.step_tnp_on_solid(feat.id, true, &res);
+                                    acc = res;
+                                    hole_mutated = true;
+                                }
                                 Err(e) => {
                                     thread_ok = false;
                                     self.diagnostics
@@ -892,7 +954,11 @@ impl EvalState {
                         }
                     }
 
-                    self.set_solid(Some(acc));
+                    if hole_mutated {
+                        self.set_solid(Some(acc));
+                    } else {
+                        self.restore_solid_unchanged(acc);
+                    }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -936,13 +1002,18 @@ impl EvalState {
                     };
                     let n = *count;
                     let mut acc = base;
+                    let mut pat_mutated = false;
                     for i in 0..n {
                         let ang = (start_angle_deg + (i as f64) * 360.0 / (n as f64)).to_radians();
                         let cx = bcr * ang.cos();
                         let cy = bcr * ang.sin();
                         match BrepSolid::extrude_circle(frame, [cx, cy], hr, d, *through_all) {
                             Ok(hole) => match acc.cut(&hole) {
-                                Ok(res) => acc = res,
+                                Ok(res) => {
+                                    self.step_tnp_on_solid(feat.id, true, &res);
+                                    acc = res;
+                                    pat_mutated = true;
+                                }
                                 Err(e) => self
                                     .diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -952,7 +1023,11 @@ impl EvalState {
                                 .push(FeatureDiagnostic::kernel(feat.id, &e)),
                         }
                     }
-                    self.set_solid(Some(acc));
+                    if pat_mutated {
+                        self.set_solid(Some(acc));
+                    } else {
+                        self.restore_solid_unchanged(acc);
+                    }
                 } else {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
@@ -1317,7 +1392,7 @@ impl EvalState {
                         Err(e) => {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
-                            self.set_solid(Some(base));
+                            self.restore_solid_unchanged(base);
                         }
                     }
                 } else {
@@ -1563,7 +1638,7 @@ impl EvalState {
                         Err(e) => {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
-                            self.set_solid(Some(base));
+                            self.restore_solid_unchanged(base);
                         }
                     }
                 } else {
@@ -1619,7 +1694,7 @@ impl EvalState {
                         Err(e) => {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
-                            self.set_solid(Some(base));
+                            self.restore_solid_unchanged(base);
                         }
                     }
                 } else {
@@ -1688,7 +1763,7 @@ impl EvalState {
                             Err(e) => {
                                 self.diagnostics
                                     .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                self.set_solid(Some(base));
+                                self.restore_solid_unchanged(base);
                             }
                         }
                     }
@@ -2526,7 +2601,7 @@ impl EvalState {
                                     Err(e) => {
                                         self.diagnostics
                                             .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                        self.set_solid(Some(base));
+                                        self.restore_solid_unchanged(base);
                                     }
                                 }
                             } else {

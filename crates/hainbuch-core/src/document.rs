@@ -375,6 +375,43 @@ impl FeatureKind {
             FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
         }
     }
+
+    /// Returns the explicit `(face_ids, edge_ids)` topological reference IDs stored on this feature.
+    /// Used by Desktop UI & MCP editors to detect when the user changed a face/edge selection and
+    /// invalidate stale TNP bindings so edits never snap back to old TNP targets.
+    pub fn explicit_topo_ref_ids(&self) -> (Vec<u32>, Vec<u32>) {
+        match self {
+            FeatureKind::Fillet { edge_ids, .. }
+            | FeatureKind::Chamfer { edge_ids, .. }
+            | FeatureKind::AsymmetricChamfer { edge_ids, .. } => (Vec::new(), edge_ids.clone()),
+            FeatureKind::Shell {
+                remove_face_ids, ..
+            } => (remove_face_ids.clone(), Vec::new()),
+            FeatureKind::DeleteFace { face_ids, .. } => (face_ids.clone(), Vec::new()),
+            FeatureKind::SketchOnFace { face_id, .. }
+            | FeatureKind::MoveFace { face_id, .. }
+            | FeatureKind::SplitFace { face_id, .. }
+            | FeatureKind::ThickenSurface { face_id, .. }
+            | FeatureKind::Thread { face_id, .. }
+            | FeatureKind::Knurl { face_id, .. }
+            | FeatureKind::Groove { face_id, .. } => (vec![*face_id], Vec::new()),
+            FeatureKind::TextEngrave { face_id, .. } => {
+                (face_id.iter().copied().collect(), Vec::new())
+            }
+            FeatureKind::RefPlane {
+                definition: Some(def),
+                ..
+            } => match def {
+                RefPlaneDef::ParallelToFace { face_id, .. }
+                | RefPlaneDef::TangentToCylinder { face_id, .. } => (vec![*face_id], Vec::new()),
+                RefPlaneDef::MidplaneBetweenFaces {
+                    face1_id, face2_id, ..
+                } => (vec![*face1_id, *face2_id], Vec::new()),
+                _ => (Vec::new(), Vec::new()),
+            },
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
 }
 
 /// Imports a 3D CAD solid from STEP (`.step`/`.stp`), IGES (`.iges`/`.igs`), native OpenCASCADE
@@ -1495,7 +1532,14 @@ impl PartDocument {
             let mut chain_hashes: Vec<Option<u64>> = Vec::with_capacity(eval_features.len());
             let mut prev_hash: Option<u64> = Some(CACHE_FORMAT);
             for feat in &eval_features {
-                let h = prev_hash.and_then(|ph| compute_feature_chain_hash(ph, feat));
+                let h = prev_hash.and_then(|ph| {
+                    compute_feature_chain_hash(
+                        ph,
+                        feat,
+                        self.tnp_face_refs.get(&feat.id).map(Vec::as_slice),
+                        self.tnp_edge_refs.get(&feat.id).map(Vec::as_slice),
+                    )
+                });
                 chain_hashes.push(h);
                 prev_hash = h;
             }
@@ -1547,11 +1591,14 @@ impl PartDocument {
                 let feat = &eval_features[i];
                 let prev_gen = st.solid_generation;
                 let prev_had_solid = st.current_solid.is_some();
+                st.tnp_advanced_inline = false;
                 let ft0 = Instant::now();
                 st.apply_feature(feat);
                 let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                 if st.solid_generation != prev_gen {
-                    st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    if !st.tnp_advanced_inline {
+                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    }
                     st.refresh_topology_counts();
                 }
                 timings.push(FeatureTiming {
@@ -1587,11 +1634,14 @@ impl PartDocument {
             for feat in &eval_features[..limit] {
                 let prev_gen = st.solid_generation;
                 let prev_had_solid = st.current_solid.is_some();
+                st.tnp_advanced_inline = false;
                 let ft0 = Instant::now();
                 st.apply_feature(feat);
                 let felapsed = ft0.elapsed().as_secs_f64() * 1000.0;
                 if st.solid_generation != prev_gen {
-                    st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    if !st.tnp_advanced_inline {
+                        st.advance_tnp_after_feature(feat.id, prev_had_solid);
+                    }
                     st.refresh_topology_counts();
                 }
                 timings.push(FeatureTiming {

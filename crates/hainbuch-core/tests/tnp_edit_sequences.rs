@@ -693,25 +693,6 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
             reverse: false,
         },
     );
-    let out0 = doc.rebuild(0.25);
-    let top_fid = out0
-        .tnp_registry
-        .face_id_to_key
-        .iter()
-        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
-        .map(|(&fid, _)| fid)
-        .expect("CapTop");
-    let top_edge_id = out0
-        .tnp_registry
-        .edge_id_to_key
-        .iter()
-        .find(|(_, ek)| {
-            (ek.face_a.feature_id == ext_id && ek.face_a.role == TnpRole::CapTop)
-                || (ek.face_b.feature_id == ext_id && ek.face_b.role == TnpRole::CapTop)
-        })
-        .map(|(&eid, _)| eid)
-        .expect("top edge");
-
     let hole_id = doc.push_feature(
         "OptionaleBohrung",
         FeatureKind::HoleWizard {
@@ -729,7 +710,22 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
             modeled_thread_3d: false,
         },
     );
+    // Pick top edge deterministically from the LIVE pre-fillet solid (out_h), sorted by edge_id
     let out_h = doc.rebuild(0.25);
+    assert!(!out_h.has_errors(), "{:?}", out_h.diagnostics);
+    let mut top_edges: Vec<u32> = out_h
+        .tnp_registry
+        .edge_id_to_key
+        .iter()
+        .filter(|(_, ek)| {
+            (ek.face_a.feature_id == ext_id && ek.face_a.role == TnpRole::CapTop)
+                || (ek.face_b.feature_id == ext_id && ek.face_b.role == TnpRole::CapTop)
+        })
+        .map(|(&eid, _)| eid)
+        .collect();
+    top_edges.sort_unstable();
+    let top_edge_id = *top_edges.first().expect("deterministic top edge on out_h");
+
     let fil_id = doc.push_feature(
         "Kantenverrundung",
         FeatureKind::Fillet {
@@ -740,8 +736,19 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
     );
     doc.auto_bind_tnp_for_feature(fil_id, &out_h.tnp_registry);
 
+    // Pick CapTop face deterministically from the LIVE pre-shell solid (out_f), sorted by face_id
     let out_f = doc.rebuild(0.25);
     assert!(!out_f.has_errors(), "{:?}", out_f.diagnostics);
+    let mut top_faces: Vec<u32> = out_f
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .filter(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .collect();
+    top_faces.sort_unstable();
+    let top_fid = *top_faces.first().expect("deterministic CapTop on out_f");
+
     let shell_id = doc.push_feature(
         "Schale",
         FeatureKind::Shell {

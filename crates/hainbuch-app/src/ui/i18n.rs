@@ -169,21 +169,25 @@ pub fn parse_length_to_mm(raw: &str, default_unit: UnitSystem) -> Option<f64> {
         return None;
     }
     let lower = s.to_ascii_lowercase();
-    let (num_part, factor_to_mm) = if let Some(p) = lower.strip_suffix("mm") {
-        (p.trim(), 1.0)
+    let (num_part, factor_to_mm, is_inch) = if let Some(p) = lower.strip_suffix("mm") {
+        (p.trim(), 1.0, false)
     } else if let Some(p) = lower.strip_suffix("cm") {
-        (p.trim(), 10.0)
+        (p.trim(), 10.0, false)
     } else if let Some(p) = lower.strip_suffix("in") {
-        (p.trim(), 25.4)
+        (p.trim(), 25.4, true)
     } else if let Some(p) = lower.strip_suffix('"') {
-        (p.trim(), 25.4)
+        (p.trim(), 25.4, true)
     } else if let Some(p) = lower.strip_suffix('m') {
-        (p.trim(), 1000.0)
+        (p.trim(), 1000.0, false)
     } else {
-        (lower.as_str(), default_unit.to_mm(1.0))
+        (
+            lower.as_str(),
+            default_unit.to_mm(1.0),
+            default_unit == UnitSystem::Inch,
+        )
     };
 
-    let val = parse_number_or_fraction(num_part)?;
+    let val = parse_number_or_fraction(num_part, is_inch)?;
     let mm = val * factor_to_mm;
     if mm.is_finite() {
         Some(mm)
@@ -192,29 +196,44 @@ pub fn parse_length_to_mm(raw: &str, default_unit: UnitSystem) -> Option<f64> {
     }
 }
 
-fn parse_number_or_fraction(s: &str) -> Option<f64> {
+fn parse_number_or_fraction(s: &str, allow_mixed_fraction: bool) -> Option<f64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    // Mixed imperial fraction like "1-1/2" or "-1-3/8"
-    if let Some(slash) = s.find('/') {
+    if s.contains('/') {
         let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
         let body = s.trim_start_matches(['+', '-']).trim();
-        let slash_rel = body.find('/')?;
-        let left = body[..slash_rel].trim();
-        let den: f64 = body[slash_rel + 1..].trim().parse().ok()?;
-        if !den.is_finite() || den.abs() < 1e-12 {
+        let (left_raw, den_raw) = body.split_once('/')?;
+        let left = left_raw.trim();
+        let den_str = den_raw.trim();
+        if den_str.contains('/') {
             return None;
         }
-        if let Some(sep) = left.rfind(['-', ' ']) {
-            let whole: f64 = left[..sep].trim().parse().ok()?;
-            let num: f64 = left[sep + 1..].trim().parse().ok()?;
-            let v = sign * (whole + num / den);
+        let den: f64 = den_str.parse().ok()?;
+        if !den.is_finite() || den <= 1e-12 {
+            return None;
+        }
+        // Mixed imperial fraction like "1-1/2", "1 - 1/2", or "1 1/2":
+        // STRICT: only valid for inch inputs where whole >= 0 integer and 0 < num < den integer
+        // so arithmetic expressions like "100-20/2" are NEVER misparsed as 100 + 20/2 = 110!
+        let split_pos = left.rfind('-').or_else(|| left.rfind(' '));
+        if let Some(sep) = split_pos {
+            if !allow_mixed_fraction {
+                return None;
+            }
+            let whole_str = left[..sep].trim();
+            let num_str = left[sep + 1..].trim();
+            let whole_u: u64 = whole_str.parse().ok()?;
+            let num_u: u64 = num_str.parse().ok()?;
+            let den_u: u64 = den_str.parse().ok()?;
+            if den_u == 0 || num_u >= den_u {
+                return None;
+            }
+            let v = sign * ((whole_u as f64) + (num_u as f64) / (den_u as f64));
             return v.is_finite().then_some(v);
         }
         let num: f64 = left.parse().ok()?;
-        let _ = slash;
         let v = sign * (num / den);
         return v.is_finite().then_some(v);
     }
@@ -224,7 +243,8 @@ fn parse_number_or_fraction(s: &str) -> Option<f64> {
 
 /// Bidirectional unit-aware length `egui::DragValue`:
 /// - Displays and accepts numeric input in `mm` (MMGS) or `in` (IPS)
-/// - Parses explicit suffixes (`"10 in"`, `"3/8 in"`, `"25.4 mm"`, `"2 cm"`) in ANY unit mode
+/// - Parses explicit suffixes (`"10 in"`, `"3/8 in"`, `"1 - 1/2 in"`, `"25.4 mm"`, `"2 cm"`) in ANY unit mode
+/// - Uses `update_while_editing(false)` so typing `"25.4 mm"` never spikes 1000x on the first `'m'`!
 /// - Converts user input back to canonical millimeters automatically!
 pub fn drag_length_mm(
     ui: &mut egui::Ui,
@@ -232,7 +252,7 @@ pub fn drag_length_mm(
     speed_mm: f64,
     range_mm: RangeInclusive<f64>,
 ) -> egui::Response {
-    drag_length_mm_prefixed(ui, mm, "", speed_mm, range_mm)
+    drag_length_mm_precision(ui, mm, "", speed_mm, range_mm, 2)
 }
 
 /// Bidirectional unit-aware length `egui::DragValue` with an optional prefix (e.g. `"B "`, `"X "`).
@@ -243,19 +263,32 @@ pub fn drag_length_mm_prefixed(
     speed_mm: f64,
     range_mm: RangeInclusive<f64>,
 ) -> egui::Response {
+    drag_length_mm_precision(ui, mm, prefix, speed_mm, range_mm, 2)
+}
+
+/// Bidirectional unit-aware length `egui::DragValue` with configurable metric decimal places
+/// (e.g. `decimals_mm = 3` for micron-level GD&T tolerances like `0.005 mm` / `0.0002 in`).
+pub fn drag_length_mm_precision(
+    ui: &mut egui::Ui,
+    mm: &mut f64,
+    prefix: &str,
+    speed_mm: f64,
+    range_mm: RangeInclusive<f64>,
+    decimals_mm: usize,
+) -> egui::Response {
     let unit = active_unit_system();
     let f = unit.factor_from_mm();
     let mut disp = unit.display_from_mm(*mm);
     let min_d = *range_mm.start() * f;
     let max_d = *range_mm.end() * f;
-    let speed_d = (speed_mm * f).max(1e-4);
+    let speed_d = (speed_mm * f).max(1e-5);
     let suffix = match unit {
         UnitSystem::Mm => " mm",
         UnitSystem::Inch => " in",
     };
     let decimals = match unit {
-        UnitSystem::Mm => 2,
-        UnitSystem::Inch => 3,
+        UnitSystem::Mm => decimals_mm,
+        UnitSystem::Inch => decimals_mm + 1,
     };
     let prefix_owned = prefix.trim().to_string();
     let mut dv = egui::DragValue::new(&mut disp)
@@ -263,6 +296,7 @@ pub fn drag_length_mm_prefixed(
         .range(min_d..=max_d)
         .fixed_decimals(decimals)
         .suffix(suffix)
+        .update_while_editing(false)
         .custom_parser(move |text| {
             let cleaned = if !prefix_owned.is_empty() {
                 text.trim()
@@ -293,12 +327,17 @@ mod tests {
         assert!((parse_length_to_mm("1.5\"", UnitSystem::Mm).unwrap() - 38.1).abs() < 1e-9);
         assert!((parse_length_to_mm("3/8 in", UnitSystem::Mm).unwrap() - 9.525).abs() < 1e-9);
         assert!((parse_length_to_mm("1-1/2 in", UnitSystem::Mm).unwrap() - 38.1).abs() < 1e-9);
+        assert!((parse_length_to_mm("1 - 1/2 in", UnitSystem::Mm).unwrap() - 38.1).abs() < 1e-9);
+        assert!((parse_length_to_mm("1 3/8 in", UnitSystem::Mm).unwrap() - 34.925).abs() < 1e-9);
         assert!((parse_length_to_mm("25,4 mm", UnitSystem::Inch).unwrap() - 25.4).abs() < 1e-9);
         assert!((parse_length_to_mm("2.5 cm", UnitSystem::Mm).unwrap() - 25.0).abs() < 1e-9);
         assert!((parse_length_to_mm("0.1 m", UnitSystem::Mm).unwrap() - 100.0).abs() < 1e-9);
         assert!((parse_length_to_mm("2.0", UnitSystem::Inch).unwrap() - 50.8).abs() < 1e-9);
         assert!((parse_length_to_mm("2.0", UnitSystem::Mm).unwrap() - 2.0).abs() < 1e-9);
         assert!(parse_length_to_mm("1/0 in", UnitSystem::Mm).is_none());
+        // Arithmetic expression must NEVER misparse as 100 + 20/2 = 110!
+        assert!(parse_length_to_mm("100-20/2", UnitSystem::Mm).is_none());
+        assert!(parse_length_to_mm("100-20/2 in", UnitSystem::Inch).is_none());
     }
 
     #[test]

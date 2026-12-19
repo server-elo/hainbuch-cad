@@ -386,12 +386,13 @@ pub fn ui_drawing(
                     );
                 }
             });
-        crate::ui::i18n::drag_length_mm_prefixed(
+        crate::ui::i18n::drag_length_mm_precision(
             ui,
             &mut state.new_gdt_tol,
             "t=",
             0.005,
             0.001..=5.0,
+            3,
         );
         ui.add(
             egui::TextEdit::singleline(&mut state.new_gdt_datum)

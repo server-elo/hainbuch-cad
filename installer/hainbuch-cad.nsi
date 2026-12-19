@@ -1,15 +1,25 @@
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "5.0.0"
+  !define PRODUCT_VERSION "6.0.1"
 !endif
 
 Name "Hainbuch CAD ${PRODUCT_VERSION}"
 OutFile "..\dist\Hainbuch-CAD-Setup.exe"
 InstallDir "$PROGRAMFILES64\Hainbuch CAD"
-InstallDirRegKey HKLM "Software\Hainbuch CAD" "InstallDir"
 RequestExecutionLevel admin
 Unicode True
+
+Function .onInit
+  SetRegView 64
+  ReadRegStr $0 HKLM "Software\Hainbuch CAD" "InstallDir"
+  StrCmp $0 "" +2
+  StrCpy $INSTDIR $0
+FunctionEnd
+
+Function un.onInit
+  SetRegView 64
+FunctionEnd
 
 !define MUI_ICON "..\assets\HainbuchCAD.ico"
 !define MUI_UNICON "..\assets\HainbuchCAD.ico"

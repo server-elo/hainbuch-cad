@@ -751,7 +751,22 @@ impl AgentSession {
             }
         };
         if let Some(fid) = created_id {
-            working.auto_bind_tnp_for_feature(fid, &self.last_build.tnp_registry);
+            let is_new_feature = !prev_doc.features.iter().any(|f| f.id == fid);
+            if is_new_feature {
+                // Only auto-bind against pre-feature `self.last_build.tnp_registry` for NEW features;
+                // never overwrite existing bindings using post-tree indices on an edit!
+                working.auto_bind_tnp_for_feature(fid, &self.last_build.tnp_registry);
+            } else {
+                // Edited existing feature: clear stale TNP keys if its explicit face/edge references changed
+                let prev_refs = prev_doc
+                    .feature(fid)
+                    .map(|f| f.kind.explicit_topo_ref_ids());
+                let new_refs = working.feature(fid).map(|f| f.kind.explicit_topo_ref_ids());
+                if prev_refs != new_refs {
+                    working.tnp_face_refs.remove(&fid);
+                    working.tnp_edge_refs.remove(&fid);
+                }
+            }
         }
         if let Err(msg) = self.canonicalize_part_paths_in_place(
             &mut working,
@@ -5816,7 +5831,9 @@ impl AgentSession {
     // Tool 30: cad_diff_models
     // -------------------------------------------------------------------------
     fn tool_diff_models(&self, args: &Value) -> ToolResult {
-        let other_doc = if let Some(path_str) = args.get("compare_path").and_then(|v| v.as_str()) {
+        let mut other_doc = if let Some(path_str) =
+            args.get("compare_path").and_then(|v| v.as_str())
+        {
             let p = match self.resolve_sandboxed_path(path_str) {
                 Ok(p) => p,
                 Err(e) => return ToolResult::err(e, json!({})),
@@ -5840,6 +5857,19 @@ impl AgentSession {
                 json!({}),
             );
         };
+        // Security: enforce workspace sandbox & path canonicalization on ImportedStep paths inside compare_doc/compare_path
+        if let Err(msg) = self.canonicalize_part_paths_in_place(
+            &mut other_doc,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        ) {
+            return ToolResult::err(msg, json!({}));
+        }
+        if other_doc.features.len() > 256 {
+            return ToolResult::err(
+                "compare_doc exceeds maximum allowed feature count (256)",
+                json!({}),
+            );
+        }
         let report =
             hainbuch_core::diff::diff_part_documents(&self.doc, &other_doc, self.deflection);
         ToolResult::ok(serde_json::to_value(&report).unwrap_or_default())
