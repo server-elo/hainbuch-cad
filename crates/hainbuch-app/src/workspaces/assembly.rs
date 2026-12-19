@@ -6,7 +6,8 @@
 
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::viewport::{
-    CadViewportCallback, DisplayMode, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_instanced_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
+    InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::Vec4;
@@ -17,7 +18,6 @@ use hainbuch_core::assembly::{
 };
 use hainbuch_core::{generate_toolbox_part_document, PartDocument, ToolboxSpec};
 use hainbuch_kernel::RenderMesh;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +55,10 @@ pub struct AssemblyWorkspaceState {
     pub fit_camera_on_next_solve: bool,
     pub revision: u64,
 
-    // Hardware-accelerated wgpu merged multi-color 3D assembly mesh cache
+    // Hardware-accelerated wgpu GPU-instanced 3D assembly batch cache
     pub gpu_mesh: Arc<RenderMesh>,
-    pub gpu_vertex_colors: Arc<Vec<[f32; 3]>>,
+    pub gpu_instanced_batches: Arc<Vec<InstancedMeshBatch>>,
+    pub instancing_stats: InstancingStats,
     pub gpu_revision: u64,
     pub gpu_selected_comp: Option<u32>,
     pub display_mode: DisplayMode,
@@ -94,7 +95,8 @@ impl Default for AssemblyWorkspaceState {
             fit_camera_on_next_solve: true,
             revision: 0,
             gpu_mesh: Arc::new(RenderMesh::default()),
-            gpu_vertex_colors: Arc::new(Vec::new()),
+            gpu_instanced_batches: Arc::new(Vec::new()),
+            instancing_stats: InstancingStats::default(),
             gpu_revision: 1u64 << 62,
             gpu_selected_comp: None,
             display_mode: DisplayMode::ShadedWithEdges,
@@ -148,21 +150,22 @@ impl AssemblyWorkspaceState {
         Ok(id)
     }
 
-    /// Rebuilds the merged per-vertex colored `RenderMesh` for the hardware-accelerated `wgpu`
-    /// 3D assembly viewport (using each component's exact `.hcasm` RGB color, collision highlight,
-    /// and selection highlight).
+    /// Rebuilds the deduplicated GPU-instanced batches and wireframe edge mesh for the
+    /// hardware-accelerated `wgpu` 3D assembly viewport (1 draw call per unique part geometry).
     pub fn rebuild_gpu_mesh(&mut self) {
         let Some(ref out) = self.assembly_out else {
             self.gpu_mesh = Arc::new(RenderMesh::default());
-            self.gpu_vertex_colors = Arc::new(Vec::new());
+            self.gpu_instanced_batches = Arc::new(Vec::new());
+            self.instancing_stats = InstancingStats::default();
             self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
             self.gpu_selected_comp = self.selected_comp;
             return;
         };
-        let (merged, colors) =
-            build_merged_colored_assembly_mesh(out, &self.assembly, self.selected_comp);
-        self.gpu_mesh = Arc::new(merged);
-        self.gpu_vertex_colors = Arc::new(colors);
+        let (batches, edge_mesh, stats) =
+            build_instanced_assembly_batches(out, &self.assembly, self.selected_comp);
+        self.gpu_mesh = Arc::new(edge_mesh);
+        self.gpu_instanced_batches = Arc::new(batches);
+        self.instancing_stats = stats;
         self.gpu_revision = (1u64 << 62) | ((self.gpu_revision + 1) & ((1u64 << 62) - 1));
         self.gpu_selected_comp = self.selected_comp;
     }
@@ -376,6 +379,34 @@ pub fn ui_assembly(
             } else {
                 ui.colored_label(HAINBUCH_RED, format!("[!] {hits} Kollision(en) erkannt!"));
             }
+            if state.instancing_stats.total_instances > 0 {
+                ui.separator();
+                ui.colored_label(
+                    CAD_BLUE,
+                    format!(
+                        "GPU-Instancing: {} Inst. -> {} Draw-Calls ({} gespart)",
+                        state.instancing_stats.total_instances,
+                        state.instancing_stats.unique_meshes,
+                        state.instancing_stats.draw_calls_saved
+                    ),
+                );
+            }
+            if !out.in_context_resolved.is_empty() {
+                let ok_links = out.in_context_resolved.iter().filter(|l| l.ok).count();
+                ui.separator();
+                ui.colored_label(
+                    if ok_links == out.in_context_resolved.len() {
+                        CAD_GREEN
+                    } else {
+                        HAINBUCH_RED
+                    },
+                    format!(
+                        "In-Context: {}/{} aktiv",
+                        ok_links,
+                        out.in_context_resolved.len()
+                    ),
+                );
+            }
         });
 
         draw_assembly_3d_preview(
@@ -383,7 +414,7 @@ pub fn ui_assembly(
             out,
             &state.assembly,
             state.gpu_mesh.clone(),
-            state.gpu_vertex_colors.clone(),
+            state.gpu_instanced_batches.clone(),
             state.gpu_revision,
             state.display_mode,
             state.show_grid,
@@ -986,89 +1017,6 @@ pub fn ui_assembly(
     }
 }
 
-fn build_merged_colored_assembly_mesh(
-    out: &AssemblyBuildOutput,
-    asm: &AssemblyDocument,
-    selected_comp: Option<u32>,
-) -> (RenderMesh, Vec<[f32; 3]>) {
-    let colliding_ids: HashSet<u32> = out
-        .collisions
-        .iter()
-        .filter(|c| c.report.interferes)
-        .flat_map(|c| [c.comp_a_id, c.comp_b_id])
-        .collect();
-
-    let total_verts: usize = out.components.iter().map(|c| c.mesh.positions.len()).sum();
-    let total_indices: usize = out.components.iter().map(|c| c.mesh.indices.len()).sum();
-    let total_edge_verts: usize = out
-        .components
-        .iter()
-        .map(|c| c.mesh.edge_positions.len())
-        .sum();
-
-    let mut merged = RenderMesh {
-        positions: Vec::with_capacity(total_verts),
-        normals: Vec::with_capacity(total_verts),
-        vert_face_ids: Vec::with_capacity(total_verts),
-        indices: Vec::with_capacity(total_indices),
-        edge_positions: Vec::with_capacity(total_edge_verts),
-        edge_segment_ids: Vec::with_capacity(total_edge_verts),
-        faces: Vec::new(),
-        edges: Vec::new(),
-    };
-    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(total_verts);
-
-    for comp in &out.components {
-        let base_idx = merged.positions.len() as u32;
-        let n_v = comp.mesh.positions.len();
-        if n_v == 0 {
-            continue;
-        }
-        let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
-        let is_sel = selected_comp == Some(comp.id);
-        let raw_col = asm
-            .components
-            .iter()
-            .find(|c| c.id == comp.id)
-            .map(|c| c.color)
-            .unwrap_or([0.62, 0.66, 0.72]);
-        let col = if is_col {
-            [0.86, 0.14, 0.16]
-        } else if is_sel {
-            [
-                raw_col[0] * 0.55 + 0.09 * 0.45,
-                raw_col[1] * 0.55 + 0.42 * 0.45,
-                raw_col[2] * 0.55 + 0.88 * 0.45,
-            ]
-        } else {
-            raw_col
-        };
-
-        merged.positions.extend_from_slice(&comp.mesh.positions);
-        for i in 0..n_v {
-            merged
-                .normals
-                .push(comp.mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]));
-            merged.vert_face_ids.push(0);
-            colors.push(col);
-        }
-        for &idx in &comp.mesh.indices {
-            if (idx as usize) < n_v {
-                merged.indices.push(base_idx + idx);
-            }
-        }
-        merged
-            .edge_positions
-            .extend_from_slice(&comp.mesh.edge_positions);
-        for i in 0..comp.mesh.edge_positions.len() {
-            merged
-                .edge_segment_ids
-                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
-        }
-    }
-    (merged, colors)
-}
-
 fn component_color32(rgb: [f32; 3]) -> Color32 {
     let [r, g, b] = rgb;
     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -1117,7 +1065,7 @@ fn draw_assembly_3d_preview(
     out: &AssemblyBuildOutput,
     asm: &AssemblyDocument,
     gpu_mesh: Arc<RenderMesh>,
-    gpu_vertex_colors: Arc<Vec<[f32; 3]>>,
+    gpu_instanced_batches: Arc<Vec<InstancedMeshBatch>>,
     gpu_revision: u64,
     display_mode: DisplayMode,
     show_grid: bool,
@@ -1167,7 +1115,8 @@ fn draw_assembly_3d_preview(
         view_proj: vp,
         eye_pos: cam.eye().to_array(),
         base_color: [0.65, 0.70, 0.76],
-        vertex_colors: Some(gpu_vertex_colors),
+        vertex_colors: None,
+        instanced_batches: Some(gpu_instanced_batches),
         cap_color: [0.82, 0.20, 0.22],
         display_mode,
         show_grid,

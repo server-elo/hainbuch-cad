@@ -22,8 +22,9 @@ pub use picking::{
     SketchPlaneHover,
 };
 pub use renderer::{
-    build_cosmetic_thread_rings, CadGpuResources, CadViewportCallback, DisplayMode,
-    PlaneRenderItem, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
+    build_cosmetic_thread_rings, build_instanced_assembly_batches, CadGpuResources,
+    CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats, PlaneRenderItem,
+    STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
 pub use section_view::{SectionAxis, SectionViewManager};
 pub use selection::{MarqueeMode, SelectionEngine, SelectionFilter};

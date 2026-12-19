@@ -121,7 +121,15 @@ fn hash_bytes_128(bytes: &[u8]) -> (u64, u64) {
 }
 
 fn embedded_part_cache_key(part: &PartDocument) -> Option<SolidCacheKey> {
-    let mut bytes = serde_json::to_vec(part).ok()?;
+    // Hash strictly the geometry-determining state so identical parts with different document names
+    // or display materials share both the OCCT B-Rep cache and 1-draw-call GPU instancing batches.
+    let mut bytes = serde_json::to_vec(&(
+        &part.features,
+        &part.parameters,
+        &part.parameter_bindings,
+        part.rollback_count,
+    ))
+    .ok()?;
     // Mix external file metadata for any unsuppressed ImportedStep features so modifying an
     // external STEP file on disk immediately invalidates cached EmbeddedPart solids!
     for feat in &part.features {
@@ -581,6 +589,74 @@ pub struct AssemblyMate {
     pub suppressed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InContextSource {
+    /// Reads an evaluated global parameter from the source component's `PartDocument::parameters`.
+    GlobalParam { name: String },
+    /// Reads a primary numeric dimension (`depth_mm`, `diameter_mm`, `radius_mm`, `thickness_mm`,
+    /// `distance_mm`) from a named feature in the source component.
+    FeatureDimension { feature_name: String },
+    /// Exact built B-Rep bounding-box span along local X (mm).
+    BboxSizeX,
+    /// Exact built B-Rep bounding-box span along local Y (mm).
+    BboxSizeY,
+    /// Exact built B-Rep bounding-box span along local Z (mm).
+    BboxSizeZ,
+    /// Exact built B-Rep bounding-box minimum X (mm).
+    BboxMinX,
+    /// Exact built B-Rep bounding-box minimum Y (mm).
+    BboxMinY,
+    /// Exact built B-Rep bounding-box minimum Z (mm).
+    BboxMinZ,
+    /// Exact built B-Rep bounding-box maximum X (mm).
+    BboxMaxX,
+    /// Exact built B-Rep bounding-box maximum Y (mm).
+    BboxMaxY,
+    /// Exact built B-Rep bounding-box maximum Z (mm).
+    BboxMaxZ,
+}
+
+fn default_link_scale() -> f64 {
+    1.0
+}
+
+/// Top-Down In-Context parametric cross-part reference inside an assembly.
+///
+/// During `AssemblyDocument::solve_and_build`, links are evaluated in topological order
+/// (`source_comp_id -> target_comp_id`) with cycle detection, propagating
+/// `applied = source_value * scale + offset_mm` into `target_part.parameters[target_param]`
+/// before dependent components are rebuilt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InContextLink {
+    pub id: u32,
+    pub name: String,
+    pub source_comp_id: ComponentId,
+    pub source: InContextSource,
+    pub target_comp_id: ComponentId,
+    /// Global parameter name updated on the target `EmbeddedPart`.
+    pub target_param: String,
+    #[serde(default = "default_link_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub offset_mm: f64,
+    #[serde(default)]
+    pub suppressed: bool,
+}
+
+/// Evaluation record for a single Top-Down In-Context reference link during assembly build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InContextResolvedLink {
+    pub link_id: u32,
+    pub name: String,
+    pub source_comp_id: ComponentId,
+    pub target_comp_id: ComponentId,
+    pub target_param: String,
+    pub source_value: Option<f64>,
+    pub applied_value: Option<f64>,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssemblyDocument {
     #[serde(default = "default_asm_version")]
@@ -594,6 +670,8 @@ pub struct AssemblyDocument {
     #[serde(default)]
     pub assembly_features: Vec<AssemblyFeature>,
     #[serde(default)]
+    pub in_context_links: Vec<InContextLink>,
+    #[serde(default)]
     pub exploded_factor: f64,
     #[serde(default = "default_next_id")]
     next_comp_id: ComponentId,
@@ -601,6 +679,8 @@ pub struct AssemblyDocument {
     next_mate_id: MateId,
     #[serde(default = "default_next_id")]
     next_pattern_id: u32,
+    #[serde(default = "default_next_id")]
+    next_link_id: u32,
 }
 
 fn default_asm_version() -> u32 {
@@ -643,6 +723,12 @@ pub struct ComponentRenderData {
     pub mass_grams: f64,
     pub volume_mm3: f64,
     pub interferes: bool,
+    /// Content-addressed geometry batch key shared by identical parts and non-mirrored pattern
+    /// instances for 1-draw-call GPU instancing in `hainbuch-app`.
+    pub geometry_key: u64,
+    /// Shared untransformed part-local mesh for GPU instancing (when rigid-transform instancing applies).
+    #[serde(skip)]
+    pub local_mesh: Option<std::sync::Arc<RenderMesh>>,
     pub mesh: RenderMesh,
 }
 
@@ -674,6 +760,7 @@ pub struct AssemblyBuildOutput {
     /// Exploded display compound built from `display_solid`s when `exploded_factor > 0` (for exploded drawings).
     pub exploded_compound_solid: Option<BrepSolid>,
     pub component_parts: Vec<BuiltAssemblyPart>,
+    pub in_context_resolved: Vec<InContextResolvedLink>,
     pub diagnostics: Vec<String>,
     pub elapsed_ms: f64,
 }
@@ -727,11 +814,41 @@ impl AssemblyDocument {
             mates: Vec::new(),
             patterns: Vec::new(),
             assembly_features: Vec::new(),
+            in_context_links: Vec::new(),
             exploded_factor: 0.0,
             next_comp_id: 1,
             next_mate_id: 1,
             next_pattern_id: 1,
+            next_link_id: 1,
         }
+    }
+
+    /// Registers a Top-Down In-Context cross-part reference link (`source_comp -> target_comp.target_param`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_in_context_link(
+        &mut self,
+        name: impl Into<String>,
+        source_comp_id: ComponentId,
+        source: InContextSource,
+        target_comp_id: ComponentId,
+        target_param: impl Into<String>,
+        scale: f64,
+        offset_mm: f64,
+    ) -> u32 {
+        let id = self.next_link_id;
+        self.next_link_id += 1;
+        self.in_context_links.push(InContextLink {
+            id,
+            name: name.into(),
+            source_comp_id,
+            source,
+            target_comp_id,
+            target_param: target_param.into(),
+            scale,
+            offset_mm,
+            suppressed: false,
+        });
+        id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -986,6 +1103,20 @@ impl AssemblyDocument {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.into());
         }
+        for link in &self.in_context_links {
+            if !link.scale.is_finite() || !link.offset_mm.is_finite() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}': scale und offset_mm müssen endlich sein.",
+                    link.name
+                )));
+            }
+            if link.target_param.trim().is_empty() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}': target_param darf nicht leer sein.",
+                    link.name
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1201,6 +1332,20 @@ impl AssemblyDocument {
                 }
             }
         }
+        for link in &self.in_context_links {
+            if !link.scale.is_finite() || !link.offset_mm.is_finite() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}': scale und offset_mm müssen endlich sein.",
+                    link.name
+                )));
+            }
+            if link.target_param.trim().is_empty() {
+                return Err(CoreError::InvalidDocument(format!(
+                    "In-Context Referenz '{}': target_param darf nicht leer sein.",
+                    link.name
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1224,6 +1369,10 @@ impl AssemblyDocument {
         let max_pid = doc.patterns.iter().map(|p| p.id()).max().unwrap_or(0);
         if doc.next_pattern_id <= max_pid {
             doc.next_pattern_id = max_pid + 1;
+        }
+        let max_lid = doc.in_context_links.iter().map(|l| l.id).max().unwrap_or(0);
+        if doc.next_link_id <= max_lid {
+            doc.next_link_id = max_lid + 1;
         }
         Ok(doc)
     }
@@ -1417,9 +1566,22 @@ impl AssemblyDocument {
         let t0 = Instant::now();
         let mut diagnostics = Vec::new();
 
-        // 0. Flatten flexible SubAssemblies into the parent solver so internal sub-assembly
+        // 0a. Top-Down In-Context Assembly Reference propagation (topological order + cycle detection)
+        let mut working_asm_owned: Option<AssemblyDocument> = None;
+        let in_context_resolved = if !self.in_context_links.is_empty() {
+            let mut cloned = self.clone();
+            let resolved =
+                resolve_in_context_links(&mut cloned, linear_deflection, &mut diagnostics);
+            working_asm_owned = Some(cloned);
+            resolved
+        } else {
+            Vec::new()
+        };
+        let active_asm: &AssemblyDocument = working_asm_owned.as_ref().unwrap_or(self);
+
+        // 0b. Flatten flexible SubAssemblies into the parent solver so internal sub-assembly
         // components & mates keep their true internal DOF inside the parent assembly.
-        let flattened = flatten_assembly_for_solve(self);
+        let flattened = flatten_assembly_for_solve(active_asm);
         let solved_comps = &flattened.components;
         let solved_mates = &flattened.mates;
 
@@ -2055,13 +2217,13 @@ impl AssemblyDocument {
             sub_bom: Option<Vec<BomItem>>,
             solid: BrepSolid,
             display_solid: Option<BrepSolid>,
-            cached_mesh: Option<RenderMesh>,
-            cache_key: Option<SolidCacheKey>,
+            geometry_key: u64,
+            local_mesh: Option<std::sync::Arc<RenderMesh>>,
         }
 
         let mut built: Vec<BuiltComp> = Vec::new();
         let active_count = solved_comps.len();
-        let exp_f = self.exploded_factor.clamp(0.0, 2.5);
+        let exp_f = active_asm.exploded_factor.clamp(0.0, 2.5);
         let deflection_bits = linear_deflection.to_bits();
 
         for (ord, comp) in solved_comps.iter().enumerate() {
@@ -2207,6 +2369,24 @@ impl AssemblyDocument {
             };
             let display_is_identity = is_zero_vec3(display_p) && is_zero_vec3(r);
 
+            // Compute content-addressed geometry key & shared untransformed local mesh once
+            // BEFORE transforming `local_solid`, enabling 1-draw-call GPU instancing and zero
+            // duplicate OCCT tessellations across identical parts & pattern instances.
+            let geometry_key = match &cache_key {
+                Some(key) => hash_solid_cache_key(key),
+                None => (comp.id as u64) | (1u64 << 63),
+            };
+            let local_mesh_arc = match local_mesh_opt {
+                Some(m) => Some(std::sync::Arc::new(m)),
+                None => {
+                    let m = local_solid.tessellate(linear_deflection, 0.25);
+                    if let Some(ref key) = cache_key {
+                        store_cached_mesh(key, deflection_bits, m.clone());
+                    }
+                    Some(std::sync::Arc::new(m))
+                }
+            };
+
             // Build transformed display solid only when exploded (avoids redundant OCCT deep_copy!)
             let display_solid = if is_exploded {
                 local_solid.transformed(display_p, r).ok()
@@ -2259,11 +2439,7 @@ impl AssemblyDocument {
                     (mg, mp.volume_mm3, mp.center_of_mass, None)
                 };
 
-            let cached_mesh = if display_is_identity {
-                local_mesh_opt
-            } else {
-                None
-            };
+            let _ = display_is_identity;
 
             built.push(BuiltComp {
                 id: comp.id,
@@ -2286,8 +2462,8 @@ impl AssemblyDocument {
                 sub_bom,
                 solid: assembled,
                 display_solid,
-                cached_mesh,
-                cache_key: if display_is_identity { cache_key } else { None },
+                geometry_key,
+                local_mesh: local_mesh_arc,
             });
         }
 
@@ -2438,8 +2614,8 @@ impl AssemblyDocument {
                                     sub_bom: src.sub_bom.clone(),
                                     solid,
                                     display_solid,
-                                    cached_mesh: None,
-                                    cache_key: None,
+                                    geometry_key: src.geometry_key,
+                                    local_mesh: src.local_mesh.clone(),
                                 });
                             }
                         }
@@ -2539,8 +2715,8 @@ impl AssemblyDocument {
                                 sub_bom: src.sub_bom.clone(),
                                 solid,
                                 display_solid,
-                                cached_mesh: None,
-                                cache_key: None,
+                                geometry_key: src.geometry_key,
+                                local_mesh: src.local_mesh.clone(),
                             });
                         }
                     }
@@ -2613,8 +2789,8 @@ impl AssemblyDocument {
                             sub_bom: src.sub_bom.clone(),
                             solid,
                             display_solid,
-                            cached_mesh: None,
-                            cache_key: None,
+                            geometry_key: (id as u64) ^ 0x9E37_79B9_7F4A_7C15,
+                            local_mesh: None,
                         });
                     }
                     built.extend(appended);
@@ -2705,8 +2881,8 @@ impl AssemblyDocument {
                                     let exp_delta = v3_sub(b.translation, b.assembled_translation);
                                     b.display_solid = b.solid.transformed(exp_delta, [0.0; 3]).ok();
                                 }
-                                b.cached_mesh = None;
-                                b.cache_key = None;
+                                b.local_mesh = None;
+                                b.geometry_key = (b.id as u64) ^ 0x517C_C1B7_2722_0A95;
                             }
                             Err(e) => {
                                 diagnostics.push(format!(
@@ -2836,15 +3012,15 @@ impl AssemblyDocument {
                     Some(acc) => acc.combine_compound(disp).ok().or(Some(acc)),
                 };
             }
-            let mesh = if let Some(ref m) = b.cached_mesh {
-                m.clone()
+            let mesh = if let Some(ref lm) = b.local_mesh {
+                if is_zero_vec3(b.translation) && is_zero_vec3(b.rotation) {
+                    (**lm).clone()
+                } else {
+                    transform_render_mesh_pose(lm, b.translation, b.rotation)
+                }
             } else {
                 let target_solid = b.display_solid.as_ref().unwrap_or(&b.solid);
-                let m = target_solid.tessellate(linear_deflection, 0.25);
-                if let Some(ref key) = b.cache_key {
-                    store_cached_mesh(key, deflection_bits, m.clone());
-                }
-                m
+                target_solid.tessellate(linear_deflection, 0.25)
             };
             render_components.push(ComponentRenderData {
                 id: b.id,
@@ -2856,6 +3032,8 @@ impl AssemblyDocument {
                 mass_grams: b.mass_grams,
                 volume_mm3: b.volume_mm3,
                 interferes: *interfering_ids.get(&b.id).unwrap_or(&false),
+                geometry_key: b.geometry_key,
+                local_mesh: b.local_mesh.clone(),
                 mesh,
             });
         }
@@ -2953,10 +3131,459 @@ impl AssemblyDocument {
             compound_solid,
             exploded_compound_solid,
             component_parts,
+            in_context_resolved,
             diagnostics,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
+}
+
+fn hash_solid_cache_key(key: &SolidCacheKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// Rigidly transforms an untransformed part-local `RenderMesh` into assembly world space using the
+/// exact OCCT extrinsic XYZ Euler convention (`M = T * Rz * Ry * Rx`), avoiding duplicate OCCT
+/// tessellations across identical components and pattern instances.
+fn transform_render_mesh_pose(
+    local: &RenderMesh,
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+) -> RenderMesh {
+    let q = Quat::from_euler_xyz_deg(rotation_deg);
+    let positions = local
+        .positions
+        .iter()
+        .map(|p| {
+            let v = v3_add(
+                translation_mm,
+                q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]),
+            );
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    let normals = local
+        .normals
+        .iter()
+        .map(|n| {
+            let v = q.rot_vec([n[0] as f64, n[1] as f64, n[2] as f64]);
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    let edge_positions = local
+        .edge_positions
+        .iter()
+        .map(|p| {
+            let v = v3_add(
+                translation_mm,
+                q.rot_vec([p[0] as f64, p[1] as f64, p[2] as f64]),
+            );
+            [v[0] as f32, v[1] as f32, v[2] as f32]
+        })
+        .collect();
+    RenderMesh {
+        positions,
+        normals,
+        vert_face_ids: local.vert_face_ids.clone(),
+        indices: local.indices.clone(),
+        edge_positions,
+        edge_segment_ids: local.edge_segment_ids.clone(),
+        faces: Vec::new(),
+        edges: Vec::new(),
+    }
+}
+
+fn extract_in_context_source_value(
+    comp: &AssemblyComponent,
+    source: &InContextSource,
+    linear_deflection: f64,
+) -> Result<f64, String> {
+    match source {
+        InContextSource::GlobalParam { name } => match &comp.source {
+            ComponentSource::EmbeddedPart(part) => {
+                let (resolved, _) = crate::params::resolve_parameters(&part.parameters);
+                if let Some(&val) = resolved.get(name) {
+                    return Ok(val);
+                }
+                let lower = name.to_ascii_lowercase();
+                resolved
+                    .iter()
+                    .find(|(k, _)| k.to_ascii_lowercase() == lower)
+                    .map(|(_, &v)| v)
+                    .ok_or_else(|| {
+                        format!(
+                            "Globaler Parameter '{name}' in Quellkomponente '{}' nicht gefunden",
+                            comp.name
+                        )
+                    })
+            }
+            _ => Err(format!(
+                "Quellkomponente '{}' ist kein parametrisches EmbeddedPart für GlobalParam '{name}'",
+                comp.name
+            )),
+        },
+        InContextSource::FeatureDimension { feature_name } => match &comp.source {
+            ComponentSource::EmbeddedPart(part) => {
+                let lower = feature_name.to_ascii_lowercase();
+                let feat = part
+                    .features
+                    .iter()
+                    .find(|f| !f.suppressed && f.name.to_ascii_lowercase() == lower)
+                    .ok_or_else(|| {
+                        format!(
+                            "Feature '{feature_name}' in Quellkomponente '{}' nicht gefunden",
+                            comp.name
+                        )
+                    })?;
+                match &feat.kind {
+                    crate::FeatureKind::ExtrudeBoss { depth_mm, .. }
+                    | crate::FeatureKind::ExtrudeCut { depth_mm, .. } => Ok(*depth_mm),
+                    crate::FeatureKind::HoleWizard { diameter_mm, .. } => Ok(*diameter_mm),
+                    crate::FeatureKind::Fillet { radius_mm, .. } => Ok(*radius_mm),
+                    crate::FeatureKind::Chamfer { distance_mm, .. } => Ok(*distance_mm),
+                    crate::FeatureKind::Shell { thickness_mm, .. } => Ok(*thickness_mm),
+                    crate::FeatureKind::Thread { nominal_dia_mm, .. } => Ok(*nominal_dia_mm),
+                    _ => Err(format!(
+                        "Feature '{feature_name}' in '{}' hat keine primäre Einzeldimension",
+                        comp.name
+                    )),
+                }
+            }
+            _ => Err(format!(
+                "Quellkomponente '{}' ist kein parametrisches EmbeddedPart für Feature '{feature_name}'",
+                comp.name
+            )),
+        },
+        InContextSource::BboxSizeX
+        | InContextSource::BboxSizeY
+        | InContextSource::BboxSizeZ
+        | InContextSource::BboxMinX
+        | InContextSource::BboxMinY
+        | InContextSource::BboxMinZ
+        | InContextSource::BboxMaxX
+        | InContextSource::BboxMaxY
+        | InContextSource::BboxMaxZ => {
+            let mp = match &comp.source {
+                ComponentSource::EmbeddedPart(part) => {
+                    let deflection_bits = linear_deflection.to_bits();
+                    if let Some(key) = embedded_part_cache_key(part) {
+                        if let Some((_, mp, _, _)) = lookup_cached_part(&key, deflection_bits) {
+                            mp
+                        } else {
+                            let out = part.rebuild(linear_deflection);
+                            if let Some(ref solid) = out.solid {
+                                let diags: Vec<String> =
+                                    out.diagnostics.iter().map(|d| d.message.clone()).collect();
+                                insert_cached_part(
+                                    key,
+                                    solid,
+                                    out.mass_props,
+                                    Some((deflection_bits, out.mesh.clone())),
+                                    diags,
+                                );
+                            }
+                            out.mass_props
+                        }
+                    } else {
+                        part.rebuild(linear_deflection).mass_props
+                    }
+                }
+                ComponentSource::StepFile { path } => {
+                    let solid = crate::import_cad_file(path)
+                        .map_err(|e| format!("STEP-Import '{}': {e}", comp.name))?;
+                    solid.mass_properties()
+                }
+                ComponentSource::SubAssembly(sub) => {
+                    let out = sub.solve_and_build(linear_deflection);
+                    out.compound_solid
+                        .as_ref()
+                        .map(|s| s.mass_properties())
+                        .ok_or_else(|| {
+                            format!("Unterbaugruppe '{}' hat keine Geometrie", comp.name)
+                        })?
+                }
+            };
+            Ok(match source {
+                InContextSource::BboxSizeX => mp.bbox_max[0] - mp.bbox_min[0],
+                InContextSource::BboxSizeY => mp.bbox_max[1] - mp.bbox_min[1],
+                InContextSource::BboxSizeZ => mp.bbox_max[2] - mp.bbox_min[2],
+                InContextSource::BboxMinX => mp.bbox_min[0],
+                InContextSource::BboxMinY => mp.bbox_min[1],
+                InContextSource::BboxMinZ => mp.bbox_min[2],
+                InContextSource::BboxMaxX => mp.bbox_max[0],
+                InContextSource::BboxMaxY => mp.bbox_max[1],
+                InContextSource::BboxMaxZ => mp.bbox_max[2],
+                _ => unreachable!(),
+            })
+        }
+    }
+}
+
+/// Resolves all Top-Down In-Context cross-part links in topological order (Kahn's algorithm)
+/// with deterministic cycle detection, updating target `EmbeddedPart::parameters` in-place
+/// before assembly B-Rep evaluation.
+fn resolve_in_context_links(
+    asm: &mut AssemblyDocument,
+    linear_deflection: f64,
+    diagnostics: &mut Vec<String>,
+) -> Vec<InContextResolvedLink> {
+    let mut results = Vec::new();
+    let active_links: Vec<InContextLink> = asm
+        .in_context_links
+        .iter()
+        .filter(|l| !l.suppressed)
+        .cloned()
+        .collect();
+    if active_links.is_empty() {
+        return results;
+    }
+
+    let comp_ids: std::collections::HashSet<ComponentId> = asm
+        .components
+        .iter()
+        .filter(|c| !c.suppressed)
+        .map(|c| c.id)
+        .collect();
+
+    // 1. Validate endpoints & build topological graph over component IDs
+    let mut valid_links: Vec<InContextLink> = Vec::new();
+    let mut in_degree: HashMap<ComponentId, usize> = comp_ids.iter().map(|&id| (id, 0)).collect();
+    let mut adj: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
+    let mut edge_seen: std::collections::HashSet<(ComponentId, ComponentId)> =
+        std::collections::HashSet::new();
+
+    for link in active_links {
+        if link.source_comp_id == link.target_comp_id {
+            let msg = format!(
+                "In-Context Zyklus erkannt: Referenz '{}' verweist von Komponente #{} auf sich selbst.",
+                link.name, link.source_comp_id
+            );
+            diagnostics.push(msg.clone());
+            results.push(InContextResolvedLink {
+                link_id: link.id,
+                name: link.name,
+                source_comp_id: link.source_comp_id,
+                target_comp_id: link.target_comp_id,
+                target_param: link.target_param,
+                source_value: None,
+                applied_value: None,
+                ok: false,
+                error: Some(msg),
+            });
+            continue;
+        }
+        if !comp_ids.contains(&link.source_comp_id) || !comp_ids.contains(&link.target_comp_id) {
+            let msg = format!(
+                "In-Context Referenz '{}': Quell- (#{}) oder Zielkomponente (#{}) nicht aktiv.",
+                link.name, link.source_comp_id, link.target_comp_id
+            );
+            diagnostics.push(msg.clone());
+            results.push(InContextResolvedLink {
+                link_id: link.id,
+                name: link.name,
+                source_comp_id: link.source_comp_id,
+                target_comp_id: link.target_comp_id,
+                target_param: link.target_param,
+                source_value: None,
+                applied_value: None,
+                ok: false,
+                error: Some(msg),
+            });
+            continue;
+        }
+        if edge_seen.insert((link.source_comp_id, link.target_comp_id)) {
+            adj.entry(link.source_comp_id)
+                .or_default()
+                .push(link.target_comp_id);
+            *in_degree.entry(link.target_comp_id).or_insert(0) += 1;
+        }
+        valid_links.push(link);
+    }
+
+    // 2. Kahn's topological sort (deterministic ascending component-ID order)
+    let mut ready: Vec<ComponentId> = in_degree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    ready.sort_unstable();
+
+    let mut topo_order: Vec<ComponentId> = Vec::with_capacity(comp_ids.len());
+    while !ready.is_empty() {
+        let cur = ready.remove(0);
+        topo_order.push(cur);
+        if let Some(neighbors) = adj.get(&cur) {
+            for &nxt in neighbors {
+                if let Some(d) = in_degree.get_mut(&nxt) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        ready.push(nxt);
+                    }
+                }
+            }
+            ready.sort_unstable();
+        }
+    }
+
+    let ordered_set: std::collections::HashSet<ComponentId> = topo_order.iter().copied().collect();
+    if ordered_set.len() < comp_ids.len() {
+        let mut cyclic_ids: Vec<ComponentId> = comp_ids
+            .iter()
+            .copied()
+            .filter(|id| !ordered_set.contains(id))
+            .collect();
+        cyclic_ids.sort_unstable();
+        let msg = format!(
+            "In-Context Zyklus erkannt zwischen Komponenten {:?}",
+            cyclic_ids
+        );
+        diagnostics.push(msg.clone());
+        for link in &valid_links {
+            if !ordered_set.contains(&link.source_comp_id)
+                || !ordered_set.contains(&link.target_comp_id)
+            {
+                results.push(InContextResolvedLink {
+                    link_id: link.id,
+                    name: link.name.clone(),
+                    source_comp_id: link.source_comp_id,
+                    target_comp_id: link.target_comp_id,
+                    target_param: link.target_param.clone(),
+                    source_value: None,
+                    applied_value: None,
+                    ok: false,
+                    error: Some(msg.clone()),
+                });
+            }
+        }
+    }
+
+    // 3. Evaluate links targeting each component in topological order
+    for target_cid in topo_order {
+        let incoming: Vec<&InContextLink> = valid_links
+            .iter()
+            .filter(|l| l.target_comp_id == target_cid && ordered_set.contains(&l.source_comp_id))
+            .collect();
+        if incoming.is_empty() {
+            continue;
+        }
+        // Compute all incoming values while reading immutable source components first
+        type InContextEvalUpdate = (InContextLink, Result<(f64, f64), String>);
+        let mut updates: Vec<InContextEvalUpdate> = Vec::with_capacity(incoming.len());
+        for link in incoming {
+            let eval_res = (|| -> Result<(f64, f64), String> {
+                if !link.scale.is_finite() || !link.offset_mm.is_finite() {
+                    return Err("scale/offset_mm nicht endlich".to_string());
+                }
+                let src_comp = asm
+                    .components
+                    .iter()
+                    .find(|c| c.id == link.source_comp_id)
+                    .ok_or_else(|| format!("Quellkomponente #{} fehlt", link.source_comp_id))?;
+                let src_val =
+                    extract_in_context_source_value(src_comp, &link.source, linear_deflection)?;
+                if !src_val.is_finite() {
+                    return Err("Quellwert nicht endlich".to_string());
+                }
+                let applied = src_val * link.scale + link.offset_mm;
+                if !applied.is_finite() {
+                    return Err("Berechneter Zielwert nicht endlich".to_string());
+                }
+                Ok((src_val, applied))
+            })();
+            updates.push((link.clone(), eval_res));
+        }
+
+        // Apply resolved values onto target EmbeddedPart::parameters
+        let mut target_comp = asm.components.iter_mut().find(|c| c.id == target_cid);
+        for (link, eval_res) in updates {
+            match eval_res {
+                Ok((src_val, applied)) => {
+                    let applied_expr = format!("{applied:.6}");
+                    match target_comp.as_mut() {
+                        Some(tc) => match &mut tc.source {
+                            ComponentSource::EmbeddedPart(part) => {
+                                if let Some(existing) = part
+                                    .parameters
+                                    .iter_mut()
+                                    .find(|p| p.name == link.target_param)
+                                {
+                                    existing.expr = applied_expr;
+                                } else {
+                                    part.parameters.push(crate::GlobalParameter::new(
+                                        link.target_param.clone(),
+                                        applied_expr,
+                                    ));
+                                }
+                                results.push(InContextResolvedLink {
+                                    link_id: link.id,
+                                    name: link.name,
+                                    source_comp_id: link.source_comp_id,
+                                    target_comp_id: link.target_comp_id,
+                                    target_param: link.target_param,
+                                    source_value: Some(src_val),
+                                    applied_value: Some(applied),
+                                    ok: true,
+                                    error: None,
+                                });
+                            }
+                            _ => {
+                                let msg = format!(
+                                    "In-Context Referenz '{}': Zielkomponente '{}' ist kein EmbeddedPart.",
+                                    link.name, tc.name
+                                );
+                                diagnostics.push(msg.clone());
+                                results.push(InContextResolvedLink {
+                                    link_id: link.id,
+                                    name: link.name,
+                                    source_comp_id: link.source_comp_id,
+                                    target_comp_id: link.target_comp_id,
+                                    target_param: link.target_param,
+                                    source_value: Some(src_val),
+                                    applied_value: None,
+                                    ok: false,
+                                    error: Some(msg),
+                                });
+                            }
+                        },
+                        None => {
+                            let msg = format!("Zielkomponente #{target_cid} nicht gefunden");
+                            diagnostics.push(msg.clone());
+                            results.push(InContextResolvedLink {
+                                link_id: link.id,
+                                name: link.name,
+                                source_comp_id: link.source_comp_id,
+                                target_comp_id: link.target_comp_id,
+                                target_param: link.target_param,
+                                source_value: Some(src_val),
+                                applied_value: None,
+                                ok: false,
+                                error: Some(msg),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    diagnostics.push(format!("In-Context Referenz '{}': {err}", link.name));
+                    results.push(InContextResolvedLink {
+                        link_id: link.id,
+                        name: link.name,
+                        source_comp_id: link.source_comp_id,
+                        target_comp_id: link.target_comp_id,
+                        target_param: link.target_param,
+                        source_value: None,
+                        applied_value: None,
+                        ok: false,
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+    }
+
+    results
 }
 
 /// Sweeps a single assembly component across `steps` kinematic frames (translation along or rotation
@@ -6900,6 +7527,194 @@ mod tests {
             "12 identical DIN 912 bolts must share 1 unique content-addressed mesh for GPU instancing"
         );
         assert!(lw.total_mass_grams > 0.0);
+    }
+
+    #[test]
+    fn top_down_in_context_links_propagate_across_chain_and_detect_cycles() {
+        use crate::{BasePlane, FeatureKind, GlobalParameter, ParameterBinding, PlaneRef};
+        use hainbuch_sketch::Sketch2D;
+
+        let make_block = |name: &str, depth_param: &str, default_depth: f64| -> PartDocument {
+            let mut p = PartDocument::empty(name);
+            p.parameters.push(GlobalParameter::new(
+                depth_param,
+                format!("{default_depth}"),
+            ));
+            let mut sk = Sketch2D::new();
+            sk.add_rectangle(0.0, 0.0, 40.0, 40.0, false);
+            let sid = p.push_feature(
+                "BaseSketch",
+                FeatureKind::Sketch {
+                    plane: PlaneRef::new(BasePlane::Top, 0.0),
+                    plane_feature_id: None,
+                    sketch: sk,
+                },
+            );
+            let eid = p.push_feature(
+                "BlockExtrude",
+                FeatureKind::ExtrudeBoss {
+                    sketch_id: sid,
+                    depth_mm: default_depth,
+                    symmetric: false,
+                    reverse: false,
+                },
+            );
+            p.parameter_bindings.push(ParameterBinding {
+                feature_id: eid,
+                field: "depth_mm".to_string(),
+                expr: depth_param.to_string(),
+            });
+            p
+        };
+
+        let mut asm = AssemblyDocument::empty("TopDownChain");
+        // Part A: Master height = 24 mm
+        let id_a = asm.add_part_component(
+            "MasterBase",
+            "TD-A",
+            make_block("MasterBase", "MasterH", 24.0),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.6, 0.65, 0.7],
+        );
+        // Part B: Driven by Part A GlobalParam ("MasterH") * 0.5 + 3.0 -> 15.0 mm (default was 10.0)
+        let id_b = asm.add_part_component(
+            "MidSpacer",
+            "TD-B",
+            make_block("MidSpacer", "SpacerH", 10.0),
+            [60.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.7, 0.6, 0.5],
+        );
+        // Part C: Driven by Part B BboxSizeY -> 15.0 * 2.0 = 30.0 mm (default was 8.0)
+        let id_c = asm.add_part_component(
+            "TopCap",
+            "TD-C",
+            make_block("TopCap", "CapH", 8.0),
+            [120.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.5, 0.7, 0.6],
+        );
+
+        // Register links out of order (B->C before A->B) to verify Kahn topological ordering
+        asm.add_in_context_link(
+            "SpacerBbox_to_Cap",
+            id_b,
+            InContextSource::BboxSizeY,
+            id_c,
+            "CapH",
+            2.0,
+            0.0,
+        );
+        asm.add_in_context_link(
+            "MasterH_to_Spacer",
+            id_a,
+            InContextSource::GlobalParam {
+                name: "MasterH".to_string(),
+            },
+            id_b,
+            "SpacerH",
+            0.5,
+            3.0,
+        );
+
+        let out = asm.solve_and_build(0.35);
+        assert_eq!(out.in_context_resolved.len(), 2);
+        assert!(
+            out.in_context_resolved.iter().all(|r| r.ok),
+            "All topological links must succeed: {:?}",
+            out.in_context_resolved
+        );
+
+        // Volume of 40x40xH block = 1600 * H mm^3
+        let comp_a = out.components.iter().find(|c| c.id == id_a).unwrap();
+        let comp_b = out.components.iter().find(|c| c.id == id_b).unwrap();
+        let comp_c = out.components.iter().find(|c| c.id == id_c).unwrap();
+        assert!((comp_a.volume_mm3 - 40.0 * 40.0 * 24.0).abs() < 1.0);
+        assert!(
+            (comp_b.volume_mm3 - 40.0 * 40.0 * 15.0).abs() < 1.0,
+            "Part B must rebuild to H=15mm (vol=24000), got {}",
+            comp_b.volume_mm3
+        );
+        assert!(
+            (comp_c.volume_mm3 - 40.0 * 40.0 * 30.0).abs() < 1.0,
+            "Part C must rebuild to H=30mm via chained BboxSizeY (vol=48000), got {}",
+            comp_c.volume_mm3
+        );
+
+        // Now inject a cycle C -> A and verify deterministic cycle detection without panic
+        asm.add_in_context_link(
+            "IllegalCycle",
+            id_c,
+            InContextSource::GlobalParam {
+                name: "CapH".to_string(),
+            },
+            id_a,
+            "MasterH",
+            1.0,
+            0.0,
+        );
+        let cyclic_out = asm.solve_and_build(0.35);
+        assert!(
+            cyclic_out
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("In-Context Zyklus")),
+            "Cyclic in-context link must report an explicit cycle diagnostic: {:?}",
+            cyclic_out.diagnostics
+        );
+        assert!(cyclic_out.in_context_resolved.iter().any(|r| !r.ok));
+    }
+
+    #[test]
+    fn instanced_fastener_pattern_shares_geometry_key_and_local_mesh() {
+        let mut asm = AssemblyDocument::empty("InstancedBoltCircle");
+        let bolt = crate::toolbox::generate_toolbox_part_document(
+            &crate::toolbox::ToolboxSpec::Din912SocketScrew {
+                metric_size: 8,
+                length_mm: 25.0,
+            },
+        )
+        .expect("DIN 912 M8x25");
+        let bolt_id = asm.add_part_component(
+            "Schraube_M8",
+            "DIN912-M8x25",
+            bolt,
+            [40.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.65, 0.68, 0.72],
+        );
+        asm.add_circular_pattern(
+            "Lochkreis_12x",
+            bolt_id,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            12,
+            360.0,
+        );
+        let out = asm.solve_and_build(0.45);
+        assert_eq!(out.components.len(), 12);
+        let key0 = out.components[0].geometry_key;
+        let lm0 = out.components[0]
+            .local_mesh
+            .as_ref()
+            .expect("rigid component must carry shared local_mesh");
+        for comp in &out.components {
+            assert_eq!(comp.geometry_key, key0);
+            let lm = comp
+                .local_mesh
+                .as_ref()
+                .expect("pattern instance must carry shared local_mesh");
+            assert!(
+                std::sync::Arc::ptr_eq(lm, lm0),
+                "All 12 circular pattern instances must share the exact same Arc<RenderMesh>"
+            );
+            assert!(!comp.mesh.positions.is_empty());
+        }
     }
 }
 

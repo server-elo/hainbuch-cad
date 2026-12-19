@@ -147,6 +147,16 @@ struct VsIn {
     @location(5) is_cap: f32,
 };
 
+struct InstIn {
+    @location(6) m0: vec4<f32>,
+    @location(7) m1: vec4<f32>,
+    @location(8) m2: vec4<f32>,
+    @location(9) m3: vec4<f32>,
+    @location(10) color_tint: vec4<f32>,
+    @location(11) instance_id: u32,
+    @location(12) flags: u32,
+};
+
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
@@ -249,6 +259,23 @@ fn vs_main(v_in: VsIn) -> VsOut {
     v_out.face_id = v_in.face_id;
     v_out.stress_norm = v_in.stress_norm;
     v_out.vert_color = v_in.color;
+    v_out.is_cap = v_in.is_cap;
+    return v_out;
+}
+
+@vertex
+fn vs_instanced(v_in: VsIn, inst: InstIn) -> VsOut {
+    let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let rot3 = mat3x3<f32>(inst.m0.xyz, inst.m1.xyz, inst.m2.xyz);
+    let world_p = (model * vec4<f32>(v_in.pos, 1.0)).xyz;
+    var v_out: VsOut;
+    v_out.clip_pos = u.view_proj * vec4<f32>(world_p, 1.0);
+    v_out.world_pos = world_p;
+    v_out.world_norm = safe_normalize(rot3 * v_in.normal);
+    v_out.face_id = v_in.face_id;
+    v_out.stress_norm = v_in.stress_norm;
+    let use_tint = inst.color_tint.a > 0.0;
+    v_out.vert_color = select(v_in.color, inst.color_tint.rgb, use_tint);
     v_out.is_cap = v_in.is_cap;
     return v_out;
 }
@@ -460,9 +487,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+struct GpuInstancedBatch {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    instance_buf: wgpu::Buffer,
+    instance_count: u32,
+}
+
 pub struct CadGpuResources {
     mesh_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
+    instanced_mesh_pipeline: wgpu::RenderPipeline,
+    instanced_transparent_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     plane_quad_pipeline: wgpu::RenderPipeline,
 
@@ -475,6 +512,9 @@ pub struct CadGpuResources {
     mesh_vbuf: Option<wgpu::Buffer>,
     mesh_ibuf: Option<wgpu::Buffer>,
     mesh_index_count: u32,
+
+    instanced_batches: Vec<GpuInstancedBatch>,
+    uploaded_instanced_revision: u64,
 
     edge_vbuf: Option<wgpu::Buffer>,
     edge_vert_count: u32,
@@ -643,6 +683,126 @@ impl CadGpuResources {
         let mesh_pipeline = make_mesh_pipeline("cad_mesh_pipeline", true);
         let transparent_pipeline = make_mesh_pipeline("cad_transparent_pipeline", false);
 
+        let make_instanced_pipeline = |label: &str, depth_write: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &mesh_shader,
+                    entry_point: Some("vs_instanced"),
+                    buffers: &[
+                        wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 0,
+                                    shader_location: 0,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 12,
+                                    shader_location: 1,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Uint32,
+                                    offset: 24,
+                                    shader_location: 2,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32,
+                                    offset: 28,
+                                    shader_location: 3,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 32,
+                                    shader_location: 4,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32,
+                                    offset: 44,
+                                    shader_location: 5,
+                                },
+                            ],
+                        },
+                        wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 0,
+                                    shader_location: 6,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 16,
+                                    shader_location: 7,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 32,
+                                    shader_location: 8,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 48,
+                                    shader_location: 9,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x4,
+                                    offset: 64,
+                                    shader_location: 10,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Uint32,
+                                    offset: 80,
+                                    shader_location: 11,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Uint32,
+                                    offset: 84,
+                                    shader_location: 12,
+                                },
+                            ],
+                        },
+                    ],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &mesh_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: depth_write,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let instanced_mesh_pipeline = make_instanced_pipeline("cad_instanced_mesh_pipeline", true);
+        let instanced_transparent_pipeline =
+            make_instanced_pipeline("cad_instanced_transparent_pipeline", false);
+
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cad_line_shader"),
             source: wgpu::ShaderSource::Wgsl(LINE_SHADER.into()),
@@ -770,6 +930,8 @@ impl CadGpuResources {
         Self {
             mesh_pipeline,
             transparent_pipeline,
+            instanced_mesh_pipeline,
+            instanced_transparent_pipeline,
             line_pipeline,
             plane_quad_pipeline,
             uniform_buffer,
@@ -779,6 +941,8 @@ impl CadGpuResources {
             mesh_vbuf: None,
             mesh_ibuf: None,
             mesh_index_count: 0,
+            instanced_batches: Vec::new(),
+            uploaded_instanced_revision: 0,
             edge_vbuf: None,
             edge_vert_count: 0,
             ghost_vbuf: None,
@@ -1049,6 +1213,74 @@ impl CadGpuResources {
         self.cam_line_vert_count = verts.len() as u32;
     }
 
+    pub fn upload_instanced_batches_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        batches: Option<&[InstancedMeshBatch]>,
+        revision: u64,
+    ) {
+        let Some(batches) = batches else {
+            if !self.instanced_batches.is_empty() {
+                self.instanced_batches.clear();
+                self.uploaded_instanced_revision = 0;
+            }
+            return;
+        };
+        if self.uploaded_instanced_revision == revision
+            && (batches.is_empty() == self.instanced_batches.is_empty())
+        {
+            return;
+        }
+        self.uploaded_instanced_revision = revision;
+        self.instanced_batches.clear();
+        for b in batches {
+            if b.local_mesh.positions.is_empty()
+                || b.local_mesh.indices.is_empty()
+                || b.instances.is_empty()
+            {
+                continue;
+            }
+            let n_v = b.local_mesh.positions.len();
+            let mut verts = Vec::with_capacity(n_v);
+            for i in 0..n_v {
+                verts.push(MeshVertex {
+                    pos: b.local_mesh.positions[i],
+                    normal: b
+                        .local_mesh
+                        .normals
+                        .get(i)
+                        .copied()
+                        .unwrap_or([0.0, 1.0, 0.0]),
+                    face_id: b.local_mesh.vert_face_ids.get(i).copied().unwrap_or(0),
+                    stress_norm: 0.0,
+                    color: [-1.0, -1.0, -1.0],
+                    is_cap: 0.0,
+                });
+            }
+            let vbuf_label = format!("cad_instanced_vbuf_{:x}", b.geometry_key);
+            let vbuf = create_buf(device, &vbuf_label, &verts, wgpu::BufferUsages::VERTEX);
+            let ibuf = create_buf(
+                device,
+                "cad_instanced_ibuf",
+                &b.local_mesh.indices,
+                wgpu::BufferUsages::INDEX,
+            );
+            let instance_buf = create_buf(
+                device,
+                "cad_instanced_transforms",
+                &b.instances,
+                wgpu::BufferUsages::VERTEX,
+            );
+            self.instanced_batches.push(GpuInstancedBatch {
+                vbuf,
+                ibuf,
+                index_count: b.local_mesh.indices.len() as u32,
+                instance_buf,
+                instance_count: b.instances.len() as u32,
+            });
+        }
+    }
+
     pub fn upload_thread_lines_if_needed(
         &mut self,
         device: &wgpu::Device,
@@ -1165,6 +1397,8 @@ pub struct CadViewportCallback {
     pub eye_pos: [f32; 3],
     pub base_color: [f32; 3],
     pub vertex_colors: Option<Arc<Vec<[f32; 3]>>>,
+    /// Optional GPU-instanced assembly batches (1 draw call per unique part geometry).
+    pub instanced_batches: Option<Arc<Vec<InstancedMeshBatch>>>,
     pub cap_color: [f32; 3],
     pub display_mode: DisplayMode,
     pub show_grid: bool,
@@ -1221,6 +1455,11 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
             fem_rev,
             self.vertex_colors.as_deref().map(|v| v.as_slice()),
             &self.cap_faces,
+        );
+        res.upload_instanced_batches_if_needed(
+            device,
+            self.instanced_batches.as_deref().map(|v| v.as_slice()),
+            self.revision,
         );
         res.upload_ghost_if_needed(device, self.ghost_mesh.as_deref(), self.ghost_revision);
         if self.show_planes {
@@ -1311,7 +1550,21 @@ impl egui_wgpu::CallbackTrait for CadViewportCallback {
         }
 
         if self.display_mode != DisplayMode::Wireframe {
-            if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
+            if self.instanced_batches.is_some() && !res.instanced_batches.is_empty() {
+                let pipe = if self.display_mode == DisplayMode::Transparent {
+                    &res.instanced_transparent_pipeline
+                } else {
+                    &res.instanced_mesh_pipeline
+                };
+                render_pass.set_pipeline(pipe);
+                render_pass.set_bind_group(0, &res.bind_group, &[]);
+                for batch in &res.instanced_batches {
+                    render_pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                    render_pass.set_vertex_buffer(1, batch.instance_buf.slice(..));
+                    render_pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..batch.index_count, 0, 0..batch.instance_count);
+                }
+            } else if let (Some(vb), Some(ib)) = (&res.mesh_vbuf, &res.mesh_ibuf) {
                 if res.mesh_index_count > 0 {
                     let pipe = if self.display_mode == DisplayMode::Transparent {
                         &res.transparent_pipeline
@@ -1596,7 +1849,6 @@ fn build_dynamic_ref_planes(
 /// (`draw_indexed(0..index_count, 0, 0..instance_count)`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-#[allow(dead_code)]
 pub struct InstanceRaw {
     pub model_col0: [f32; 4],
     pub model_col1: [f32; 4],
@@ -1606,6 +1858,185 @@ pub struct InstanceRaw {
     pub instance_id: u32,
     pub flags: u32,
     pub _pad: [u32; 2],
+}
+
+impl InstanceRaw {
+    /// Builds an `InstanceRaw` from extrinsic XYZ Euler degrees (`M = T * Rz * Ry * Rx`),
+    /// matching OCCT's `transform_shape` and `AssemblyDocument`'s `Quat::from_euler_xyz_deg`.
+    pub fn from_pose(
+        translation_mm: [f64; 3],
+        rotation_deg: [f64; 3],
+        color_rgb: [f32; 3],
+        instance_id: u32,
+        flags: u32,
+    ) -> Self {
+        let model = Mat4::from_translation(Vec3::new(
+            translation_mm[0] as f32,
+            translation_mm[1] as f32,
+            translation_mm[2] as f32,
+        )) * Mat4::from_rotation_z(rotation_deg[2].to_radians() as f32)
+            * Mat4::from_rotation_y(rotation_deg[1].to_radians() as f32)
+            * Mat4::from_rotation_x(rotation_deg[0].to_radians() as f32);
+        let cols = model.to_cols_array_2d();
+        Self {
+            model_col0: cols[0],
+            model_col1: cols[1],
+            model_col2: cols[2],
+            model_col3: cols[3],
+            color_tint: [color_rgb[0], color_rgb[1], color_rgb[2], 1.0],
+            instance_id,
+            flags,
+            _pad: [0; 2],
+        }
+    }
+
+    pub fn identity(color_rgb: [f32; 3], instance_id: u32, flags: u32) -> Self {
+        Self::from_pose([0.0; 3], [0.0; 3], color_rgb, instance_id, flags)
+    }
+}
+
+/// Deduplicated GPU-instanced mesh batch (1 shared vertex/index buffer + N instance transforms).
+#[derive(Clone)]
+pub struct InstancedMeshBatch {
+    pub geometry_key: u64,
+    pub local_mesh: Arc<RenderMesh>,
+    pub instances: Vec<InstanceRaw>,
+}
+
+/// Live GPU instancing telemetry reported in the Assembly Workspace status bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstancingStats {
+    pub unique_meshes: usize,
+    pub total_instances: usize,
+    pub draw_calls_saved: usize,
+    pub total_triangles_rendered: usize,
+    pub unique_mesh_triangles: usize,
+}
+
+/// Groups an `AssemblyBuildOutput` into GPU-instanced batches by `geometry_key` so identical
+/// parts (e.g. 50 DIN 912 bolts) render in a single `draw_indexed(0..idx, 0, 0..N)` GPU call.
+pub fn build_instanced_assembly_batches(
+    out: &hainbuch_core::assembly::AssemblyBuildOutput,
+    asm: &hainbuch_core::assembly::AssemblyDocument,
+    selected_comp: Option<u32>,
+) -> (Vec<InstancedMeshBatch>, RenderMesh, InstancingStats) {
+    let colliding_ids: std::collections::HashSet<u32> = out
+        .collisions
+        .iter()
+        .filter(|c| c.report.interferes)
+        .flat_map(|c| [c.comp_a_id, c.comp_b_id])
+        .collect();
+
+    let mut batch_order: Vec<u64> = Vec::new();
+    let mut batch_map: std::collections::HashMap<u64, InstancedMeshBatch> =
+        std::collections::HashMap::new();
+    let total_edge_verts: usize = out
+        .components
+        .iter()
+        .map(|c| c.mesh.edge_positions.len())
+        .sum();
+    let mut edge_only_mesh = RenderMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        vert_face_ids: Vec::new(),
+        indices: Vec::new(),
+        edge_positions: Vec::with_capacity(total_edge_verts),
+        edge_segment_ids: Vec::with_capacity(total_edge_verts),
+        faces: Vec::new(),
+        edges: Vec::new(),
+    };
+
+    let mut total_instances = 0usize;
+    let mut total_triangles_rendered = 0usize;
+
+    for comp in &out.components {
+        edge_only_mesh
+            .edge_positions
+            .extend_from_slice(&comp.mesh.edge_positions);
+        for i in 0..comp.mesh.edge_positions.len() {
+            edge_only_mesh
+                .edge_segment_ids
+                .push(comp.mesh.edge_segment_ids.get(i).copied().unwrap_or(0));
+        }
+
+        let is_col = colliding_ids.contains(&comp.id) || comp.interferes;
+        let is_sel = selected_comp == Some(comp.id);
+        let raw_col = asm
+            .components
+            .iter()
+            .find(|c| c.id == comp.id)
+            .map(|c| c.color)
+            .unwrap_or(comp.color);
+        let col = if is_col {
+            [0.86, 0.14, 0.16]
+        } else if is_sel {
+            [
+                raw_col[0] * 0.55 + 0.09 * 0.45,
+                raw_col[1] * 0.55 + 0.42 * 0.45,
+                raw_col[2] * 0.55 + 0.88 * 0.45,
+            ]
+        } else {
+            raw_col
+        };
+        let flags = u32::from(is_sel) | (u32::from(is_col) << 1);
+
+        if let Some(ref local_mesh) = comp.local_mesh {
+            if local_mesh.positions.is_empty() || local_mesh.indices.is_empty() {
+                continue;
+            }
+            let inst =
+                InstanceRaw::from_pose(comp.translation_mm, comp.rotation_deg, col, comp.id, flags);
+            let key = comp.geometry_key;
+            if let Some(existing) = batch_map.get_mut(&key) {
+                existing.instances.push(inst);
+            } else {
+                batch_order.push(key);
+                batch_map.insert(
+                    key,
+                    InstancedMeshBatch {
+                        geometry_key: key,
+                        local_mesh: Arc::clone(local_mesh),
+                        instances: vec![inst],
+                    },
+                );
+            }
+            total_instances += 1;
+            total_triangles_rendered += local_mesh.indices.len() / 3;
+        } else if !comp.mesh.positions.is_empty() && !comp.mesh.indices.is_empty() {
+            // Fallback for mirrored or assembly-machined components: 1-instance identity batch
+            let key = (comp.id as u64) | (1u64 << 62);
+            let inst = InstanceRaw::identity(col, comp.id, flags);
+            batch_order.push(key);
+            total_triangles_rendered += comp.mesh.indices.len() / 3;
+            batch_map.insert(
+                key,
+                InstancedMeshBatch {
+                    geometry_key: key,
+                    local_mesh: Arc::new(comp.mesh.clone()),
+                    instances: vec![inst],
+                },
+            );
+            total_instances += 1;
+        }
+    }
+
+    let mut batches = Vec::with_capacity(batch_order.len());
+    let mut unique_mesh_triangles = 0usize;
+    for k in batch_order {
+        if let Some(b) = batch_map.remove(&k) {
+            unique_mesh_triangles += b.local_mesh.indices.len() / 3;
+            batches.push(b);
+        }
+    }
+    let unique_meshes = batches.len();
+    let stats = InstancingStats {
+        unique_meshes,
+        total_instances,
+        draw_calls_saved: total_instances.saturating_sub(unique_meshes),
+        total_triangles_rendered,
+        unique_mesh_triangles,
+    };
+    (batches, edge_only_mesh, stats)
 }
 
 /// Packs `(instance_id, face_id)` into a single `R32Uint` GPU ID-Picking pixel (`12-bit instance`, `20-bit face`).
@@ -1685,6 +2116,62 @@ mod tests {
         // Verify GPU ID-Picking bit-packing roundtrip
         let packed = pack_gpu_pick_id(1532, 48123);
         assert_eq!(unpack_gpu_pick_id(packed), (1532, 48123));
+    }
+
+    #[test]
+    fn gpu_instancing_batches_20_identical_fasteners_into_one_draw_call() {
+        use hainbuch_core::assembly::AssemblyDocument;
+        use hainbuch_core::toolbox::{generate_toolbox_part_document, ToolboxSpec};
+        use hainbuch_core::PartDocument;
+
+        let mut asm = AssemblyDocument::empty("InstancedFlange20x");
+        let flange = PartDocument::sample_hainbuch_flange();
+        asm.add_part_component(
+            "Spannflansch",
+            "HB-FLANGE",
+            flange,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.65, 0.68, 0.72],
+        );
+        let bolt = generate_toolbox_part_document(&ToolboxSpec::Din912SocketScrew {
+            metric_size: 8,
+            length_mm: 25.0,
+        })
+        .expect("DIN 912 M8x25");
+        let bolt_id = asm.add_part_component(
+            "DIN912_M8x25",
+            "DIN912-M8x25",
+            bolt,
+            [45.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            true,
+            [0.45, 0.48, 0.52],
+        );
+        asm.add_circular_pattern(
+            "Lochkreis_20x",
+            bolt_id,
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            20,
+            360.0,
+        );
+        let out = asm.solve_and_build(0.5);
+        let (batches, edge_mesh, stats) = build_instanced_assembly_batches(&out, &asm, None);
+        assert_eq!(stats.total_instances, 21);
+        assert_eq!(
+            stats.unique_meshes, 2,
+            "1 flange + 20 identical DIN 912 bolts must collapse to 2 GPU instanced draw calls"
+        );
+        assert_eq!(stats.draw_calls_saved, 19);
+        assert_eq!(batches.len(), 2);
+        let bolt_batch = batches
+            .iter()
+            .find(|b| b.instances.len() == 20)
+            .expect("20-instance fastener batch must exist");
+        assert!(bolt_batch.local_mesh.indices.len() >= 12);
+        assert!(!edge_mesh.edge_positions.is_empty());
     }
 
     #[test]

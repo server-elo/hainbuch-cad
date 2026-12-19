@@ -3158,6 +3158,7 @@ impl HainbuchCadApp {
                         .appearance_override_rgb
                         .unwrap_or_else(|| self.ctrl.doc.material.base_color()),
                     vertex_colors: None,
+                    instanced_batches: None,
                     cap_color: self.section.cap_color,
                     display_mode: self.display_mode,
                     show_grid: self.show_grid,

@@ -4296,6 +4296,11 @@ impl AgentSession {
             .cloned()
             .collect();
 
+        let unique_geom_keys: std::collections::HashSet<u64> =
+            build.components.iter().map(|c| c.geometry_key).collect();
+        let total_instances = build.components.len();
+        let unique_meshes = unique_geom_keys.len();
+
         let asm_name = asm.name.clone();
         self.last_assembly = Some(asm);
 
@@ -4308,6 +4313,12 @@ impl AgentSession {
             "mate_angular_residual_deg": build.mate_angular_residual_deg,
             "component_count": comps_json.len(),
             "components": comps_json,
+            "instancing": {
+                "unique_meshes": unique_meshes,
+                "total_instances": total_instances,
+                "draw_calls_saved": total_instances.saturating_sub(unique_meshes),
+            },
+            "in_context_resolved": build.in_context_resolved,
             "mate_diagnostics": build.mate_diagnostics,
             "collision_count": collisions_json.len(),
             "collisions": collisions_json,
@@ -4936,7 +4947,7 @@ impl AgentSession {
                             sketch: sk,
                         },
                     );
-                    part.push_feature(
+                    let eid = part.push_feature(
                         "BoxExtrude",
                         FeatureKind::ExtrudeBoss {
                             sketch_id: sid,
@@ -4945,6 +4956,18 @@ impl AgentSession {
                             reverse: false,
                         },
                     );
+                    if let Some(depth_param) = c.get("depth_param").and_then(|v| v.as_str()) {
+                        part.parameters.push(hainbuch_core::GlobalParameter::new(
+                            depth_param,
+                            format!("{}", sz[1].max(0.5)),
+                        ));
+                        part.parameter_bindings
+                            .push(hainbuch_core::ParameterBinding {
+                                feature_id: eid,
+                                field: "depth_mm".to_string(),
+                                expr: depth_param.to_string(),
+                            });
+                    }
                     doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "cylinder" => {
@@ -4969,7 +4992,7 @@ impl AgentSession {
                             sketch: sk,
                         },
                     );
-                    part.push_feature(
+                    let eid = part.push_feature(
                         "CylExtrude",
                         FeatureKind::ExtrudeBoss {
                             sketch_id: sid,
@@ -4978,6 +5001,18 @@ impl AgentSession {
                             reverse: false,
                         },
                     );
+                    if let Some(depth_param) = c.get("depth_param").and_then(|v| v.as_str()) {
+                        part.parameters.push(hainbuch_core::GlobalParameter::new(
+                            depth_param,
+                            format!("{}", height.max(0.5)),
+                        ));
+                        part.parameter_bindings
+                            .push(hainbuch_core::ParameterBinding {
+                                feature_id: eid,
+                                field: "depth_mm".to_string(),
+                                expr: depth_param.to_string(),
+                            });
+                    }
                     doc.add_part_component(cname, pn, part, translation, rotation, fixed, color);
                 }
                 "hcad_path" => {
@@ -5073,6 +5108,102 @@ impl AgentSession {
                 let anchor_a = parse_mate_anchor(m.get("anchor_a"));
                 let anchor_b = parse_mate_anchor(m.get("anchor_b"));
                 doc.add_geometric_mate(mname, ca, cb, mkind, anchor_a, anchor_b);
+            }
+        }
+
+        if let Some(links) = args.get("in_context_links").and_then(|v| v.as_array()) {
+            for (idx, l) in links.iter().enumerate() {
+                let lname = l
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("InContextLink_{}", idx + 1));
+                let (Some(src_id), Some(dst_id)) = (
+                    l.get("source_comp_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
+                    l.get("target_comp_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
+                ) else {
+                    return Err(ToolResult::err(
+                        format!(
+                            "in_context_links[{idx}] requires integer 'source_comp_id' and 'target_comp_id'"
+                        ),
+                        json!({}),
+                    ));
+                };
+                let Some(target_param) = l.get("target_param").and_then(|v| v.as_str()) else {
+                    return Err(ToolResult::err(
+                        format!("in_context_links[{idx}] requires string 'target_param'"),
+                        json!({}),
+                    ));
+                };
+                let src_kind = l
+                    .get("source_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("global_param");
+                let source = match src_kind.to_ascii_lowercase().as_str() {
+                    "global_param" => {
+                        let Some(pname) = l.get("source_param").and_then(|v| v.as_str()) else {
+                            return Err(ToolResult::err(
+                                format!(
+                                    "in_context_links[{idx}] source_kind='global_param' requires 'source_param'"
+                                ),
+                                json!({}),
+                            ));
+                        };
+                        hainbuch_core::InContextSource::GlobalParam {
+                            name: pname.to_string(),
+                        }
+                    }
+                    "feature_dimension" => {
+                        let Some(fname) = l.get("feature_name").and_then(|v| v.as_str()) else {
+                            return Err(ToolResult::err(
+                                format!(
+                                    "in_context_links[{idx}] source_kind='feature_dimension' requires 'feature_name'"
+                                ),
+                                json!({}),
+                            ));
+                        };
+                        hainbuch_core::InContextSource::FeatureDimension {
+                            feature_name: fname.to_string(),
+                        }
+                    }
+                    "bbox_size_x" => hainbuch_core::InContextSource::BboxSizeX,
+                    "bbox_size_y" => hainbuch_core::InContextSource::BboxSizeY,
+                    "bbox_size_z" => hainbuch_core::InContextSource::BboxSizeZ,
+                    "bbox_min_x" => hainbuch_core::InContextSource::BboxMinX,
+                    "bbox_min_y" => hainbuch_core::InContextSource::BboxMinY,
+                    "bbox_min_z" => hainbuch_core::InContextSource::BboxMinZ,
+                    "bbox_max_x" => hainbuch_core::InContextSource::BboxMaxX,
+                    "bbox_max_y" => hainbuch_core::InContextSource::BboxMaxY,
+                    "bbox_max_z" => hainbuch_core::InContextSource::BboxMaxZ,
+                    other => {
+                        return Err(ToolResult::err(
+                            format!("in_context_links[{idx}]: unknown source_kind '{other}'"),
+                            json!({
+                                "valid": [
+                                    "global_param", "feature_dimension",
+                                    "bbox_size_x", "bbox_size_y", "bbox_size_z",
+                                    "bbox_min_x", "bbox_min_y", "bbox_min_z",
+                                    "bbox_max_x", "bbox_max_y", "bbox_max_z"
+                                ]
+                            }),
+                        ));
+                    }
+                };
+                let scale = l.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let offset_mm = l.get("offset_mm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                doc.add_in_context_link(
+                    lname,
+                    src_id,
+                    source,
+                    dst_id,
+                    target_param,
+                    scale,
+                    offset_mm,
+                );
             }
         }
         Ok(doc)
@@ -8104,5 +8235,77 @@ mod tests {
             }),
         );
         assert!(!ms.is_error, "{}", ms.payload);
+    }
+
+    #[test]
+    fn mcp_assembly_in_context_links_and_instancing_report() {
+        let mut sess = AgentSession::new_empty("McpAsmTest");
+        let res = sess.call_tool(
+            "cad_assembly_run",
+            &json!({
+                "mode": "custom",
+                "name": "McpTopDownAsm",
+                "components": [
+                    {
+                        "name": "MasterPlate",
+                        "source": "box",
+                        "size_mm": [60.0, 20.0, 60.0],
+                        "depth_param": "MasterH",
+                        "translation_mm": [0.0, 0.0, 0.0],
+                        "fixed": true
+                    },
+                    {
+                        "name": "DrivenBlock",
+                        "source": "box",
+                        "size_mm": [40.0, 5.0, 40.0],
+                        "depth_param": "DrivenH",
+                        "translation_mm": [100.0, 0.0, 0.0],
+                        "fixed": true
+                    },
+                    {
+                        "name": "TwinPlate",
+                        "source": "box",
+                        "size_mm": [60.0, 20.0, 60.0],
+                        "depth_param": "MasterH",
+                        "translation_mm": [200.0, 0.0, 0.0],
+                        "fixed": true
+                    }
+                ],
+                "in_context_links": [
+                    {
+                        "name": "MasterToDriven",
+                        "source_comp_id": 1,
+                        "source_kind": "global_param",
+                        "source_param": "MasterH",
+                        "target_comp_id": 2,
+                        "target_param": "DrivenH",
+                        "scale": 1.5,
+                        "offset_mm": 2.0
+                    }
+                ]
+            }),
+        );
+        assert!(!res.is_error, "{}", res.payload);
+        let links = res.payload["in_context_resolved"].as_array().unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["ok"].as_bool(), Some(true));
+        assert!((links[0]["applied_value"].as_f64().unwrap() - 32.0).abs() < 1e-6);
+        // DrivenBlock: 40 x 40 x 32 = 51200 mm^3
+        let comps = res.payload["components"].as_array().unwrap();
+        let driven_vol = comps[1]["volume_mm3"].as_f64().unwrap();
+        assert!(
+            (driven_vol - 40.0 * 40.0 * 32.0).abs() < 1.0,
+            "Expected driven block vol 51200, got {driven_vol}"
+        );
+        // MasterPlate + TwinPlate share identical geometry_key -> 3 instances collapse to 2 unique meshes
+        assert_eq!(
+            res.payload["instancing"]["total_instances"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(res.payload["instancing"]["unique_meshes"].as_u64(), Some(2));
+        assert_eq!(
+            res.payload["instancing"]["draw_calls_saved"].as_u64(),
+            Some(1)
+        );
     }
 }

@@ -39,6 +39,7 @@ pub use eval::{
 pub use history::UndoHistory;
 pub use naming::{EdgeSignature, FaceSignature};
 
+pub use assembly::{InContextLink, InContextResolvedLink, InContextSource};
 pub use dag::DependencyGraph;
 pub use design_table::{
     export_configurations_csv, import_configurations_csv, DesignTableImportReport,

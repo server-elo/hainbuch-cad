@@ -874,3 +874,163 @@ fn bench16_variable_radius_fillet_and_multi_thickness_shell_step_roundtrip() {
     let rep = verify_part_engineering(&doc, &spec, 0.3);
     assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
 }
+
+/// Benchmark 17 (v6.4.0): Top-Down In-Context Assembly Reference Propagation + GPU-Instanced Fastener Array.
+///
+/// Verifies that changing a master flange thickness automatically drives a mating spacer ring
+/// via `InContextLink`, while a 16-bolt circular fastener ring collapses to 1 shared `geometry_key`
+/// and shared `Arc<RenderMesh>` for 1-draw-call GPU instancing with 0 collisions.
+#[test]
+fn bench17_top_down_in_context_assembly_and_instanced_fasteners() {
+    use hainbuch_core::assembly::AssemblyDocument;
+    use hainbuch_core::{
+        generate_toolbox_part_document, GlobalParameter, InContextSource, ParameterBinding,
+        ToolboxSpec,
+    };
+    use std::collections::HashSet;
+
+    // Master Flange (parametric thickness = 22 mm)
+    let mut flange = PartDocument::empty("MasterFlange");
+    flange
+        .parameters
+        .push(GlobalParameter::new("Flansch_Dicke", "22.0"));
+    let mut sk_f = Sketch2D::new();
+    sk_f.add_circle(0.0, 0.0, 60.0, false);
+    sk_f.add_circle(0.0, 0.0, 25.0, false);
+    let sid_f = flange.push_feature(
+        "FlangeSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_f,
+        },
+    );
+    let eid_f = flange.push_feature(
+        "FlangeExtrude",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid_f,
+            depth_mm: 22.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    flange.parameter_bindings.push(ParameterBinding {
+        feature_id: eid_f,
+        field: "depth_mm".to_string(),
+        expr: "Flansch_Dicke".to_string(),
+    });
+
+    // Driven Spacer Ring (height driven by Flansch_Dicke * 0.5 + 4.0 -> 15.0 mm)
+    let mut spacer = PartDocument::empty("DrivenSpacer");
+    spacer
+        .parameters
+        .push(GlobalParameter::new("Distanz_H", "8.0"));
+    let mut sk_s = Sketch2D::new();
+    sk_s.add_circle(0.0, 0.0, 42.0, false);
+    sk_s.add_circle(0.0, 0.0, 26.0, false);
+    let sid_s = spacer.push_feature(
+        "SpacerSketch",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk_s,
+        },
+    );
+    let eid_s = spacer.push_feature(
+        "SpacerExtrude",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sid_s,
+            depth_mm: 8.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    spacer.parameter_bindings.push(ParameterBinding {
+        feature_id: eid_s,
+        field: "depth_mm".to_string(),
+        expr: "Distanz_H".to_string(),
+    });
+
+    let bolt = generate_toolbox_part_document(&ToolboxSpec::Din912SocketScrew {
+        metric_size: 8,
+        length_mm: 25.0,
+    })
+    .expect("DIN 912 M8x25");
+
+    let mut asm = AssemblyDocument::empty("Bench17_TopDown_Instanced");
+    let fid = asm.add_part_component(
+        "MasterFlange",
+        "HB-FL-120",
+        flange,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.65, 0.70, 0.75],
+    );
+    let sid = asm.add_part_component(
+        "DrivenSpacer",
+        "HB-SP-84",
+        spacer,
+        [0.0, 24.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.80, 0.65, 0.45],
+    );
+    let bid = asm.add_part_component(
+        "DIN912_M8x25",
+        "DIN912-M8x25",
+        bolt,
+        [52.0, 50.0, 0.0],
+        [0.0, 0.0, 0.0],
+        true,
+        [0.42, 0.46, 0.50],
+    );
+    asm.add_circular_pattern(
+        "Lochkreis_16x",
+        bid,
+        [0.0, 50.0, 0.0],
+        [0.0, 1.0, 0.0],
+        16,
+        360.0,
+    );
+    asm.add_in_context_link(
+        "FlangeToSpacer",
+        fid,
+        InContextSource::GlobalParam {
+            name: "Flansch_Dicke".to_string(),
+        },
+        sid,
+        "Distanz_H",
+        0.5,
+        4.0,
+    );
+
+    let out = asm.solve_and_build(0.4);
+    assert_eq!(out.components.len(), 18, "1 flange + 1 spacer + 16 bolts");
+    assert_eq!(out.in_context_resolved.len(), 1);
+    assert!(out.in_context_resolved[0].ok);
+    assert!((out.in_context_resolved[0].applied_value.unwrap() - 15.0).abs() < 1e-6);
+
+    // Exact driven spacer volume: pi * (42^2 - 26^2) * 15.0 mm^3
+    let expected_spacer_vol = std::f64::consts::PI * (42.0_f64.powi(2) - 26.0_f64.powi(2)) * 15.0;
+    let spacer_comp = out.components.iter().find(|c| c.id == sid).unwrap();
+    let rel_err = (spacer_comp.volume_mm3 - expected_spacer_vol).abs() / expected_spacer_vol;
+    assert!(
+        rel_err < 1e-3,
+        "In-context driven spacer volume error too large: got {}, expected {}",
+        spacer_comp.volume_mm3,
+        expected_spacer_vol
+    );
+
+    // GPU-Instancing deduplication: 18 components -> exactly 3 unique geometry_keys
+    let unique_keys: HashSet<u64> = out.components.iter().map(|c| c.geometry_key).collect();
+    assert_eq!(
+        unique_keys.len(),
+        3,
+        "18 assembly components (1 flange + 1 spacer + 16 identical bolts) must collapse to 3 GPU batches"
+    );
+    assert!(
+        out.collisions.iter().all(|c| !c.report.interferes),
+        "Expected 0 interferences"
+    );
+}

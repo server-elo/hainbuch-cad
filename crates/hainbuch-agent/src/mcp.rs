@@ -840,7 +840,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_assembly_run",
-            "description": "Build or inspect a multi-part 3D assembly (sample_chuck, custom components+mates, open .hcasm, or inspect active), run the 6-DOF Levenberg-Marquardt mate solver + OCCT collision check + BOM + mass/CoG, and optionally save .hcasm or export compound STEP.",
+            "description": "Build or inspect a multi-part 3D assembly (sample_chuck, custom components+mates+in_context_links, open .hcasm, or inspect active), resolve Top-Down In-Context cross-part links, run the 6-DOF Levenberg-Marquardt mate solver + OCCT collision check + GPU-instancing deduplication + BOM + mass/CoG, and optionally save .hcasm or export compound STEP.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -849,6 +849,25 @@ pub fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Path to .hcasm file when mode='open'" },
                     "components": { "type": "array", "items": { "type": "object" } },
                     "mates": { "type": "array", "items": { "type": "object" } },
+                    "in_context_links": {
+                        "type": "array",
+                        "description": "Top-Down In-Context cross-part parametric links resolved in topological order before rebuilding dependent components",
+                        "items": {
+                            "type": "object",
+                            "required": ["source_comp_id", "target_comp_id", "target_param"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "source_comp_id": { "type": "integer" },
+                                "source_kind": { "type": "string", "enum": ["global_param", "feature_dimension", "bbox_size_x", "bbox_size_y", "bbox_size_z", "bbox_min_x", "bbox_min_y", "bbox_min_z", "bbox_max_x", "bbox_max_y", "bbox_max_z"], "default": "global_param" },
+                                "source_param": { "type": "string" },
+                                "feature_name": { "type": "string" },
+                                "target_comp_id": { "type": "integer" },
+                                "target_param": { "type": "string" },
+                                "scale": { "type": "number", "default": 1.0 },
+                                "offset_mm": { "type": "number", "default": 0.0 }
+                            }
+                        }
+                    },
                     "exploded_factor": { "type": "number", "default": 0.0 },
                     "deflection": { "type": "number", "default": 0.28 },
                     "save_path": { "type": "string", "description": "Optional path to save .hcasm JSON" },

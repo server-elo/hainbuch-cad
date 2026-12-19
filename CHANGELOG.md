@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.4.0] - 2026-12-19
+
+### Neu in v6.4.0 — Large Assemblies: Live GPU-Instancing & Top-Down In-Context References
+
+- **Live Hardware GPU-Instancing (`crates/hainbuch-app/src/viewport/renderer.rs`, `workspaces/assembly.rs`):**
+  - Neuer `vs_instanced` WGSL-Vertex-Entrypoint (geteilt mit dem Studio-PBR-Fragment-Shader) + `instanced_mesh_pipeline` & `instanced_transparent_pipeline` mit `VertexStepMode::Instance` (`InstanceRaw`).
+  - Content-adressierte Geometrie-Deduplizierung (`geometry_key` + geteiltes `Arc<RenderMesh>` in `hainbuch-core::assembly`) gruppiert identische Bauteile und lineare/kreisförmige Normteil-Muster (z. B. 20× DIN 912 Schrauben) in **einen einzigen GPU-`draw_indexed(0..idx, 0, 0..N)`-Aufruf** und eliminiert redundante OCCT-Tessellierungen auf der CPU.
+  - Live-Instancing-Telemetrie (`GPU-Instancing: N Inst. -> M Draw-Calls (K gespart)`) direkt im Baugruppen-Viewport und in `cad_assembly_run`.
+- **Top-Down In-Context Baugruppen-Referenzen (`crates/hainbuch-core/src/assembly.rs`, `hainbuch-agent`):**
+  - Neue `InContextLink` / `InContextSource` (`GlobalParam`, `FeatureDimension`, `BboxSizeX/Y/Z`, `BboxMin*`, `BboxMax*`) mit deterministischer topologischer Auflösung (Kahn-Algorithmus) und Zykluserkennung vor dem Baugruppen-Rebuild (`solve_and_build`).
+  - Vollständig über `cad_assembly_run` (`in_context_links`) für KI-Agenten steuerbar inkl. Rückgabe aller aufgelösten Verknüpfungen (`in_context_resolved`).
+- **Verifikation:** Neue Engineering-Benchmark `bench17_top_down_in_context_assembly_and_instanced_fasteners` sowie Unit- & Naga-Shader-Tests für GPU-Instancing und Top-Down-Ketten/Zyklen.
+
 ## [v6.3.0] - 2026-12-19
 
 ### Added
