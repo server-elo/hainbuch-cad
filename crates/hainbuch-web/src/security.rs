@@ -190,6 +190,27 @@ fn validate_part_dos_caps_with_budget(
             FeatureKind::WeldmentFrame { spec } if spec.members.len() > 256 => {
                 return Err("WeldmentFrame exceeds maximum member limit (256)".into());
             }
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                ..
+            } if start_loop_3d.len() > 256
+                || end_loop_3d.len() > 256
+                || guide_curve_3d.len() > 256
+                || *num_sections > 24 =>
+            {
+                return Err("GuideLoft exceeds maximum profile/section limit".into());
+            }
+            FeatureKind::CurveDrivenPattern {
+                curve_3d, count, ..
+            } if curve_3d.len() > 256 || *count > 64 => {
+                return Err("CurveDrivenPattern exceeds maximum point/count limit".into());
+            }
+            FeatureKind::PipeRouting { spec } if spec.waypoints_mm.len() > 128 => {
+                return Err("PipeRouting exceeds maximum waypoint limit (128)".into());
+            }
             _ => {}
         }
     }

@@ -228,6 +228,31 @@ std::unique_ptr<ShapeHandle> make_g2_boundary_patch(
     rust::Slice<const double> guide_xyz,
     double thickness_mm);
 
+std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
+    const ShapeHandle& shape,
+    uint32_t support_face_id,
+    rust::Slice<const double> boundary_xyz,
+    rust::Slice<const double> guide_xyz,
+    double thickness_mm);
+
+rust::Vec<double> project_curve_on_face_3d(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    rust::Slice<const double> curve_xyz);
+
+std::unique_ptr<ShapeHandle> make_guide_loft_solid(
+    rust::Slice<const double> start_loop_xyz,
+    rust::Slice<const double> end_loop_xyz,
+    rust::Slice<const double> guide_xyz,
+    uint32_t num_sections,
+    double twist_deg);
+
+std::unique_ptr<ShapeHandle> curve_driven_pattern_shape(
+    const ShapeHandle& shape,
+    rust::Slice<const double> curve_xyz,
+    uint32_t count,
+    bool align_tangent);
+
 std::unique_ptr<ShapeHandle> make_loft_circles(
     double ox, double oy, double oz,
     double ux, double uy, double uz,

@@ -57,6 +57,7 @@ pub enum TaskPaneTab {
     Toolbox,
     FileExplorer,
     Appearances,
+    VersionsPdm,
 }
 
 /// Visibility state for collapsible Hainbuch CAD left/right side panels,

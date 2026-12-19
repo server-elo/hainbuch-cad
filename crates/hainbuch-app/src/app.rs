@@ -4,7 +4,8 @@
 use crate::commands::sketch_cmd::toggle_construction_for_entities;
 use crate::commands::{PendingFeatureCmd, PendingFeatureType, SketchTool};
 use crate::document::{
-    autosave, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
+    autosave, commit_pdm_revision, extract_pdm_revision_to_temp, init_pdm_repo,
+    inspect_pdm_for_file, BackgroundResult, BackgroundWorker, DocumentController, LiveSyncBridge,
 };
 use crate::ui::dialogs::{draw_dialogs, DialogAction, MeasurePick};
 use crate::ui::feature_manager::{draw_feature_manager, FeatureManagerState, FeatureTreeAction};
@@ -5228,6 +5229,106 @@ impl eframe::App for HainbuchCadApp {
                     );
                 } else {
                     self.status_toast = format!("Erscheinungsbild '{}' zugewiesen", preset.name);
+                }
+            }
+            TaskPaneAction::PdmInitRepo => {
+                let dir = self
+                    .ctrl
+                    .current_file
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| self.task_pane.current_dir.clone());
+                match init_pdm_repo(&dir) {
+                    Ok(msg) => {
+                        self.status_toast = msg;
+                        let target = self
+                            .ctrl
+                            .current_file
+                            .clone()
+                            .unwrap_or_else(|| dir.clone());
+                        self.task_pane.pdm_status = inspect_pdm_for_file(&target, 25);
+                    }
+                    Err(e) => {
+                        self.task_pane.pdm_status.last_error = Some(e.clone());
+                        self.status_toast = format!("Git-PDM Fehler: {e}");
+                    }
+                }
+            }
+            TaskPaneAction::PdmRefresh => {
+                let target = self
+                    .ctrl
+                    .current_file
+                    .clone()
+                    .unwrap_or_else(|| self.task_pane.current_dir.clone());
+                self.task_pane.pdm_status = inspect_pdm_for_file(&target, 25);
+            }
+            TaskPaneAction::PdmSaveRevision { message, tag } => {
+                if let Some(ref path) = self.ctrl.current_file {
+                    if let Err(e) = self.ctrl.doc.save_to_file(path) {
+                        self.status_toast = format!("Speichern fehlgeschlagen: {e}");
+                    } else {
+                        self.ctrl.dirty = false;
+                        let tag_opt = if tag.trim().is_empty() {
+                            None
+                        } else {
+                            Some(tag.as_str())
+                        };
+                        match commit_pdm_revision(path, &message, tag_opt) {
+                            Ok(msg) => {
+                                self.status_toast = msg;
+                                self.task_pane.pdm_tag_name.clear();
+                                self.task_pane.pdm_status = inspect_pdm_for_file(path, 25);
+                            }
+                            Err(e) => {
+                                self.task_pane.pdm_status.last_error = Some(e.clone());
+                                self.status_toast = format!("Git-PDM Commit-Fehler: {e}");
+                            }
+                        }
+                    }
+                } else {
+                    self.status_toast =
+                        "Bitte Bauteil zuerst als .hcad speichern (Datei -> Speichern unter)"
+                            .into();
+                }
+            }
+            TaskPaneAction::PdmDiffAgainstCommit { commit_hash, label } => {
+                if let (Some(ref path), Some(ref cur_solid)) =
+                    (&self.ctrl.current_file, &self.ctrl.solid)
+                {
+                    match extract_pdm_revision_to_temp(path, &commit_hash) {
+                        Ok(tmp_path) => {
+                            self.visual_diff_rev_counter =
+                                self.visual_diff_rev_counter.wrapping_add(1);
+                            match compute_visual_3d_diff_from_path(
+                                &self.ctrl.doc,
+                                cur_solid,
+                                &tmp_path,
+                                self.visual_diff_rev_counter,
+                            ) {
+                                Ok(mut diff) => {
+                                    diff.baseline_label = format!("Git {label}");
+                                    self.status_toast = format!(
+                                        "3D-Diff vs. Git {label}: +{:.0} mm3 / -{:.0} mm3",
+                                        diff.added_volume_mm3, diff.removed_volume_mm3
+                                    );
+                                    self.visual_diff = Some(diff);
+                                    self.center_mode = CenterMode::Viewport3D;
+                                }
+                                Err(e) => {
+                                    self.status_toast = format!("3D-Diff Fehler: {e}");
+                                }
+                            }
+                            let _ = std::fs::remove_file(&tmp_path);
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Git-PDM Extraktions-Fehler: {e}");
+                        }
+                    }
+                } else {
+                    self.status_toast =
+                        "3D-Diff erfordert eine gespeicherte .hcad Datei mit aktivem 3D-Koerper"
+                            .into();
                 }
             }
         }

@@ -151,7 +151,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "10.0.0"
+              $ver = "11.0.0"
             }
           }
           Write-Host "Building NSIS installer with PRODUCT_VERSION=$ver"
@@ -213,7 +213,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "10.0.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -811,7 +811,7 @@ jobs:
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.tar.gz
 
           # Build Debian/Ubuntu .deb package from the verified self-contained portable stage
-          DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "10.0.0")')
+          DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "11.0.0")')
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb
           mkdir -p \

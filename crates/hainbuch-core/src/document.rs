@@ -342,16 +342,41 @@ pub enum FeatureKind {
         face_signature: Option<FaceSignature>,
         distance_mm: f64,
     },
-    /// Surface modeling: curvature-guided (G2/plate-energy) boundary patch solid with interior guide points.
+    /// Surface modeling: curvature-guided (G2/plate-energy) boundary patch solid with interior guide points
+    /// and optional G1-tangent support face (`support_face_id`).
     BoundaryPatchG2 {
         boundary_3d: Vec<[f64; 3]>,
         #[serde(default)]
         interior_guides_3d: Vec<[f64; 3]>,
         thickness_mm: f64,
+        #[serde(default)]
+        support_face_id: Option<u32>,
+    },
+    /// Pro Surfacing: smooth guide-curve loft / variable-section sweep morphing `start_loop_3d` into
+    /// `end_loop_3d` along a 3D $C^2$ guide rail with optional axial twist.
+    GuideLoft {
+        start_loop_3d: Vec<[f64; 3]>,
+        end_loop_3d: Vec<[f64; 3]>,
+        guide_curve_3d: Vec<[f64; 3]>,
+        #[serde(default = "default_guide_loft_sections")]
+        num_sections: u32,
+        #[serde(default)]
+        twist_deg: f64,
+    },
+    /// Parametric 3D Curve-Driven Pattern replicating the active body evenly along a 3D curve.
+    CurveDrivenPattern {
+        curve_3d: Vec<[f64; 3]>,
+        count: u32,
+        #[serde(default = "default_align_tangent")]
+        align_tangent: bool,
     },
     /// Structural Weldments: DIN/EN steel profile 3D mitered frame with automatic Saw Cut List.
     WeldmentFrame {
         spec: crate::weldments::WeldmentFrameSpec,
+    },
+    /// DIN 2605 / EN 10255 3D Pipe Routing with tangent-arc bends and CNC YBC Bend Schedule.
+    PipeRouting {
+        spec: crate::routing::PipeRouteSpec,
     },
     /// Tree-native Sheet Metal base plate feature (starts an editable bend-by-bend FeatureManager workflow).
     SheetBaseFlange {
@@ -367,6 +392,14 @@ pub enum FeatureKind {
     SheetUnfold {
         unfolded: bool,
     },
+}
+
+fn default_guide_loft_sections() -> u32 {
+    8
+}
+
+fn default_align_tangent() -> bool {
+    true
 }
 
 impl FeatureKind {
@@ -415,7 +448,10 @@ impl FeatureKind {
             FeatureKind::SurfaceTrim { .. } => "Flaeche trimmen (Trim)",
             FeatureKind::SurfaceExtend { .. } => "Flaeche verlaengern (Extend)",
             FeatureKind::BoundaryPatchG2 { .. } => "G2-Grenzflicken (Boundary Patch)",
+            FeatureKind::GuideLoft { .. } => "Leitkurven-Loft (Guide Loft)",
+            FeatureKind::CurveDrivenPattern { .. } => "Kurvenmuster (Curve Pattern)",
             FeatureKind::WeldmentFrame { .. } => "Schweisskonstruktion (Stahlprofil)",
+            FeatureKind::PipeRouting { .. } => "Rohrleitung (DIN 2605 Routing)",
             FeatureKind::SheetBaseFlange { .. } => "Blech-Basisflansch",
             FeatureKind::SheetEdgeFlange { .. } => "Blech-Kantenlasche",
             FeatureKind::SheetUnfold { .. } => "Blech Abwickeln/Falten",
@@ -558,7 +594,10 @@ impl FeatureNode {
             FeatureKind::SurfaceTrim { .. } => "[TR]",
             FeatureKind::SurfaceExtend { .. } => "[EX]",
             FeatureKind::BoundaryPatchG2 { .. } => "[G2]",
+            FeatureKind::GuideLoft { .. } => "[GL]",
+            FeatureKind::CurveDrivenPattern { .. } => "[CP]",
             FeatureKind::WeldmentFrame { .. } => "[WM]",
+            FeatureKind::PipeRouting { .. } => "[PR]",
             FeatureKind::SheetBaseFlange { .. } => "[BF]",
             FeatureKind::SheetEdgeFlange { .. } => "[EF]",
             FeatureKind::SheetUnfold { .. } => "[UF]",
@@ -1334,6 +1373,45 @@ impl PartDocument {
                 boundary_3d,
                 interior_guides_3d,
                 thickness_mm,
+                support_face_id: None,
+            },
+        )
+    }
+
+    pub fn add_guide_loft(
+        &mut self,
+        name: impl Into<String>,
+        start_loop_3d: Vec<[f64; 3]>,
+        end_loop_3d: Vec<[f64; 3]>,
+        guide_curve_3d: Vec<[f64; 3]>,
+        num_sections: u32,
+        twist_deg: f64,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                twist_deg,
+            },
+        )
+    }
+
+    pub fn add_curve_driven_pattern(
+        &mut self,
+        name: impl Into<String>,
+        curve_3d: Vec<[f64; 3]>,
+        count: u32,
+        align_tangent: bool,
+    ) -> FeatureId {
+        self.push_feature(
+            name,
+            FeatureKind::CurveDrivenPattern {
+                curve_3d,
+                count,
+                align_tangent,
             },
         )
     }
@@ -1344,6 +1422,14 @@ impl PartDocument {
         spec: crate::weldments::WeldmentFrameSpec,
     ) -> FeatureId {
         self.push_feature(name, FeatureKind::WeldmentFrame { spec })
+    }
+
+    pub fn add_pipe_routing(
+        &mut self,
+        name: impl Into<String>,
+        spec: crate::routing::PipeRouteSpec,
+    ) -> FeatureId {
+        self.push_feature(name, FeatureKind::PipeRouting { spec })
     }
 
     pub fn feature(&self, id: FeatureId) -> Option<&FeatureNode> {
@@ -2136,6 +2222,10 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
         (FeatureKind::RuledSurface { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
         (FeatureKind::SurfaceExtend { distance_mm, .. }, "distance_mm") => *distance_mm = val,
         (FeatureKind::BoundaryPatchG2 { thickness_mm, .. }, "thickness_mm") => *thickness_mm = val,
+        (FeatureKind::GuideLoft { twist_deg, .. }, "twist_deg") => *twist_deg = val,
+        (FeatureKind::CurveDrivenPattern { count, .. }, "count") => {
+            *count = (val.round() as u32).clamp(2, 64)
+        }
         (FeatureKind::SheetBaseFlange { base_width_mm, .. }, "base_width_mm") => {
             *base_width_mm = val
         }

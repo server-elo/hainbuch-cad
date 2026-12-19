@@ -4,6 +4,7 @@
 //! - Create & delete Mates (Coincident, Concentric, Distance, Angle, Parallel, Perpendicular, Revolute, Slider)
 //! - Interactive 3D projected viewport of solved assembly components + Explosion lines + Collision highlight + BOM
 
+use crate::ui::i18n::{active_unit_system, t};
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
 use crate::viewport::{
     build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
@@ -82,6 +83,7 @@ pub struct AssemblyWorkspaceState {
     pub show_grid: bool,
     pub frustum_culling_enabled: bool,
     pub lod_distance_mm: f32,
+    pub lightweight_ldr_mode: bool,
 
     // Interactive 3D Face-Pick Mate Creator & Configurations
     pub mate_pick_mode: bool,
@@ -139,6 +141,7 @@ impl Default for AssemblyWorkspaceState {
             show_grid: true,
             frustum_culling_enabled: true,
             lod_distance_mm: 850.0,
+            lightweight_ldr_mode: false,
             mate_pick_mode: false,
             picked_face_a: None,
             new_config_name: "Variante_1".into(),
@@ -440,7 +443,11 @@ pub fn ui_assembly(
     });
 
     if need_solve {
-        let out = state.assembly.solve_and_build(0.35);
+        let out = if state.lightweight_ldr_mode {
+            state.assembly.solve_and_build_lightweight(0.35, None)
+        } else {
+            state.assembly.solve_and_build(0.35)
+        };
         if state.fit_camera_on_next_solve {
             if let Some((bmin, bmax)) = assembly_world_bbox(&out) {
                 state.preview_camera.fit_bbox(bmin, bmax);
@@ -455,6 +462,7 @@ pub fn ui_assembly(
 
     // Live Hardware-Accelerated wgpu 3D Colored Shaded Assembly Viewport (PBR + depth + explosion lines)
     let mut need_gpu_rebuild = false;
+    let mut need_ldr_resolve = false;
     if let Some(ref out) = state.assembly_out {
         ui.separator();
         let hits = out
@@ -463,13 +471,22 @@ pub fn ui_assembly(
             .filter(|c| c.report.interferes)
             .count();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Gesamtmasse: {:.1} g", out.total_mass_grams)).strong());
+            let unit = active_unit_system();
+            ui.label(
+                RichText::new(format!(
+                    "{}: {:.1} g",
+                    t("Gesamtmasse", "Total Mass"),
+                    out.total_mass_grams
+                ))
+                .strong(),
+            );
             ui.separator();
             ui.label(format!(
-                "Schwerpunkt: ({:.1}, {:.1}, {:.1}) mm",
-                out.center_of_gravity_mm[0],
-                out.center_of_gravity_mm[1],
-                out.center_of_gravity_mm[2]
+                "{}: ({}, {}, {})",
+                t("Schwerpunkt", "CG"),
+                unit.format_length(out.center_of_gravity_mm[0]),
+                unit.format_length(out.center_of_gravity_mm[1]),
+                unit.format_length(out.center_of_gravity_mm[2])
             ));
             ui.separator();
             ui.label(format!(
@@ -516,6 +533,13 @@ pub fn ui_assembly(
                 );
             }
             ui.separator();
+            if ui
+                .checkbox(&mut state.lightweight_ldr_mode, "Lightweight (LDR-Cache)")
+                .on_hover_text("Laedt Baugruppen-Meshes direkt aus dem persistenten SHA-256 Disk-Cache ohne OCCT-Rebuild")
+                .changed()
+            {
+                need_ldr_resolve = true;
+            }
             if ui
                 .checkbox(&mut state.frustum_culling_enabled, "Frustum-Culling")
                 .changed()
@@ -628,7 +652,9 @@ pub fn ui_assembly(
             }
         }
     }
-    if need_gpu_rebuild {
+    if need_ldr_resolve {
+        state.assembly_out = None;
+    } else if need_gpu_rebuild {
         state.rebuild_gpu_mesh();
     }
 

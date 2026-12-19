@@ -122,6 +122,7 @@ impl DependencyGraph {
                 | FeatureKind::SurfaceKnit { .. }
                 | FeatureKind::SurfaceTrim { .. }
                 | FeatureKind::SurfaceExtend { .. }
+                | FeatureKind::CurveDrivenPattern { .. }
                 | FeatureKind::ThickenSurface { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
@@ -170,7 +171,9 @@ impl DependencyGraph {
                 | FeatureKind::FillPatch { .. }
                 | FeatureKind::RuledSurface { .. }
                 | FeatureKind::BoundaryPatchG2 { .. }
-                | FeatureKind::WeldmentFrame { .. } => {
+                | FeatureKind::GuideLoft { .. }
+                | FeatureKind::WeldmentFrame { .. }
+                | FeatureKind::PipeRouting { .. } => {
                     produces_solid = true;
                     push_solid_parents(&mut p, last_active_solid_id, &pending_suppressed_solids);
                 }
@@ -260,7 +263,9 @@ impl DependencyGraph {
             | FeatureKind::FillPatch { .. }
             | FeatureKind::RuledSurface { .. }
             | FeatureKind::BoundaryPatchG2 { .. }
-            | FeatureKind::WeldmentFrame { .. } => true,
+            | FeatureKind::GuideLoft { .. }
+            | FeatureKind::WeldmentFrame { .. }
+            | FeatureKind::PipeRouting { .. } => true,
             FeatureKind::SweepPipe { cut, .. } | FeatureKind::SweepProfile { cut, .. } => !*cut,
             _ => false,
         }
@@ -293,6 +298,7 @@ impl DependencyGraph {
             | FeatureKind::SurfaceKnit { .. }
             | FeatureKind::SurfaceTrim { .. }
             | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::CurveDrivenPattern { .. }
             | FeatureKind::TextEngrave { .. }
             | FeatureKind::ThickenSurface { .. } => true,
             FeatureKind::RefPlane {

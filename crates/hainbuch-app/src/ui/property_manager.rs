@@ -3504,27 +3504,162 @@ fn draw_feature_kind_editor(
             boundary_3d,
             interior_guides_3d,
             thickness_mm,
+            support_face_id,
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Patch-Dicke:", "Patch Thickness:"));
                 changed |= drag_length_mm(ui, thickness_mm, 0.2, 0.1..=200.0).changed();
             });
+            ui.horizontal(|ui| {
+                let sf_lbl = support_face_id
+                    .map(|f| format!("F{f} (G1)"))
+                    .unwrap_or_else(|| t("Keine (frei G2)", "None (free G2)").to_string());
+                ui.label(format!(
+                    "{}: {sf_lbl}",
+                    t("G1-Stuetzflaeche", "G1 Support Face")
+                ));
+                if !selected_faces.is_empty()
+                    && ui.small_button(t("Flaeche binden", "Bind Face")).clicked()
+                {
+                    *support_face_id = Some(selected_faces[0]);
+                    changed = true;
+                }
+                if support_face_id.is_some() && ui.small_button(t("Loesen", "Clear")).clicked() {
+                    *support_face_id = None;
+                    changed = true;
+                }
+            });
             if let Some(first_guide) = interior_guides_3d.first_mut() {
                 ui.horizontal(|ui| {
-                    ui.label("G2-Kuppelhoehe Y:");
+                    ui.label(t("G2-Kuppelhoehe Y:", "G2 Dome Height Y:"));
                     changed |=
                         drag_length_mm(ui, &mut first_guide[1], 0.5, -200.0..=200.0).changed();
                 });
             }
             ui.label(
                 RichText::new(format!(
-                    "Randpunkte: {} | G2-Leitpunkte: {}",
+                    "{}: {} | {}: {}",
+                    t("Randpunkte", "Boundary pts"),
                     boundary_3d.len(),
+                    t("G2-Leitpunkte", "G2 guides"),
                     interior_guides_3d.len()
                 ))
                 .small()
                 .color(CAD_MUTED),
             );
+        }
+        FeatureKind::GuideLoft {
+            start_loop_3d,
+            end_loop_3d,
+            guide_curve_3d,
+            num_sections,
+            twist_deg,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Zwischenschnitte:", "Intermediate Sections:"));
+                let mut n = *num_sections as usize;
+                if ui.add(egui::Slider::new(&mut n, 3..=24)).changed() {
+                    *num_sections = n as u32;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Torsion (Grad):", "Axial Twist (deg):"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(twist_deg)
+                            .speed(1.0)
+                            .range(-360.0..=360.0)
+                            .suffix(" deg"),
+                    )
+                    .changed();
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Start: {} Pkt. | Ende: {} Pkt. | Leitkurve: {} Pkt.",
+                    start_loop_3d.len(),
+                    end_loop_3d.len(),
+                    guide_curve_3d.len()
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
+        FeatureKind::CurveDrivenPattern {
+            curve_3d,
+            count,
+            align_tangent,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(t("Anzahl Instanzen:", "Instance Count:"));
+                let mut n = *count as usize;
+                if ui.add(egui::Slider::new(&mut n, 2..=32)).changed() {
+                    *count = n as u32;
+                    changed = true;
+                }
+            });
+            changed |= ui
+                .checkbox(
+                    align_tangent,
+                    t("An Kurventangente ausrichten", "Align to curve tangent"),
+                )
+                .changed();
+            ui.label(
+                RichText::new(format!(
+                    "{}: {} Pkt.",
+                    t("3D-Leitkurve", "3D Guide Curve"),
+                    curve_3d.len()
+                ))
+                .small()
+                .color(CAD_MUTED),
+            );
+        }
+        FeatureKind::PipeRouting { spec } => {
+            use hainbuch_core::routing::{compute_pipe_centerline_and_schedule, PipeScheduleKind};
+            ui.horizontal(|ui| {
+                ui.label(t("DIN 2605 Nennweite:", "DIN 2605 Pipe Size:"));
+                egui::ComboBox::from_id_salt("pipe_routing_schedule_cb")
+                    .selected_text(spec.schedule.label())
+                    .show_ui(ui, |ui| {
+                        for &s in PipeScheduleKind::ALL {
+                            if ui
+                                .selectable_value(&mut spec.schedule, s, s.label())
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            if let Ok((_, rep)) = compute_pipe_centerline_and_schedule(spec, 7850.0) {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {:.1} mm | {:.2} kg | {} {}",
+                        t("Zuschnittlaenge", "Cut Length"),
+                        rep.total_cut_length_mm,
+                        rep.total_mass_kg,
+                        rep.bend_count,
+                        t("Boegen (CNC YBC)", "Bends (CNC YBC)")
+                    ))
+                    .strong()
+                    .small(),
+                );
+                for b in &rep.bends {
+                    ui.label(
+                        RichText::new(format!(
+                            "B{}: Y={:.1} mm | B={:+.1} deg | C={:.1} deg | R={:.1} mm",
+                            b.bend_no,
+                            b.feed_y_mm,
+                            b.rotation_b_deg,
+                            b.bend_c_deg,
+                            b.bend_radius_mm
+                        ))
+                        .small()
+                        .color(CAD_MUTED),
+                    );
+                }
+            }
         }
         FeatureKind::WeldmentFrame { spec } => {
             use hainbuch_core::weldments::{compute_weldment_cut_list, WeldmentProfileKind};

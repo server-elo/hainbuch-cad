@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v11.0.0] - 2026-12-19
+
+### Neu in v11.0.0 — Persistenter SHA-256 Disk-Mesh-Cache (LDR), Pro-Surfacing (`G1`-Patch / `GuideLoft` / `CurveDrivenPattern` / `ProjectCurveOnFace`), Eingebautes Git-PDM, DIN-2605-Rohrleitungs-Routing, DE/EN- & IPS-Ausbau & Modularisierung
+- **Persistenter SHA-256 Mesh-Disk-Cache & Lightweight Large-Design-Review (`crates/hainbuch-core/src/disk_cache.rs`, `assembly.rs`)**: Inhaltsadressierter, gzip-komprimierter Disk-Cache (`~/.hainbuch-cad/mesh_cache/*.hmesh.gz`, atomar geschrieben) fuer `RenderMesh` + `MassProperties` sowie `AssemblyDocument::solve_and_build_lightweight(...)` inkl. Live-Checkbox **`Lightweight (LDR-Cache)`** im Baugruppen-Workspace (100% Disk-Cache-Treffer ohne erneutes OCCT-Rebuild/STEP-Parsing).
+- **Pro-Surfacing & Komplexe 3D-Geometrie (`occt_bridge.cpp`, `eval.rs`, `session.rs`)**:
+  - **`BoundaryPatchG2` mit echtem `GeomAbs_G1`-Stuetzflaechen-Anschluss** (`make_g1_boundary_patch_on_face`, `support_face_id` direkt im PropertyManager bindbar).
+  - **`GuideLoft`** (`make_guide_loft_solid`): Variablen-Querschnitts-Loft entlang einer glatten 3D-$C^2$-Leitkurve inkl. axialer Torsion (`twist_deg`).
+  - **`CurveDrivenPattern`** (`curve_driven_pattern_shape`): 3D-kurvengeführtes Muster entlang beliebiger 3D-Kurven mit optionaler Tangenten-Ausrichtung (`align_tangent`).
+  - **`project_curve_on_face`** (`GeomAPI_ProjectPointOnSurf`): Analytische 3D-Kurvenprojektion auf beliebige B-Rep-Flaechen (Ebene, Zylinder, Kegel, B-Spline).
+- **Eingebautes Git-PDM im rechten Aufgabenbereich (`crates/hainbuch-app/src/document/pdm.rs`, `ui/task_pane.rs`)**: Neuer 5. Task-Pane-Tab **`Versionen / Git-PDM`** mit 1-Klick-Repo-Initialisierung, Revisions-Commit + Tag (`Rev_A`, `Rev_B`), Revisionshistorie und **1-Klick-„3D-Diff“** gegen jeden beliebigen frueheren Git-Commit direkt im visuellen 3D-Diff-Viewport!
+- **DIN 2605 / EN 10255 3D-Rohrleitungs-Routing (`crates/hainbuch-core/src/routing.rs`)**: Standard-Nennweiten `DN15`–`DN100` (`R = 1.5 * D`), exakte 3D-Tangentenboegen, hohler OCCT-B-Rep-Rohrkoerper (`FeatureKind::PipeRouting`, Ribbon `Rohrleitung`, MCP `pipe_routing`) sowie fertigungsreife **CNC-Rohrbieger-YBC-Biegeliste** (`PipeBendScheduleReport`) direkt im PropertyManager!
+- **DE/EN-Lokalisierung & IPS-Einheiten-Durchgaengigkeit (`ui/dialogs.rs`, `workspaces/fem.rs`, `workspaces/assembly.rs`, `ui/property_manager.rs`)**: Live-`MMGS`/`IPS`-Ausgabe im Mess-Inspektor, Masseneigenschaften-Dialog & Baugruppen-Schwerpunkt sowie erweiterte zweisprachige `t(de, en)`-Abdeckung.
+- **Code-Modularisierung & Verifikation (`bench28`, `bench29`)**: Auslagerung von 7.271 Zeilen Test-Suiten aus den 4 groessten Monolithen (`hainbuch-sketch/src/tests.rs`, `assembly_tests.rs`, `drawing_tests.rs`, `session_tests.rs`) plus 2 neue End-to-End-Benchmarks (`bench28` & `bench29`).
+
 ## [v10.0.0] - 2026-12-19
 
 ### Neu in v10.0.0 — Visueller 3D-Revisionsvergleich (Diff-Viewport), 1.000-Teile Baugruppen Frustum-Culling & LOD-Modus, Linux `.deb` + Signing-Hooks & Voll-Verifikation (Phase 5)

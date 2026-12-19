@@ -60,6 +60,8 @@
 #include <GProp_GProps.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <GeomAPI_PointsToBSpline.hxx>
+#include <GeomAPI_ProjectPointOnSurf.hxx>
+#include <gp_Ax3.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
 #include <Geom2d_Line.hxx>
@@ -3312,6 +3314,486 @@ std::unique_ptr<ShapeHandle> make_g2_boundary_patch(
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(
             std::string("E_OPERATION_FAILED|OCCT BoundaryPatchG2 error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_g1_boundary_patch_on_face(
+    const ShapeHandle& shape,
+    uint32_t support_face_id,
+    rust::Slice<const double> boundary_xyz,
+    rust::Slice<const double> guide_xyz,
+    double thickness_mm) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|BoundaryPatchG1: Quellgeometrie ist leer");
+    }
+    if (boundary_xyz.size() < 9 || (boundary_xyz.size() % 3) != 0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|BoundaryPatchG1 requires at least 3 3D boundary points");
+    }
+    if ((guide_xyz.size() % 3) != 0 || !std::isfinite(thickness_mm) ||
+        thickness_mm < 0.05 || thickness_mm > 500.0) {
+        throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 invalid thickness or guides");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (support_face_id < 1 || support_face_id > static_cast<uint32_t>(face_map.Extent())) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|BoundaryPatchG1 support_face_id out of range");
+        }
+        TopoDS_Face support_face = TopoDS::Face(face_map.FindKey(static_cast<int>(support_face_id)));
+        Handle(Geom_Surface) surf = BRep_Tool::Surface(support_face);
+
+        // Project boundary points onto support face where within proximity for smooth G1 transition
+        std::vector<gp_Pnt> pts;
+        const size_t n_b = boundary_xyz.size() / 3;
+        pts.reserve(n_b);
+        for (size_t i = 0; i < n_b; ++i) {
+            gp_Pnt raw(boundary_xyz[3 * i], boundary_xyz[3 * i + 1], boundary_xyz[3 * i + 2]);
+            if (!is_valid_coord(raw.X()) || !is_valid_coord(raw.Y()) || !is_valid_coord(raw.Z())) {
+                throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 non-finite coordinates");
+            }
+            if (!surf.IsNull()) {
+                GeomAPI_ProjectPointOnSurf proj(raw, surf);
+                if (proj.NbPoints() > 0 && proj.LowerDistance() < 1.0) {
+                    raw = proj.NearestPoint();
+                }
+            }
+            if (pts.empty() || pts.back().Distance(raw) > 1e-5) {
+                pts.push_back(raw);
+            }
+        }
+        while (pts.size() > 1 && pts.front().Distance(pts.back()) <= 1e-5) {
+            pts.pop_back();
+        }
+        if (pts.size() < 3) {
+            throw std::runtime_error("E_INVALID_INPUT|BoundaryPatchG1 needs >= 3 distinct points");
+        }
+
+        // Try G1 support-face filling first; fall back cleanly to G2/plate-energy filling if
+        // boundary edges extend outside the support face UV domain.
+        BRepOffsetAPI_MakeFilling filler(4, 18, 3, Standard_False, 1e-4, 1e-3, 0.01, 0.1, 8, 9);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const gp_Pnt& a = pts[i];
+            const gp_Pnt& b = pts[(i + 1) % pts.size()];
+            BRepBuilderAPI_MakeEdge mk_e(a, b);
+            if (!mk_e.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|BoundaryPatchG1 MakeEdge failed");
+            }
+            // Check whether edge midpoint lies near support_face for G1 tangent constraint
+            gp_Pnt mid(0.5 * (a.X() + b.X()), 0.5 * (a.Y() + b.Y()), 0.5 * (a.Z() + b.Z()));
+            bool on_support = false;
+            if (!surf.IsNull()) {
+                GeomAPI_ProjectPointOnSurf pm(mid, surf);
+                on_support = (pm.NbPoints() > 0 && pm.LowerDistance() < 0.25);
+            }
+            if (on_support) {
+                filler.Add(mk_e.Edge(), support_face, GeomAbs_G1, Standard_True);
+            } else {
+                filler.Add(mk_e.Edge(), GeomAbs_C0, Standard_True);
+            }
+        }
+        const size_t n_g = guide_xyz.size() / 3;
+        for (size_t i = 0; i < n_g; ++i) {
+            gp_Pnt g(guide_xyz[3 * i], guide_xyz[3 * i + 1], guide_xyz[3 * i + 2]);
+            if (is_valid_coord(g.X()) && is_valid_coord(g.Y()) && is_valid_coord(g.Z())) {
+                filler.Add(g);
+            }
+        }
+        filler.Build();
+        if (!filler.IsDone() || filler.Shape().IsNull()) {
+            return make_g2_boundary_patch(boundary_xyz, guide_xyz, thickness_mm);
+        }
+        TopoDS_Shape filled_shape = filler.Shape();
+        TopoDS_Face patch_face;
+        if (filled_shape.ShapeType() == TopAbs_FACE) {
+            patch_face = TopoDS::Face(filled_shape);
+        } else {
+            TopExp_Explorer fexp(filled_shape, TopAbs_FACE);
+            if (!fexp.More()) {
+                return make_g2_boundary_patch(boundary_xyz, guide_xyz, thickness_mm);
+            }
+            patch_face = TopoDS::Face(fexp.Current());
+        }
+
+        BRepAdaptor_Surface asurf(patch_face, Standard_True);
+        double umin = 0.0, umax = 0.0, vmin = 0.0, vmax = 0.0;
+        BRepTools::UVBounds(patch_face, umin, umax, vmin, vmax);
+        gp_Vec sum_n(0.0, 0.0, 0.0);
+        if (std::isfinite(umin) && std::isfinite(umax) &&
+            std::isfinite(vmin) && std::isfinite(vmax) &&
+            (umax - umin) > 1e-9 && (vmax - vmin) > 1e-9) {
+            for (int iu = 1; iu <= 4; ++iu) {
+                double u = umin + (umax - umin) * (static_cast<double>(iu) / 5.0);
+                for (int iv = 1; iv <= 4; ++iv) {
+                    double v = vmin + (vmax - vmin) * (static_cast<double>(iv) / 5.0);
+                    gp_Pnt p;
+                    gp_Vec du, dv;
+                    asurf.D1(u, v, p, du, dv);
+                    gp_Vec n_uv = du.Crossed(dv);
+                    if (patch_face.Orientation() == TopAbs_REVERSED) {
+                        n_uv.Reverse();
+                    }
+                    double m = n_uv.Magnitude();
+                    if (std::isfinite(m) && m > 1e-12) {
+                        sum_n += n_uv * (1.0 / m);
+                    }
+                }
+            }
+        }
+        gp_Vec mean_n = (sum_n.Magnitude() > 1e-6) ? sum_n.Normalized() : gp_Vec(0.0, 1.0, 0.0);
+        BRepPrimAPI_MakePrism prism(patch_face, mean_n * thickness_mm, Standard_True);
+        prism.Build();
+        if (!prism.IsDone() || prism.Shape().IsNull()) {
+            return make_g2_boundary_patch(boundary_xyz, guide_xyz, thickness_mm);
+        }
+        return finalize_solid(prism.Shape(), "BoundaryPatchG1");
+    } catch (const Standard_Failure&) {
+        return make_g2_boundary_patch(boundary_xyz, guide_xyz, thickness_mm);
+    }
+}
+
+rust::Vec<double> project_curve_on_face_3d(
+    const ShapeHandle& shape,
+    uint32_t face_id,
+    rust::Slice<const double> curve_xyz) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|ProjectCurveOnFace: Quellgeometrie ist leer");
+    }
+    if (curve_xyz.size() < 6 || (curve_xyz.size() % 3) != 0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|ProjectCurveOnFace requires at least 2 3D points");
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (face_id < 1 || face_id > static_cast<uint32_t>(face_map.Extent())) {
+            throw std::runtime_error(
+                "E_INVALID_INPUT|ProjectCurveOnFace face_id out of range");
+        }
+        TopoDS_Face face = TopoDS::Face(face_map.FindKey(static_cast<int>(face_id)));
+        Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
+        if (surf.IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|ProjectCurveOnFace: null face surface");
+        }
+        rust::Vec<double> out;
+        const size_t n = curve_xyz.size() / 3;
+        out.reserve(curve_xyz.size());
+        for (size_t i = 0; i < n; ++i) {
+            double x = curve_xyz[3 * i];
+            double y = curve_xyz[3 * i + 1];
+            double z = curve_xyz[3 * i + 2];
+            if (!is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z)) {
+                throw std::runtime_error(
+                    "E_INVALID_INPUT|ProjectCurveOnFace contains non-finite coordinates");
+            }
+            GeomAPI_ProjectPointOnSurf proj(gp_Pnt(x, y, z), surf);
+            if (proj.NbPoints() < 1) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|ProjectCurveOnFace: point projection returned no solution");
+            }
+            gp_Pnt q = proj.NearestPoint();
+            out.push_back(q.X());
+            out.push_back(q.Y());
+            out.push_back(q.Z());
+        }
+        return out;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT ProjectCurveOnFace error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> make_guide_loft_solid(
+    rust::Slice<const double> start_loop_xyz,
+    rust::Slice<const double> end_loop_xyz,
+    rust::Slice<const double> guide_xyz,
+    uint32_t num_sections,
+    double twist_deg) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (start_loop_xyz.size() < 9 || (start_loop_xyz.size() % 3) != 0 ||
+        end_loop_xyz.size() < 9 || (end_loop_xyz.size() % 3) != 0 ||
+        guide_xyz.size() < 6 || (guide_xyz.size() % 3) != 0) {
+        throw std::runtime_error(
+            "E_INVALID_INPUT|GuideLoft requires >=3 points per profile and >=2 guide points");
+    }
+    if (!std::isfinite(twist_deg) || std::abs(twist_deg) > 720.0) {
+        throw std::runtime_error("E_INVALID_INPUT|GuideLoft twist_deg must be in [-720, 720]");
+    }
+    try {
+        auto parse_pts = [](rust::Slice<const double> flat) -> std::vector<gp_Pnt> {
+            const size_t n = flat.size() / 3;
+            std::vector<gp_Pnt> res;
+            res.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                double x = flat[3 * i];
+                double y = flat[3 * i + 1];
+                double z = flat[3 * i + 2];
+                if (!is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z)) {
+                    throw std::runtime_error("E_INVALID_INPUT|GuideLoft non-finite coordinate");
+                }
+                res.emplace_back(x, y, z);
+            }
+            return res;
+        };
+
+        std::vector<gp_Pnt> loop_a = parse_pts(start_loop_xyz);
+        std::vector<gp_Pnt> loop_b = parse_pts(end_loop_xyz);
+        std::vector<gp_Pnt> guide_pts = parse_pts(guide_xyz);
+
+        // Resample both closed loops to the same vertex count N for clean morphing
+        const size_t n_verts = std::max(loop_a.size(), loop_b.size());
+        auto resample_closed = [n_verts](const std::vector<gp_Pnt>& src) -> std::vector<gp_Pnt> {
+            if (src.size() == n_verts) {
+                return src;
+            }
+            std::vector<double> cum(src.size() + 1, 0.0);
+            for (size_t i = 0; i < src.size(); ++i) {
+                cum[i + 1] = cum[i] + src[i].Distance(src[(i + 1) % src.size()]);
+            }
+            double total = cum.back();
+            if (total < 1e-6) {
+                throw std::runtime_error("E_INVALID_INPUT|GuideLoft profile has zero perimeter");
+            }
+            std::vector<gp_Pnt> dst;
+            dst.reserve(n_verts);
+            for (size_t k = 0; k < n_verts; ++k) {
+                double target = total * (static_cast<double>(k) / static_cast<double>(n_verts));
+                size_t seg = 0;
+                while (seg + 1 < src.size() && cum[seg + 1] < target) {
+                    ++seg;
+                }
+                double seg_len = std::max(1e-9, cum[seg + 1] - cum[seg]);
+                double u = std::clamp((target - cum[seg]) / seg_len, 0.0, 1.0);
+                const gp_Pnt& p0 = src[seg];
+                const gp_Pnt& p1 = src[(seg + 1) % src.size()];
+                dst.emplace_back(
+                    p0.X() + u * (p1.X() - p0.X()),
+                    p0.Y() + u * (p1.Y() - p0.Y()),
+                    p0.Z() + u * (p1.Z() - p0.Z()));
+            }
+            return dst;
+        };
+
+        std::vector<gp_Pnt> ra = resample_closed(loop_a);
+        std::vector<gp_Pnt> rb = resample_closed(loop_b);
+        auto centroid_of = [](const std::vector<gp_Pnt>& pts) -> gp_Pnt {
+            double cx = 0.0, cy = 0.0, cz = 0.0;
+            for (const auto& p : pts) {
+                cx += p.X();
+                cy += p.Y();
+                cz += p.Z();
+            }
+            double inv = 1.0 / static_cast<double>(pts.size());
+            return gp_Pnt(cx * inv, cy * inv, cz * inv);
+        };
+        gp_Pnt ca = centroid_of(ra);
+        gp_Pnt cb = centroid_of(rb);
+
+        // Build smooth C2 guide curve (BSpline for >=3 points, linear for 2 points)
+        Handle(Geom_BSplineCurve) guide_bspline;
+        if (guide_pts.size() >= 3) {
+            Handle(TColgp_HArray1OfPnt) arr =
+                new TColgp_HArray1OfPnt(1, static_cast<Standard_Integer>(guide_pts.size()));
+            for (size_t i = 0; i < guide_pts.size(); ++i) {
+                arr->SetValue(static_cast<Standard_Integer>(i + 1), guide_pts[i]);
+            }
+            GeomAPI_Interpolate interp(arr, Standard_False, 1e-5);
+            interp.Perform();
+            if (interp.IsDone()) {
+                guide_bspline = interp.Curve();
+            }
+        }
+        auto eval_guide = [&](double t) -> std::pair<gp_Pnt, gp_Vec> {
+            if (!guide_bspline.IsNull()) {
+                double u0 = guide_bspline->FirstParameter();
+                double u1 = guide_bspline->LastParameter();
+                double u = u0 + t * (u1 - u0);
+                gp_Pnt p;
+                gp_Vec d1;
+                guide_bspline->D1(u, p, d1);
+                if (d1.Magnitude() < 1e-6) {
+                    d1 = gp_Vec(0.0, 1.0, 0.0);
+                } else {
+                    d1.Normalize();
+                }
+                return {p, d1};
+            }
+            gp_Pnt p0 = guide_pts.front();
+            gp_Pnt p1 = guide_pts.back();
+            gp_Vec d(p0, p1);
+            gp_Pnt p(
+                p0.X() + t * d.X(),
+                p0.Y() + t * d.Y(),
+                p0.Z() + t * d.Z());
+            if (d.Magnitude() < 1e-6) {
+                d = gp_Vec(0.0, 1.0, 0.0);
+            } else {
+                d.Normalize();
+            }
+            return {p, d};
+        };
+
+        const uint32_t n_sec = std::clamp<uint32_t>(num_sections, 3, 24);
+        BRepOffsetAPI_ThruSections loft(Standard_True, Standard_False, 1e-5);
+        loft.CheckCompatibility(Standard_True);
+
+        for (uint32_t s = 0; s < n_sec; ++s) {
+            double t = static_cast<double>(s) / static_cast<double>(n_sec - 1);
+            auto [g_pt, g_tan] = eval_guide(t);
+            double ang_rad = (twist_deg * t) * (M_PI / 180.0);
+            gp_Trsf twist_xf;
+            if (std::abs(ang_rad) > 1e-6) {
+                twist_xf.SetRotation(gp_Ax1(g_pt, gp_Dir(g_tan)), ang_rad);
+            }
+
+            BRepBuilderAPI_MakePolygon poly;
+            for (size_t k = 0; k < n_verts; ++k) {
+                // Relative offset from profile centroid interpolated cleanly from A to B
+                gp_Vec off_a(ca, ra[k]);
+                gp_Vec off_b(cb, rb[k]);
+                gp_Vec off = off_a * (1.0 - t) + off_b * t;
+                gp_Pnt pt(g_pt.X() + off.X(), g_pt.Y() + off.Y(), g_pt.Z() + off.Z());
+                if (std::abs(ang_rad) > 1e-6) {
+                    pt.Transform(twist_xf);
+                }
+                poly.Add(pt);
+            }
+            poly.Close();
+            if (!poly.IsDone()) {
+                throw std::runtime_error("E_OPERATION_FAILED|GuideLoft section polygon failed");
+            }
+            loft.AddWire(poly.Wire());
+        }
+
+        loft.Build();
+        if (!loft.IsDone() || loft.Shape().IsNull()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT GuideLoft ThruSections failed");
+        }
+        return finalize_solid(loft.Shape(), "GuideLoft");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT GuideLoft error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> curve_driven_pattern_shape(
+    const ShapeHandle& shape,
+    rust::Slice<const double> curve_xyz,
+    uint32_t count,
+    bool align_tangent) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|CurveDrivenPattern: Quellgeometrie ist leer");
+    }
+    if (curve_xyz.size() < 6 || (curve_xyz.size() % 3) != 0) {
+        throw std::runtime_error("E_INVALID_INPUT|CurveDrivenPattern requires >= 2 3D curve points");
+    }
+    if (count < 2 || count > 64) {
+        throw std::runtime_error("E_INVALID_INPUT|CurveDrivenPattern count must be in [2, 64]");
+    }
+    try {
+        const size_t n_pts = curve_xyz.size() / 3;
+        std::vector<gp_Pnt> pts;
+        pts.reserve(n_pts);
+        for (size_t i = 0; i < n_pts; ++i) {
+            double x = curve_xyz[3 * i];
+            double y = curve_xyz[3 * i + 1];
+            double z = curve_xyz[3 * i + 2];
+            if (!is_valid_coord(x) || !is_valid_coord(y) || !is_valid_coord(z)) {
+                throw std::runtime_error("E_INVALID_INPUT|CurveDrivenPattern non-finite curve");
+            }
+            gp_Pnt p(x, y, z);
+            if (pts.empty() || pts.back().Distance(p) > 1e-5) {
+                pts.push_back(p);
+            }
+        }
+        if (pts.size() < 2) {
+            throw std::runtime_error("E_INVALID_INPUT|CurveDrivenPattern requires >= 2 distinct pts");
+        }
+
+        // Smooth C2 BSpline if >= 3 points, else linear polyline
+        Handle(Geom_BSplineCurve) bsp;
+        if (pts.size() >= 3) {
+            Handle(TColgp_HArray1OfPnt) arr =
+                new TColgp_HArray1OfPnt(1, static_cast<Standard_Integer>(pts.size()));
+            for (size_t i = 0; i < pts.size(); ++i) {
+                arr->SetValue(static_cast<Standard_Integer>(i + 1), pts[i]);
+            }
+            GeomAPI_Interpolate interp(arr, Standard_False, 1e-5);
+            interp.Perform();
+            if (interp.IsDone()) {
+                bsp = interp.Curve();
+            }
+        }
+
+        auto sample_frame = [&](double t) -> std::pair<gp_Pnt, gp_Dir> {
+            if (!bsp.IsNull()) {
+                double u = bsp->FirstParameter() + t * (bsp->LastParameter() - bsp->FirstParameter());
+                gp_Pnt p;
+                gp_Vec d1;
+                bsp->D1(u, p, d1);
+                gp_Dir tan_dir = (d1.Magnitude() > 1e-6) ? gp_Dir(d1) : gp_Dir(1.0, 0.0, 0.0);
+                return {p, tan_dir};
+            }
+            gp_Vec seg(pts.front(), pts.back());
+            gp_Pnt p(
+                pts.front().X() + t * seg.X(),
+                pts.front().Y() + t * seg.Y(),
+                pts.front().Z() + t * seg.Z());
+            gp_Dir tan_dir = (seg.Magnitude() > 1e-6) ? gp_Dir(seg) : gp_Dir(1.0, 0.0, 0.0);
+            return {p, tan_dir};
+        };
+
+        auto make_ax3 = [](const gp_Pnt& p, const gp_Dir& tan_dir) -> gp_Ax3 {
+            gp_Dir up = (std::abs(tan_dir.Y()) < 0.9) ? gp_Dir(0.0, 1.0, 0.0) : gp_Dir(0.0, 0.0, 1.0);
+            gp_Dir side = tan_dir.Crossed(up);
+            gp_Dir normal = side.Crossed(tan_dir);
+            return gp_Ax3(p, normal, tan_dir);
+        };
+
+        auto [p0, tan0] = sample_frame(0.0);
+        gp_Ax3 src_ax = make_ax3(p0, tan0);
+
+        TopoDS_Shape acc = shape.shape;
+        for (uint32_t k = 1; k < count; ++k) {
+            double t = static_cast<double>(k) / static_cast<double>(count - 1);
+            auto [pk, tank] = sample_frame(t);
+            gp_Trsf trsf;
+            if (align_tangent) {
+                gp_Ax3 dst_ax = make_ax3(pk, tank);
+                trsf.SetDisplacement(src_ax, dst_ax);
+            } else {
+                trsf.SetTranslation(gp_Vec(p0, pk));
+            }
+            BRepBuilderAPI_Transform xf(shape.shape, trsf, Standard_True);
+            if (!xf.IsDone() || xf.Shape().IsNull()) {
+                throw std::runtime_error(
+                    "E_OPERATION_FAILED|CurveDrivenPattern transform failed at instance " +
+                    std::to_string(k + 1));
+            }
+            BRepAlgoAPI_Fuse fuse;
+            TopTools_ListOfShape args, tools;
+            args.Append(acc);
+            tools.Append(xf.Shape());
+            fuse.SetArguments(args);
+            fuse.SetTools(tools);
+            fuse.SetNonDestructive(Standard_True);
+            fuse.SetFuzzyValue(1e-4);
+            fuse.Build();
+            if (!fuse.IsDone() || fuse.HasErrors() || fuse.Shape().IsNull()) {
+                throw std::runtime_error(
+                    "E_BOOLEAN_FAILED|CurveDrivenPattern fuse failed at instance " +
+                    std::to_string(k + 1));
+            }
+            acc = fuse.Shape();
+        }
+        return finalize_solid(acc, "CurveDrivenPattern");
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(
+            std::string("E_OPERATION_FAILED|OCCT CurveDrivenPattern error: ") + occt_err_msg(ex));
     }
 }
 

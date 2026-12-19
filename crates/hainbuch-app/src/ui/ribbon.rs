@@ -598,7 +598,10 @@ pub fn draw_command_ribbon(
                             ("Flaeche trimmen (Trim)", PendingFeatureType::SurfaceTrim),
                             ("Flaeche verlaengern (Extend)", PendingFeatureType::SurfaceExtend),
                             ("G2-Grenzflicken (Boundary Patch)", PendingFeatureType::BoundaryPatchG2),
+                            ("Leitkurven-Loft (Guide Loft)", PendingFeatureType::GuideLoft),
+                            ("Kurvenmuster (Curve Pattern)", PendingFeatureType::CurveDrivenPattern),
                             ("Schweisskonstruktion (Stahlprofil)", PendingFeatureType::WeldmentFrame),
+                            ("Rohrleitung (DIN 2605 Routing)", PendingFeatureType::PipeRouting),
                         ] {
                             if ui.button(lbl).clicked() {
                                 *center_mode = CenterMode::Viewport3D;
@@ -1357,6 +1360,20 @@ pub fn draw_command_ribbon(
                             *center_mode = CenterMode::Viewport3D;
                             action =
                                 RibbonAction::StartFeatureCmd(PendingFeatureType::WeldmentFrame);
+                        }
+                        if draw_context_cmd_button(
+                            ui,
+                            CadIcon::Sweep,
+                            "Rohrleitung",
+                            true,
+                            false,
+                            "",
+                            Some("DIN 2605 / EN 10255 3D-Rohrleitungs-Routing mit Boegen & CNC-YBC-Biegeliste"),
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Viewport3D;
+                            action = RibbonAction::StartFeatureCmd(PendingFeatureType::PipeRouting);
                         }
                         ui.separator();
 

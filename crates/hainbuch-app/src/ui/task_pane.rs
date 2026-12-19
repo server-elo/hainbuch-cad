@@ -5,6 +5,7 @@
 //!   2. Datei-Explorer (local CAD file browser for `.hcpart`/`.hcad`/`.hcproj`/`.step`/`.stp`/`.iges`)
 //!   3. Erscheinungsbilder (8 industrial PBR appearance presets with 1-click apply)
 
+use crate::document::PdmRepoStatus;
 use crate::ui::i18n::t;
 use crate::ui::icons::{draw_icon_chip, draw_inline_icon, CadIcon};
 use crate::ui::theme::{
@@ -114,6 +115,10 @@ pub struct TaskPaneState {
     pub toolbox_length_mm: f64,
     pub toolbox_pin_dia_mm: f64,
     pub toolbox_bearing_code: String,
+    pub pdm_status: PdmRepoStatus,
+    pub pdm_loaded: bool,
+    pub pdm_commit_msg: String,
+    pub pdm_tag_name: String,
 }
 
 impl Default for TaskPaneState {
@@ -129,6 +134,10 @@ impl Default for TaskPaneState {
             toolbox_length_mm: 30.0,
             toolbox_pin_dia_mm: 6.0,
             toolbox_bearing_code: "6204".to_string(),
+            pdm_status: PdmRepoStatus::default(),
+            pdm_loaded: false,
+            pdm_commit_msg: "Revisionsstand".to_string(),
+            pdm_tag_name: String::new(),
         }
     }
 }
@@ -227,6 +236,10 @@ pub enum TaskPaneAction {
     OpenPartFile(PathBuf),
     ImportStepFile(PathBuf),
     ApplyAppearance(AppearancePreset),
+    PdmInitRepo,
+    PdmRefresh,
+    PdmSaveRevision { message: String, tag: String },
+    PdmDiffAgainstCommit { commit_hash: String, label: String },
 }
 
 /// Compact ASCII rail label for each Task Pane tab.
@@ -237,6 +250,7 @@ pub fn task_tab_rail_label(tab: TaskPaneTab) -> &'static str {
         TaskPaneTab::Toolbox => "Norm",
         TaskPaneTab::FileExplorer => "Dat",
         TaskPaneTab::Appearances => "Opt",
+        TaskPaneTab::VersionsPdm => "PDM",
     }
 }
 
@@ -247,6 +261,7 @@ pub fn task_tab_title_de(tab: TaskPaneTab) -> &'static str {
         TaskPaneTab::Toolbox => "DIN/ISO Normteile",
         TaskPaneTab::FileExplorer => "Datei-Explorer",
         TaskPaneTab::Appearances => "Erscheinungsbilder",
+        TaskPaneTab::VersionsPdm => "Versionen / Git-PDM",
     }
 }
 
@@ -257,6 +272,7 @@ pub fn task_tab_icon(tab: TaskPaneTab) -> CadIcon {
         TaskPaneTab::Toolbox => CadIcon::Toolbox,
         TaskPaneTab::FileExplorer => CadIcon::FileExplorer,
         TaskPaneTab::Appearances => CadIcon::Appearances,
+        TaskPaneTab::VersionsPdm => CadIcon::Config,
     }
 }
 
@@ -308,6 +324,13 @@ pub fn draw_task_pane(
                         t(
                             "Erscheinungsbilder (PBR Oberflaechen)",
                             "Appearances (PBR Materials)",
+                        ),
+                    ),
+                    (
+                        TaskPaneTab::VersionsPdm,
+                        t(
+                            "Versionen / Git-PDM (Revisionen & 1-Klick 3D-Diff)",
+                            "Versions / Git-PDM (Revisions & 1-Click 3D Diff)",
                         ),
                     ),
                 ] {
@@ -382,6 +405,9 @@ pub fn draw_task_pane(
                 }
                 TaskPaneTab::Appearances => {
                     action = draw_appearances_tab(ui, state);
+                }
+                TaskPaneTab::VersionsPdm => {
+                    action = draw_versions_pdm_tab(ui, state);
                 }
             }
         });
@@ -829,6 +855,159 @@ fn draw_appearances_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPan
     action
 }
 
+fn draw_versions_pdm_tab(ui: &mut egui::Ui, state: &mut TaskPaneState) -> TaskPaneAction {
+    let mut action = TaskPaneAction::None;
+    if !state.pdm_loaded {
+        state.pdm_loaded = true;
+        action = TaskPaneAction::PdmRefresh;
+    }
+
+    ui.horizontal(|ui| {
+        if state.pdm_status.is_git_repo {
+            ui.colored_label(
+                CAD_GREEN,
+                RichText::new(format!("Git-PDM [{}]", state.pdm_status.branch))
+                    .small()
+                    .strong(),
+            );
+        } else {
+            ui.colored_label(
+                CAD_MUTED,
+                RichText::new(t("Kein Git-PDM aktiv", "No Git-PDM active")).small(),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(t("Aktualisieren", "Refresh")).clicked() {
+                action = TaskPaneAction::PdmRefresh;
+            }
+        });
+    });
+
+    if !state.pdm_status.is_git_repo {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(t(
+                "Initialisiert ein lokales Git-PDM Repository fuer Revisionsstaende & 1-Klick 3D-Diff.",
+                "Initializes a local Git-PDM repository for CAD revisions & 1-click 3D diff.",
+            ))
+            .small()
+            .color(CAD_MUTED),
+        );
+        if ui
+            .button(t("Git-PDM initialisieren", "Initialize Git-PDM"))
+            .clicked()
+        {
+            action = TaskPaneAction::PdmInitRepo;
+        }
+        return action;
+    }
+
+    ui.separator();
+    ui.label(
+        RichText::new(t("Neue Revision speichern:", "Save New Revision:"))
+            .small()
+            .strong()
+            .color(CAD_NAVY),
+    );
+    ui.add(
+        egui::TextEdit::singleline(&mut state.pdm_commit_msg)
+            .hint_text(t("Aenderungsbeschreibung...", "Revision note..."))
+            .desired_width(f32::INFINITY),
+    );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Tag:").small());
+        ui.add(
+            egui::TextEdit::singleline(&mut state.pdm_tag_name)
+                .hint_text("Rev_A")
+                .desired_width(90.0),
+        );
+        if ui
+            .button(t("Speichern", "Commit"))
+            .on_hover_text(t(
+                "Aktuelle Datei sichern und als Git-PDM Revision einchecken",
+                "Save current file and commit as Git-PDM revision",
+            ))
+            .clicked()
+        {
+            action = TaskPaneAction::PdmSaveRevision {
+                message: state.pdm_commit_msg.clone(),
+                tag: state.pdm_tag_name.clone(),
+            };
+        }
+    });
+
+    if let Some(ref err) = state.pdm_status.last_error {
+        ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
+    }
+
+    ui.separator();
+    ui.label(
+        RichText::new(format!(
+            "{} ({}):",
+            t("Revisionshistorie", "Revision History"),
+            state.pdm_status.revisions.len()
+        ))
+        .small()
+        .strong(),
+    );
+
+    egui::ScrollArea::vertical()
+        .id_salt("task_pane_pdm_revs_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if state.pdm_status.revisions.is_empty() {
+                ui.label(
+                    RichText::new(t(
+                        "Noch keine Commits fuer diese Datei.",
+                        "No commits recorded for this file yet.",
+                    ))
+                    .small()
+                    .color(CAD_MUTED),
+                );
+            }
+            for rev in &state.pdm_status.revisions {
+                Frame::NONE
+                    .fill(SW_SURFACE_WHITE)
+                    .stroke(Stroke::new(1.0_f32, SW_BORDER))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let badge = rev.tag.as_deref().unwrap_or(rev.short_hash.as_str());
+                            ui.colored_label(CAD_BLUE, RichText::new(badge).small().strong());
+                            ui.label(RichText::new(&rev.date).size(10.0).color(CAD_MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("3D-Diff")
+                                        .on_hover_text(t(
+                                            "1-Klick visueller 3D-Vergleich gegen diese Revision",
+                                            "1-click visual 3D diff against this revision",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let label = rev
+                                            .tag
+                                            .clone()
+                                            .unwrap_or_else(|| rev.short_hash.clone());
+                                        action = TaskPaneAction::PdmDiffAgainstCommit {
+                                            commit_hash: rev.full_hash.clone(),
+                                            label,
+                                        };
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(RichText::new(&rev.subject).size(11.0));
+                    });
+                ui.add_space(3.0);
+            }
+        });
+
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +1080,7 @@ mod tests {
             TaskPaneTab::Toolbox,
             TaskPaneTab::FileExplorer,
             TaskPaneTab::Appearances,
+            TaskPaneTab::VersionsPdm,
         ] {
             let rail = task_tab_rail_label(tab);
             let title = task_tab_title_de(tab);
@@ -915,6 +1095,7 @@ mod tests {
         let mut panels = PanelVisibility::default();
         let mut state = TaskPaneState::default();
         state.refresh_dir();
+        state.pdm_loaded = true;
         assert!(state.dir_loaded);
 
         // Collapsed (rail only)
@@ -924,12 +1105,13 @@ mod tests {
             assert_eq!(act, TaskPaneAction::None);
         });
 
-        // Expanded across all 4 tabs including DIN/ISO Toolbox
+        // Expanded across all 5 tabs including DIN/ISO Toolbox & Git-PDM
         for tab in [
             TaskPaneTab::DesignLibrary,
             TaskPaneTab::Toolbox,
             TaskPaneTab::FileExplorer,
             TaskPaneTab::Appearances,
+            TaskPaneTab::VersionsPdm,
         ] {
             panels.show_task_pane = true;
             panels.active_task_tab = tab;

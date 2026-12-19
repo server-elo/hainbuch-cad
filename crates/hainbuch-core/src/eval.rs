@@ -3816,22 +3816,92 @@ impl EvalState {
                 boundary_3d,
                 interior_guides_3d,
                 thickness_mm,
-            } => match BrepSolid::make_g2_boundary_patch(
-                boundary_3d,
-                interior_guides_3d,
-                *thickness_mm,
+                support_face_id,
+            } => {
+                let res = if let (Some(sfid), Some(base)) =
+                    (*support_face_id, self.current_solid.as_ref())
+                {
+                    base.make_g1_boundary_patch_on_face(
+                        sfid,
+                        boundary_3d,
+                        interior_guides_3d,
+                        *thickness_mm,
+                    )
+                } else {
+                    BrepSolid::make_g2_boundary_patch(
+                        boundary_3d,
+                        interior_guides_3d,
+                        *thickness_mm,
+                    )
+                };
+                match res {
+                    Ok(patch) => {
+                        self.apply_boolean_or_restore(feat.id, patch, false);
+                    }
+                    Err(e) => self
+                        .diagnostics
+                        .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                }
+            }
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                twist_deg,
+            } => match BrepSolid::make_guide_loft(
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                *num_sections,
+                *twist_deg,
             ) {
-                Ok(patch) => {
-                    self.apply_boolean_or_restore(feat.id, patch, false);
+                Ok(lofted) => {
+                    self.apply_boolean_or_restore(feat.id, lofted, false);
                 }
                 Err(e) => self
                     .diagnostics
                     .push(FeatureDiagnostic::kernel(feat.id, &e)),
             },
+            FeatureKind::CurveDrivenPattern {
+                curve_3d,
+                count,
+                align_tangent,
+            } => {
+                if let Some(ref solid) = self.current_solid {
+                    match solid.curve_driven_pattern(curve_3d, *count, *align_tangent) {
+                        Ok(patterned) => {
+                            self.step_tnp_on_solid(feat.id, true, &patterned);
+                            self.set_solid(Some(patterned));
+                        }
+                        Err(e) => self
+                            .diagnostics
+                            .push(FeatureDiagnostic::kernel(feat.id, &e)),
+                    }
+                } else {
+                    self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::NoBaseBody,
+                        "CurveDrivenPattern erfordert einen bestehenden Grundkoerper",
+                    ));
+                }
+            }
             FeatureKind::WeldmentFrame { spec } => {
                 match crate::weldments::build_weldment_frame_solid(spec) {
                     Ok(frame_solid) => {
                         self.apply_boolean_or_restore(feat.id, frame_solid, false);
+                    }
+                    Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
+                        feat.id,
+                        DiagCode::InvalidParameter,
+                        msg,
+                    )),
+                }
+            }
+            FeatureKind::PipeRouting { spec } => {
+                match crate::routing::build_pipe_routing_solid(spec) {
+                    Ok(pipe_solid) => {
+                        self.apply_boolean_or_restore(feat.id, pipe_solid, false);
                     }
                     Err(msg) => self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,

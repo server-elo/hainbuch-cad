@@ -1,6 +1,7 @@
 //! Structural 3D FEM Simulation Workspace (Conformal Tet4 Gmsh / Voxel Hex8 + Mesh Convergence)
 //! with 3D Viewport Face-Selection Binding for Fixed & Load Boundary Conditions.
 
+use crate::ui::i18n::t;
 use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, HAINBUCH_RED};
 use crate::viewport::SelectionEngine;
 use egui::RichText;
@@ -30,12 +31,21 @@ pub enum FemPhysicsMode {
 impl FemPhysicsMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Static => "Linear-Statik (Tet10/Tet4/Hex8)",
-            Self::Thermal => "3D-Waermeleitung (Thermik)",
-            Self::ThermoMechanical => "Thermo-Mechanik (gekoppelt)",
-            Self::Elastoplastic => "Elastoplastizitaet (J2 Newton-Raphson)",
-            Self::Nlgeom => "Grosse Verformung (NLGEOM Total-Lagrangian)",
-            Self::Buckling => "Lineares Eigenwert-Beulen",
+            Self::Static => t(
+                "Linear-Statik (Tet10/Tet4/Hex8)",
+                "Linear Static (Tet10/Tet4/Hex8)",
+            ),
+            Self::Thermal => t("3D-Waermeleitung (Thermik)", "3D Heat Conduction (Thermal)"),
+            Self::ThermoMechanical => t("Thermo-Mechanik (gekoppelt)", "Coupled Thermo-Mechanical"),
+            Self::Elastoplastic => t(
+                "Elastoplastizitaet (J2 Newton-Raphson)",
+                "Elastoplasticity (J2 Newton-Raphson)",
+            ),
+            Self::Nlgeom => t(
+                "Grosse Verformung (NLGEOM Total-Lagrangian)",
+                "Large Deformation (NLGEOM Total-Lagrangian)",
+            ),
+            Self::Buckling => t("Lineares Eigenwert-Beulen", "Linear Eigenvalue Buckling"),
         }
     }
 }
@@ -211,13 +221,14 @@ pub fn ui_fem(
 ) -> FemAction {
     let mut action = FemAction::None;
     ui.heading(
-        RichText::new(
-            "Multiphysik 3D-FEM Simulation (Statik / Thermik / Thermo-Mechanik / J2-Plastizitaet / Beulen)",
-        )
+        RichText::new(t(
+            "Multiphysik 3D-FEM Simulation (Statik / Thermik / Thermo-Mechanik / J2-Plastizitaet / NLGEOM / Beulen)",
+            "Multiphysics 3D FEM Simulation (Static / Thermal / Thermo-Mechanical / J2 Plasticity / NLGEOM / Buckling)",
+        ))
         .color(HAINBUCH_RED),
     );
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Physik-Modus:");
+        ui.strong(t("Physik-Modus:", "Physics Mode:"));
         for mode in [
             FemPhysicsMode::Static,
             FemPhysicsMode::Thermal,
@@ -477,12 +488,16 @@ pub fn ui_fem(
 
     ui.horizontal_wrapped(|ui| {
         let primary_label = match state.physics_mode {
-            FemPhysicsMode::Static => "Statik-FEM starten",
-            FemPhysicsMode::Thermal => "3D-Thermik starten",
-            FemPhysicsMode::ThermoMechanical => "Thermo-Mechanik starten",
-            FemPhysicsMode::Elastoplastic => "J2-Elastoplastizitaet starten",
-            FemPhysicsMode::Nlgeom => "NLGEOM (Grosse Verformung) starten",
-            FemPhysicsMode::Buckling => "Beulanalyse starten",
+            FemPhysicsMode::Static => t("Statik-FEM starten", "Run Static FEM"),
+            FemPhysicsMode::Thermal => t("3D-Thermik starten", "Run 3D Thermal"),
+            FemPhysicsMode::ThermoMechanical => {
+                t("Thermo-Mechanik starten", "Run Thermo-Mechanical")
+            }
+            FemPhysicsMode::Elastoplastic => {
+                t("J2-Elastoplastizitaet starten", "Run J2 Elastoplasticity")
+            }
+            FemPhysicsMode::Nlgeom => t("NLGEOM (Grosse Verformung) starten", "Run NLGEOM Solver"),
+            FemPhysicsMode::Buckling => t("Beulanalyse starten", "Run Buckling Analysis"),
         };
         if ui
             .add_enabled(

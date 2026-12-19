@@ -117,7 +117,10 @@ pub enum PendingFeatureType {
     SurfaceTrim,
     SurfaceExtend,
     BoundaryPatchG2,
+    GuideLoft,
+    CurveDrivenPattern,
     WeldmentFrame,
+    PipeRouting,
 }
 
 impl PendingFeatureType {
@@ -162,7 +165,10 @@ impl PendingFeatureType {
             PendingFeatureType::SurfaceTrim => "FLAECHE TRIMMEN (SURFACE TRIM)",
             PendingFeatureType::SurfaceExtend => "FLAECHE VERLAENGERN (EXTEND)",
             PendingFeatureType::BoundaryPatchG2 => "G2-GRENZFLICKEN (BOUNDARY PATCH)",
+            PendingFeatureType::GuideLoft => "LEITKURVEN-LOFT (GUIDE LOFT)",
+            PendingFeatureType::CurveDrivenPattern => "KURVENMUSTER (CURVE PATTERN)",
             PendingFeatureType::WeldmentFrame => "SCHWEISSKONSTRUKTION (STAHLPROFIL)",
+            PendingFeatureType::PipeRouting => "ROHRLEITUNG (DIN 2605 ROUTING)",
         }
     }
 
@@ -825,12 +831,47 @@ impl PendingFeatureCmd {
                     ],
                     interior_guides_3d: vec![[0.0, 10.0, 0.0]],
                     thickness_mm: 3.0,
+                    support_face_id: selected_faces.first().copied(),
+                },
+            ),
+            PendingFeatureType::GuideLoft => (
+                "Leitkurven-Loft".into(),
+                FeatureKind::GuideLoft {
+                    start_loop_3d: vec![
+                        [-25.0, 0.0, -20.0],
+                        [25.0, 0.0, -20.0],
+                        [25.0, 0.0, 20.0],
+                        [-25.0, 0.0, 20.0],
+                    ],
+                    end_loop_3d: vec![
+                        [-12.0, 0.0, -10.0],
+                        [12.0, 0.0, -10.0],
+                        [12.0, 0.0, 10.0],
+                        [-12.0, 0.0, 10.0],
+                    ],
+                    guide_curve_3d: vec![[0.0, 0.0, 0.0], [18.0, 35.0, 0.0], [0.0, 70.0, 0.0]],
+                    num_sections: 8,
+                    twist_deg: 0.0,
+                },
+            ),
+            PendingFeatureType::CurveDrivenPattern => (
+                "Kurvenmuster".into(),
+                FeatureKind::CurveDrivenPattern {
+                    curve_3d: vec![[0.0, 0.0, 0.0], [40.0, 0.0, 15.0], [80.0, 0.0, 0.0]],
+                    count: 4,
+                    align_tangent: true,
                 },
             ),
             PendingFeatureType::WeldmentFrame => (
                 "Stahlrahmen (SHS 40x40x3)".into(),
                 FeatureKind::WeldmentFrame {
                     spec: hainbuch_core::weldments::WeldmentFrameSpec::default(),
+                },
+            ),
+            PendingFeatureType::PipeRouting => (
+                "Rohrleitung (DIN 2605 DN25)".into(),
+                FeatureKind::PipeRouting {
+                    spec: hainbuch_core::routing::PipeRouteSpec::default(),
                 },
             ),
         };
@@ -1775,13 +1816,39 @@ impl PendingFeatureCmd {
                 boundary_3d,
                 interior_guides_3d,
                 thickness_mm,
-            } => ctrl.doc.add_boundary_patch_g2(
+                support_face_id,
+            } => ctrl.doc.push_feature(
                 self.name,
-                boundary_3d,
-                interior_guides_3d,
-                thickness_mm,
+                FeatureKind::BoundaryPatchG2 {
+                    boundary_3d,
+                    interior_guides_3d,
+                    thickness_mm,
+                    support_face_id,
+                },
             ),
+            FeatureKind::GuideLoft {
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                twist_deg,
+            } => ctrl.doc.add_guide_loft(
+                self.name,
+                start_loop_3d,
+                end_loop_3d,
+                guide_curve_3d,
+                num_sections,
+                twist_deg,
+            ),
+            FeatureKind::CurveDrivenPattern {
+                curve_3d,
+                count,
+                align_tangent,
+            } => ctrl
+                .doc
+                .add_curve_driven_pattern(self.name, curve_3d, count, align_tangent),
             FeatureKind::WeldmentFrame { spec } => ctrl.doc.add_weldment_frame(self.name, spec),
+            FeatureKind::PipeRouting { spec } => ctrl.doc.add_pipe_routing(self.name, spec),
             other => ctrl.doc.push_feature(self.name, other),
         };
         ctrl.doc.auto_bind_tnp_for_feature(fid, &ctrl.tnp_registry);

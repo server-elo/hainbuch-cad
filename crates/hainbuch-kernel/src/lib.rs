@@ -511,6 +511,35 @@ mod ffi {
             thickness_mm: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn make_g1_boundary_patch_on_face(
+            shape: &ShapeHandle,
+            support_face_id: u32,
+            boundary_xyz: &[f64],
+            guide_xyz: &[f64],
+            thickness_mm: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn project_curve_on_face_3d(
+            shape: &ShapeHandle,
+            face_id: u32,
+            curve_xyz: &[f64],
+        ) -> Result<Vec<f64>>;
+
+        fn make_guide_loft_solid(
+            start_loop_xyz: &[f64],
+            end_loop_xyz: &[f64],
+            guide_xyz: &[f64],
+            num_sections: u32,
+            twist_deg: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn curve_driven_pattern_shape(
+            shape: &ShapeHandle,
+            curve_xyz: &[f64],
+            count: u32,
+            align_tangent: bool,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         #[allow(clippy::too_many_arguments)]
         fn make_loft_circles(
             ox: f64,
@@ -1340,7 +1369,7 @@ pub struct EdgeInfo {
     pub adjacent_surface_types: Vec<SurfaceKind>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RenderMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -2366,6 +2395,90 @@ impl BrepSolid {
         }
         Ok(Self {
             inner: ffi::make_g2_boundary_patch(&flat_b, &flat_g, thickness_mm)?,
+        })
+    }
+
+    /// Builds a G1-tangent-constrained boundary patch anchored to an existing B-Rep support face
+    /// (`support_face_id`, 1-based), with optional interior G2 guide points.
+    pub fn make_g1_boundary_patch_on_face(
+        &self,
+        support_face_id: u32,
+        boundary_pts: &[[f64; 3]],
+        interior_guide_pts: &[[f64; 3]],
+        thickness_mm: f64,
+    ) -> Result<Self, KernelError> {
+        let mut flat_b = Vec::with_capacity(boundary_pts.len() * 3);
+        for p in boundary_pts {
+            flat_b.extend_from_slice(p);
+        }
+        let mut flat_g = Vec::with_capacity(interior_guide_pts.len() * 3);
+        for p in interior_guide_pts {
+            flat_g.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::make_g1_boundary_patch_on_face(
+                &self.inner,
+                support_face_id,
+                &flat_b,
+                &flat_g,
+                thickness_mm,
+            )?,
+        })
+    }
+
+    /// Projects a 3D polyline cleanly onto the analytical surface of B-Rep face `face_id` (1-based)
+    /// via OCCT `GeomAPI_ProjectPointOnSurf`.
+    pub fn project_curve_on_face(
+        &self,
+        face_id: u32,
+        curve_pts: &[[f64; 3]],
+    ) -> Result<Vec<[f64; 3]>, KernelError> {
+        let mut flat = Vec::with_capacity(curve_pts.len() * 3);
+        for p in curve_pts {
+            flat.extend_from_slice(p);
+        }
+        let raw = ffi::project_curve_on_face_3d(&self.inner, face_id, &flat)?;
+        Ok(raw.as_chunks::<3>().0.to_vec())
+    }
+
+    /// Builds a smooth guide-curve loft / variable-section sweep morphing `start_loop` into
+    /// `end_loop` along a 3D $C^2$ guide curve `guide_pts` with optional axial `twist_deg`.
+    pub fn make_guide_loft(
+        start_loop: &[[f64; 3]],
+        end_loop: &[[f64; 3]],
+        guide_pts: &[[f64; 3]],
+        num_sections: u32,
+        twist_deg: f64,
+    ) -> Result<Self, KernelError> {
+        let flatten = |pts: &[[f64; 3]]| -> Vec<f64> {
+            let mut v = Vec::with_capacity(pts.len() * 3);
+            for p in pts {
+                v.extend_from_slice(p);
+            }
+            v
+        };
+        let fa = flatten(start_loop);
+        let fb = flatten(end_loop);
+        let fg = flatten(guide_pts);
+        Ok(Self {
+            inner: ffi::make_guide_loft_solid(&fa, &fb, &fg, num_sections, twist_deg)?,
+        })
+    }
+
+    /// Replicates this solid `count` times evenly along a 3D curve (`curve_pts`), optionally
+    /// aligning each instance's local coordinate frame to the curve tangent (`align_tangent`).
+    pub fn curve_driven_pattern(
+        &self,
+        curve_pts: &[[f64; 3]],
+        count: u32,
+        align_tangent: bool,
+    ) -> Result<Self, KernelError> {
+        let mut flat = Vec::with_capacity(curve_pts.len() * 3);
+        for p in curve_pts {
+            flat.extend_from_slice(p);
+        }
+        Ok(Self {
+            inner: ffi::curve_driven_pattern_shape(&self.inner, &flat, count, align_tangent)?,
         })
     }
 

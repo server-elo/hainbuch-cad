@@ -2601,3 +2601,231 @@ fn bench27_v10_visual_3d_diff_and_large_assembly_dedup() {
     assert_eq!(report.feature_changes.len(), 2);
     assert!(report.delta_volume_mm3 > 10_000.0);
 }
+
+/// Benchmark 28 (v11.0.0): Persistent SHA-256 Disk Mesh Cache + Lightweight Large-Design-Review
+/// Assembly Reload & DIN 2605 / EN 10255 3D Pipe Routing with CNC YBC Bend Schedule.
+#[test]
+fn bench28_v11_disk_cache_lightweight_assembly_and_din2605_pipe_routing() {
+    use hainbuch_core::assembly::AssemblyDocument;
+    use hainbuch_core::disk_cache::{clear_disk_cache, disk_cache_stats};
+    use hainbuch_core::routing::{
+        compute_pipe_centerline_and_schedule, PipeRouteSpec, PipeScheduleKind,
+    };
+
+    // 1. Persistent SHA-256 Disk Mesh Cache + Lightweight LDR Assembly
+    let cache_dir =
+        std::env::temp_dir().join(format!("hainbuch_bench28_ldr_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let cold_out = asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
+    assert!(cold_out.components.len() >= 2);
+    let stats_after_cold = disk_cache_stats(&cache_dir);
+    assert!(
+        stats_after_cold.entry_count >= 2 && stats_after_cold.total_bytes_on_disk > 0,
+        "Cold LDR run must persist compressed meshes on disk: {:?}",
+        stats_after_cold
+    );
+
+    let warm_out = asm.solve_and_build_lightweight(0.35, Some(&cache_dir));
+    assert_eq!(warm_out.components.len(), cold_out.components.len());
+    assert!(
+        (warm_out.total_mass_grams - cold_out.total_mass_grams).abs() < 0.1,
+        "Warm LDR mass {:.2}g != cold {:.2}g",
+        warm_out.total_mass_grams,
+        cold_out.total_mass_grams
+    );
+    assert!(
+        warm_out
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Disk-Hits") && d.contains("/ 0 Misses")),
+        "Warm LDR reload must achieve 100% disk cache hits: {:?}",
+        warm_out.diagnostics
+    );
+    for c in &warm_out.components {
+        assert!(c.local_mesh.is_some());
+    }
+    let _ = clear_disk_cache(&cache_dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    // 2. DIN 2605 / EN 10255 3D Pipe Routing (DN25, 2 orthogonal 90-deg bends) + YBC Schedule
+    let spec = PipeRouteSpec {
+        schedule: PipeScheduleKind::Dn25,
+        waypoints_mm: vec![
+            [0.0, 0.0, 0.0],
+            [180.0, 0.0, 0.0],
+            [180.0, 140.0, 0.0],
+            [180.0, 140.0, 160.0],
+        ],
+        custom_bend_radius_mm: None,
+    };
+    let (_spine, sched) =
+        compute_pipe_centerline_and_schedule(&spec, 7850.0).expect("DIN 2605 bend schedule");
+    assert_eq!(sched.bend_count, 2);
+    assert!((sched.bends[0].bend_c_deg - 90.0).abs() < 0.5);
+    assert!((sched.bends[1].bend_c_deg - 90.0).abs() < 0.5);
+    assert!(
+        (sched.bends[1].rotation_b_deg.abs() - 90.0).abs() < 1.0,
+        "Orthogonal XY->YZ 3D pipe bends must have |B| = 90 deg, got {:.2}",
+        sched.bends[1].rotation_b_deg
+    );
+
+    let mut pdoc = PartDocument::empty("DIN2605_Pipe_DN25");
+    pdoc.add_pipe_routing("Hydraulikrohr_DN25", spec);
+    let pout = pdoc.rebuild(0.35);
+    assert!(
+        !pout.has_errors(),
+        "PipeRouting errors: {:?}",
+        pout.diagnostics
+    );
+    let psolid = pout.solid.expect("valid hollow bent pipe B-Rep");
+    assert!(psolid.validate_geometry_report().is_valid);
+    let expected_vol = PipeScheduleKind::Dn25.cross_section_area_mm2() * sched.total_cut_length_mm;
+    let actual_vol = pout.mass_props.volume_mm3;
+    assert!(
+        ((actual_vol - expected_vol) / expected_vol).abs() < 0.06,
+        "DIN 2605 bent pipe volume {:.1} mm^3 diverges from analytical {:.1} mm^3",
+        actual_vol,
+        expected_vol
+    );
+}
+
+/// Benchmark 29 (v11.0.0): Pro Surfacing & Complex Geometry Suite:
+/// 1. `GuideLoft` along 3D curved $C^2$ guide rail with 30-deg axial twist
+/// 2. `CurveDrivenPattern` (4 tangent-aligned instances along a 3D curve)
+/// 3. Exact analytical `project_curve_on_face` onto a cylinder (`R = 30 mm`)
+/// 4. G1-tangent-constrained `BoundaryPatchG2` anchored to a B-Rep support face
+#[test]
+fn bench29_v11_guide_loft_curve_pattern_g1_patch_and_project_curve() {
+    // 1. GuideLoft along curved 3D guide rail with 30-deg twist
+    let mut gdoc = PartDocument::empty("GuideLoft_Twisted");
+    gdoc.add_guide_loft(
+        "TwistedDuct",
+        vec![
+            [-25.0, 0.0, -20.0],
+            [25.0, 0.0, -20.0],
+            [25.0, 0.0, 20.0],
+            [-25.0, 0.0, 20.0],
+        ],
+        vec![
+            [-12.0, 0.0, -10.0],
+            [12.0, 0.0, -10.0],
+            [12.0, 0.0, 10.0],
+            [-12.0, 0.0, 10.0],
+        ],
+        vec![[0.0, 0.0, 0.0], [18.0, 35.0, 0.0], [0.0, 70.0, 0.0]],
+        8,
+        30.0,
+    );
+    let gout = gdoc.rebuild(0.35);
+    assert!(
+        !gout.has_errors(),
+        "GuideLoft errors: {:?}",
+        gout.diagnostics
+    );
+    let gsolid = gout.solid.expect("valid GuideLoft solid");
+    assert!(gsolid.validate_geometry_report().is_valid);
+    assert!(
+        gout.mass_props.volume_mm3 > 50_000.0 && gout.mass_props.volume_mm3 < 130_000.0,
+        "GuideLoft volume out of expected range: {:.1} mm^3",
+        gout.mass_props.volume_mm3
+    );
+
+    // 2. CurveDrivenPattern (4 tangent-aligned cubes along 3D curved path)
+    let mut cdoc = PartDocument::empty("CurvePattern_Test");
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(0.0, 0.0, 12.0, 12.0, false);
+    let sk_id = cdoc.push_feature(
+        "LugSk",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    cdoc.push_feature(
+        "LugBoss",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 12.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    cdoc.add_curve_driven_pattern(
+        "CurvedLugs4x",
+        vec![[0.0, 0.0, 0.0], [40.0, 0.0, 18.0], [80.0, 0.0, 0.0]],
+        4,
+        true,
+    );
+    let cout = cdoc.rebuild(0.3);
+    assert!(
+        !cout.has_errors(),
+        "CurveDrivenPattern errors: {:?}",
+        cout.diagnostics
+    );
+    let expected_pat_vol = 4.0 * 12.0 * 12.0 * 12.0; // 6,912 mm^3
+    assert!(
+        ((cout.mass_props.volume_mm3 - expected_pat_vol) / expected_pat_vol).abs() < 0.02,
+        "CurveDrivenPattern expected {:.1} mm^3 (4x1728), got {:.1} mm^3",
+        expected_pat_vol,
+        cout.mass_props.volume_mm3
+    );
+
+    // 3. Analytical project_curve_on_face onto a cylinder (R = 30 mm)
+    let cyl =
+        hainbuch_kernel::BrepSolid::make_cylinder(30.0, 60.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("cylinder R=30");
+    let cyl_mesh = cyl.tessellate(0.3, 0.3);
+    let cyl_fid = cyl_mesh
+        .faces
+        .iter()
+        .find(|f| f.surface_type == hainbuch_kernel::SurfaceKind::Cylinder)
+        .map(|f| f.id)
+        .expect("cylindrical face");
+    let projected = cyl
+        .project_curve_on_face(
+            cyl_fid,
+            &[[50.0, 10.0, 0.0], [40.0, 25.0, 30.0], [0.0, 40.0, 50.0]],
+        )
+        .expect("project_curve_on_face on cylinder");
+    assert_eq!(projected.len(), 3);
+    for p in &projected {
+        let r = p[0].hypot(p[2]);
+        assert!(
+            (r - 30.0).abs() < 0.02,
+            "Projected point ({:.2},{:.2},{:.2}) not on R=30 cylinder (r={:.4})",
+            p[0],
+            p[1],
+            p[2],
+            r
+        );
+    }
+
+    // 4. G1-tangent BoundaryPatchG2 anchored directly to a B-Rep support face
+    let base_box = hainbuch_kernel::BrepSolid::make_box([80.0, 20.0, 80.0], [-40.0, -20.0, -40.0])
+        .expect("base box");
+    let bmesh = base_box.tessellate(0.3, 0.3);
+    let top_fid = bmesh
+        .faces
+        .iter()
+        .find(|f| f.normal[1] > 0.95)
+        .map(|f| f.id)
+        .expect("top face");
+    let g1_patch = base_box
+        .make_g1_boundary_patch_on_face(
+            top_fid,
+            &[
+                [-25.0, 0.0, -20.0],
+                [25.0, 0.0, -20.0],
+                [25.0, 0.0, 20.0],
+                [-25.0, 0.0, 20.0],
+            ],
+            &[[0.0, 8.0, 0.0]],
+            3.0,
+        )
+        .expect("G1 tangent support-face boundary patch");
+    assert!(g1_patch.validate_geometry_report().is_valid);
+    assert!(g1_patch.mass_properties().volume_mm3 > 2_000.0);
+}
