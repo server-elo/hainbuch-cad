@@ -173,7 +173,7 @@ jobs:
           Get-ChildItem dist\
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-windows-x64
           path: |
@@ -481,7 +481,7 @@ jobs:
           ls -lh dist/Hainbuch-CAD-macOS-arm64.dmg
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-macos-arm64
           path: dist/Hainbuch-CAD-macOS-arm64.dmg
@@ -853,7 +853,7 @@ jobs:
           ls -lh dist/Hainbuch-CAD-Linux-x86_64.deb
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hainbuch-cad-linux-x86_64
           path: |
