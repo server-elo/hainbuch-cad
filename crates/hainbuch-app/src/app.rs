@@ -597,10 +597,36 @@ impl HainbuchCadApp {
         self.status_toast = "Skizzenbearbeitung abgebrochen (Bauteil unveraendert)".into();
     }
 
+    /// Isolates standard plane visibility to ONLY `keep_plane` (hiding all other standard planes)
+    /// once the user chooses a plane or face. All standard planes automatically reappear whenever
+    /// the user asks for another plane (`Neue Skizze` / `Skizzenebene aendern`).
+    fn isolate_standard_plane_visibility(&mut self, keep_plane: Option<BasePlane>) {
+        for bp in [
+            BasePlane::Front,
+            BasePlane::Back,
+            BasePlane::Top,
+            BasePlane::Bottom,
+            BasePlane::Right,
+            BasePlane::Left,
+        ] {
+            let vis = keep_plane == Some(bp);
+            self.ctrl.doc.set_standard_plane_visible(bp, vis);
+            if let Some(rp) = self
+                .ctrl
+                .resolved_planes
+                .iter_mut()
+                .find(|p| p.base_plane == Some(bp))
+            {
+                rp.visible = vis;
+            }
+        }
+    }
+
     fn create_new_sketch_on_plane(&mut self, plane: BasePlane) {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
+        self.isolate_standard_plane_visibility(Some(plane));
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
         let n = self.next_sketch_index();
@@ -651,6 +677,7 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
+        self.isolate_standard_plane_visibility(None);
         self.camera.align_normal_to_frame(&rp_frame);
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
@@ -947,6 +974,7 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
+        self.isolate_standard_plane_visibility(None);
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
         let id = self.ctrl.doc.push_feature(
@@ -1113,6 +1141,14 @@ impl HainbuchCadApp {
                 sketch: existing_sketch,
             },
         };
+
+        // Isolate standard plane visibility to ONLY the newly chosen plane (hide all others)
+        match target {
+            SketchPlaneTarget::Base(bp) => self.isolate_standard_plane_visibility(Some(bp)),
+            SketchPlaneTarget::RefPlane(_) | SketchPlaneTarget::PlanarFace(_) => {
+                self.isolate_standard_plane_visibility(None);
+            }
+        }
 
         // Clear any stale TNP binding before re-hosting; re-bind cleanly if targeting a planar face
         self.ctrl.doc.tnp_face_refs.remove(&fid);
@@ -2616,6 +2652,7 @@ impl HainbuchCadApp {
                                     };
                                     match ph.target {
                                         PlaneTarget::Standard(bp) => {
+                                            self.isolate_standard_plane_visibility(Some(bp));
                                             self.tree_state.selected_feature = None;
                                             self.status_toast = format!(
                                                 "{} ausgewaehlt{stack_hint} (Mini-Leiste oder Rechtsklick fuer Skizze/Versatz)",
@@ -5867,5 +5904,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn choosing_plane_hides_other_standard_planes_until_re_picking_or_swapping() {
+        let mut app = HainbuchCadApp::new_headless_for_test(PartDocument::empty("EbenenFokus"));
+        // At startup (plane-pick mode): Vorne, Oben, Rechts are all shown for selection
+        assert!(app.awaiting_sketch_plane);
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Right));
+
+        // 1. User chooses Top plane -> ONLY Top remains visible; Front & Right immediately hide!
+        app.create_new_sketch_on_plane(BasePlane::Top);
+        let sk_id = app.active_sketch_id.expect("new sketch id");
+        assert!(!app.awaiting_sketch_plane);
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Right));
+
+        // 2. When user wants to swap the sketch plane, all 3 primary planes reappear temporarily
+        app.start_edit_sketch_plane(sk_id);
+        assert_eq!(app.editing_sketch_plane_for, Some(sk_id));
+        let pick_planes =
+            effective_viewport_planes(&app.ctrl.resolved_planes, app.show_planes, true, None);
+        assert!(pick_planes
+            .iter()
+            .any(|p| p.base_plane == Some(BasePlane::Front)));
+        assert!(pick_planes
+            .iter()
+            .any(|p| p.base_plane == Some(BasePlane::Top)));
+        assert!(pick_planes
+            .iter()
+            .any(|p| p.base_plane == Some(BasePlane::Right)));
+
+        // 3. User swaps to Right -> ONLY Right remains visible; Top & Front are hidden!
+        assert!(app.change_sketch_plane(sk_id, SketchPlaneTarget::Base(BasePlane::Right)));
+        assert!(app.ctrl.doc.is_standard_plane_visible(BasePlane::Right));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Top));
+        assert!(!app.ctrl.doc.is_standard_plane_visible(BasePlane::Front));
     }
 }
