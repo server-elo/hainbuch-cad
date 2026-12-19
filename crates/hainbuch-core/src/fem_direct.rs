@@ -399,6 +399,11 @@ pub fn solve_modal_shift_invert_ldlt(
 
     // Single exact Sparse LDL^T factorization of K (shift sigma = 0 for constrained structures)
     let factor = SparseLdltFactor::factorize(k)?;
+    if !factor.is_spd() {
+        return Err(
+            "Steifigkeitsmatrix K ist nicht positiv definit (SPD) fuer Modalanalyse".into(),
+        );
+    }
 
     // Deterministic well-spread initial subspace basis V (n x sub_dim)
     let mut basis: Vec<Vec<f64>> = (0..sub_dim)

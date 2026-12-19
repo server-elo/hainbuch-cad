@@ -5,7 +5,7 @@
 //!    (initial-stress) stiffness $K_G = \int_\Omega G^T (I_3 \otimes \sigma_0) G \, dV$ and
 //!    inverse-iteration subspace extraction with pre-factored Sparse $LDL^T$.
 
-use crate::fem_direct::{solve_sparse_ldlt, SparseLdltFactor, SparseSymCsc};
+use crate::fem_direct::{solve_sparse_ldlt_spd, SparseLdltFactor, SparseSymCsc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -270,7 +270,7 @@ pub fn solve_steady_state_thermal(
     }
 
     let k_mat = SparseSymCsc::from_triplets(n, &final_triplets);
-    let (temps, rel_res, _nnz) = solve_sparse_ldlt(&k_mat, &rhs)?;
+    let (temps, rel_res, _nnz) = solve_sparse_ldlt_spd(&k_mat, &rhs)?;
 
     // Post-process element heat flux q = -k * grad(T) in W/m^2
     let mut min_t = f64::INFINITY;
@@ -528,9 +528,15 @@ pub fn solve_linear_buckling(
         return Err("Net applied buckling load on free DOFs is zero".into());
     }
 
-    // Step 1: Factorize K once via Sparse LDL^T & solve pre-buckling linear static state u_0
+    // Step 1: Factorize K once via Sparse LDL^T & verify strict SPD before solving pre-buckling u_0
     let k_mat = SparseSymCsc::from_triplets(n_dof, &k_triplets);
     let factor = SparseLdltFactor::factorize(&k_mat)?;
+    if !factor.is_spd() {
+        return Err(
+            "Elastic stiffness matrix K is not symmetric positive definite (SPD) for buckling"
+                .into(),
+        );
+    }
     let mut u0 = factor.solve(&f_vec);
     // 1 step of iterative refinement for high precision
     let ku0 = k_mat.matvec(&u0);
@@ -802,7 +808,10 @@ pub fn solve_linear_buckling(
     pos_eigs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut modes: Vec<BucklingMode> = Vec::new();
-    for (mu, eig_col) in pos_eigs.into_iter().take(target_modes) {
+    for (mu, eig_col) in pos_eigs {
+        if modes.len() >= target_modes {
+            break;
+        }
         let mut phi = vec![0.0_f64; n_dof];
         for r in 0..m {
             let coeff = q_mat[r][eig_col];

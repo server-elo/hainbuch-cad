@@ -659,20 +659,28 @@ impl EvalState {
                     } else {
                         let depth = if *reverse { -*depth_mm } else { *depth_mm };
                         let (solids, errs) =
-                            extrude_profiles_nested(frame, &profiles, depth, *symmetric);
+                            extrude_profiles_nested(feat.id, frame, &profiles, depth, *symmetric);
                         for e in errs {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
-                        for part in solids {
+                        for (part, part_tnp) in solids {
                             match self.take_solid() {
                                 None => {
-                                    self.step_tnp_on_solid(feat.id, false, &part);
+                                    self.tnp_registry = part_tnp;
+                                    self.tnp_advanced_inline = true;
                                     self.set_solid(Some(part));
                                 }
                                 Some(prev) => match prev.fuse(&part) {
                                     Ok(fused) => {
-                                        self.step_tnp_on_solid(feat.id, true, &fused);
+                                        self.tnp_registry =
+                                            crate::tnp::TnpRegistry::propagate_operation(
+                                                feat.id,
+                                                &self.tnp_registry,
+                                                Some(&part_tnp),
+                                                &fused,
+                                            );
+                                        self.tnp_advanced_inline = true;
                                         self.set_solid(Some(fused));
                                     }
                                     Err(e) => {
@@ -733,16 +741,24 @@ impl EvalState {
                         };
                         let sym = *symmetric || *through_all;
                         let mut acc = base;
-                        let (tools, errs) = extrude_profiles_nested(frame, &profiles, depth, sym);
+                        let (tools, errs) =
+                            extrude_profiles_nested(feat.id, frame, &profiles, depth, sym);
                         for e in errs {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         let mut mutated = false;
-                        for tool in tools {
+                        for (tool, tool_tnp) in tools {
                             match acc.cut(&tool) {
                                 Ok(cut_res) => {
-                                    self.step_tnp_on_solid(feat.id, true, &cut_res);
+                                    self.tnp_registry =
+                                        crate::tnp::TnpRegistry::propagate_operation(
+                                            feat.id,
+                                            &self.tnp_registry,
+                                            Some(&tool_tnp),
+                                            &cut_res,
+                                        );
+                                    self.tnp_advanced_inline = true;
                                     acc = cut_res;
                                     mutated = true;
                                 }
@@ -2499,17 +2515,26 @@ impl EvalState {
                             "Skizze für Boolesche Operation hat kein geschlossenes Profil",
                         ));
                     } else {
-                        let (sec_parts, errs) =
-                            extrude_profiles_nested(frame, &profiles, *depth_mm, *symmetric);
+                        let (sec_parts, errs) = extrude_profiles_nested(
+                            feat.id, frame, &profiles, *depth_mm, *symmetric,
+                        );
                         for e in errs {
                             self.diagnostics
                                 .push(FeatureDiagnostic::kernel(feat.id, &e));
                         }
                         let mut sec_iter = sec_parts.into_iter();
-                        if let Some(mut sec_solid) = sec_iter.next() {
-                            for extra in sec_iter {
+                        if let Some((mut sec_solid, mut sec_tnp)) = sec_iter.next() {
+                            for (extra, extra_tnp) in sec_iter {
                                 match sec_solid.fuse(&extra) {
-                                    Ok(fused) => sec_solid = fused,
+                                    Ok(fused) => {
+                                        sec_tnp = crate::tnp::TnpRegistry::propagate_operation(
+                                            feat.id,
+                                            &sec_tnp,
+                                            Some(&extra_tnp),
+                                            &fused,
+                                        );
+                                        sec_solid = fused;
+                                    }
                                     Err(e) => self
                                         .diagnostics
                                         .push(FeatureDiagnostic::kernel(feat.id, &e)),
@@ -2522,7 +2547,17 @@ impl EvalState {
                                     BooleanOp::Common => base.intersect(&sec_solid),
                                 };
                                 match res {
-                                    Ok(out) => self.set_solid(Some(out)),
+                                    Ok(out) => {
+                                        self.tnp_registry =
+                                            crate::tnp::TnpRegistry::propagate_operation(
+                                                feat.id,
+                                                &self.tnp_registry,
+                                                Some(&sec_tnp),
+                                                &out,
+                                            );
+                                        self.tnp_advanced_inline = true;
+                                        self.set_solid(Some(out));
+                                    }
                                     Err(e) => {
                                         self.diagnostics
                                             .push(FeatureDiagnostic::kernel(feat.id, &e));
@@ -2530,6 +2565,8 @@ impl EvalState {
                                     }
                                 }
                             } else {
+                                self.tnp_registry = sec_tnp;
+                                self.tnp_advanced_inline = true;
                                 self.set_solid(Some(sec_solid));
                             }
                         }
@@ -2730,28 +2767,7 @@ impl EvalState {
                                     };
                                     match sweep_res {
                                         Ok(swept) => {
-                                            let next_solid = match self.take_solid() {
-                                                None => Some(swept),
-                                                Some(prev) => {
-                                                    let op_res = if *cut {
-                                                        prev.cut(&swept)
-                                                    } else {
-                                                        prev.fuse(&swept)
-                                                    };
-                                                    match op_res {
-                                                        Ok(res) => Some(res),
-                                                        Err(e) => {
-                                                            self.diagnostics.push(
-                                                                FeatureDiagnostic::kernel(
-                                                                    feat.id, &e,
-                                                                ),
-                                                            );
-                                                            Some(prev)
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                            self.set_solid(next_solid);
+                                            self.apply_boolean_or_restore(feat.id, swept, *cut);
                                         }
                                         Err(e) => self
                                             .diagnostics
@@ -3410,18 +3426,7 @@ impl EvalState {
             FeatureKind::SheetMetal { part } => match crate::sheet_metal::build_bent_3d_solid(part)
             {
                 Ok(sheet_solid) => {
-                    let next_solid = match self.take_solid() {
-                        None => Some(sheet_solid),
-                        Some(prev) => match prev.fuse(&sheet_solid) {
-                            Ok(fused) => Some(fused),
-                            Err(e) => {
-                                self.diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                Some(prev)
-                            }
-                        },
-                    };
-                    self.set_solid(next_solid);
+                    self.apply_boolean_or_restore(feat.id, sheet_solid, false);
                 }
                 Err(msg) => {
                     self.diagnostics.push(FeatureDiagnostic::error(
@@ -3659,18 +3664,7 @@ impl EvalState {
                 thickness_mm,
             } => match BrepSolid::fill_boundary_patch(boundary_3d, *thickness_mm) {
                 Ok(patch) => {
-                    let next_solid = match self.take_solid() {
-                        None => Some(patch),
-                        Some(prev) => match prev.fuse(&patch) {
-                            Ok(fused) => Some(fused),
-                            Err(e) => {
-                                self.diagnostics
-                                    .push(FeatureDiagnostic::kernel(feat.id, &e));
-                                Some(prev)
-                            }
-                        },
-                    };
-                    self.set_solid(next_solid);
+                    self.apply_boolean_or_restore(feat.id, patch, false);
                 }
                 Err(e) => self
                     .diagnostics
@@ -4149,17 +4143,21 @@ fn profile_contained_in(
 /// subtracted as clean through-holes (with slight normal over-extension to prevent coplanar
 /// OCCT cap failures) before returning the resulting solid bodies.
 fn extrude_profiles_nested(
+    feat_id: FeatureId,
     frame: PlaneFrame,
     profiles: &[ClosedProfile2D],
     depth: f64,
     symmetric: bool,
-) -> (Vec<BrepSolid>, Vec<KernelError>) {
+) -> (Vec<(BrepSolid, crate::tnp::TnpRegistry)>, Vec<KernelError>) {
     if profiles.len() <= 1 {
         let mut solids = Vec::new();
         let mut errs = Vec::new();
         for prof in profiles {
             match extrude_profile(frame, prof, depth, symmetric) {
-                Ok(s) => solids.push(s),
+                Ok(s) => {
+                    let tnp = crate::tnp::TnpRegistry::from_generated_solid(feat_id, &s);
+                    solids.push((s, tnp));
+                }
                 Err(e) => errs.push(e),
             }
         }
@@ -4196,7 +4194,8 @@ fn extrude_profiles_nested(
             .min_by(|&a, &b| areas[a].total_cmp(&areas[b]));
     }
 
-    // Build each even-depth solid island and subtract its immediate odd-depth hole children
+    // Build each even-depth solid island and subtract its immediate odd-depth hole children,
+    // propagating TNP per kernel cut so CapTop/CapBottom/Side keys survive nested holes.
     let over = 0.25_f64;
     let (hole_frame, hole_depth) = if symmetric {
         let sign = if depth >= 0.0 { 1.0 } else { -1.0 };
@@ -4220,18 +4219,31 @@ fn extrude_profiles_nested(
                 continue;
             }
         };
+        let mut island_tnp = crate::tnp::TnpRegistry::from_generated_solid(feat_id, &solid);
         for c in 0..n {
             if immediate_parent[c] == Some(i) && nesting_depth[c] == nesting_depth[i] + 1 {
                 match extrude_profile(hole_frame, &profiles[c], hole_depth, symmetric) {
-                    Ok(hole_cutter) => match solid.cut(&hole_cutter) {
-                        Ok(holed) => solid = holed,
-                        Err(e) => errs.push(e),
-                    },
+                    Ok(hole_cutter) => {
+                        let hole_tnp =
+                            crate::tnp::TnpRegistry::from_generated_solid(feat_id, &hole_cutter);
+                        match solid.cut(&hole_cutter) {
+                            Ok(holed) => {
+                                island_tnp = crate::tnp::TnpRegistry::propagate_operation(
+                                    feat_id,
+                                    &island_tnp,
+                                    Some(&hole_tnp),
+                                    &holed,
+                                );
+                                solid = holed;
+                            }
+                            Err(e) => errs.push(e),
+                        }
+                    }
                     Err(e) => errs.push(e),
                 }
             }
         }
-        solids.push(solid);
+        solids.push((solid, island_tnp));
     }
     (solids, errs)
 }

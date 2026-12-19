@@ -626,9 +626,9 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
-        self.isolate_standard_plane_visibility(Some(plane));
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
+        self.isolate_standard_plane_visibility(Some(plane));
         let n = self.next_sketch_index();
         let id = self.ctrl.doc.push_feature(
             format!("Skizze{n} ({})", plane.label()),
@@ -677,10 +677,10 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
-        self.isolate_standard_plane_visibility(None);
         self.camera.align_normal_to_frame(&rp_frame);
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
+        self.isolate_standard_plane_visibility(None);
         let n = self.next_sketch_index();
         let id = self.ctrl.doc.push_feature(
             format!("Skizze{n} ({rp_name})"),
@@ -974,9 +974,9 @@ impl HainbuchCadApp {
         self.awaiting_sketch_plane = false;
         self.editing_sketch_plane_for = None;
         self.banner_hover_plane = None;
-        self.isolate_standard_plane_visibility(None);
         self.ctrl.commit_transaction();
         self.ctrl.push_undo_atomic();
+        self.isolate_standard_plane_visibility(None);
         let id = self.ctrl.doc.push_feature(
             format!("Skizze auf Flaeche #{fid_num}"),
             FeatureKind::SketchOnFace {
@@ -1104,21 +1104,31 @@ impl HainbuchCadApp {
                     return false;
                 }
                 if let Some(face_key) = self.ctrl.tnp_registry.face_id_to_key.get(&face_id) {
-                    if let Some(owner_idx) = self
+                    let Some(owner_idx) = self
                         .ctrl
                         .doc
                         .features
                         .iter()
                         .position(|f| f.id == face_key.feature_id)
-                    {
-                        if owner_idx >= sketch_idx {
-                            self.status_toast = format!(
-                                "Flaeche #{face_id} gehoert zu Feature #{} nach Skizze #{fid} (DAG-Zyklus verhindert)",
-                                face_key.feature_id
-                            );
-                            return false;
-                        }
+                    else {
+                        self.status_toast = format!(
+                            "Flaeche #{face_id} verweist auf unbekanntes Ursprungs-Feature #{} (DAG-Schutz)",
+                            face_key.feature_id
+                        );
+                        return false;
+                    };
+                    if owner_idx >= sketch_idx {
+                        self.status_toast = format!(
+                            "Flaeche #{face_id} gehoert zu Feature #{} nach Skizze #{fid} (DAG-Zyklus verhindert)",
+                            face_key.feature_id
+                        );
+                        return false;
                     }
+                } else if !self.ctrl.tnp_registry.face_id_to_key.is_empty() {
+                    self.status_toast = format!(
+                        "Flaeche #{face_id} hat keine gueltige Herkunfts-Referenz (DAG-Schutz)"
+                    );
+                    return false;
                 }
                 let Some(fmeta) = self
                     .ctrl
@@ -2675,7 +2685,6 @@ impl HainbuchCadApp {
                                     };
                                     match ph.target {
                                         PlaneTarget::Standard(bp) => {
-                                            self.isolate_standard_plane_visibility(Some(bp));
                                             self.tree_state.selected_feature = None;
                                             self.status_toast = format!(
                                                 "{} ausgewaehlt{stack_hint} (Mini-Leiste oder Rechtsklick fuer Skizze/Versatz)",

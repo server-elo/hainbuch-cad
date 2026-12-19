@@ -334,6 +334,23 @@ fn is_external_cad_path_allowed(
     })
 }
 
+fn validate_sketch2d_dos_caps(sketch: &Sketch2D) -> Result<(), String> {
+    if sketch.entities.len() > 512 {
+        return Err("Sketch exceeds maximum entity count (512)".into());
+    }
+    if sketch.constraints.len() > 1024 {
+        return Err("Sketch exceeds maximum constraint count (1024)".into());
+    }
+    for ent in &sketch.entities {
+        if let hainbuch_sketch::SketchEntity::Spline { control_points, .. } = ent {
+            if control_points.len() > 512 {
+                return Err("Spline exceeds maximum control point limit (512)".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
     if doc.features.len() > 256 {
         return Err("PartDocument exceeds maximum allowed feature count (256)".into());
@@ -341,16 +358,48 @@ fn validate_part_dos_caps(doc: &PartDocument) -> Result<(), String> {
     for feat in &doc.features {
         match &feat.kind {
             FeatureKind::Sketch { sketch, .. } | FeatureKind::SketchOnFace { sketch, .. } => {
+                validate_sketch2d_dos_caps(sketch)?;
+            }
+            FeatureKind::Sketch3D { sketch } => {
+                if sketch.entities.len() > 256 {
+                    return Err("Sketch3D exceeds maximum entity count (256)".into());
+                }
                 for ent in &sketch.entities {
-                    if let hainbuch_sketch::SketchEntity::Spline { control_points, .. } = ent {
-                        if control_points.len() > 512 {
-                            return Err("Spline exceeds maximum control point limit (512)".into());
+                    if let hainbuch_sketch::Sketch3DEntity::Spline3D { points, .. } = ent {
+                        if points.len() > 512 {
+                            return Err(
+                                "Sketch3D Spline3D exceeds maximum point limit (512)".into()
+                            );
                         }
                     }
                 }
             }
-            FeatureKind::SheetMetal { part } if part.holes.len() > 512 => {
-                return Err("SheetMetal exceeds maximum hole count (512)".into());
+            FeatureKind::SweepProfile { spine_points, .. }
+            | FeatureKind::SweepPipe { spine_points, .. }
+                if spine_points.len() > 512 =>
+            {
+                return Err("Sweep spine exceeds maximum point limit (512)".into());
+            }
+            FeatureKind::LinearPattern {
+                count_x, count_z, ..
+            } if *count_x > 64 || *count_z > 64 || (*count_x as u64) * (*count_z as u64) > 256 => {
+                return Err(
+                    "LinearPattern exceeds maximum instance limit (64 per axis, 256 total)".into(),
+                );
+            }
+            FeatureKind::CircularBodyPattern { count, .. }
+            | FeatureKind::CircularHolePattern { count, .. }
+                if *count > 128 =>
+            {
+                return Err("Circular pattern exceeds maximum count (128)".into());
+            }
+            FeatureKind::SheetMetal { part } => {
+                if part.holes.len() > 512 {
+                    return Err("SheetMetal exceeds maximum hole count (512)".into());
+                }
+                if part.flanges.len() > 64 {
+                    return Err("SheetMetal exceeds maximum flange count (64)".into());
+                }
             }
             FeatureKind::FillPatch { boundary_3d, .. } if boundary_3d.len() > 512 => {
                 return Err("FillPatch exceeds maximum boundary point limit (512)".into());
@@ -1637,6 +1686,10 @@ fn handle_client_with_timeout(
         }
         ("POST", "/api/sketch/solve") => match serde_json::from_slice::<Sketch2D>(&body) {
             Ok(mut sk) => {
+                if let Err(msg) = validate_sketch2d_dos_caps(&sk) {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
+                }
                 let report = sk.solve();
                 let resp = SketchSolveResponse { sketch: sk, report };
                 let json = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
@@ -1654,6 +1707,10 @@ fn handle_client_with_timeout(
         },
         ("POST", "/api/sketch/op") => match serde_json::from_slice::<SketchOpRequest>(&body) {
             Ok(mut req) => {
+                if let Err(msg) = validate_sketch2d_dos_caps(&req.sketch) {
+                    json_error(&mut stream, co, "400 Bad Request", "limit_exceeded", &msg);
+                    return;
+                }
                 match req.op.as_str() {
                     "offset" => {
                         let d = if req.value.abs() < 1e-4 {

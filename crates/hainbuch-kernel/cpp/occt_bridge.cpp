@@ -4461,6 +4461,7 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
         TDataStd_Name::Set(root_label, TCollection_ExtendedString(root_name.c_str(), Standard_True));
 
         size_t part_idx = 0;
+        size_t added_count = 0;
         for (const auto& part : builder.parts) {
             ++part_idx;
             TopoDS_Shape flat = flatten_shape(part.shape);
@@ -4494,9 +4495,15 @@ void write_assembly_step_builder(AssemblyStepBuilder& builder, rust::Str path) {
             color_tool->SetColor(part_label, col, XCAFDoc_ColorGen);
 
             TDF_Label comp_label = shape_tool->AddComponent(root_label, part_label, TopLoc_Location());
-            if (!comp_label.IsNull()) {
-                TDataStd_Name::Set(comp_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
+            if (comp_label.IsNull()) {
+                throw std::runtime_error("E_IO|OCCT XCAF AddComponent returned null component label");
             }
+            TDataStd_Name::Set(comp_label, TCollection_ExtendedString(clean_name.c_str(), Standard_True));
+            ++added_count;
+        }
+
+        if (added_count == 0) {
+            throw std::runtime_error("E_EMPTY|Assembly STEP builder contains no valid shapes to export");
         }
 
         shape_tool->UpdateAssemblies();

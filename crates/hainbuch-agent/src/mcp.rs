@@ -817,17 +817,22 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_run_fem",
-            "description": "Run linear-static 3D Finite Element Analysis (Conformal Tet4 or quadratic Tet10 via Gmsh, or Voxel Hex8) with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids), returning von Mises stress, displacement, safety factor, and convergence warnings.",
+            "description": "Run 3D Finite Element Analysis: linear-static (Conformal Tet4/Tet10 via Gmsh or Voxel Hex8), steady-state 3D thermal conduction (analysis_type='thermal'), or linear eigenvalue buckling (analysis_type='buckling'), with optional explicit B-Rep face boundary conditions (fixed_face_ids, load_face_ids).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "analysis_type": { "type": "string", "enum": ["static", "thermal", "buckling"], "default": "static", "description": "FEM physics mode: 'static' (linear elasticity), 'thermal' (3D steady-state heat conduction), or 'buckling' (linear eigenvalue buckling K*phi = -lambda*K_G*phi)" },
                     "mesher": { "type": "string", "enum": ["auto", "tet4", "tet10", "hex8"], "default": "auto" },
                     "grid_resolution": { "type": "integer", "default": 10 },
                     "fixed_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "bottom" },
                     "load_side": { "type": "string", "enum": ["bottom", "top", "left", "right", "back", "front"], "default": "top" },
-                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports" },
-                    "load_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for surface traction loads" },
-                    "force_n": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "fixed_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for fixed Dirichlet supports (or cold boundary in thermal mode)" },
+                    "load_face_ids": { "type": "array", "items": { "type": "integer" }, "description": "Optional explicit 1-based B-Rep face IDs for surface traction loads (or hot boundary in thermal mode)" },
+                    "force_n": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "hot_temp_c": { "type": "number", "default": 100.0, "description": "Hot-side Dirichlet temperature in degC (analysis_type='thermal')" },
+                    "cold_temp_c": { "type": "number", "default": 20.0, "description": "Cold-side Dirichlet temperature in degC (analysis_type='thermal')" },
+                    "conductivity_w_mk": { "type": "number", "default": 42.0, "description": "Isotropic thermal conductivity in W/(m*K) (analysis_type='thermal')" },
+                    "num_modes": { "type": "integer", "default": 2, "minimum": 1, "maximum": 6, "description": "Number of buckling eigenmodes to extract (analysis_type='buckling')" }
                 }
             }
         }),

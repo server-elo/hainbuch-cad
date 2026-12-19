@@ -81,6 +81,327 @@ fn global_cache() -> &'static Mutex<ContentCacheInner> {
     GLOBAL_SOLID_CACHE.get_or_init(|| Mutex::new(ContentCacheInner::new(256)))
 }
 
+/// Canonical JSON serializer that preserves non-finite floats (`NaN`, `+Inf`, `-Inf`) as distinct
+/// tagged markers instead of collapsing them all to `null` (which `serde_json::to_value` does),
+/// and sorts map keys deterministically so `HashMap` fields always produce identical SHA-256 keys.
+mod canonical_serde {
+    use serde::ser::{
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+    };
+    use serde_json::{Map, Number, Value};
+    use std::fmt;
+
+    #[derive(Debug)]
+    pub struct SerError(String);
+
+    impl fmt::Display for SerError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for SerError {}
+    impl ser::Error for SerError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    pub fn to_canonical_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, SerError> {
+        value.serialize(CanonicalSerializer)
+    }
+
+    fn nonfinite_marker(ty: &str, v: f64) -> Value {
+        let tag = if v.is_nan() {
+            "nan"
+        } else if v.is_sign_positive() {
+            "+inf"
+        } else {
+            "-inf"
+        };
+        let mut m = Map::new();
+        m.insert(
+            "__nonfinite".to_string(),
+            Value::String(format!("{ty}:{tag}")),
+        );
+        Value::Object(m)
+    }
+
+    struct CanonicalSerializer;
+
+    impl ser::Serializer for CanonicalSerializer {
+        type Ok = Value;
+        type Error = SerError;
+        type SerializeSeq = SeqSer;
+        type SerializeTuple = SeqSer;
+        type SerializeTupleStruct = SeqSer;
+        type SerializeTupleVariant = TupleVariantSer;
+        type SerializeMap = MapSer;
+        type SerializeStruct = StructSer;
+        type SerializeStructVariant = StructVariantSer;
+
+        fn serialize_bool(self, v: bool) -> Result<Value, SerError> {
+            Ok(Value::Bool(v))
+        }
+        fn serialize_i8(self, v: i8) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_i16(self, v: i16) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_i32(self, v: i32) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_i64(self, v: i64) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_u8(self, v: u8) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_u16(self, v: u16) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_u32(self, v: u32) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_u64(self, v: u64) -> Result<Value, SerError> {
+            Ok(Value::Number(v.into()))
+        }
+        fn serialize_f32(self, v: f32) -> Result<Value, SerError> {
+            let v64 = if v == 0.0 { 0.0 } else { f64::from(v) };
+            match Number::from_f64(v64) {
+                Some(n) => Ok(Value::Number(n)),
+                None => Ok(nonfinite_marker("f32", f64::from(v))),
+            }
+        }
+        fn serialize_f64(self, v: f64) -> Result<Value, SerError> {
+            let norm = if v == 0.0 { 0.0 } else { v };
+            match Number::from_f64(norm) {
+                Some(n) => Ok(Value::Number(n)),
+                None => Ok(nonfinite_marker("f64", v)),
+            }
+        }
+        fn serialize_char(self, v: char) -> Result<Value, SerError> {
+            Ok(Value::String(v.to_string()))
+        }
+        fn serialize_str(self, v: &str) -> Result<Value, SerError> {
+            Ok(Value::String(v.to_string()))
+        }
+        fn serialize_bytes(self, v: &[u8]) -> Result<Value, SerError> {
+            Ok(Value::Array(
+                v.iter().map(|&b| Value::Number(b.into())).collect(),
+            ))
+        }
+        fn serialize_none(self) -> Result<Value, SerError> {
+            Ok(Value::Null)
+        }
+        fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value, SerError> {
+            value.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<Value, SerError> {
+            Ok(Value::Null)
+        }
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, SerError> {
+            Ok(Value::Null)
+        }
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            variant: &'static str,
+        ) -> Result<Value, SerError> {
+            Ok(Value::String(variant.to_string()))
+        }
+        fn serialize_newtype_struct<T: Serialize + ?Sized>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<Value, SerError> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<T: Serialize + ?Sized>(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            variant: &'static str,
+            value: &T,
+        ) -> Result<Value, SerError> {
+            let mut m = Map::new();
+            m.insert(variant.to_string(), value.serialize(self)?);
+            Ok(Value::Object(m))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<SeqSer, SerError> {
+            Ok(SeqSer(Vec::with_capacity(len.unwrap_or(0))))
+        }
+        fn serialize_tuple(self, len: usize) -> Result<SeqSer, SerError> {
+            Ok(SeqSer(Vec::with_capacity(len)))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
+            len: usize,
+        ) -> Result<SeqSer, SerError> {
+            Ok(SeqSer(Vec::with_capacity(len)))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> Result<TupleVariantSer, SerError> {
+            Ok(TupleVariantSer {
+                variant: variant.to_string(),
+                vec: Vec::with_capacity(len),
+            })
+        }
+        fn serialize_map(self, _len: Option<usize>) -> Result<MapSer, SerError> {
+            Ok(MapSer {
+                map: Map::new(),
+                next_key: None,
+            })
+        }
+        fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<StructSer, SerError> {
+            Ok(StructSer(Map::new()))
+        }
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _idx: u32,
+            variant: &'static str,
+            _len: usize,
+        ) -> Result<StructVariantSer, SerError> {
+            Ok(StructVariantSer {
+                variant: variant.to_string(),
+                map: Map::new(),
+            })
+        }
+    }
+
+    struct SeqSer(Vec<Value>);
+    impl SerializeSeq for SeqSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
+            self.0.push(value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            Ok(Value::Array(self.0))
+        }
+    }
+    impl SerializeTuple for SeqSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
+            self.0.push(value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            Ok(Value::Array(self.0))
+        }
+    }
+    impl SerializeTupleStruct for SeqSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
+            self.0.push(value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            Ok(Value::Array(self.0))
+        }
+    }
+
+    struct TupleVariantSer {
+        variant: String,
+        vec: Vec<Value>,
+    }
+    impl SerializeTupleVariant for TupleVariantSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
+            self.vec.push(value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            let mut m = Map::new();
+            m.insert(self.variant, Value::Array(self.vec));
+            Ok(Value::Object(m))
+        }
+    }
+
+    struct MapSer {
+        map: Map<String, Value>,
+        next_key: Option<String>,
+    }
+    impl SerializeMap for MapSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), SerError> {
+            let kv = key.serialize(CanonicalSerializer)?;
+            let ks = match kv {
+                Value::String(s) => s,
+                other => other.to_string(),
+            };
+            self.next_key = Some(ks);
+            Ok(())
+        }
+        fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), SerError> {
+            let k = self
+                .next_key
+                .take()
+                .ok_or_else(|| SerError("map value serialized before key".to_string()))?;
+            self.map.insert(k, value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            Ok(Value::Object(self.map))
+        }
+    }
+
+    struct StructSer(Map<String, Value>);
+    impl SerializeStruct for StructSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_field<T: Serialize + ?Sized>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), SerError> {
+            self.0
+                .insert(key.to_string(), value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            Ok(Value::Object(self.0))
+        }
+    }
+
+    struct StructVariantSer {
+        variant: String,
+        map: Map<String, Value>,
+    }
+    impl SerializeStructVariant for StructVariantSer {
+        type Ok = Value;
+        type Error = SerError;
+        fn serialize_field<T: Serialize + ?Sized>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), SerError> {
+            self.map
+                .insert(key.to_string(), value.serialize(CanonicalSerializer)?);
+            Ok(())
+        }
+        fn end(self) -> Result<Value, SerError> {
+            let mut outer = Map::new();
+            outer.insert(self.variant, Value::Object(self.map));
+            Ok(Value::Object(outer))
+        }
+    }
+}
+
 /// Deterministic key-sorted JSON serializer so `HashMap` fields inside `PartDocument`
 /// (`tnp_face_refs`, `tnp_edge_refs`, `parameter_overrides`) always produce identical SHA-256 keys.
 fn write_canonical_json(val: &serde_json::Value, out: &mut String) {
@@ -123,18 +444,22 @@ fn write_canonical_json(val: &serde_json::Value, out: &mut String) {
 }
 
 /// Computes a deterministic SHA-256 content key for a `PartDocument` and deflection tolerance.
-/// Uses key-sorted canonical JSON so `HashMap` fields never cause spurious cache misses, and
-/// includes referenced external STEP/IGES/BREP/STL file sizes & mtimes.
+/// Uses key-sorted canonical JSON with distinct non-finite float tags so `HashMap` fields never
+/// cause spurious cache misses and `NaN`/`+Inf`/`-Inf` never collide with `null`.
 pub fn part_content_key(doc: &PartDocument, deflection_mm: f64) -> String {
     let mut payload = String::with_capacity(1024);
-    match serde_json::to_value(doc) {
+    match canonical_serde::to_canonical_value(doc) {
         Ok(val) => write_canonical_json(&val, &mut payload),
         Err(err) => payload.push_str(&format!("__non_serializable:{err}:{:?}", doc.name)),
     }
     let defl_bits = if deflection_mm.is_finite() {
         format!("{:.6}", deflection_mm)
+    } else if deflection_mm.is_nan() {
+        "nan".to_string()
+    } else if deflection_mm.is_sign_positive() {
+        "+inf".to_string()
     } else {
-        "nonfinite".to_string()
+        "-inf".to_string()
     };
     payload.push_str(&format!("|defl:{defl_bits}"));
     for f in &doc.features {
@@ -232,5 +557,50 @@ mod tests {
         }
         let after = cache_stats();
         assert!(after.hits >= before.hits + 47);
+    }
+
+    #[test]
+    fn non_finite_floats_do_not_collide_in_content_key() {
+        let mut doc_nan = PartDocument::empty("NonFiniteTest");
+        doc_nan.push_feature(
+            "Extrude",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: f64::NAN,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut doc_pos_inf = PartDocument::empty("NonFiniteTest");
+        doc_pos_inf.push_feature(
+            "Extrude",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: f64::INFINITY,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let mut doc_neg_inf = PartDocument::empty("NonFiniteTest");
+        doc_neg_inf.push_feature(
+            "Extrude",
+            crate::FeatureKind::ExtrudeBoss {
+                sketch_id: 1,
+                depth_mm: f64::NEG_INFINITY,
+                symmetric: false,
+                reverse: false,
+            },
+        );
+        let k_nan = part_content_key(&doc_nan, 0.25);
+        let k_pos = part_content_key(&doc_pos_inf, 0.25);
+        let k_neg = part_content_key(&doc_neg_inf, 0.25);
+        assert_ne!(k_nan, k_pos);
+        assert_ne!(k_nan, k_neg);
+        assert_ne!(k_pos, k_neg);
+        // Also distinct across non-finite deflection values
+        assert_ne!(
+            part_content_key(&doc_nan, f64::NAN),
+            part_content_key(&doc_nan, f64::INFINITY)
+        );
     }
 }

@@ -3163,58 +3163,72 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .unwrap_or("static")
             .to_ascii_lowercase();
-        if analysis_type == "thermal" {
-            let hot_c = args
-                .get("hot_temp_c")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(100.0);
-            let cold_c = args
-                .get("cold_temp_c")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(20.0);
-            let k_cond = args
-                .get("conductivity_w_mk")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(42.0);
-            return match hainbuch_core::fem::run_thermal_analysis(
-                solid,
-                &self.last_build.mass_props,
-                &cfg,
-                hot_c,
-                cold_c,
-                k_cond,
-            ) {
-                Ok(tres) => ToolResult::ok(json!({
-                    "ok": true,
-                    "analysis_type": "thermal",
-                    "dof_count": tres.dof_count,
-                    "min_temp_c": tres.min_temp_c,
-                    "max_temp_c": tres.max_temp_c,
-                    "max_heat_flux_w_m2": tres.max_heat_flux_w_m2,
-                    "relative_residual": tres.relative_residual,
-                })),
-                Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermal" })),
-            };
-        }
-        if analysis_type == "buckling" {
-            let num_modes = args.get("num_modes").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
-            return match hainbuch_core::fem::run_buckling_analysis(
-                solid,
-                &self.last_build.mass_props,
-                &cfg,
-                num_modes,
-            ) {
-                Ok(bres) => ToolResult::ok(json!({
-                    "ok": true,
-                    "analysis_type": "buckling",
-                    "dof_count": bres.dof_count,
-                    "critical_load_factor": bres.critical_load_factor,
-                    "buckling_safe": bres.buckling_safe,
-                    "pre_buckling_max_disp_mm": bres.pre_buckling_max_disp_mm,
-                    "mode_load_factors": bres.modes.iter().map(|m| m.load_factor).collect::<Vec<_>>(),
-                })),
-                Err(e) => ToolResult::err(e, json!({ "analysis_type": "buckling" })),
-            };
+        match analysis_type.as_str() {
+            "static" => {}
+            "thermal" => {
+                let hot_c = args
+                    .get("hot_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(100.0);
+                let cold_c = args
+                    .get("cold_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(20.0);
+                let k_cond = args
+                    .get("conductivity_w_mk")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(42.0);
+                return match hainbuch_core::fem::run_thermal_analysis(
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    &cfg,
+                    hot_c,
+                    cold_c,
+                    k_cond,
+                ) {
+                    Ok(tres) => ToolResult::ok(json!({
+                        "ok": true,
+                        "analysis_type": "thermal",
+                        "dof_count": tres.dof_count,
+                        "min_temp_c": tres.min_temp_c,
+                        "max_temp_c": tres.max_temp_c,
+                        "max_heat_flux_w_m2": tres.max_heat_flux_w_m2,
+                        "relative_residual": tres.relative_residual,
+                    })),
+                    Err(e) => ToolResult::err(e, json!({ "analysis_type": "thermal" })),
+                };
+            }
+            "buckling" => {
+                let num_modes =
+                    args.get("num_modes").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                return match hainbuch_core::fem::run_buckling_analysis(
+                    solid,
+                    &self.last_build.mesh,
+                    &self.last_build.mass_props,
+                    &cfg,
+                    num_modes,
+                ) {
+                    Ok(bres) => ToolResult::ok(json!({
+                        "ok": true,
+                        "analysis_type": "buckling",
+                        "dof_count": bres.dof_count,
+                        "critical_load_factor": bres.critical_load_factor,
+                        "buckling_safe": bres.buckling_safe,
+                        "pre_buckling_max_disp_mm": bres.pre_buckling_max_disp_mm,
+                        "mode_load_factors": bres.modes.iter().map(|m| m.load_factor).collect::<Vec<_>>(),
+                    })),
+                    Err(e) => ToolResult::err(e, json!({ "analysis_type": "buckling" })),
+                };
+            }
+            other => {
+                return ToolResult::err(
+                    format!(
+                        "Unknown analysis_type '{other}': expected 'static', 'thermal', or 'buckling'"
+                    ),
+                    json!({ "analysis_type": other }),
+                );
+            }
         }
 
         let res = run_fem_analysis(
@@ -5904,7 +5918,13 @@ impl AgentSession {
                 }
             }
         } else if let Some(doc_val) = args.get("compare_doc") {
-            match serde_json::from_value::<PartDocument>(doc_val.clone()) {
+            let serialized = match serde_json::to_string(doc_val) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ToolResult::err(format!("Invalid compare_doc JSON: {e}"), json!({}))
+                }
+            };
+            match PartDocument::from_json_str(&serialized) {
                 Ok(d) => d,
                 Err(e) => {
                     return ToolResult::err(format!("Invalid compare_doc JSON: {e}"), json!({}))
@@ -7797,5 +7817,42 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(ent_count_before, ent_count_after);
+    }
+
+    #[test]
+    fn mcp_cad_run_fem_schema_and_analysis_type_validation() {
+        // 1. Verify mcp.rs advertises all 5 multiphysics FEM schema properties
+        let tools = crate::mcp::tool_definitions();
+        let fem_tool = tools
+            .as_array()
+            .expect("tool_definitions array")
+            .iter()
+            .find(|t| t["name"] == "cad_run_fem")
+            .expect("cad_run_fem tool definition");
+        let props = fem_tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties object");
+        for key in [
+            "analysis_type",
+            "hot_temp_c",
+            "cold_temp_c",
+            "conductivity_w_mk",
+            "num_modes",
+        ] {
+            assert!(
+                props.contains_key(key),
+                "cad_run_fem inputSchema missing property '{key}'"
+            );
+        }
+
+        // 2. Verify unrecognized analysis_type errors explicitly instead of falling back to static
+        let mut sess = AgentSession::new_sample_flange();
+        let bad = sess.call_tool("cad_run_fem", &json!({ "analysis_type": "therml" }));
+        assert!(bad.is_error, "Unrecognized analysis_type must return error");
+        assert!(
+            bad.payload.to_string().contains("Unknown analysis_type"),
+            "Unexpected error payload: {}",
+            bad.payload
+        );
     }
 }

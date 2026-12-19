@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.1.1] - 2026-12-19
+
+### Fixed
+- **Cross-Platform Linux OCCT 7.6 `tnp_seq7` Test (`crates/hainbuch-core/tests/tnp_edit_sequences.rs`):**
+  - Changed `tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet` to fillet a vertical `Side`-`Side` edge instead of a `CapTop` edge, eliminating the G1-tangent shell singularity when removing `CapTop` on Linux OCCT 7.6.
+- **Live Multiphysics FEM & MCP Schema (`crates/hainbuch-core/src/fem.rs`, `fem_physics.rs`, `fem_direct.rs`, `crates/hainbuch-agent/src/mcp.rs`, `session.rs`):**
+  - Updated `cad_run_fem` MCP schema with `analysis_type`, `hot_temp_c`, `cold_temp_c`, `conductivity_w_mk`, and `num_modes`, and enforced strict `analysis_type` validation (`"static" | "thermal" | "buckling"`).
+  - Wired explicit `fixed_face_ids` / `load_face_ids` into `run_thermal_analysis` and `run_buckling_analysis`, compacted orphan `$Nodes` and degenerate tets out of Gmsh MSH2 meshes, tightened boundary-side tolerance from 4% to 0.1% (capped at 0.05 mm), excluded overlapping fixed nodes from load/hot boundaries before force division, and rejected non-finite forces/temperatures and identical thermal sides.
+  - Fixed Krylov buckling candidate truncation so `rel_eig_res <= 0.25` filtering runs *before* taking `target_modes`.
+  - Enforced strict SPD (`is_spd()`) verification across `fem.rs` (no PCG fallback on indefinite stiffness matrices), `fem_direct.rs` modal analysis, and `fem_physics.rs` thermal/buckling solves.
+  - Validated inline `compare_doc` in `cad_diff_models` via `PartDocument::from_json_str`.
+- **Desktop Plane Auto-Hide UX & Fail-Closed DAG Guard (`crates/hainbuch-app/src/app.rs`):**
+  - Removed unintended plane auto-hide on plain 3D selection clicks (preserving overlapping plane Tab/Click cycling and user-enabled planes without Undo mutations).
+  - Captured `push_undo_atomic()` *before* `isolate_standard_plane_visibility` in `create_new_sketch_on_plane` / `_ref_plane` / `_face_id` so Undo cleanly restores previous plane visibility.
+  - Hardened `change_sketch_plane` to fail closed when a target `face_id` has no valid TNP provenance entry.
+- **Complete TNP Propagation, Canonical Non-Finite Cache Hashing, XCAF & Web DoS Caps:**
+  - Propagated per-op TNP inside `extrude_profiles_nested`, `BooleanCombine`, `SweepProfile`, `SheetMetal`, and `FillPatch` (`crates/hainbuch-core/src/eval.rs`).
+  - Added non-finite float tagging (`NaN`, `+Inf`, `-Inf`) in `part_content_key` (`crates/hainbuch-core/src/cache.rs`) so non-finite floats never collide with `null`.
+  - Added `comp_label.IsNull()` and `added_count == 0` guards in `write_assembly_step_builder` (`crates/hainbuch-kernel/cpp/occt_bridge.cpp`).
+  - Extended Web API DoS caps (`crates/hainbuch-web/src/main.rs`) to cover `SheetMetal.flanges`, `Sketch3D`, `SweepProfile`/`SweepPipe` spines, linear/circular pattern counts, and `/api/sketch/solve` + `/api/sketch/op`.
+
+---
+
 ## [v6.1.0] - 2026-12-19
 
 ### Added

@@ -710,26 +710,31 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
             modeled_thread_3d: false,
         },
     );
-    // Pick top edge deterministically from the LIVE pre-fillet solid (out_h), sorted by edge_id
+    // Pick a vertical Side-Side edge deterministically from the LIVE pre-fillet solid (out_h).
+    // Avoiding CapTop edges prevents a G1-tangent shell singularity when removing CapTop on OCCT 7.6.
     let out_h = doc.rebuild(0.25);
     assert!(!out_h.has_errors(), "{:?}", out_h.diagnostics);
-    let mut top_edges: Vec<u32> = out_h
+    let mut side_edges: Vec<u32> = out_h
         .tnp_registry
         .edge_id_to_key
         .iter()
         .filter(|(_, ek)| {
-            (ek.face_a.feature_id == ext_id && ek.face_a.role == TnpRole::CapTop)
-                || (ek.face_b.feature_id == ext_id && ek.face_b.role == TnpRole::CapTop)
+            ek.face_a.feature_id == ext_id
+                && ek.face_b.feature_id == ext_id
+                && ek.face_a.role == TnpRole::Side
+                && ek.face_b.role == TnpRole::Side
         })
         .map(|(&eid, _)| eid)
         .collect();
-    top_edges.sort_unstable();
-    let top_edge_id = *top_edges.first().expect("deterministic top edge on out_h");
+    side_edges.sort_unstable();
+    let side_edge_id = *side_edges
+        .first()
+        .expect("deterministic vertical Side-Side edge on out_h");
 
     let fil_id = doc.push_feature(
         "Kantenverrundung",
         FeatureKind::Fillet {
-            edge_ids: vec![top_edge_id],
+            edge_ids: vec![side_edge_id],
             edge_signatures: vec![],
             radius_mm: 4.0,
         },

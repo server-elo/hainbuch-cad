@@ -1,7 +1,7 @@
 use crate::MaterialKind;
 use hainbuch_kernel::{BrepSolid, MassProperties, RenderMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -636,14 +636,21 @@ pub(crate) fn solve_pcg_linear(
             }
         }
         let k_csc = crate::fem_direct::SparseSymCsc::from_triplets(ndof, &triplets);
-        if let Ok((u_direct, rel_res, _nnz)) = crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs)
-        {
-            if rel_res.is_finite()
-                && rel_res <= rel_tol.max(1e-8)
-                && u_direct.iter().all(|v| v.is_finite())
-            {
-                return Ok((u_direct, 1));
+        match crate::fem_direct::solve_sparse_ldlt_spd(&k_csc, rhs) {
+            Ok((u_direct, rel_res, _nnz)) => {
+                if rel_res.is_finite()
+                    && rel_res <= rel_tol.max(1e-8)
+                    && u_direct.iter().all(|v| v.is_finite())
+                {
+                    return Ok((u_direct, 1));
+                }
             }
+            Err(msg) if msg.contains("nicht positiv definit") => {
+                // Indefinite stiffness matrix (negative pivot): reject immediately rather than
+                // letting Jacobi-PCG attempt to solve an indefinite system.
+                return Err(0);
+            }
+            Err(_) => {}
         }
     }
 
@@ -5251,10 +5258,11 @@ pub fn run_modal_analysis(
     }
 }
 
-type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>);
+type Tet4MeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>, f64);
 
-/// Builds a conformal `Tet4` mesh from a 3D `BrepSolid` using Gmsh (when available) or a
-/// structured bounding-box fallback, returning `(nodes_mm, tets)`.
+/// Builds a compacted conformal `Tet4` mesh from a 3D `BrepSolid` using Gmsh, dropping degenerate
+/// tetrahedra and compacting away orphan `$Nodes` so every remaining node belongs to at least one
+/// non-degenerate element (preventing zero pivots in Sparse $LDL^T$).
 fn build_conformal_tet4_for_multiphysics(
     solid: &BrepSolid,
     mass_props: &MassProperties,
@@ -5266,12 +5274,12 @@ fn build_conformal_tet4_for_multiphysics(
         "Gmsh binary not found for conformal Tet4 multiphysics meshing".to_string()
     })?;
     let base_clmax = compute_gmsh_clmax(bmin, bmax, grid_resolution);
-    let (msh_txt, _strategy, _clmax, _warnings) =
+    let (msh_txt, _strategy, clmax, _warnings) =
         run_gmsh_with_retry(&gmsh_bin, solid, base_clmax, 1, "mp4")?;
 
     let mut id_to_idx: HashMap<usize, usize> = HashMap::new();
-    let mut node_coords: Vec<[f64; 3]> = Vec::new();
-    let mut tets: Vec<[usize; 4]> = Vec::new();
+    let mut raw_nodes: Vec<[f64; 3]> = Vec::new();
+    let mut raw_tets: Vec<[usize; 4]> = Vec::new();
     let mut section = "";
     let mut skip_count_line = false;
     for line in msh_txt.lines() {
@@ -5301,9 +5309,11 @@ fn build_conformal_tet4_for_multiphysics(
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
                 ) {
-                    let idx = node_coords.len();
-                    id_to_idx.insert(id, idx);
-                    node_coords.push([x, y, z]);
+                    if x.is_finite() && y.is_finite() && z.is_finite() {
+                        let idx = raw_nodes.len();
+                        id_to_idx.insert(id, idx);
+                        raw_nodes.push([x, y, z]);
+                    }
                 }
             }
         } else if section == "elems" {
@@ -5326,7 +5336,19 @@ fn build_conformal_tet4_for_multiphysics(
                                 id_to_idx.get(&c),
                                 id_to_idx.get(&d),
                             ) {
-                                tets.push([ia, ib, ic, id_]);
+                                let p0 = raw_nodes[ia];
+                                let p1 = raw_nodes[ib];
+                                let p2 = raw_nodes[ic];
+                                let p3 = raw_nodes[id_];
+                                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                                let e3 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+                                let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                                    + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                                    + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+                                if det.is_finite() && det.abs() >= 1e-12 {
+                                    raw_tets.push([ia, ib, ic, id_]);
+                                }
                             }
                         }
                     }
@@ -5334,65 +5356,121 @@ fn build_conformal_tet4_for_multiphysics(
             }
         }
     }
-    if tets.is_empty() || node_coords.len() < 4 {
+
+    // Compact away orphan nodes not referenced by any valid tetrahedron
+    let mut old_to_new: Vec<Option<usize>> = vec![None; raw_nodes.len()];
+    let mut nodes: Vec<[f64; 3]> = Vec::with_capacity(raw_nodes.len());
+    let mut tets: Vec<[usize; 4]> = Vec::with_capacity(raw_tets.len());
+    for tet in raw_tets {
+        let mut mapped = [0usize; 4];
+        for k in 0..4 {
+            let old = tet[k];
+            mapped[k] = match old_to_new[old] {
+                Some(nidx) => nidx,
+                None => {
+                    let nidx = nodes.len();
+                    old_to_new[old] = Some(nidx);
+                    nodes.push(raw_nodes[old]);
+                    nidx
+                }
+            };
+        }
+        tets.push(mapped);
+    }
+
+    if tets.is_empty() || nodes.len() < 4 {
         return Err("Gmsh Tet4 multiphysics mesh contains no valid tetrahedra".into());
     }
-    Ok((node_coords, tets))
+    Ok((nodes, tets, clmax))
 }
 
-fn select_tet_nodes_on_side(
+fn select_multiphysics_bc_nodes(
     nodes: &[[f64; 3]],
-    bmin: [f64; 3],
-    bmax: [f64; 3],
+    mesh: &RenderMesh,
+    face_ids: &[u32],
     side: BoundarySide,
+    clmax: f64,
 ) -> Vec<usize> {
-    let span = [
-        (bmax[0] - bmin[0]).abs().max(1.0),
-        (bmax[1] - bmin[1]).abs().max(1.0),
-        (bmax[2] - bmin[2]).abs().max(1.0),
+    if !face_ids.is_empty() {
+        let face_tol = (clmax * 0.14).clamp(0.15, 1.5);
+        return select_nodes_on_brep_faces(nodes, mesh, face_ids, face_tol)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then_some(i))
+            .collect();
+    }
+    let mut amin = [f64::INFINITY; 3];
+    let mut amax = [f64::NEG_INFINITY; 3];
+    for p in nodes {
+        for k in 0..3 {
+            amin[k] = amin[k].min(p[k]);
+            amax[k] = amax[k].max(p[k]);
+        }
+    }
+    // Tight surface tolerance (0.1% of span, capped at 0.05 mm) so interior nodes are never grabbed
+    let btol = [
+        ((amax[0] - amin[0]).abs() * 1e-3).clamp(1e-4, 0.05),
+        ((amax[1] - amin[1]).abs() * 1e-3).clamp(1e-4, 0.05),
+        ((amax[2] - amin[2]).abs() * 1e-3).clamp(1e-4, 0.05),
     ];
-    let tol = 0.04;
     nodes
         .iter()
         .enumerate()
-        .filter(|(_, p)| match side {
-            BoundarySide::BottomY => (p[1] - bmin[1]).abs() <= tol * span[1],
-            BoundarySide::TopY => (bmax[1] - p[1]).abs() <= tol * span[1],
-            BoundarySide::LeftX => (p[0] - bmin[0]).abs() <= tol * span[0],
-            BoundarySide::RightX => (bmax[0] - p[0]).abs() <= tol * span[0],
-            BoundarySide::FrontZ => (bmax[2] - p[2]).abs() <= tol * span[2],
-            BoundarySide::BackZ => (p[2] - bmin[2]).abs() <= tol * span[2],
-        })
+        .filter(|(_, &p)| side_matches(side, p, amin, amax, btol))
         .map(|(i, _)| i)
         .collect()
 }
 
 /// Runs live 3D steady-state thermal conduction analysis on a B-Rep solid using Gmsh conformal `Tet4`
-/// meshing and [`crate::fem_physics::solve_steady_state_thermal`].
+/// meshing and [`crate::fem_physics::solve_steady_state_thermal`]. Supports explicit `fixed_face_ids`
+/// (cold boundary) and `load_face_ids` (hot boundary) with tight surface-node matching.
 pub fn run_thermal_analysis(
     solid: &BrepSolid,
+    mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
     hot_temp_c: f64,
     cold_temp_c: f64,
     conductivity_w_mk: f64,
 ) -> Result<crate::fem_physics::ThermalAnalysisResult, String> {
-    let (nodes, tets) =
+    if !hot_temp_c.is_finite() || !cold_temp_c.is_finite() {
+        return Err("Thermal boundary temperatures must be finite".into());
+    }
+    if !conductivity_w_mk.is_finite() || conductivity_w_mk <= 0.0 {
+        return Err("Thermal conductivity must be finite and strictly positive".into());
+    }
+    if config.fixed_face_ids.is_empty()
+        && config.load_face_ids.is_empty()
+        && config.fixed_side == config.load_side
+    {
+        return Err(
+            "Thermal cold (fixed_side) and hot (load_side) boundaries must be distinct".into(),
+        );
+    }
+
+    let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
-    let cold_nodes = select_tet_nodes_on_side(
+    let cold_nodes = select_multiphysics_bc_nodes(
         &nodes,
-        mass_props.bbox_min,
-        mass_props.bbox_max,
+        mesh,
+        &config.fixed_face_ids,
         config.fixed_side,
+        clmax,
     );
-    let hot_nodes = select_tet_nodes_on_side(
-        &nodes,
-        mass_props.bbox_min,
-        mass_props.bbox_max,
-        config.load_side,
-    );
+    let mut hot_nodes =
+        select_multiphysics_bc_nodes(&nodes, mesh, &config.load_face_ids, config.load_side, clmax);
     if cold_nodes.is_empty() || hot_nodes.is_empty() {
-        return Err("Thermal boundary sides have no mesh nodes".into());
+        return Err("Thermal boundary sides/faces have no mesh nodes".into());
+    }
+    // Exclude any nodes overlapping cold_nodes so conflicting Dirichlet temperatures never silently
+    // overwrite each other into an isothermal solution.
+    let cold_set: HashSet<usize> = cold_nodes.iter().copied().collect();
+    hot_nodes.retain(|nid| !cold_set.contains(nid));
+    if hot_nodes.is_empty() {
+        return Err(
+            "Thermal hot boundary completely overlaps cold boundary; choose distinct faces/sides"
+                .into(),
+        );
     }
     crate::fem_physics::solve_steady_state_thermal(&crate::fem_physics::ThermalAnalysisInput {
         nodes_mm: nodes,
@@ -5416,28 +5494,46 @@ pub fn run_thermal_analysis(
 
 /// Runs live 3D linear eigenvalue buckling analysis (`K * phi = -lambda * K_G * phi`) on a B-Rep
 /// solid using Gmsh conformal `Tet4` meshing and [`crate::fem_physics::solve_linear_buckling`].
+/// Supports explicit `fixed_face_ids` / `load_face_ids` and excludes fixed nodes from load
+/// distribution so 100% of `config.force_n` acts on free loaded nodes.
 pub fn run_buckling_analysis(
     solid: &BrepSolid,
+    mesh: &RenderMesh,
     mass_props: &MassProperties,
     config: &FemConfig,
     num_modes: usize,
 ) -> Result<crate::fem_physics::BucklingAnalysisResult, String> {
-    let (nodes, tets) =
+    if !config.force_n.iter().all(|v| v.is_finite()) {
+        return Err("Buckling force_n components must all be finite".into());
+    }
+    let force_mag =
+        (config.force_n[0].powi(2) + config.force_n[1].powi(2) + config.force_n[2].powi(2)).sqrt();
+    if force_mag < 1e-12 {
+        return Err("Buckling force_n magnitude must be non-zero".into());
+    }
+
+    let (nodes, tets, clmax) =
         build_conformal_tet4_for_multiphysics(solid, mass_props, config.grid_resolution)?;
-    let fixed_nodes = select_tet_nodes_on_side(
+    let fixed_nodes = select_multiphysics_bc_nodes(
         &nodes,
-        mass_props.bbox_min,
-        mass_props.bbox_max,
+        mesh,
+        &config.fixed_face_ids,
         config.fixed_side,
+        clmax,
     );
-    let load_nodes = select_tet_nodes_on_side(
-        &nodes,
-        mass_props.bbox_min,
-        mass_props.bbox_max,
-        config.load_side,
-    );
-    if fixed_nodes.is_empty() || load_nodes.is_empty() {
-        return Err("Buckling fixed/load boundary sides have no mesh nodes".into());
+    let mut load_nodes =
+        select_multiphysics_bc_nodes(&nodes, mesh, &config.load_face_ids, config.load_side, clmax);
+    if fixed_nodes.is_empty() {
+        return Err("Buckling fixed boundary side/face has no mesh nodes".into());
+    }
+    // Exclude fixed nodes BEFORE distributing force_n so no load share is lost to Dirichlet DOFs
+    // (which would unconservatively inflate critical_load_factor).
+    let fixed_set: HashSet<usize> = fixed_nodes.iter().copied().collect();
+    load_nodes.retain(|nid| !fixed_set.contains(nid));
+    if load_nodes.is_empty() {
+        return Err(
+            "Buckling load boundary has no free nodes after excluding fixed support nodes".into(),
+        );
     }
     let inv_n = 1.0 / (load_nodes.len() as f64);
     let nodal_forces_n: Vec<(usize, [f64; 3])> = load_nodes
@@ -6721,5 +6817,103 @@ mod tests {
         assert_eq!(rep.underconstrained_components, 1);
         assert!(rep.anchored_nodes[0] && rep.anchored_nodes[3]);
         assert!(!rep.anchored_nodes[4] && !rep.anchored_nodes[6]);
+    }
+
+    #[test]
+    fn live_thermal_analysis_matches_1d_heat_conduction_and_validates_bcs() {
+        if find_gmsh_binary().is_none() {
+            return;
+        }
+        // 20 x 40 x 20 mm steel bar, T_cold = 20 C on BottomY, T_hot = 100 C on TopY, k = 42 W/(m*K)
+        // Analytical heat flux: q = k * (100 - 20) / 0.040 m = 84,000 W/m^2
+        let bar = BrepSolid::make_box([20.0, 40.0, 20.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bar.tessellate(0.5, 0.3);
+        let mp = bar.mass_properties();
+
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            ..FemConfig::default()
+        };
+        let res = run_thermal_analysis(&bar, &mesh, &mp, &cfg, 100.0, 20.0, 42.0)
+            .expect("live thermal analysis should succeed");
+        assert!((res.min_temp_c - 20.0).abs() < 1e-3);
+        assert!((res.max_temp_c - 100.0).abs() < 1e-3);
+        assert!(
+            (res.max_heat_flux_w_m2 - 84_000.0).abs() / 84_000.0 < 0.05,
+            "Expected ~84,000 W/m^2, got {:.1}",
+            res.max_heat_flux_w_m2
+        );
+
+        // Identical cold/hot sides must be rejected rather than silently solving isothermal
+        let same_side_cfg = FemConfig {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::BottomY,
+            ..cfg.clone()
+        };
+        assert!(run_thermal_analysis(&bar, &mesh, &mp, &same_side_cfg, 100.0, 20.0, 42.0).is_err());
+
+        // Explicit B-Rep face IDs (BottomY face vs TopY face) must work identically
+        let bot_fid = mesh
+            .faces
+            .iter()
+            .find(|f| (f64::from(f.centroid[1]) - mp.bbox_min[1]).abs() < 0.5)
+            .expect("bottom face")
+            .id;
+        let top_fid = mesh
+            .faces
+            .iter()
+            .find(|f| (f64::from(f.centroid[1]) - mp.bbox_max[1]).abs() < 0.5)
+            .expect("top face")
+            .id;
+        let face_cfg = FemConfig {
+            fixed_side: BoundarySide::LeftX,
+            load_side: BoundarySide::LeftX, // overridden by explicit face IDs
+            fixed_face_ids: vec![bot_fid],
+            load_face_ids: vec![top_fid],
+            ..cfg
+        };
+        let face_res = run_thermal_analysis(&bar, &mesh, &mp, &face_cfg, 100.0, 20.0, 42.0)
+            .expect("thermal with explicit face_ids should succeed");
+        assert!((face_res.max_heat_flux_w_m2 - 84_000.0).abs() / 84_000.0 < 0.05);
+    }
+
+    #[test]
+    fn live_buckling_analysis_computes_positive_critical_load_and_guards_inputs() {
+        if find_gmsh_binary().is_none() {
+            return;
+        }
+        // Slender 10 x 80 x 10 mm steel column clamped at BottomY, compressed along -Y at TopY
+        let col = BrepSolid::make_box([10.0, 80.0, 10.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = col.tessellate(0.5, 0.3);
+        let mp = col.mass_properties();
+
+        let cfg = FemConfig {
+            grid_resolution: 8,
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::TopY,
+            force_n: [0.0, -10_000.0, 0.0],
+            ..FemConfig::default()
+        };
+        let res = run_buckling_analysis(&col, &mesh, &mp, &cfg, 2)
+            .expect("live buckling analysis should succeed");
+        assert!(res.critical_load_factor.is_finite() && res.critical_load_factor > 0.0);
+        assert!(!res.modes.is_empty());
+
+        // Non-finite force_n must be rejected explicitly
+        let bad_force_cfg = FemConfig {
+            force_n: [f64::NAN, -10_000.0, 0.0],
+            ..cfg.clone()
+        };
+        assert!(run_buckling_analysis(&col, &mesh, &mp, &bad_force_cfg, 1).is_err());
+
+        // Overlapping fixed & load sides must be rejected cleanly
+        let overlap_cfg = FemConfig {
+            fixed_side: BoundarySide::BottomY,
+            load_side: BoundarySide::BottomY,
+            ..cfg
+        };
+        assert!(run_buckling_analysis(&col, &mesh, &mp, &overlap_cfg, 1).is_err());
     }
 }
