@@ -3860,6 +3860,24 @@ impl HainbuchCadApp {
                     }
                 }
 
+                // Live 3D MBD / PMI Viewport Overlay (ISO Datums & GD&T Feature Control Frames)
+                if self.panels.show_3d_pmi
+                    && self.active_sketch_id.is_none()
+                    && (!self.workspaces.drawing.drawing_cfg.datum_tags.is_empty()
+                        || !self.workspaces.drawing.drawing_cfg.gdt_callouts.is_empty())
+                {
+                    let pmi_callouts = crate::viewport::build_3d_pmi_anchors(
+                        &display_mesh,
+                        &self.workspaces.drawing.drawing_cfg,
+                    );
+                    crate::viewport::draw_3d_pmi_overlay(
+                        &ui.painter_at(rect),
+                        rect,
+                        &self.camera,
+                        &pmi_callouts,
+                    );
+                }
+
                 // Interactive 3D View Cube + XYZ Triad (top-right corner, safely below Heads-Up toolbar)
                 draw_view_cube(ui, rect, &mut self.camera);
 

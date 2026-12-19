@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v8.2.0] - 2026-12-19
+
+### Neu in v8.2.0 — Interaktives WYSIWYG-2D-Zeichnungsblatt & Live-3D-MBD-PMI-Viewport-Overlay (Phase 2)
+
+- **Interaktives WYSIWYG-2D-Zeichnungsblatt (`crates/hainbuch-app/src/workspaces/drawing.rs`):**
+  - Direkte Prioritäts-Selektion & 0,5-mm-Raster-Verschiebung (`SheetDragTarget`) für **Maßtexte**, **Bezugszeichen (`[A]`)**, **ISO-2553-Schweißsymbole** und **Ansichten** mit 60+ FPS.
+  - **HLR-Endpunkt- & Mittellinien-Fang (`snap_sheet_to_hlr_or_centerline`)** beim interaktiven 2-Punkt-Bemaßen inklusive blauem Fang-Ring im Vorschau-Cursor.
+  - Vollständige Live-Darstellung von **ISO-128-Mittellinien**, **Lochkreisen (`LK D...`)** und **ISO-2553-Schweißsymbolen** direkt im interaktiven 2D-Blatt.
+- **Live-3D-MBD-PMI-Viewport-Overlay (`crates/hainbuch-app/src/viewport/pmi_overlay.rs`):**
+  - Projiziert ISO-GPS-Bezugszeichen (`[A]`, `[B]`) und GD&T-Toleranzrahmen (`[SYM | 0.020 | A]`) direkt auf ihre zugeordneten 3D-B-Rep-Flächen im Live-3D-Viewport — 1:1 konsistent zum nativen OCCT-XCAF-STEP-AP242-Export (`3D PMI / MBD Annotationen` im Ansichts-Menü umschaltbar).
+
 ## [v8.1.0] - 2026-12-19
 
 ### Neu in v8.1.0 — Vollständige Desktop-GUI-Parität für alle v6.5–v8.0-Engines (Phase 1)

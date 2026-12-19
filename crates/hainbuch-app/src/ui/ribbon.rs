@@ -513,6 +513,7 @@ pub fn draw_command_ribbon(
                     ui.checkbox(show_planes, "Ebenen ein/aus");
                     ui.checkbox(show_plane_labels, "Ebenen-Beschriftungen");
                     ui.checkbox(show_grid, "Bodenraster ein/aus");
+                    ui.checkbox(&mut panels.show_3d_pmi, "3D PMI / MBD Annotationen");
                     ui.separator();
                     let mut unified = panels.unified_left_tabs;
                     if ui

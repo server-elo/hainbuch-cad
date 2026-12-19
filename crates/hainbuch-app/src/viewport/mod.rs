@@ -5,6 +5,7 @@ pub mod gestures;
 pub mod gizmos;
 pub mod heads_up;
 pub mod picking;
+pub mod pmi_overlay;
 pub mod renderer;
 pub mod section_view;
 pub mod selection;
@@ -21,6 +22,7 @@ pub use picking::{
     pick_sketch_plane_target, plane_target_of, project_world_to_viewport, PlaneTarget,
     SketchPlaneHover,
 };
+pub use pmi_overlay::{build_3d_pmi_anchors, draw_3d_pmi_overlay};
 pub use renderer::{
     build_cosmetic_thread_rings, build_instanced_assembly_batches, CadGpuResources,
     CadViewportCallback, DisplayMode, InstancedMeshBatch, InstancingStats, PlaneRenderItem,

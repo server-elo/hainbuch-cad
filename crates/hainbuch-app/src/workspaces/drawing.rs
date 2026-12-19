@@ -33,6 +33,14 @@ impl DrawingSheetTool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheetDragTarget {
+    View(String),
+    DimensionText(u32),
+    Datum(usize),
+    Weld(usize),
+}
+
 pub struct DrawingWorkspaceState {
     pub drawing_cfg: DrawingDocument,
     pub drawing_out: Option<DrawingOutput>,
@@ -41,6 +49,7 @@ pub struct DrawingWorkspaceState {
 
     pub sheet_tool: DrawingSheetTool,
     pub dragging_view: Option<String>,
+    pub drag_target: Option<SheetDragTarget>,
     pub dim_kind: ManualDimensionKind,
     pub dim_fit: String,
     pub dim_first_pt_mm: Option<[f64; 2]>,
@@ -71,6 +80,7 @@ impl Default for DrawingWorkspaceState {
             last_mesh_revision: 0,
             sheet_tool: DrawingSheetTool::MoveView,
             dragging_view: None,
+            drag_target: None,
             dim_kind: ManualDimensionKind::Linear,
             dim_fit: "H7".into(),
             dim_first_pt_mm: None,
@@ -728,57 +738,87 @@ pub fn ui_drawing(
                 ]
             };
 
-            // Interactive Sheet Handling (MoveView updates 2D offsets in-place at 60+ FPS - zero OCCT HLR per drag frame!)
+            // Interactive Sheet Handling: drag dimensions, datums, weld symbols, or views at 60+ FPS!
             match state.sheet_tool {
                 DrawingSheetTool::MoveView => {
                     if resp.drag_started_by(egui::PointerButton::Primary) {
                         if let Some(hp) = resp.interact_pointer_pos() {
                             let m = px_to_mm(hp);
-                            // Pick nearest view within 45 mm
-                            state.dragging_view = drw
-                                .views
-                                .iter()
-                                .min_by(|a, b| {
-                                    let da = (a.center_mm[0] - m[0]).hypot(a.center_mm[1] - m[1]);
-                                    let db = (b.center_mm[0] - m[0]).hypot(b.center_mm[1] - m[1]);
-                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                                })
-                                .filter(|v| {
-                                    (v.center_mm[0] - m[0]).hypot(v.center_mm[1] - m[1]) < 45.0
-                                })
-                                .map(|v| v.name.clone());
+                            state.drag_target = hit_test_sheet_target(m, &state.drawing_cfg, drw);
+                            state.dragging_view = match &state.drag_target {
+                                Some(SheetDragTarget::View(vname)) => Some(vname.clone()),
+                                _ => None,
+                            };
                         }
                     }
                     if resp.dragged_by(egui::PointerButton::Primary) {
-                        if let Some(ref vname) = state.dragging_view {
-                            let d = resp.drag_delta();
-                            let dx_mm = (d.x / rect.width().max(1.0)) as f64 * sw;
-                            let dy_mm = (d.y / rect.height().max(1.0)) as f64 * sh;
-                            let entry = state
-                                .drawing_cfg
-                                .view_offsets_mm
-                                .entry(vname.clone())
-                                .or_insert([0.0, 0.0]);
-                            entry[0] += dx_mm;
-                            entry[1] += dy_mm;
-                            // Shift rendered view center immediately in-place (zero HLR recompute while dragging!)
-                            if let Some(v) = drw.views.iter_mut().find(|v| v.name == *vname) {
-                                v.center_mm[0] += dx_mm;
-                                v.center_mm[1] += dy_mm;
+                        let d = resp.drag_delta();
+                        let dx_mm = (d.x / rect.width().max(1.0)) as f64 * sw;
+                        let dy_mm = (d.y / rect.height().max(1.0)) as f64 * sh;
+                        match &state.drag_target {
+                            Some(SheetDragTarget::DimensionText(did)) => {
+                                if let Some(dim) = state
+                                    .drawing_cfg
+                                    .manual_dimensions
+                                    .iter_mut()
+                                    .find(|x| x.id == *did)
+                                {
+                                    dim.text_x_mm = ((dim.text_x_mm + dx_mm) * 2.0).round() * 0.5;
+                                    dim.text_y_mm = ((dim.text_y_mm + dy_mm) * 2.0).round() * 0.5;
+                                }
                             }
+                            Some(SheetDragTarget::Datum(idx)) => {
+                                if let Some(dt) = state.drawing_cfg.datum_tags.get_mut(*idx) {
+                                    dt.x_mm = ((dt.x_mm + dx_mm) * 2.0).round() * 0.5;
+                                    dt.y_mm = ((dt.y_mm + dy_mm) * 2.0).round() * 0.5;
+                                }
+                            }
+                            Some(SheetDragTarget::Weld(idx)) => {
+                                if let Some(w) = state.drawing_cfg.weld_symbols.get_mut(*idx) {
+                                    w.ref_x_mm = ((w.ref_x_mm + dx_mm) * 2.0).round() * 0.5;
+                                    w.ref_y_mm = ((w.ref_y_mm + dy_mm) * 2.0).round() * 0.5;
+                                }
+                            }
+                            Some(SheetDragTarget::View(vname)) => {
+                                let entry = state
+                                    .drawing_cfg
+                                    .view_offsets_mm
+                                    .entry(vname.clone())
+                                    .or_insert([0.0, 0.0]);
+                                entry[0] += dx_mm;
+                                entry[1] += dy_mm;
+                                if let Some(v) = drw.views.iter_mut().find(|v| v.name == *vname) {
+                                    v.center_mm[0] += dx_mm;
+                                    v.center_mm[1] += dy_mm;
+                                }
+                            }
+                            None => {}
                         }
                     }
                     if resp.drag_stopped_by(egui::PointerButton::Primary)
-                        && state.dragging_view.take().is_some()
+                        && state.drag_target.take().is_some()
                     {
-                        // Regenerate SVG/PDF/DXF output ONCE on release
+                        state.dragging_view = None;
                         sheet_changed = true;
                     }
                 }
                 DrawingSheetTool::PlaceDimension => {
+                    // Live snap preview to nearest projected HLR endpoint or centerline center
+                    let snapped_hover = resp
+                        .hover_pos()
+                        .and_then(|hp| snap_sheet_to_hlr_or_centerline(px_to_mm(hp), drw, 5.0));
+                    if let Some(sp) = snapped_hover {
+                        painter.circle_stroke(
+                            mm_to_px(sp[0], sp[1]),
+                            5.0_f32,
+                            Stroke::new(1.5_f32, CAD_BLUE),
+                        );
+                    }
                     if resp.clicked_by(egui::PointerButton::Primary) {
                         if let Some(hp) = resp.interact_pointer_pos() {
-                            let m = px_to_mm(hp);
+                            let raw_m = px_to_mm(hp);
+                            let m =
+                                snap_sheet_to_hlr_or_centerline(raw_m, drw, 5.0).unwrap_or(raw_m);
                             if let Some(p1) = state.dim_first_pt_mm.take() {
                                 let sheet_dist = (m[0] - p1[0]).hypot(m[1] - p1[1]);
                                 let view_scale =
@@ -990,6 +1030,79 @@ pub fn ui_drawing(
                         CAD_MUTED,
                     );
                 }
+            }
+
+            // Render ISO 128 Automatic Centerlines & Bolt-Circle Pitch Circles (Lochkreise)
+            let cl_stroke = Stroke::new(0.8_f32, Color32::from_rgb(175, 40, 48));
+            for cl in &drw.centerlines {
+                let c = mm_to_px(cl.cx_mm, cl.cy_mm);
+                let arm = ((cl.radius_sheet_mm + 2.0) / sw * rect.width() as f64) as f32;
+                let arm = arm.clamp(4.0, 24.0);
+                painter.line_segment(
+                    [c - Vec2::new(arm, 0.0), c + Vec2::new(arm, 0.0)],
+                    cl_stroke,
+                );
+                painter.line_segment(
+                    [c - Vec2::new(0.0, arm), c + Vec2::new(0.0, arm)],
+                    cl_stroke,
+                );
+            }
+            for pc in &drw.pitch_circles {
+                let c = mm_to_px(pc.cx_mm, pc.cy_mm);
+                let rad_px = (pc.pcd_radius_sheet_mm / sw * rect.width() as f64) as f32;
+                if rad_px > 4.0 {
+                    painter.circle_stroke(c, rad_px, cl_stroke);
+                    painter.text(
+                        c + Vec2::new(rad_px * 0.72, -rad_px * 0.72),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("LK D{:.1} ({}x)", pc.pcd_diameter_3d_mm, pc.hole_count),
+                        FontId::proportional(8.5),
+                        Color32::from_rgb(175, 40, 48),
+                    );
+                }
+            }
+
+            // Render ISO 2553 Weld Symbols on the 2D sheet (draggable!)
+            for w in &state.drawing_cfg.weld_symbols {
+                let pa = mm_to_px(w.arrow_x_mm, w.arrow_y_mm);
+                let pr = mm_to_px(w.ref_x_mm, w.ref_y_mm);
+                let pe = Pos2::new(pr.x + 42.0, pr.y);
+                let ws = Stroke::new(1.2_f32, CAD_NAVY);
+                painter.line_segment([pa, pr], ws);
+                painter.line_segment([pr, pe], ws);
+                draw_arrow_head(&painter, pr, pa, CAD_NAVY);
+                if w.all_around {
+                    painter.circle_stroke(pr, 3.5_f32, ws);
+                }
+                if w.field_weld {
+                    painter.line_segment([pr, Pos2::new(pr.x, pr.y - 10.0)], ws);
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(pr.x, pr.y - 10.0),
+                            Pos2::new(pr.x + 8.0, pr.y - 7.5),
+                            Pos2::new(pr.x, pr.y - 5.0),
+                        ],
+                        CAD_NAVY,
+                        Stroke::NONE,
+                    ));
+                }
+                let lbl = if w.process_iso4063.trim().is_empty() {
+                    format!("{}{:.1}", w.size_prefix, w.size_mm)
+                } else {
+                    format!(
+                        "{}{:.1} [{}]",
+                        w.size_prefix,
+                        w.size_mm,
+                        w.process_iso4063.trim()
+                    )
+                };
+                painter.text(
+                    Pos2::new(pr.x + 6.0, pr.y - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    lbl,
+                    FontId::proportional(9.5),
+                    CAD_NAVY,
+                );
             }
 
             // Render user-placed verified manual dimensions with ISO extension lines & arrowheads
@@ -1291,4 +1404,175 @@ fn draw_arrow_head(painter: &egui::Painter, from: Pos2, tip: Pos2, color: Color3
         color,
         Stroke::NONE,
     ));
+}
+
+/// Priority hit-testing on the interactive 2D drawing sheet:
+/// Dimension text -> Datum tag -> Weld symbol -> Projected view.
+pub fn hit_test_sheet_target(
+    pt_mm: [f64; 2],
+    cfg: &DrawingDocument,
+    drw: &DrawingOutput,
+) -> Option<SheetDragTarget> {
+    // 1. Dimension text label (within 10 mm)
+    if let Some(dim) = cfg
+        .manual_dimensions
+        .iter()
+        .min_by(|a, b| {
+            let da = (a.text_x_mm - pt_mm[0]).hypot(a.text_y_mm - pt_mm[1]);
+            let db = (b.text_x_mm - pt_mm[0]).hypot(b.text_y_mm - pt_mm[1]);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|d| (d.text_x_mm - pt_mm[0]).hypot(d.text_y_mm - pt_mm[1]) < 10.0)
+    {
+        return Some(SheetDragTarget::DimensionText(dim.id));
+    }
+    // 2. Datum tag (within 10 mm)
+    if let Some((idx, _)) = cfg
+        .datum_tags
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.x_mm - pt_mm[0]).hypot(a.y_mm - pt_mm[1]);
+            let db = (b.x_mm - pt_mm[0]).hypot(b.y_mm - pt_mm[1]);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|(_, d)| (d.x_mm - pt_mm[0]).hypot(d.y_mm - pt_mm[1]) < 10.0)
+    {
+        return Some(SheetDragTarget::Datum(idx));
+    }
+    // 3. Weld symbol reference bend (within 12 mm)
+    if let Some((idx, _)) = cfg
+        .weld_symbols
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.ref_x_mm - pt_mm[0]).hypot(a.ref_y_mm - pt_mm[1]);
+            let db = (b.ref_x_mm - pt_mm[0]).hypot(b.ref_y_mm - pt_mm[1]);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|(_, w)| (w.ref_x_mm - pt_mm[0]).hypot(w.ref_y_mm - pt_mm[1]) < 12.0)
+    {
+        return Some(SheetDragTarget::Weld(idx));
+    }
+    // 4. Projected view center (within 45 mm)
+    drw.views
+        .iter()
+        .min_by(|a, b| {
+            let da = (a.center_mm[0] - pt_mm[0]).hypot(a.center_mm[1] - pt_mm[1]);
+            let db = (b.center_mm[0] - pt_mm[0]).hypot(b.center_mm[1] - pt_mm[1]);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|v| (v.center_mm[0] - pt_mm[0]).hypot(v.center_mm[1] - pt_mm[1]) < 45.0)
+        .map(|v| SheetDragTarget::View(v.name.clone()))
+}
+
+/// Snaps a 2D sheet cursor position (mm) to the nearest projected HLR endpoint or automatic
+/// centerline center within `snap_tol_mm`.
+pub fn snap_sheet_to_hlr_or_centerline(
+    pt_mm: [f64; 2],
+    drw: &DrawingOutput,
+    snap_tol_mm: f64,
+) -> Option<[f64; 2]> {
+    let mut best_d = snap_tol_mm;
+    let mut best_pt: Option<[f64; 2]> = None;
+
+    for cl in &drw.centerlines {
+        let d = (cl.cx_mm - pt_mm[0]).hypot(cl.cy_mm - pt_mm[1]);
+        if d < best_d {
+            best_d = d;
+            best_pt = Some([cl.cx_mm, cl.cy_mm]);
+        }
+    }
+    for v in &drw.views {
+        let cx = 0.5 * (v.hlr.min_x + v.hlr.max_x);
+        let cy = 0.5 * (v.hlr.min_y + v.hlr.max_y);
+        for seg in &v.hlr.visible {
+            for (vx, vy) in [(seg[0], seg[1]), (seg[2], seg[3])] {
+                let sx = v.center_mm[0] + (vx as f64 - cx) * v.scale;
+                let sy = v.center_mm[1] - (vy as f64 - cy) * v.scale;
+                let d = (sx - pt_mm[0]).hypot(sy - pt_mm[1]);
+                if d < best_d {
+                    best_d = d;
+                    best_pt = Some([sx, sy]);
+                }
+            }
+        }
+    }
+    best_pt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hainbuch_core::PartDocument;
+
+    #[test]
+    fn wyiswyg_sheet_hit_test_and_hlr_snap_work_accurately() {
+        let doc = PartDocument::sample_hainbuch_flange();
+        let out = doc.rebuild(0.35);
+        let solid = out.solid.as_ref().expect("sample flange solid");
+        let mut cfg = DrawingDocument::default();
+        cfg.manual_dimensions.push(ManualDimension {
+            id: 7,
+            kind: ManualDimensionKind::Linear,
+            x1_mm: 50.0,
+            y1_mm: 50.0,
+            x2_mm: 90.0,
+            y2_mm: 50.0,
+            text_x_mm: 70.0,
+            text_y_mm: 44.0,
+            value_text: "40.0".into(),
+            tolerance_fit: String::new(),
+            tnp_face_key: None,
+            associative: None,
+            orphaned: false,
+        });
+        cfg.datum_tags.push(DatumTag {
+            letter: "A".into(),
+            x_mm: 140.0,
+            y_mm: 75.0,
+        });
+        cfg.weld_symbols.push(WeldSymbolCallout {
+            kind: WeldSymbolKind::Fillet,
+            size_mm: 4.0,
+            size_prefix: "a".into(),
+            length_mm: None,
+            all_around: true,
+            field_weld: false,
+            other_side: false,
+            process_iso4063: "135".into(),
+            arrow_x_mm: 180.0,
+            arrow_y_mm: 90.0,
+            ref_x_mm: 195.0,
+            ref_y_mm: 80.0,
+        });
+        let drw = generate_drawing(
+            &doc,
+            solid,
+            &out.mesh,
+            &out.mass_props,
+            out.mass_grams,
+            &cfg,
+        );
+
+        assert_eq!(
+            hit_test_sheet_target([71.0, 45.0], &cfg, &drw),
+            Some(SheetDragTarget::DimensionText(7))
+        );
+        assert_eq!(
+            hit_test_sheet_target([141.0, 74.0], &cfg, &drw),
+            Some(SheetDragTarget::Datum(0))
+        );
+        assert_eq!(
+            hit_test_sheet_target([196.0, 81.0], &cfg, &drw),
+            Some(SheetDragTarget::Weld(0))
+        );
+        // Verify HLR/centerline snap finds exact vertex/center near first centerline
+        if let Some(cl0) = drw.centerlines.first() {
+            let snapped =
+                snap_sheet_to_hlr_or_centerline([cl0.cx_mm + 1.2, cl0.cy_mm - 0.8], &drw, 5.0)
+                    .expect("snap to centerline");
+            assert!((snapped[0] - cl0.cx_mm).hypot(snapped[1] - cl0.cy_mm) < 1e-6);
+        }
+    }
 }

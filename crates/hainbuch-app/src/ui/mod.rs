@@ -70,6 +70,7 @@ pub struct PanelVisibility {
     pub show_task_pane: bool,
     pub active_task_tab: TaskPaneTab,
     pub mouse_gestures_enabled: bool,
+    pub show_3d_pmi: bool,
     pub unit_system: UnitSystem,
     pub ui_lang: UiLanguage,
 }
@@ -84,6 +85,7 @@ impl Default for PanelVisibility {
             show_task_pane: false,
             active_task_tab: TaskPaneTab::DesignLibrary,
             mouse_gestures_enabled: true,
+            show_3d_pmi: true,
             unit_system: UnitSystem::Mm,
             ui_lang: UiLanguage::De,
         }
