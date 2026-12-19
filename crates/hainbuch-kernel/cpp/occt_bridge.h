@@ -165,6 +165,12 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     rust::Slice<const uint32_t> edge_ids,
     double radius);
 
+std::unique_ptr<ShapeHandle> apply_variable_fillet(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double radius_start,
+    double radius_end);
+
 std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
@@ -180,6 +186,13 @@ std::unique_ptr<ShapeHandle> apply_shell(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> remove_face_ids,
     double thickness);
+
+std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> remove_face_ids,
+    double default_thickness,
+    rust::Slice<const uint32_t> override_face_ids,
+    rust::Slice<const double> override_thicknesses);
 
 std::unique_ptr<ShapeHandle> thicken_face_shape(
     const ShapeHandle& shape,

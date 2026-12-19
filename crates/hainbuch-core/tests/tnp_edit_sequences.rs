@@ -73,6 +73,7 @@ fn tnp_seq1_fillet_survives_dramatic_3x_resize_and_height_change() {
             edge_ids: vec![999],
             edge_signatures: vec![],
             radius_mm: 2.5,
+            radius_end_mm: None,
         },
     );
     doc.bind_tnp_edges(fil_id, vec![target_edge_key]);
@@ -268,6 +269,7 @@ fn tnp_seq3_shell_and_move_face_survive_suppress_and_incremental_cache() {
             remove_face_ids: vec![999],
             face_signatures: vec![],
             thickness_mm: 3.0,
+            face_thickness_overrides: vec![],
         },
     );
     doc.bind_tnp_faces(shell_id, vec![top_key]);
@@ -737,6 +739,7 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
             edge_ids: vec![side_edge_id],
             edge_signatures: vec![],
             radius_mm: 4.0,
+            radius_end_mm: None,
         },
     );
     doc.auto_bind_tnp_for_feature(fil_id, &out_h.tnp_registry);
@@ -760,6 +763,7 @@ fn tnp_seq7_configuration_switch_preserves_tnp_shell_and_fillet() {
             remove_face_ids: vec![top_fid],
             face_signatures: vec![],
             thickness_mm: 2.0,
+            face_thickness_overrides: vec![],
         },
     );
     doc.auto_bind_tnp_for_feature(shell_id, &out_f.tnp_registry);

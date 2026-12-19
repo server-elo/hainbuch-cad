@@ -1437,11 +1437,33 @@ fn draw_feature_kind_editor(
             edge_ids,
             edge_signatures,
             radius_mm,
+            radius_end_mm,
         } => {
             ui.horizontal(|ui| {
-                ui.label(t("Radius R:", "Radius R:"));
+                ui.label(t("Radius R1:", "Radius R1:"));
                 changed |= drag_length_mm(ui, radius_mm, 0.1, 0.1..=25.0).changed();
             });
+            let mut is_variable = radius_end_mm.is_some();
+            if ui
+                .checkbox(
+                    &mut is_variable,
+                    t("Variabler Radius (R1 -> R2)", "Variable Radius (R1 -> R2)"),
+                )
+                .changed()
+            {
+                *radius_end_mm = if is_variable {
+                    Some((*radius_mm * 1.5).min(25.0))
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            if let Some(r2) = radius_end_mm.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label(t("Endradius R2:", "End Radius R2:"));
+                    changed |= drag_length_mm(ui, r2, 0.1, 0.1..=25.0).changed();
+                });
+            }
             if draw_edge_selection_box(ui, edge_ids, selected_edges) {
                 edge_signatures.clear();
                 changed = true;
@@ -1484,6 +1506,7 @@ fn draw_feature_kind_editor(
             remove_face_ids,
             face_signatures,
             thickness_mm,
+            face_thickness_overrides,
         } => {
             ui.horizontal(|ui| {
                 ui.label(t("Wandstaerke:", "Wall Thickness:"));
@@ -1508,6 +1531,47 @@ fn draw_feature_kind_editor(
                 *remove_face_ids = selected_faces.to_vec();
                 face_signatures.clear();
                 changed = true;
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(t(
+                    "Multi-Wandstaerke (Flaechen-Overrides):",
+                    "Multi-Thickness Overrides:",
+                ))
+                .small()
+                .strong(),
+            );
+            let mut remove_idx: Option<usize> = None;
+            for (idx, (ov_fid, ov_thk)) in face_thickness_overrides.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("F#{ov_fid}:"));
+                    changed |= drag_length_mm(ui, ov_thk, 0.2, 0.5..=25.0).changed();
+                    if ui.small_button("X").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                face_thickness_overrides.remove(idx);
+                changed = true;
+            }
+            if !selected_faces.is_empty()
+                && ui
+                    .small_button(t(
+                        "+ Markierte Flaeche als Override",
+                        "+ Add Selected Face Override",
+                    ))
+                    .clicked()
+            {
+                let default_ov = (*thickness_mm * 2.0).clamp(0.5, 25.0);
+                for &fid in selected_faces {
+                    if !remove_face_ids.contains(&fid)
+                        && !face_thickness_overrides.iter().any(|(f, _)| *f == fid)
+                    {
+                        face_thickness_overrides.push((fid, default_ov));
+                        changed = true;
+                    }
+                }
             }
         }
         FeatureKind::LoftConic {

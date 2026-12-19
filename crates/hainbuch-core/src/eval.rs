@@ -1099,8 +1099,10 @@ impl EvalState {
                 edge_ids,
                 edge_signatures,
                 radius_mm,
+                radius_end_mm,
             } => {
-                if !valid_pos(*radius_mm, 0.0) {
+                let end_invalid = radius_end_mm.is_some_and(|r2| !valid_pos(r2, 0.0));
+                if !valid_pos(*radius_mm, 0.0) || end_invalid {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
@@ -1141,11 +1143,13 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let fillet_res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .fillet(&target_ids, *radius_mm);
+                    let base = self.current_solid.as_ref().unwrap();
+                    let fillet_res = match *radius_end_mm {
+                        Some(r2) if (r2 - *radius_mm).abs() > 1e-6 => {
+                            base.variable_fillet(&target_ids, *radius_mm, r2)
+                        }
+                        _ => base.fillet(&target_ids, *radius_mm),
+                    };
                     match fillet_res {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => self
@@ -1229,8 +1233,12 @@ impl EvalState {
                 remove_face_ids,
                 face_signatures,
                 thickness_mm,
+                face_thickness_overrides,
             } => {
-                if !valid_pos(*thickness_mm, 0.0) {
+                let ov_invalid = face_thickness_overrides
+                    .iter()
+                    .any(|&(_, t)| !valid_pos(t, 0.0));
+                if !valid_pos(*thickness_mm, 0.0) || ov_invalid {
                     self.diagnostics.push(FeatureDiagnostic::error(
                         feat.id,
                         DiagCode::InvalidParameter,
@@ -1280,11 +1288,16 @@ impl EvalState {
                         }
                         res.ids
                     };
-                    let shell_res = self
-                        .current_solid
-                        .as_ref()
-                        .unwrap()
-                        .shell(&target_ids, *thickness_mm);
+                    let base = self.current_solid.as_ref().unwrap();
+                    let shell_res = if face_thickness_overrides.is_empty() {
+                        base.shell(&target_ids, *thickness_mm)
+                    } else {
+                        base.multi_thickness_shell(
+                            &target_ids,
+                            *thickness_mm,
+                            face_thickness_overrides,
+                        )
+                    };
                     match shell_res {
                         Ok(res) => self.set_solid(Some(res)),
                         Err(e) => self

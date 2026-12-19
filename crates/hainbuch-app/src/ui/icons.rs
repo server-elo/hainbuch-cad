@@ -3229,6 +3229,7 @@ mod tests {
                 edge_ids: vec![],
                 edge_signatures: vec![],
                 radius_mm: 2.0,
+                radius_end_mm: None,
             },
             FeatureKind::Chamfer {
                 edge_ids: vec![],
@@ -3239,6 +3240,7 @@ mod tests {
                 remove_face_ids: vec![],
                 face_signatures: vec![],
                 thickness_mm: 2.0,
+                face_thickness_overrides: vec![],
             },
             FeatureKind::LoftConic {
                 plane,

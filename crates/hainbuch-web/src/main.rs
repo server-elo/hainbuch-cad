@@ -550,6 +550,7 @@ fn sample_hainbuch_bracket() -> PartDocument {
             edge_ids: Vec::new(),
             edge_signatures: vec![sig(60.0), sig(-60.0)],
             radius_mm: 5.0,
+            radius_end_mm: None,
         },
     );
 

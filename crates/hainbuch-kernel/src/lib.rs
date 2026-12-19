@@ -418,6 +418,13 @@ mod ffi {
             radius: f64,
         ) -> Result<UniquePtr<ShapeHandle>>;
 
+        fn apply_variable_fillet(
+            shape: &ShapeHandle,
+            edge_ids: &[u32],
+            radius_start: f64,
+            radius_end: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
         fn apply_chamfer(
             shape: &ShapeHandle,
             edge_ids: &[u32],
@@ -435,6 +442,14 @@ mod ffi {
             shape: &ShapeHandle,
             remove_face_ids: &[u32],
             thickness: f64,
+        ) -> Result<UniquePtr<ShapeHandle>>;
+
+        fn apply_multi_thickness_shell(
+            shape: &ShapeHandle,
+            remove_face_ids: &[u32],
+            default_thickness: f64,
+            override_face_ids: &[u32],
+            override_thicknesses: &[f64],
         ) -> Result<UniquePtr<ShapeHandle>>;
 
         fn thicken_face_shape(
@@ -1611,6 +1626,19 @@ impl BrepSolid {
         })
     }
 
+    /// Applies a variable-radius fillet (`radius_start -> radius_end`) along each selected edge
+    /// via `BRepFilletAPI_MakeFillet::Add(r1, r2, edge)` with full OCCT history tracking.
+    pub fn variable_fillet(
+        &self,
+        edge_ids: &[u32],
+        radius_start: f64,
+        radius_end: f64,
+    ) -> Result<Self, KernelError> {
+        Ok(Self {
+            inner: ffi::apply_variable_fillet(&self.inner, edge_ids, radius_start, radius_end)?,
+        })
+    }
+
     pub fn chamfer(&self, edge_ids: &[u32], distance: f64) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::apply_chamfer(&self.inner, edge_ids, distance)?,
@@ -1620,6 +1648,31 @@ impl BrepSolid {
     pub fn shell(&self, remove_face_ids: &[u32], thickness: f64) -> Result<Self, KernelError> {
         Ok(Self {
             inner: ffi::apply_shell(&self.inner, remove_face_ids, thickness)?,
+        })
+    }
+
+    /// Applies a multi-thickness shell removing `remove_face_ids`, using `default_thickness` on
+    /// standard walls and per-face thickness overrides `(face_id, thickness_mm)` via OCCT
+    /// `BRepOffset_MakeOffset::SetOffsetOnFace` with full OCCT history tracking.
+    pub fn multi_thickness_shell(
+        &self,
+        remove_face_ids: &[u32],
+        default_thickness: f64,
+        face_overrides: &[(u32, f64)],
+    ) -> Result<Self, KernelError> {
+        if face_overrides.is_empty() {
+            return self.shell(remove_face_ids, default_thickness);
+        }
+        let ov_ids: Vec<u32> = face_overrides.iter().map(|&(fid, _)| fid).collect();
+        let ov_thk: Vec<f64> = face_overrides.iter().map(|&(_, t)| t).collect();
+        Ok(Self {
+            inner: ffi::apply_multi_thickness_shell(
+                &self.inner,
+                remove_face_ids,
+                default_thickness,
+                &ov_ids,
+                &ov_thk,
+            )?,
         })
     }
 
@@ -6457,6 +6510,75 @@ mod tests {
                 .expect("thickness > 500")
                 .code,
             KernelErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn variable_radius_fillet_builds_valid_tapered_blend_with_history() {
+        let bx = BrepSolid::make_box([60.0, 30.0, 40.0], [0.0, 0.0, 0.0]).unwrap();
+        let v_box = bx.mass_properties().volume_mm3;
+        let mesh = bx.tessellate(0.5, 0.3);
+        // Pick a long 60 mm edge along X
+        let long_eid = mesh
+            .edges
+            .iter()
+            .find(|e| (e.length_mm - 60.0).abs() < 0.5)
+            .expect("60 mm edge")
+            .id;
+
+        let f_const_lo = bx.fillet(&[long_eid], 2.0).unwrap();
+        let f_const_hi = bx.fillet(&[long_eid], 8.0).unwrap();
+        let f_var = bx.variable_fillet(&[long_eid], 2.0, 8.0).unwrap();
+
+        let v_lo = f_const_lo.mass_properties().volume_mm3;
+        let v_hi = f_const_hi.mass_properties().volume_mm3;
+        let v_var = f_var.mass_properties().volume_mm3;
+
+        assert!(f_var.validate_geometry_report().is_valid);
+        assert!(
+            v_var < v_lo && v_var > v_hi && v_var < v_box,
+            "Variable fillet volume ({v_var:.1}) must sit strictly between R=8 ({v_hi:.1}) and R=2 ({v_lo:.1})"
+        );
+        assert!(
+            !f_var.operation_history().entries.is_empty(),
+            "Variable fillet must record OCCT BRepTools_History"
+        );
+    }
+
+    #[test]
+    fn multi_thickness_shell_builds_thicker_floor_with_exact_volume_delta() {
+        // 60 x 40 x 50 mm box; remove TopY (+Y) face, default side wall = 2.0 mm, bottom floor = 6.0 mm
+        let bx = BrepSolid::make_box([60.0, 40.0, 50.0], [0.0, 0.0, 0.0]).unwrap();
+        let mesh = bx.tessellate(0.5, 0.3);
+        let top_fid = mesh
+            .faces
+            .iter()
+            .find(|f| f.normal[1] > 0.9)
+            .expect("top face")
+            .id;
+        let bot_fid = mesh
+            .faces
+            .iter()
+            .find(|f| f.normal[1] < -0.9)
+            .expect("bottom face")
+            .id;
+
+        let uniform = bx.shell(&[top_fid], 2.0).unwrap();
+        let multi = bx
+            .multi_thickness_shell(&[top_fid], 2.0, &[(bot_fid, 6.0)])
+            .unwrap();
+
+        assert!(multi.validate_geometry_report().is_valid);
+        // Cavity shrinks in height by (6.0 - 2.0) = 4.0 mm over inner footprint (60 - 4) x (50 - 4) = 56 x 46 = 2576 mm^2
+        // Expected extra material volume = 4.0 * 2576 = 10,304 mm^3!
+        let extra_vol = multi.mass_properties().volume_mm3 - uniform.mass_properties().volume_mm3;
+        assert!(
+            (extra_vol - 10_304.0).abs() < 25.0,
+            "Multi-thickness floor should add ~10,304 mm^3, got {extra_vol:.1} mm^3"
+        );
+        assert!(
+            !multi.operation_history().entries.is_empty(),
+            "Multi-thickness shell must record OCCT BRepTools_History"
         );
     }
 }

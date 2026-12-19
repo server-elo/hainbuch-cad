@@ -216,6 +216,7 @@ fn bench03_thin_walled_enclosure_shell_and_vertical_fillets() {
             edge_ids: vert_edges,
             edge_signatures: vec![],
             radius_mm: 6.0,
+            radius_end_mm: None,
         },
     );
     doc.auto_bind_tnp_for_feature(fil_id, &out1.tnp_registry);
@@ -238,6 +239,7 @@ fn bench03_thin_walled_enclosure_shell_and_vertical_fillets() {
             remove_face_ids: vec![top_fid],
             face_signatures: vec![],
             thickness_mm: 3.0,
+            face_thickness_overrides: vec![],
         },
     );
     doc.auto_bind_tnp_for_feature(sh_id, &out2.tnp_registry);
@@ -777,4 +779,98 @@ fn bench15_verifier_rejects_out_of_spec_part_and_reports_remediation() {
 
     // Sanity check unused FemConfig/FemStatus import check
     let _ = (FemConfig::default(), FemStatus::Valid);
+}
+
+/// Benchmark 16 (v6.3.0): Multi-Thickness Shell + Variable-Radius Fillet (R1 -> R2) + STEP Round-Trip.
+#[test]
+fn bench16_variable_radius_fillet_and_multi_thickness_shell_step_roundtrip() {
+    let mut doc = PartDocument::empty("Bench_VarFillet_MultiShell");
+    doc.material = MaterialKind::Aluminum6061;
+    let mut sk = Sketch2D::new();
+    sk.add_rectangle(-40.0, -30.0, 80.0, 60.0, false);
+    let sk_id = doc.push_feature(
+        "Footprint",
+        FeatureKind::Sketch {
+            plane: PlaneRef::new(BasePlane::Top, 0.0),
+            plane_feature_id: None,
+            sketch: sk,
+        },
+    );
+    let ext_id = doc.push_feature(
+        "HousingBlock",
+        FeatureKind::ExtrudeBoss {
+            sketch_id: sk_id,
+            depth_mm: 40.0,
+            symmetric: false,
+            reverse: false,
+        },
+    );
+    let out1 = doc.rebuild(0.3);
+    assert!(!out1.has_errors(), "{:?}", out1.diagnostics);
+
+    let top_fid = out1
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapTop)
+        .map(|(&fid, _)| fid)
+        .expect("CapTop");
+    let bot_fid = out1
+        .tnp_registry
+        .face_id_to_key
+        .iter()
+        .find(|(_, k)| k.feature_id == ext_id && k.role == TnpRole::CapBottom)
+        .map(|(&fid, _)| fid)
+        .expect("CapBottom");
+
+    // 1. Multi-Thickness Shell: 6.0 mm walls + 10.0 mm reinforced floor on CapBottom
+    let sh_id = doc.push_feature(
+        "MultiThicknessShell",
+        FeatureKind::Shell {
+            remove_face_ids: vec![top_fid],
+            face_signatures: vec![],
+            thickness_mm: 6.0,
+            face_thickness_overrides: vec![(bot_fid, 10.0)],
+        },
+    );
+    doc.auto_bind_tnp_for_feature(sh_id, &out1.tnp_registry);
+
+    // 2. Apply Variable-Radius Fillet (R1=1.5 -> R2=4.5 mm) along an exterior vertical edge
+    let out2 = doc.rebuild(0.3);
+    assert!(!out2.has_errors(), "{:?}", out2.diagnostics);
+    let mut vert_edges: Vec<u32> = out2
+        .tnp_registry
+        .edge_id_to_key
+        .iter()
+        .filter(|(_, ek)| {
+            ek.face_a.feature_id == ext_id
+                && ek.face_b.feature_id == ext_id
+                && ek.face_a.role == TnpRole::Side
+                && ek.face_b.role == TnpRole::Side
+        })
+        .map(|(&eid, _)| eid)
+        .collect();
+    vert_edges.sort_unstable();
+    let v_edge = vert_edges[0];
+    let vf_id = doc.push_feature(
+        "VarFillet_1_5_to_4_5",
+        FeatureKind::Fillet {
+            edge_ids: vec![v_edge],
+            edge_signatures: vec![],
+            radius_mm: 1.5,
+            radius_end_mm: Some(4.5),
+        },
+    );
+    doc.auto_bind_tnp_for_feature(vf_id, &out2.tnp_registry);
+
+    let spec = EngineeringSpec {
+        min_volume_mm3: Some(80_000.0),
+        max_volume_mm3: Some(150_000.0),
+        expected_bbox_size_mm: Some([80.0, 40.0, 60.0]),
+        bbox_tolerance_mm: 0.5,
+        verify_step_roundtrip: true,
+        ..EngineeringSpec::default()
+    };
+    let rep = verify_part_engineering(&doc, &spec, 0.3);
+    assert_eq!(rep.verdict, CheckStatus::Pass, "{:?}", rep.checks);
 }

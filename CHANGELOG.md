@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v6.3.0] - 2026-12-19
+
+### Added
+- **Stage 1 Industrial B-Rep — Variable-Radius Fillets (`R1 -> R2`) & Multi-Thickness Shell:**
+  - **OpenCASCADE Kernel (`occt_bridge.cpp`, `hainbuch-kernel`):** Added `BrepSolid::variable_fillet` (`BRepFilletAPI_MakeFillet::Add(r1, r2, edge)`) and `BrepSolid::multi_thickness_shell` (`BRepOffset_MakeOffset::Initialize` + `AddFace` + `SetOffsetOnFace`) with full OCCT `BRepTools_History` recording and strict input validation.
+  - **Parametric Core (`document.rs`, `eval.rs`):** Extended `FeatureKind::Fillet` with backwards-compatible `radius_end_mm: Option<f64>` and `FeatureKind::Shell` with `face_thickness_overrides: Vec<(u32, f64)>`.
+  - **Desktop UI (`property_manager.rs`):** Added Variable Radius (`R1 -> R2`) toggle & bidirectional unit input on `Fillet`, and interactive per-face Multi-Thickness override controls on `Shell`.
+  - **MCP (`mcp.rs`, `session.rs`):** Exposed `radius_end_mm` on `fillet` and `face_thickness_overrides` on `shell` in `cad_add_feature` & `cad_edit_feature`.
+  - **Verification (`engineering_benchmarks.rs`):** Added `bench16_variable_radius_fillet_and_multi_thickness_shell_step_roundtrip` plus kernel & MCP tests.
+
+---
+
 ## [v6.2.1] - 2026-12-19
 
 ### Fixed

@@ -368,6 +368,7 @@ impl PendingFeatureCmd {
                     edge_ids: selected_edges.to_vec(),
                     edge_signatures: Vec::new(),
                     radius_mm: 1.5,
+                    radius_end_mm: None,
                 },
             ),
             PendingFeatureType::Chamfer => (
@@ -394,6 +395,7 @@ impl PendingFeatureCmd {
                     remove_face_ids: selected_faces.to_vec(),
                     face_signatures: Vec::new(),
                     thickness_mm: 3.0,
+                    face_thickness_overrides: vec![],
                 },
             ),
             PendingFeatureType::LoftConic => (

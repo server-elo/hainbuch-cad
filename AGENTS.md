@@ -1,6 +1,6 @@
 # AGENTS.md — Hainbuch CAD Engineering & AI-Agent Handbook
 
-Hainbuch CAD (v6.2.1) is a native **Rust + C++ OpenCASCADE** parametric 3D mechanical CAD system with a desktop GUI (`hainbuch-app`), an offline web CAD server (`hainbuch-web`), and a first-class AI-agent automation layer (`hainbuch-agent`: **`hainbuch-mcp`** + **`hainbuch-cli`**).
+Hainbuch CAD (v6.3.0) is a native **Rust + C++ OpenCASCADE** parametric 3D mechanical CAD system with a desktop GUI (`hainbuch-app`), an offline web CAD server (`hainbuch-web`), and a first-class AI-agent automation layer (`hainbuch-agent`: **`hainbuch-mcp`** + **`hainbuch-cli`**).
 
 ## Workspace Layout
 

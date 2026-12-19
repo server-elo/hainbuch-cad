@@ -722,6 +722,7 @@ mod tests {
                 edge_ids: vec![1],
                 edge_signatures: Vec::new(),
                 radius_mm: 1.0,
+                radius_end_mm: None,
             },
         );
 

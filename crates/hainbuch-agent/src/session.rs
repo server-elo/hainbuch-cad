@@ -2252,10 +2252,12 @@ impl AgentSession {
                     .get("radius_mm")
                     .and_then(|v| v.as_f64())
                     .ok_or("fillet requires 'radius_mm'")?;
+                let radius_end_mm = args.get("radius_end_mm").and_then(|v| v.as_f64());
                 Ok(FeatureKind::Fillet {
                     edge_ids,
                     edge_signatures,
                     radius_mm,
+                    radius_end_mm,
                 })
             }
             "chamfer" => {
@@ -2302,10 +2304,30 @@ impl AgentSession {
                     .get("thickness_mm")
                     .and_then(|v| v.as_f64())
                     .ok_or("shell requires 'thickness_mm'")?;
+                let mut face_thickness_overrides = Vec::new();
+                if let Some(arr) = args
+                    .get("face_thickness_overrides")
+                    .and_then(|v| v.as_array())
+                {
+                    for item in arr {
+                        let fid = item
+                            .get("face_id")
+                            .and_then(|v| v.as_u64())
+                            .ok_or("face_thickness_overrides item requires integer 'face_id'")?;
+                        let fid_u32 = u32::try_from(fid)
+                            .map_err(|_| "face_thickness_overrides face_id out of u32 range")?;
+                        let thk = item
+                            .get("thickness_mm")
+                            .and_then(|v| v.as_f64())
+                            .ok_or("face_thickness_overrides item requires number 'thickness_mm'")?;
+                        face_thickness_overrides.push((fid_u32, thk));
+                    }
+                }
                 Ok(FeatureKind::Shell {
                     remove_face_ids,
                     face_signatures,
                     thickness_mm,
+                    face_thickness_overrides,
                 })
             }
             "loft_conic" => Ok(FeatureKind::LoftConic {
@@ -7122,6 +7144,9 @@ fn apply_edit_field(kind: &mut FeatureKind, field: &str, val: &Value) -> Result<
             *count = c;
         }
         (FeatureKind::Fillet { radius_mm, .. }, "radius_mm") => *radius_mm = as_f64()?,
+        (FeatureKind::Fillet { radius_end_mm, .. }, "radius_end_mm") => {
+            *radius_end_mm = if val.is_null() { None } else { Some(as_f64()?) };
+        }
         (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => *distance_mm = as_f64()?,
         (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm") => *dist1_mm = as_f64()?,
         (FeatureKind::AsymmetricChamfer { dist2_mm, .. }, "dist2_mm") => *dist2_mm = as_f64()?,
@@ -8004,5 +8029,80 @@ mod tests {
         assert!(!ver.is_error, "{}", ver.payload);
         assert_eq!(ver.payload["verdict"], "PASS", "{}", ver.payload);
         assert_eq!(ver.payload["failed_count"], 0);
+    }
+
+    #[test]
+    fn mcp_variable_radius_fillet_and_multi_thickness_shell() {
+        let mut sess = AgentSession::new_empty("McpVarFilletShell");
+        let sk = sess.call_tool(
+            "cad_add_sketch",
+            &json!({
+                "name": "Rect",
+                "plane": "top",
+                "entities": [
+                    { "type": "rectangle", "x": -30.0, "y": -20.0, "width": 60.0, "height": 40.0 }
+                ]
+            }),
+        );
+        assert!(!sk.is_error, "{}", sk.payload);
+        let sk_id = sk.payload["feature_id"].as_u64().unwrap();
+        let ext = sess.call_tool(
+            "cad_add_feature",
+            &json!({ "type": "extrude_boss", "sketch_id": sk_id, "depth_mm": 30.0 }),
+        );
+        assert!(!ext.is_error, "{}", ext.payload);
+
+        // Inspect edges & pick a 30 mm vertical edge
+        let topo_e = sess.call_tool("cad_inspect_topology", &json!({ "kind": "edges" }));
+        let vert_eid = topo_e.payload["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| (e["length_mm"].as_f64().unwrap_or(0.0) - 30.0).abs() < 0.5)
+            .expect("30 mm vertical edge")["id"]
+            .as_u64()
+            .unwrap();
+
+        let vf = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "fillet",
+                "name": "VarFillet",
+                "edge_ids": [vert_eid],
+                "radius_mm": 2.5,
+                "radius_end_mm": 6.0
+            }),
+        );
+        assert!(!vf.is_error, "{}", vf.payload);
+
+        let topo_f = sess.call_tool(
+            "cad_inspect_topology",
+            &json!({ "kind": "faces", "planar_only": true }),
+        );
+        let faces = topo_f.payload["faces"].as_array().unwrap();
+        let top_fid = faces
+            .iter()
+            .find(|f| f["normal"][1].as_f64().unwrap_or(0.0) > 0.9)
+            .expect("top face")["id"]
+            .as_u64()
+            .unwrap();
+        let bot_fid = faces
+            .iter()
+            .find(|f| f["normal"][1].as_f64().unwrap_or(0.0) < -0.9)
+            .expect("bottom face")["id"]
+            .as_u64()
+            .unwrap();
+
+        let ms = sess.call_tool(
+            "cad_add_feature",
+            &json!({
+                "type": "shell",
+                "name": "MultiShell",
+                "remove_face_ids": [top_fid],
+                "thickness_mm": 2.0,
+                "face_thickness_overrides": [{ "face_id": bot_fid, "thickness_mm": 5.0 }]
+            }),
+        );
+        assert!(!ms.is_error, "{}", ms.payload);
     }
 }

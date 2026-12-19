@@ -82,6 +82,7 @@ fn analytical_slot_and_topological_edge_naming_survive_edit() {
             edge_ids: vec![slot_edge.id],
             edge_signatures: vec![sig],
             radius_mm: 1.5,
+            radius_end_mm: None,
         },
     );
 
@@ -427,6 +428,7 @@ fn ambiguous_edge_reference_reports_error() {
                 ..Default::default()
             }],
             radius_mm: 2.0,
+            radius_end_mm: None,
         },
     );
     let out = doc.rebuild(0.2);
@@ -479,6 +481,7 @@ fn corner_fillet_follows_upstream_resize() {
             edge_ids: vec![edge.id],
             edge_signatures: vec![sig],
             radius_mm: 3.0,
+            radius_end_mm: None,
         },
     );
     let out1 = doc.rebuild(0.2);
@@ -1036,6 +1039,7 @@ fn dag_enforces_body_history_move_and_suppression_cascade() {
             edge_ids: Vec::new(),
             edge_signatures: Vec::new(),
             radius_mm: 1.5,
+            radius_end_mm: None,
         },
     );
 
@@ -1590,6 +1594,7 @@ fn nan_inf_negative_and_empty_shell_rejected_with_invalid_parameter_diag() {
             remove_face_ids: vec![],
             face_signatures: vec![],
             thickness_mm: 2.0,
+            face_thickness_overrides: vec![],
         },
     );
     let f_big_pattern = doc.push_feature(
@@ -1894,6 +1899,7 @@ fn unsuppress_blocked_when_parent_or_base_body_suppressed() {
             edge_ids: Vec::new(),
             edge_signatures: Vec::new(),
             radius_mm: 2.0,
+            radius_end_mm: None,
         },
     );
 
@@ -2343,6 +2349,7 @@ fn tnp_max_score_cutoff_routes_deleted_topology_to_missing() {
             edge_ids: vec![999],
             edge_signatures: vec![distant_edge_sig],
             radius_mm: 2.0,
+            radius_end_mm: None,
         },
     );
     let out = doc.rebuild(0.2);

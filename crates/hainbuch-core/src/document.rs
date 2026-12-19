@@ -73,6 +73,9 @@ pub enum FeatureKind {
         #[serde(default)]
         edge_signatures: Vec<EdgeSignature>,
         radius_mm: f64,
+        /// Optional end radius for variable-radius fillets (`radius_mm` -> `radius_end_mm`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius_end_mm: Option<f64>,
     },
     Chamfer {
         edge_ids: Vec<u32>,
@@ -85,6 +88,9 @@ pub enum FeatureKind {
         #[serde(default)]
         face_signatures: Vec<FaceSignature>,
         thickness_mm: f64,
+        /// Optional per-face wall thickness overrides `(face_id, thickness_mm)` for Multi-Thickness Shell.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_thickness_overrides: Vec<(u32, f64)>,
     },
     LoftConic {
         plane: PlaneRef,
@@ -1013,6 +1019,7 @@ impl PartDocument {
                 edge_ids: Vec::new(),
                 edge_signatures: Vec::new(),
                 radius_mm: 1.0,
+                radius_end_mm: None,
             },
         );
 
@@ -1814,6 +1821,7 @@ pub(crate) fn apply_feature_field(kind: &mut FeatureKind, field: &str, val: f64)
         (FeatureKind::ExtrudeBoss { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::ExtrudeCut { depth_mm, .. }, "depth_mm") => *depth_mm = val,
         (FeatureKind::Fillet { radius_mm, .. }, "radius_mm") => *radius_mm = val,
+        (FeatureKind::Fillet { radius_end_mm, .. }, "radius_end_mm") => *radius_end_mm = Some(val),
         (FeatureKind::Chamfer { distance_mm, .. }, "distance_mm") => *distance_mm = val,
         (FeatureKind::AsymmetricChamfer { dist1_mm, .. }, "dist1_mm" | "distance_1_mm") => {
             *dist1_mm = val

@@ -2059,6 +2059,108 @@ std::unique_ptr<ShapeHandle> apply_fillet(
     }
 }
 
+std::unique_ptr<ShapeHandle> apply_variable_fillet(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> edge_ids,
+    double radius_start,
+    double radius_end) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|VariableFillet: Quellgeometrie ist leer");
+    }
+    if (!is_valid_pos(radius_start, 1e-5) || !is_valid_pos(radius_end, 1e-5)) {
+        throw std::runtime_error("E_INVALID_INPUT|VariableFillet radii must be finite and > 0");
+    }
+    if (edge_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|VariableFillet requires at least one explicitly selected edge");
+    }
+    try {
+        TopTools_IndexedMapOfShape edge_map;
+        TopExp::MapShapes(shape.shape, TopAbs_EDGE, edge_map);
+        if (edge_map.IsEmpty()) {
+            throw std::runtime_error("E_INVALID_INPUT|No edges available for variable fillet");
+        }
+        TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+        TopExp::MapShapesAndAncestors(shape.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+
+        auto is_sharp_edge = [&](const TopoDS_Edge& edge) -> bool {
+            if (BRep_Tool::Degenerated(edge)) return false;
+            if (!edge_faces.Contains(edge)) return false;
+            const TopTools_ListOfShape& flist = edge_faces.FindFromKey(edge);
+            if (flist.Extent() < 2) return false;
+            const TopoDS_Face& f1 = TopoDS::Face(flist.First());
+            const TopoDS_Face& f2 = TopoDS::Face(flist.Last());
+            return !f1.IsSame(f2);
+        };
+
+        BRepFilletAPI_MakeFillet mk(shape.shape);
+        int added = 0;
+        const uint32_t n_edges = safe_map_extent(edge_map);
+        for (uint32_t eid : edge_ids) {
+            if (eid >= 1 && eid <= n_edges) {
+                const TopoDS_Edge& edge = TopoDS::Edge(edge_map(static_cast<int>(eid)));
+                if (is_sharp_edge(edge)) {
+                    if (std::abs(radius_start - radius_end) < 1e-6) {
+                        mk.Add(radius_start, edge);
+                    } else {
+                        mk.Add(radius_start, radius_end, edge);
+                    }
+                    added++;
+                }
+            }
+        }
+        if (added == 0) {
+            throw std::runtime_error("E_INVALID_INPUT|No valid sharp edges found for variable fillet");
+        }
+        mk.Build();
+        if (!mk.IsDone()) {
+            throw std::runtime_error("E_OPERATION_FAILED|OCCT VariableFillet could not be built (radii may be too large for selected edges)");
+        }
+        auto res = finalize_solid(mk.Shape(), "VariableFillet");
+        {
+            TopTools_IndexedMapOfShape in_faces;
+            TopExp::MapShapes(shape.shape, TopAbs_FACE, in_faces);
+            TopTools_IndexedMapOfShape out_faces;
+            TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+            for (int fi = 1; fi <= in_faces.Extent(); ++fi) {
+                const TopoDS_Shape& f = in_faces(fi);
+                if (mk.IsDeleted(f)) {
+                    res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                    continue;
+                }
+                const TopTools_ListOfShape& mods = mk.Modified(f);
+                if (!mods.IsEmpty()) {
+                    uint32_t split_idx = 0;
+                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                        int oid = out_faces.FindIndex(it.Value());
+                        if (oid >= 1) {
+                            res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                        }
+                    }
+                } else {
+                    int oid = out_faces.FindIndex(f);
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), 0});
+                    }
+                }
+            }
+            for (int ei = 1; ei <= edge_map.Extent(); ++ei) {
+                const TopTools_ListOfShape& gens = mk.Generated(edge_map(ei));
+                uint32_t split_idx = 0;
+                for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                    int oid = out_faces.FindIndex(it.Value());
+                    if (oid >= 1) {
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 4, static_cast<uint32_t>(ei), split_idx++});
+                    }
+                }
+            }
+        }
+        return res;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT VariableFillet error: ") + occt_err_msg(ex));
+    }
+}
+
 std::unique_ptr<ShapeHandle> apply_chamfer(
     const ShapeHandle& shape,
     rust::Slice<const uint32_t> edge_ids,
@@ -2202,11 +2304,18 @@ std::unique_ptr<ShapeHandle> apply_shell(
                     continue;
                 }
                 const TopTools_ListOfShape& mods = mk.Modified(f);
-                uint32_t split_idx = 0;
-                for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
-                    int oid = out_faces.FindIndex(it.Value());
+                if (!mods.IsEmpty()) {
+                    uint32_t split_idx = 0;
+                    for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                        int oid = out_faces.FindIndex(it.Value());
+                        if (oid >= 1) {
+                            res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                        }
+                    }
+                } else {
+                    int oid = out_faces.FindIndex(f);
                     if (oid >= 1) {
-                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                        res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), 0});
                     }
                 }
                 const TopTools_ListOfShape& gens = mk.Generated(f);
@@ -2222,6 +2331,153 @@ std::unique_ptr<ShapeHandle> apply_shell(
         return res;
     } catch (const Standard_Failure& ex) {
         throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT Shell error: ") + occt_err_msg(ex));
+    }
+}
+
+std::unique_ptr<ShapeHandle> apply_multi_thickness_shell(
+    const ShapeHandle& shape,
+    rust::Slice<const uint32_t> remove_face_ids,
+    double default_thickness,
+    rust::Slice<const uint32_t> override_face_ids,
+    rust::Slice<const double> override_thicknesses) {
+    std::lock_guard<std::recursive_mutex> lock(g_occt_kernel_mutex);
+    if (shape.shape.IsNull()) {
+        throw std::runtime_error("E_NULL_SHAPE|MultiShell: Quellgeometrie ist leer");
+    }
+    if (!is_valid_pos(default_thickness, 1e-4)) {
+        throw std::runtime_error("E_INVALID_INPUT|MultiShell default thickness must be finite and > 0");
+    }
+    if (remove_face_ids.empty()) {
+        throw std::runtime_error("E_INVALID_INPUT|MultiShell requires at least one explicitly selected face to remove");
+    }
+    if (override_face_ids.size() != override_thicknesses.size()) {
+        throw std::runtime_error("E_INVALID_INPUT|MultiShell override_face_ids and override_thicknesses length mismatch");
+    }
+    if (override_face_ids.empty()) {
+        return apply_shell(shape, remove_face_ids, default_thickness);
+    }
+    try {
+        TopTools_IndexedMapOfShape face_map;
+        TopExp::MapShapes(shape.shape, TopAbs_FACE, face_map);
+        if (face_map.IsEmpty()) {
+            throw std::runtime_error("E_INVALID_INPUT|No faces available for MultiShell");
+        }
+        const uint32_t n_faces = safe_map_extent(face_map);
+
+        const GeomAbs_JoinType join_modes[2] = {GeomAbs_Arc, GeomAbs_Intersection};
+        std::unique_ptr<ShapeHandle> res;
+        std::string last_err;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                BRepOffset_MakeOffset mk;
+                mk.Initialize(
+                    shape.shape,
+                    -std::abs(default_thickness),
+                    1e-3,
+                    BRepOffset_Skin,
+                    Standard_False,
+                    Standard_False,
+                    join_modes[attempt],
+                    Standard_True,
+                    Standard_False);
+
+                int removed_count = 0;
+                std::vector<uint32_t> removed_set;
+                for (uint32_t fid : remove_face_ids) {
+                    if (fid >= 1 && fid <= n_faces) {
+                        mk.AddFace(TopoDS::Face(face_map(static_cast<int>(fid))));
+                        removed_set.push_back(fid);
+                        removed_count++;
+                    }
+                }
+                if (removed_count == 0) {
+                    throw std::runtime_error("E_INVALID_INPUT|No valid closing face IDs provided for MultiShell");
+                }
+
+                for (size_t i = 0; i < override_face_ids.size(); ++i) {
+                    uint32_t fid = override_face_ids[i];
+                    double ov_t = override_thicknesses[i];
+                    if (!is_valid_pos(ov_t, 1e-4)) {
+                        throw std::runtime_error("E_INVALID_INPUT|MultiShell per-face override thickness must be finite and > 0");
+                    }
+                    if (fid < 1 || fid > n_faces) {
+                        throw std::runtime_error("E_INVALID_INPUT|MultiShell override face_id out of range");
+                    }
+                    if (std::find(removed_set.begin(), removed_set.end(), fid) != removed_set.end()) {
+                        continue; // cannot override offset on a removed opening face
+                    }
+                    mk.SetOffsetOnFace(TopoDS::Face(face_map(static_cast<int>(fid))), -std::abs(ov_t));
+                }
+
+                mk.MakeThickSolid();
+                if (!mk.IsDone()) {
+                    last_err = "E_OPERATION_FAILED|OCCT Multi-Thickness Shell failed — try smaller wall thicknesses";
+                    continue;
+                }
+                TopoDS_Shape raw_shell = mk.Shape();
+                if (attempt == 1) {
+                    Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(raw_shell);
+                    fix->Perform();
+                    if (!fix->Shape().IsNull()) {
+                        raw_shell = fix->Shape();
+                    }
+                }
+                res = finalize_solid(raw_shell, "MultiShell");
+                {
+                    TopTools_IndexedMapOfShape out_faces;
+                    TopExp::MapShapes(res->shape, TopAbs_FACE, out_faces);
+                    for (int fi = 1; fi <= face_map.Extent(); ++fi) {
+                        const TopoDS_Shape& f = face_map(fi);
+                        if (mk.IsDeleted(f)) {
+                            res->deleted_a_faces.push_back(static_cast<uint32_t>(fi));
+                            continue;
+                        }
+                        const TopTools_ListOfShape& mods = mk.Modified(f);
+                        if (!mods.IsEmpty()) {
+                            uint32_t split_idx = 0;
+                            for (TopTools_ListOfShape::Iterator it(mods); it.More(); it.Next()) {
+                                int oid = out_faces.FindIndex(it.Value());
+                                if (oid >= 1) {
+                                    res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), split_idx++});
+                                }
+                            }
+                        } else {
+                            int oid = out_faces.FindIndex(f);
+                            if (oid >= 1) {
+                                res->face_history.push_back({static_cast<uint32_t>(oid), 7, static_cast<uint32_t>(fi), 0});
+                            }
+                        }
+                        const TopTools_ListOfShape& gens = mk.Generated(f);
+                        uint32_t g_split = 0;
+                        for (TopTools_ListOfShape::Iterator it(gens); it.More(); it.Next()) {
+                            int oid = out_faces.FindIndex(it.Value());
+                            if (oid >= 1) {
+                                res->face_history.push_back({static_cast<uint32_t>(oid), 6, static_cast<uint32_t>(fi), g_split++});
+                            }
+                        }
+                    }
+                }
+                break;
+            } catch (const std::runtime_error& e) {
+                std::string msg = e.what();
+                if (msg.rfind("E_INVALID_INPUT|", 0) == 0) {
+                    throw;
+                }
+                last_err = msg;
+                res.reset();
+            } catch (const Standard_Failure& ex) {
+                last_err = std::string("E_OPERATION_FAILED|OCCT MultiShell error: ") + occt_err_msg(ex);
+                res.reset();
+            }
+        }
+        if (!res) {
+            throw std::runtime_error(last_err.empty()
+                ? "E_OPERATION_FAILED|OCCT Multi-Thickness Shell failed"
+                : last_err);
+        }
+        return res;
+    } catch (const Standard_Failure& ex) {
+        throw std::runtime_error(std::string("E_OPERATION_FAILED|OCCT MultiShell error: ") + occt_err_msg(ex));
     }
 }
 
