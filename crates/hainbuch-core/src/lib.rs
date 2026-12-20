@@ -24,6 +24,8 @@ pub mod library;
 pub mod live_sync;
 pub mod metrology;
 pub mod naming;
+pub mod openfoam;
+pub mod optimizer;
 pub mod params;
 pub mod project;
 pub mod routing;

@@ -31,6 +31,10 @@ pub enum CenterMode {
     Assembly,
     Drawing,
     Fem,
+    Metrology,
+    CalculixLab,
+    OpenFoamLab,
+    Optimize,
     Cam,
 }
 

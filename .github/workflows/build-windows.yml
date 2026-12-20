@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenCASCADE (OCCT) & Gmsh via conda-forge
+      - name: Install OpenCASCADE (OCCT), Gmsh & CalculiX via conda-forge
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: occt-env
@@ -26,6 +26,7 @@ jobs:
             occt
             tbb-devel
             gmsh
+            calculix
 
       - name: Setup Rust stable (MSVC x64)
         uses: dtolnay/rust-toolchain@stable
@@ -75,6 +76,25 @@ jobs:
             Write-Host "Bundled Gmsh from $gmshCand"
           } else {
             Write-Warning "gmsh.exe not found in conda environment -- built-in Hex8 fallback will be used"
+          }
+
+          # Bundle CalculiX (ccx.exe) next to HainbuchCAD.exe for live nonlinear contact FEM
+          $ccxCand = @(
+            (Join-Path $occtBin "ccx.exe"),
+            (Join-Path $occtBin "ccx_MT.exe"),
+            (Join-Path $envRoot "bin\ccx.exe"),
+            (Join-Path $envRoot "Scripts\ccx.exe"),
+            (Join-Path $envRoot "ccx.exe")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $ccxCand) {
+            $ccxCand = Get-ChildItem -Path $occtBin -Filter "ccx*.exe" -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if ($ccxCand) {
+            Copy-Item $ccxCand "$outDir\ccx.exe"
+            Write-Host "Bundled CalculiX from $ccxCand"
+          } else {
+            Write-Warning "ccx.exe not found in conda environment -- CalculiX .inp export remains available"
           }
 
           # Copy official Visual Studio Redistributable CRT DLLs strictly from VC\Redist\MSVC first
@@ -183,9 +203,10 @@ jobs:
                   raise SystemExit(f'ERROR: Expected staged binary missing: {exe}')
 
           queue = list(core_exes)
-          gmsh_dst = os.path.join(out_dir, 'gmsh.exe')
-          if os.path.isfile(gmsh_dst):
-              queue.append(gmsh_dst)
+          for helper_exe in ('gmsh.exe', 'ccx.exe'):
+              helper_dst = os.path.join(out_dir, helper_exe)
+              if os.path.isfile(helper_dst):
+                  queue.append(helper_dst)
 
           seen = set()
           copied_count = 0
@@ -261,7 +282,7 @@ jobs:
             if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
               $ver = $Matches[1]
             } else {
-              $ver = "12.0.0"
+              $ver = "13.0.0"
             }
           }
 
@@ -320,8 +341,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenCASCADE & Gmsh via Homebrew
-        run: brew install opencascade gmsh
+      - name: Install OpenCASCADE, Gmsh & CalculiX via Homebrew
+        run: |
+          brew install opencascade gmsh
+          brew tap costerwi/calculix
+          brew trust --formula costerwi/calculix/calculix-ccx
+          brew install costerwi/calculix/calculix-ccx || echo "::warning::calculix-ccx Homebrew install skipped"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -385,7 +410,7 @@ jobs:
             VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$VER" ]]; then
-            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "12.0.0")')
+            VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "13.0.0")')
           fi
           echo "Packaging macOS app bundle version $VER"
 
@@ -412,6 +437,20 @@ jobs:
             echo "Bundled Gmsh from $GMSH_SRC"
           else
             echo "::warning::gmsh not found at $GMSH_SRC"
+          fi
+
+          CCX_SRC=""
+          for cand in "$BREW_PREFIX"/bin/ccx "$BREW_PREFIX"/bin/ccx_MT "$BREW_PREFIX"/bin/ccx_*; do
+            if [[ -f "$cand" && -x "$cand" ]]; then
+              CCX_SRC="$cand"
+            fi
+          done
+          if [[ -n "$CCX_SRC" ]]; then
+            cp -L "$CCX_SRC" "$APP_DIR/Contents/MacOS/ccx"
+            chmod +x "$APP_DIR/Contents/MacOS/ccx"
+            echo "Bundled CalculiX from $CCX_SRC"
+          else
+            echo "::warning::CalculiX ccx not found under $BREW_PREFIX/bin"
           fi
 
           cp assets/HainbuchCAD.icns "$APP_DIR/Contents/Resources/HainbuchCAD.icns"
@@ -534,6 +573,11 @@ jobs:
           if os.path.isfile(gmsh_bundle_path):
               gmsh_real_src = os.path.realpath(os.path.join(brew_prefix, "bin", "gmsh"))
               queue.append((gmsh_bundle_path, os.path.dirname(gmsh_real_src)))
+          ccx_bundle_path = os.path.join(macos_dir, "ccx")
+          if os.path.isfile(ccx_bundle_path):
+              ccx_cands = sorted(glob.glob(os.path.join(brew_prefix, "bin", "ccx*")), reverse=True)
+              ccx_orig_dir = os.path.dirname(os.path.realpath(ccx_cands[0])) if ccx_cands else os.path.join(brew_prefix, "bin")
+              queue.append((ccx_bundle_path, ccx_orig_dir))
           processed = set()
           bundled = {}
 
@@ -635,7 +679,7 @@ jobs:
               sign_flags.extend(["--options", "runtime", "--timestamp"])
           for dylib in sorted(glob.glob(os.path.join(fw_dir, "*.dylib"))):
               subprocess.check_call(["codesign"] + sign_flags + [dylib])
-          for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli", "hainbuch-web", "gmsh"]:
+          for exe in ["HainbuchCAD", "hainbuch-mcp", "hainbuch-cli", "hainbuch-web", "gmsh", "ccx"]:
               exe_path = os.path.join(macos_dir, exe)
               if os.path.isfile(exe_path):
                   subprocess.check_call(["codesign"] + sign_flags + [exe_path])
@@ -668,7 +712,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenCASCADE, GTK3, Gmsh & patchelf
+      - name: Install OpenCASCADE, GTK3, Gmsh, CalculiX & patchelf
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -677,6 +721,7 @@ jobs:
             libocct-modeling-data-dev \
             libgtk-3-dev \
             gmsh \
+            calculix-ccx \
             patchelf
 
       - name: Setup Rust stable
@@ -712,6 +757,14 @@ jobs:
             echo "Bundled Gmsh from $GMSH_BIN"
           else
             echo "::warning::gmsh not found in PATH"
+          fi
+
+          if CCX_BIN="$(command -v ccx)"; then
+            cp -L "$CCX_BIN" "$STAGE/bin/ccx"
+            chmod +x "$STAGE/bin/ccx"
+            echo "Bundled CalculiX from $CCX_BIN"
+          else
+            echo "::warning::CalculiX ccx not found in PATH"
           fi
 
           # Recursively collect all non-system shared libraries (OCCT, Gmsh, TBB, FreeImage, codecs, etc.)
@@ -1017,7 +1070,7 @@ jobs:
             DEB_VER="${BASH_REMATCH[1]}"
           fi
           if [[ -z "$DEB_VER" ]]; then
-            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "12.0.0")')
+            DEB_VER=$(python3 -c 'import re; txt=open("Cargo.toml").read(); m=re.search(r"version\s*=\s*\"([^\"]+)\"", txt); print(m.group(1) if m else "13.0.0")')
           fi
           DEB_ROOT="dist/deb-pkg"
           rm -rf "$DEB_ROOT" dist/Hainbuch-CAD-Linux-x86_64.deb

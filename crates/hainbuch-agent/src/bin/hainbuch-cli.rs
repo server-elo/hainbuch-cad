@@ -8,7 +8,9 @@
 //!   hainbuch-cli export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]
 //!   hainbuch-cli dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]
 //!   hainbuch-cli verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]
-//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--grid-res 8] [--no-defeature] [--json]
+//!   hainbuch-cli tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]
+//!   hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]
+//!   hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]
 //!   hainbuch-cli featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>
 //!   hainbuch-cli cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]
 //!   hainbuch-cli fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fx 0 --fy -5000 --fz 0]
@@ -274,13 +276,21 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
         Ok(v) => v,
         Err(e) => return e,
     };
+    let timeout_secs = match parse_u64_flag(args, "--timeout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let calculix_out = flag_val(args, "--calculix-out");
+    let run_ccx = has_flag(args, "--run-ccx");
+    let single_body = has_flag(args, "--single-body");
     let explicit_mode = flag_val(args, "--mode");
-    let mode = explicit_mode.unwrap_or(if calculix_out.is_some() {
-        "full"
-    } else {
-        "scan"
-    });
+    let mode = match (explicit_mode, run_ccx) {
+        (Some("export_calculix"), true) => "run_calculix",
+        (Some(m), _) => m,
+        (None, true) => "full",
+        (None, false) if calculix_out.is_some() => "full",
+        (None, false) => "scan",
+    };
 
     let mut sess = if let Some(path) = file_arg {
         match open_session(path, ws_root) {
@@ -295,10 +305,18 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
         s
     };
 
+    let is_hcasm = file_arg.is_some_and(|p| p.to_ascii_lowercase().ends_with(".hcasm"));
     let mut scan_args = json!({
         "mode": mode,
         "auto_defeature": !has_flag(args, "--no-defeature"),
+        "multi_body": !single_body,
     });
+    if run_ccx && mode == "full" {
+        scan_args["run_solver"] = json!(true);
+    }
+    if is_hcasm && !single_body {
+        scan_args["multi_body"] = json!(true);
+    }
     if let Some(v) = rpm {
         scan_args["spindle_rpm"] = json!(v);
     }
@@ -314,11 +332,474 @@ fn run_tolerance_scan_command(args: &[String], ws_root: Option<PathBuf>) -> Tool
     if let Some(v) = grid_res {
         scan_args["grid_resolution"] = json!(v);
     }
+    if let Some(v) = timeout_secs {
+        scan_args["timeout_secs"] = json!(v);
+    }
     if let Some(out) = calculix_out {
         scan_args["output_path"] = json!(out);
     }
 
     sess.call_tool("cad_tolerance_scan", &scan_args)
+}
+
+fn run_openfoam_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let Some(file) = args.get(1).filter(|a| !a.starts_with('-')) else {
+        return ToolResult::err(
+            "Usage: hainbuch-cli openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]",
+            json!({}),
+        );
+    };
+    let pressure = match parse_f64_flag(args, "--pressure") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let rpm = match parse_f64_flag(args, "--rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let gap_um = match parse_f64_flag(args, "--gap-um") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let seal_len = match parse_f64_flag(args, "--seal-len") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let bore_count = match parse_u64_flag(args, "--bore-count") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let bore_dia = match parse_f64_flag(args, "--bore-dia") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let bore_len = match parse_f64_flag(args, "--bore-len") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let timeout = match parse_u64_flag(args, "--timeout") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let export_dir = flag_val(args, "--export-dir");
+    let mode = if has_flag(args, "--run-solver") {
+        "run_solver"
+    } else if export_dir.is_some() {
+        "export_case"
+    } else {
+        "analyze"
+    };
+
+    let mut sess = match open_session(file, ws_root) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    let mut cfd_args = json!({
+        "mode": mode,
+        "auto_defeature": !has_flag(args, "--no-defeature"),
+    });
+    if let Some(fluid) = flag_val(args, "--fluid") {
+        cfd_args["fluid"] = json!(fluid);
+    }
+    if let Some(v) = pressure {
+        cfd_args["supply_pressure_bar"] = json!(v);
+    }
+    if let Some(v) = rpm {
+        cfd_args["spindle_rpm"] = json!(v);
+    }
+    if let Some(v) = gap_um {
+        cfd_args["joint_gap_um"] = json!(v);
+    }
+    if let Some(v) = seal_len {
+        cfd_args["gap_seal_length_mm"] = json!(v);
+    }
+    if let Some(v) = bore_count {
+        cfd_args["flush_bore_count"] = json!(v);
+    }
+    if let Some(v) = bore_dia {
+        cfd_args["flush_bore_dia_mm"] = json!(v);
+    }
+    if let Some(v) = bore_len {
+        cfd_args["flush_bore_length_mm"] = json!(v);
+    }
+    if let Some(v) = timeout {
+        cfd_args["timeout_secs"] = json!(v);
+    }
+    if let Some(dir) = export_dir {
+        cfd_args["output_dir"] = json!(dir);
+    }
+
+    sess.call_tool("cad_openfoam_cfd", &cfd_args)
+}
+
+fn print_openfoam_human(payload: &Value) {
+    let mode = payload
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("analyze");
+    let part = payload
+        .get("part_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Part");
+    let quick = payload.get("quick_analysis").unwrap_or(payload);
+
+    let fluid = quick
+        .get("fluid_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let p_bar = quick
+        .get("supply_pressure_bar")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let rpm = quick
+        .get("spindle_rpm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let v_jet = quick
+        .get("jet_velocity_m_s")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let flow = quick
+        .get("total_flow_l_min")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let re = quick
+        .get("reynolds_bore")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let regime = quick
+        .get("flow_regime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let leak = quick
+        .get("gap_leakage_ml_min")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let ingress = quick
+        .get("chip_ingress_risk")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let wind_w = quick
+        .get("windage_power_loss_w")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let wind_nm = quick
+        .get("windage_torque_nm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let score = quick
+        .get("chip_evacuation_score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let verdict = quick
+        .get("verdict_de")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    println!("=== Hainbuch CAD OpenFOAM KSS & Windage CFD ({part}, mode={mode}) ===");
+    println!("Fluid / Load   : {fluid} @ {p_bar:.1} bar, {rpm:.0} rpm");
+    println!("KSS Flushing   : v_jet={v_jet:.2} m/s | Q={flow:.2} l/min | Re={re:.0} ({regime})");
+    println!(
+        "Seal & Windage : gap leakage={leak:.2} ml/min (ingress_risk={ingress}) | windage={wind_w:.1} W ({wind_nm:.3} Nm)"
+    );
+    println!("Score / Verdict: {score:.0}/100 — {verdict}");
+    if let Some(case_dir) = payload.get("case_dir").and_then(|v| v.as_str()) {
+        let tris = payload
+            .get("stl_triangle_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let nfiles = payload
+            .get("files_written")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!("Exported Case  : {case_dir} ({nfiles} files, {tris} STL triangles)");
+    }
+}
+
+fn run_optimize_command(args: &[String], ws_root: Option<PathBuf>) -> ToolResult {
+    let (Some(file), Some(raw_action)) = (
+        args.get(1).filter(|a| !a.starts_with('-')),
+        args.get(2).filter(|a| !a.starts_with('-')),
+    ) else {
+        return ToolResult::err(
+            "Usage: hainbuch-cli optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]",
+            json!({}),
+        );
+    };
+
+    let action = match raw_action.trim().to_ascii_lowercase().as_str() {
+        "snapshot" => "snapshot",
+        "auto-balance" | "auto_balance" => "auto_balance",
+        "add-kss" | "add_kss" | "add-kss-channels" | "add_kss_channels" => "add_kss_channels",
+        "apply-tolerances" | "apply_tolerances" => "apply_tolerances",
+        "tune" | "tune-parameters" | "tune_parameters" => "tune_parameters",
+        other => {
+            return ToolResult::err(
+                format!("Unknown optimize action '{other}'"),
+                json!({ "valid": ["auto-balance", "add-kss", "apply-tolerances", "tune", "snapshot"] }),
+            );
+        }
+    };
+
+    let rpm = match parse_f64_flag(args, "--rpm") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let count = match parse_u64_flag(args, "--count") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let dia = match parse_f64_flag(args, "--dia") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let bcd = match parse_f64_flag(args, "--bcd") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let depth = match parse_f64_flag(args, "--depth") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_dia = match parse_f64_flag(args, "--max-dia") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let max_depth = match parse_f64_flag(args, "--max-depth") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let min_wall = match parse_f64_flag(args, "--min-wall") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let draw_force = match parse_f64_flag(args, "--draw-force") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let samples = match parse_u64_flag(args, "--samples") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let dry_run = has_flag(args, "--dry-run");
+    let out_path = flag_val(args, "--out");
+
+    // Collect repeatable --param NAME=VAL flags
+    let mut param_map = serde_json::Map::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let spec_opt = if a == "--param" {
+            let Some(next) = args.get(i + 1) else {
+                return ToolResult::err(
+                    "Missing value for '--param' (expected NAME=VAL)",
+                    json!({}),
+                );
+            };
+            i += 2;
+            Some(next.as_str())
+        } else if let Some(rest) = a.strip_prefix("--param=") {
+            i += 1;
+            Some(rest)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(spec) = spec_opt {
+            let Some((k, v_str)) = spec.split_once('=') else {
+                return ToolResult::err(
+                    format!("Invalid --param '{spec}' (expected NAME=NUMBER)"),
+                    json!({ "param": spec }),
+                );
+            };
+            let k = k.trim();
+            if k.is_empty() {
+                return ToolResult::err("Empty parameter name in --param", json!({}));
+            }
+            let Ok(val) = v_str.trim().parse::<f64>() else {
+                return ToolResult::err(
+                    format!("Invalid numeric value '{v_str}' for --param '{k}'"),
+                    json!({ "param": spec }),
+                );
+            };
+            if !val.is_finite() {
+                return ToolResult::err(
+                    format!("Non-finite value '{v_str}' for --param '{k}'"),
+                    json!({ "param": spec }),
+                );
+            }
+            param_map.insert(k.to_string(), json!(val));
+        }
+    }
+
+    let mut sess = match open_session(file, ws_root) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    if let Some(out_p) = out_path {
+        if let Err(e) = sess.resolve_sandboxed_output_path(out_p) {
+            return ToolResult::err(e, json!({ "out": out_p }));
+        }
+    }
+
+    let mut opt_args = json!({
+        "action": action,
+        "dry_run": dry_run,
+    });
+    if let Some(v) = rpm {
+        opt_args["rpm"] = json!(v);
+    }
+    if let Some(ax) = flag_val(args, "--axis") {
+        opt_args["axis"] = json!(ax);
+    }
+    if let Some(gr) = flag_val(args, "--target-grade") {
+        opt_args["target_grade"] = json!(gr);
+    }
+    if has_flag(args, "--from-top") {
+        opt_args["drill_from_top"] = json!(true);
+    }
+    if let Some(v) = max_dia {
+        opt_args["max_hole_dia_mm"] = json!(v);
+    }
+    if let Some(v) = max_depth {
+        opt_args["max_hole_depth_mm"] = json!(v);
+    }
+    if let Some(v) = min_wall {
+        opt_args["min_wall_margin_mm"] = json!(v);
+    }
+    if let Some(v) = count {
+        opt_args["count"] = json!(v);
+    }
+    if let Some(v) = dia {
+        opt_args["dia_mm"] = json!(v);
+    }
+    if let Some(v) = bcd {
+        opt_args["bcd_mm"] = json!(v);
+    }
+    if let Some(v) = depth {
+        opt_args["depth_mm"] = json!(v);
+    }
+    if let Some(mat) = flag_val(args, "--material") {
+        opt_args["material"] = json!(mat);
+    }
+    if !param_map.is_empty() {
+        opt_args["parameters"] = Value::Object(param_map);
+    }
+    if let Some(v) = draw_force {
+        opt_args["axial_draw_force_n"] = json!(v);
+    }
+    if let Some(v) = samples {
+        opt_args["sample_count"] = json!(v);
+    }
+
+    let mut res = sess.call_tool("cad_optimize_part", &opt_args);
+    if res.is_error {
+        return res;
+    }
+
+    if let Some(out_p) = out_path {
+        if !dry_run {
+            let save_res = sess.call_tool("cad_save", &json!({ "path": out_p }));
+            if save_res.is_error {
+                return save_res;
+            }
+            if let Some(obj) = res.payload.as_object_mut() {
+                obj.insert("saved_to".into(), json!(out_p));
+            }
+        }
+    }
+
+    res
+}
+
+fn print_optimize_human(payload: &Value) {
+    let action = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("optimize");
+    if action == "snapshot" {
+        let snap = payload.get("snapshot").unwrap_or(payload);
+        let mass = snap.get("mass_kg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let g = snap
+            .get("balancing_g_mm_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let grade = snap
+            .get("balancing_grade")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let kss = snap
+            .get("kss_flow_l_min")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let gdt = snap
+            .get("pmi_gdt_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("=== Hainbuch CAD Engineering Snapshot ===");
+        println!("Mass={mass:.3} kg | Balance G={g:.3} mm/s ({grade}) | KSS={kss:.1} l/min | PMI GD&T={gdt}");
+        return;
+    }
+
+    let name = payload
+        .get("action_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(action);
+    let applied = payload
+        .get("applied")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let summary = payload
+        .get("summary_de")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    println!("=== Hainbuch CAD Optimizer: {name} (applied={applied}, dry_run={dry_run}) ===");
+    println!("Summary : {summary}");
+    if let (Some(before), Some(after)) = (payload.get("before"), payload.get("after")) {
+        let m0 = before
+            .get("mass_kg")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let m1 = after.get("mass_kg").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let g0 = before
+            .get("balancing_g_mm_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let g1 = after
+            .get("balancing_g_mm_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let q0 = before
+            .get("kss_flow_l_min")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let q1 = after
+            .get("kss_flow_l_min")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        println!("Before -> After:");
+        println!("  Mass    : {m0:.3} kg -> {m1:.3} kg");
+        println!("  Balance : G={g0:.3} mm/s -> G={g1:.3} mm/s");
+        println!("  KSS Flow: {q0:.1} l/min -> {q1:.1} l/min");
+    }
+    if let Some(details) = payload.get("details_de").and_then(|v| v.as_array()) {
+        for d in details {
+            if let Some(line) = d.as_str() {
+                println!("  - {line}");
+            }
+        }
+    }
+    if let Some(saved) = payload.get("saved_to").and_then(|v| v.as_str()) {
+        println!("Saved to: {saved}");
+    }
 }
 
 fn print_tolerance_scan_human(payload: &Value) {
@@ -468,13 +949,16 @@ fn print_tolerance_scan_human(payload: &Value) {
         );
     }
 
-    let ccx_obj = payload.get("calculix_export").or_else(|| {
-        if mode == "export_calculix" {
-            Some(payload)
-        } else {
-            None
-        }
-    });
+    let ccx_obj = payload
+        .get("export_report")
+        .or_else(|| payload.get("calculix_export"))
+        .or_else(|| {
+            if mode == "export_calculix" {
+                Some(payload)
+            } else {
+                None
+            }
+        });
     if let Some(ccx) = ccx_obj.filter(|v| v.is_object()) {
         let out_p = ccx
             .get("output_path")
@@ -497,8 +981,60 @@ fn print_tolerance_scan_human(payload: &Value) {
             .get("file_size_bytes")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let val_errs = payload
+            .get("validation_errors")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let multi_body = payload
+            .get("multi_body_assembly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         println!(
-            "\nCalculiX .inp  : {out_p} ({mesher}, {nodes} nodes, {elems} C3D4 elements, {bolts} bolt pretension section(s), {bytes} bytes)"
+            "\nCalculiX .inp  : {out_p} ({mesher}, multi_body={multi_body}, {nodes} nodes, {elems} C3D4 elements, {bolts} bolt pretension section(s), {bytes} bytes, validation_errors={val_errs})"
+        );
+    }
+
+    let solve_obj = payload.get("solve_result").or_else(|| {
+        if mode == "run_calculix" {
+            Some(payload)
+        } else {
+            None
+        }
+    });
+    if let Some(sr) = solve_obj.filter(|v| v.is_object()) {
+        let bin = sr
+            .get("solver_binary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ccx");
+        let code = sr.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let conv = sr
+            .get("converged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let dt = sr.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let u_max = sr
+            .get("max_displacement_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let tir = sr
+            .get("max_radial_tir_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let vm = sr
+            .get("max_von_mises_mpa")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let p_c = sr
+            .get("max_contact_pressure_mpa")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let gap = sr
+            .get("max_gap_opening_um")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        println!(
+            "CalculiX Solve : {bin} | exit={code} | converged={conv} | {dt:.2} s | max_u={u_max:.4} mm | TIR={tir:.2} um | VonMises={vm:.1} MPa | p_contact={p_c:.1} MPa | gap={gap:.2} um"
         );
     }
 }
@@ -514,7 +1050,9 @@ fn print_usage() {
            export <file.hcad|.hcproj> <out.step|.iges|.stl|.3mf|.brep|.obj|.gltf> [--ap242] [--deflection MM]\n  \
            dfm <file.hcad|.hcproj> [--stock-allow 2.0] [--min-wall 1.5] [--min-fillet 0.5]\n  \
            verify <file.hcad|.hcproj> [--step-roundtrip] [--min-wall 1.0] [--target-vol MM3] [--vol-tol-pct 1.0] [--max-mass-kg KG] [--balancing-rpm RPM] [--balancing-grade G2_5] [--no-watertight-mesh] [--max-mesh-vol-err-pct PCT] [--no-gdt]\n  \
-           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--grid-res 8] [--no-defeature] [--json]\n  \
+           tolerance-scan [file.hcad|file.hcproj|file.hcasm] [--mode scan|defeature_preview|export_calculix|run_calculix|full] [--rpm 6000] [--draw-force 40000] [--samples 128] [--calculix-out out.inp] [--run-ccx] [--timeout 120] [--grid-res 8] [--no-defeature] [--json]\n  \
+           openfoam <file.hcad|.hcproj> [--fluid emulsion|oil|air] [--pressure 40] [--rpm 6000] [--gap-um 5] [--export-dir <dir>] [--run-solver] [--json]\n  \
+           optimize <file.hcad|.hcproj> <auto-balance|add-kss|apply-tolerances|tune|snapshot> [--rpm 6000] [--target-grade G2_5] [--out <out.hcad>] [--count 6] [--dia 5] [--bcd 95] [--depth 25] [--material <mat>] [--param K=V] [--dry-run] [--json]\n  \
            featureworks <file.hcad|.hcproj|.step|.iges|.brep|.stl>\n  \
            cam <file.hcad|.hcproj> [--controller fanuc|siemens_840d|heidenhain] [--out <file.nc|.mpf|.h>] [--stock-allow 2.0] [--stepdown 6.0]\n  \
            fem <file.hcad|.hcproj> [--mesher auto|tet4|tet10|hex8] [--res 10] [--fixed bottom] [--load top] [--fx 0] [--fy -5000] [--fz 0]\n  \
@@ -1019,6 +1557,24 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        "openfoam" => {
+            let res = run_openfoam_command(&args, ws_root);
+            if res.is_error || has_flag(&args, "--json") {
+                print_result(&res)
+            } else {
+                print_openfoam_human(&res.payload);
+                ExitCode::SUCCESS
+            }
+        }
+        "optimize" => {
+            let res = run_optimize_command(&args, ws_root);
+            if res.is_error || has_flag(&args, "--json") {
+                print_result(&res)
+            } else {
+                print_optimize_human(&res.payload);
+                ExitCode::SUCCESS
+            }
+        }
         other => {
             eprintln!("Unknown subcommand '{other}'. Run `hainbuch-cli --help`.");
             ExitCode::FAILURE
@@ -1208,6 +1764,225 @@ mod tests {
             "path traversal on --calculix-out must fail"
         );
         assert!(!base.join("escaped_deck.inp").exists());
+
+        // 3. Automatic multi-body export for .hcasm input
+        let asm = hainbuch_core::assembly::AssemblyDocument::sample_hainbuch_chuck_assembly();
+        let asm_path = ws.join("sample_chuck.hcasm");
+        asm.save_to_file(&asm_path).unwrap();
+        let mb_res = run_tolerance_scan_command(
+            &svec(&[
+                "tolerance-scan",
+                "sample_chuck.hcasm",
+                "--mode",
+                "export_calculix",
+                "--grid-res",
+                "4",
+                "--calculix-out",
+                "asm_multibody.inp",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !mb_res.is_error,
+            "CLI multi-body export failed: {}",
+            mb_res.payload
+        );
+        assert_eq!(mb_res.payload["multi_body_assembly"], true);
+        assert_eq!(
+            mb_res.payload["validation_errors"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(0),
+            "multi-body deck must pass validation: {}",
+            mb_res.payload
+        );
+        assert!(ws.join("asm_multibody.inp").is_file());
+
+        // 4. Live --run-ccx solve when CalculiX binary is installed
+        if hainbuch_core::tolerance_scan::find_calculix_binary().is_some() {
+            let ccx_res = run_tolerance_scan_command(
+                &svec(&[
+                    "tolerance-scan",
+                    "--run-ccx",
+                    "--grid-res",
+                    "4",
+                    "--samples",
+                    "32",
+                    "--calculix-out",
+                    "live_solve.inp",
+                    "--json",
+                ]),
+                Some(ws.clone()),
+            );
+            assert!(
+                !ccx_res.is_error,
+                "CLI tolerance-scan --run-ccx failed: {}",
+                ccx_res.payload
+            );
+            assert_eq!(ccx_res.payload["solve_result"]["converged"], true);
+            assert_eq!(ccx_res.payload["solve_result"]["exit_code"], 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_openfoam_and_optimize_subcommands_run_and_enforce_sandbox() {
+        let base = std::env::temp_dir().join(format!(
+            "hainbuch_cli_v13_{}_{}",
+            std::process::id(),
+            hainbuch_core::live_sync::now_unix_ms()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let part = hainbuch_core::PartDocument::sample_hainbuch_flange();
+        let part_path = ws.join("flange.hcad");
+        part.save_to_file(&part_path).unwrap();
+
+        // 1. openfoam analyze
+        let cfd_an = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange.hcad",
+                "--fluid",
+                "emulsion",
+                "--pressure",
+                "40",
+                "--rpm",
+                "6000",
+                "--gap-um",
+                "5",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !cfd_an.is_error,
+            "CLI openfoam analyze failed: {}",
+            cfd_an.payload
+        );
+        assert!(cfd_an.payload["jet_velocity_m_s"].as_f64().unwrap_or(0.0) > 10.0);
+
+        // 2. openfoam --export-dir inside workspace + traversal rejection
+        let cfd_exp = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange.hcad",
+                "--export-dir",
+                "cfd_case",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !cfd_exp.is_error,
+            "CLI openfoam export failed: {}",
+            cfd_exp.payload
+        );
+        assert!(ws.join("cfd_case/Allrun").is_file());
+        assert!(ws.join("cfd_case/system/controlDict").is_file());
+
+        let cfd_bad = run_openfoam_command(
+            &svec(&[
+                "openfoam",
+                "flange.hcad",
+                "--export-dir",
+                "../escaped_cfd",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            cfd_bad.is_error,
+            "CLI openfoam --export-dir path traversal must fail"
+        );
+        assert!(!base.join("escaped_cfd").exists());
+
+        // 3. optimize add-kss + save --out inside workspace + traversal rejection
+        let opt_kss = run_optimize_command(
+            &svec(&[
+                "optimize",
+                "flange.hcad",
+                "add-kss",
+                "--count",
+                "6",
+                "--dia",
+                "5",
+                "--bcd",
+                "50",
+                "--depth",
+                "12",
+                "--out",
+                "flange_kss.hcad",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !opt_kss.is_error,
+            "CLI optimize add-kss failed: {}",
+            opt_kss.payload
+        );
+        assert_eq!(opt_kss.payload["applied"], true);
+        assert!(ws.join("flange_kss.hcad").is_file());
+
+        // 4. optimize apply-tolerances & tune
+        let opt_tol = run_optimize_command(
+            &svec(&[
+                "optimize",
+                "flange.hcad",
+                "apply-tolerances",
+                "--rpm",
+                "6000",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !opt_tol.is_error,
+            "CLI optimize apply-tolerances failed: {}",
+            opt_tol.payload
+        );
+        assert_eq!(opt_tol.payload["applied"], true);
+
+        let opt_tune = run_optimize_command(
+            &svec(&[
+                "optimize",
+                "flange.hcad",
+                "tune",
+                "--material",
+                "Ti6Al4V",
+                "--param",
+                "kss_pressure=60",
+                "--out",
+                "flange_ti.hcad",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(
+            !opt_tune.is_error,
+            "CLI optimize tune failed: {}",
+            opt_tune.payload
+        );
+        assert_eq!(opt_tune.payload["applied"], true);
+        assert!(ws.join("flange_ti.hcad").is_file());
+
+        let opt_bad = run_optimize_command(
+            &svec(&[
+                "optimize",
+                "flange.hcad",
+                "apply-tolerances",
+                "--out",
+                "../escaped_opt.hcad",
+                "--json",
+            ]),
+            Some(ws.clone()),
+        );
+        assert!(opt_bad.is_error, "CLI optimize --out traversal must fail");
+        assert!(!base.join("escaped_opt.hcad").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

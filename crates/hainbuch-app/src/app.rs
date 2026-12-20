@@ -32,7 +32,12 @@ use crate::viewport::{
     SelectionFilter, SketchPlaneHover, StandardView, TriadGizmoSpec, VisualDiffState,
     STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
+use crate::workspaces::assembly::AssemblyUiAction;
+use crate::workspaces::calculix_lab::CalculixLabAction;
 use crate::workspaces::fem::FemAction;
+use crate::workspaces::metrology::MetrologyAction;
+use crate::workspaces::openfoam_lab::OpenFoamLabAction;
+use crate::workspaces::optimize::OptimizeAction;
 use crate::workspaces::EngineeringWorkspaces;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::Vec3;
@@ -550,6 +555,10 @@ impl HainbuchCadApp {
         self.workspaces.fem.clear_results();
         self.workspaces.fem.fem_cfg.fixed_face_ids.clear();
         self.workspaces.fem.fem_cfg.load_face_ids.clear();
+        self.workspaces.metrology.clear_results();
+        self.workspaces.calculix_lab.clear_results();
+        self.workspaces.openfoam_lab.clear_results();
+        self.workspaces.optimize.clear_results();
         self.workspaces.cam.clear_results();
         self.workspaces.cam.cam_cfg.fixtures.clear();
         self.workspaces.drawing.drawing_out = None;
@@ -589,6 +598,181 @@ impl HainbuchCadApp {
         self.workspaces.drawing.drawing_cfg.gdt_callouts = self.ctrl.doc.pmi_gdt.clone();
         self.workspaces.drawing.drawing_out = None;
         self.dimxpert.sync_from_part_doc(&self.ctrl.doc);
+    }
+
+    fn refresh_optimize_snapshot(&mut self) {
+        let cfg = &self.workspaces.optimize.balance_cfg;
+        match hainbuch_core::optimizer::capture_engineering_snapshot(
+            &self.ctrl.doc,
+            cfg.rpm,
+            cfg.axis,
+            cfg.target_grade,
+        ) {
+            Ok(snap) => {
+                self.workspaces.optimize.current_snapshot = Some(snap);
+                self.workspaces.optimize.snapshot_mesh_rev = self.ctrl.mesh_revision;
+                self.workspaces.optimize.last_error = None;
+                self.status_toast = "Bauteil-Optimierer: Engineering-Snapshot aktualisiert".into();
+            }
+            Err(e) => {
+                self.workspaces.optimize.last_error = Some(e.to_string());
+                self.status_toast = format!("Snapshot fehlgeschlagen: {e}");
+            }
+        }
+    }
+
+    fn finish_optimize_mutation(
+        &mut self,
+        pre_snap: PartDocument,
+        res: hainbuch_core::optimizer::OptimizationActionResult,
+    ) {
+        if res.applied {
+            self.ctrl
+                .push_undo_snapshot_labeled(pre_snap, format!("Optimierer: {}", res.action_name));
+            self.ctrl.rebuild();
+            self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+            self.sync_pmi_from_part_to_drawing();
+            self.workspaces.optimize.force_resync();
+            self.workspaces.optimize.current_snapshot = Some(res.after.clone());
+            self.workspaces.optimize.snapshot_mesh_rev = self.ctrl.mesh_revision;
+            self.status_toast = format!("Optimierung uebernommen: {}", res.action_name);
+        } else {
+            self.ctrl.doc = pre_snap;
+            self.status_toast = format!("Optimierer: {}", res.summary_de);
+        }
+        self.workspaces.optimize.last_result = Some(res);
+        self.workspaces.optimize.last_error = None;
+    }
+
+    fn handle_optimize_action(&mut self, ctx: &egui::Context, opt_act: OptimizeAction) {
+        match opt_act {
+            OptimizeAction::None => {}
+            OptimizeAction::BackTo3D => {
+                self.center_mode = CenterMode::Viewport3D;
+                self.ribbon_tab = RibbonTab::Features;
+            }
+            OptimizeAction::SwitchMode(m) => {
+                self.center_mode = m;
+                self.ribbon_tab = RibbonTab::Engineering;
+            }
+            OptimizeAction::RefreshSnapshot => {
+                self.refresh_optimize_snapshot();
+            }
+            OptimizeAction::UndoLast => {
+                self.handle_ribbon_action(ctx, RibbonAction::Undo);
+                self.bvh = MeshBvh::build(&self.ctrl.mesh, self.ctrl.mesh_revision);
+                self.workspaces.optimize.force_resync();
+                if self.ctrl.solid.is_some() {
+                    self.refresh_optimize_snapshot();
+                }
+            }
+            OptimizeAction::RunAutoBalance => {
+                let pre_snap = self.ctrl.doc.clone();
+                let cfg = self.workspaces.optimize.balance_cfg.clone();
+                match hainbuch_core::optimizer::apply_auto_balance_hole(&mut self.ctrl.doc, &cfg) {
+                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Err(e) => {
+                        self.ctrl.doc = pre_snap;
+                        self.workspaces.optimize.last_error = Some(e.to_string());
+                        self.status_toast = format!("Auto-Auswuchten Fehler: {e}");
+                    }
+                }
+            }
+            OptimizeAction::RunApplyTolerances => {
+                let scan = if let Some(ref existing) = self.workspaces.calculix_lab.scan_report {
+                    existing.clone()
+                } else {
+                    if self.workspaces.calculix_lab.tol_specs.is_empty() {
+                        self.workspaces.calculix_lab.tol_specs =
+                            hainbuch_core::tolerance_scan::default_chuck_tolerance_specs();
+                    }
+                    let rep = hainbuch_core::tolerance_scan::run_assembly_tolerance_scan(
+                        &self.ctrl.doc.name,
+                        &self.workspaces.calculix_lab.load_case,
+                        &self.workspaces.calculix_lab.tol_specs,
+                        self.workspaces.calculix_lab.sample_count,
+                    );
+                    self.workspaces.calculix_lab.scan_report = Some(rep.clone());
+                    rep
+                };
+                let pre_snap = self.ctrl.doc.clone();
+                let cfg = self.workspaces.optimize.balance_cfg.clone();
+                match hainbuch_core::optimizer::apply_tolerance_optimizations(
+                    &mut self.ctrl.doc,
+                    &scan,
+                    cfg.rpm,
+                    cfg.axis,
+                    cfg.target_grade,
+                ) {
+                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Err(e) => {
+                        self.ctrl.doc = pre_snap;
+                        self.workspaces.optimize.last_error = Some(e.to_string());
+                        self.status_toast = format!("Toleranz-Optimierung Fehler: {e}");
+                    }
+                }
+            }
+            OptimizeAction::RunAddKssChannels => {
+                let pre_snap = self.ctrl.doc.clone();
+                let cfg = self.workspaces.optimize.balance_cfg.clone();
+                let count = self.workspaces.optimize.kss_count;
+                let dia = self.workspaces.optimize.kss_dia_mm;
+                let bcd = self.workspaces.optimize.kss_bcd_mm;
+                let depth = self.workspaces.optimize.kss_depth_mm;
+                let from_top = self.workspaces.optimize.kss_drill_from_top;
+                match hainbuch_core::optimizer::apply_kss_flush_channels(
+                    &mut self.ctrl.doc,
+                    count,
+                    dia,
+                    bcd,
+                    depth,
+                    from_top,
+                    cfg.rpm,
+                    cfg.axis,
+                    cfg.target_grade,
+                ) {
+                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Err(e) => {
+                        self.ctrl.doc = pre_snap;
+                        self.workspaces.optimize.last_error = Some(e.to_string());
+                        self.status_toast = format!("KSS-Spuelkanaele Fehler: {e}");
+                    }
+                }
+            }
+            OptimizeAction::RunMaterialAndParams => {
+                let pre_snap = self.ctrl.doc.clone();
+                let cfg = self.workspaces.optimize.balance_cfg.clone();
+                let mat_opt = (self.workspaces.optimize.selected_material
+                    != self.ctrl.doc.material)
+                    .then_some(self.workspaces.optimize.selected_material);
+                let param_updates: Vec<(String, f64)> = self
+                    .workspaces
+                    .optimize
+                    .param_drafts
+                    .iter()
+                    .filter_map(|(name, val, _unit)| {
+                        let prev = self.ctrl.resolved_parameters.get(name).copied();
+                        let changed = prev.is_none_or(|p| (p - *val).abs() > 1.0e-9);
+                        changed.then(|| (name.clone(), *val))
+                    })
+                    .collect();
+                match hainbuch_core::optimizer::apply_material_and_parameters(
+                    &mut self.ctrl.doc,
+                    mat_opt,
+                    &param_updates,
+                    cfg.rpm,
+                    cfg.axis,
+                    cfg.target_grade,
+                ) {
+                    Ok(res) => self.finish_optimize_mutation(pre_snap, res),
+                    Err(e) => {
+                        self.ctrl.doc = pre_snap;
+                        self.workspaces.optimize.last_error = Some(e.to_string());
+                        self.status_toast = format!("Werkstoff-/Parameter-Tuning Fehler: {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Clears all document-scoped analysis overlays, active modal reports, section cuts,
@@ -6654,18 +6838,29 @@ impl eframe::App for HainbuchCadApp {
                 }
             }
             CenterMode::Assembly => {
+                let mut asm_act = AssemblyUiAction::None;
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        crate::workspaces::assembly::ui_assembly(
+                        asm_act = crate::workspaces::assembly::ui_assembly(
                             &mut self.workspaces.assembly,
                             ui,
                             &self.ctrl.doc,
-                            self.ctrl.solid.is_some(),
-                            &mut self.workspaces.fem.tolerance_scan,
                             &mut self.status_toast,
                         );
                     });
                 });
+                if asm_act == AssemblyUiAction::OpenCalculixLabFromAssembly {
+                    self.workspaces.calculix_lab.infer_from_assembly(
+                        &self.workspaces.assembly.assembly,
+                        self.workspaces.assembly.assembly_out.as_ref(),
+                    );
+                    self.center_mode = CenterMode::CalculixLab;
+                    self.ribbon_tab = RibbonTab::Engineering;
+                    self.status_toast = format!(
+                        "CalculiX & Toleranz-Lab geoeffnet (Parameter aus Baugruppe '{}' uebernommen)",
+                        self.workspaces.assembly.assembly.name
+                    );
+                }
             }
             CenterMode::Drawing => {
                 let mut trigger_async_hlr = false;
@@ -6742,11 +6937,6 @@ impl eframe::App for HainbuchCadApp {
             }
             CenterMode::Fem => {
                 let mut fem_act = FemAction::None;
-                let asm_ctx =
-                    (!self.workspaces.assembly.assembly.components.is_empty()).then_some((
-                        &self.workspaces.assembly.assembly,
-                        self.workspaces.assembly.assembly_out.as_ref(),
-                    ));
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         fem_act = crate::workspaces::fem::ui_fem(
@@ -6756,7 +6946,6 @@ impl eframe::App for HainbuchCadApp {
                             self.ctrl.solid.is_some(),
                             &self.ctrl.mesh,
                             &self.selection,
-                            asm_ctx,
                             self.worker.is_busy(),
                             self.worker.active_label(),
                             &mut self.status_toast,
@@ -6954,7 +7143,170 @@ impl eframe::App for HainbuchCadApp {
                             "3D FEM Von-Mises Heatmap im Viewport aktiviert".into()
                         };
                     }
+                    FemAction::OpenCalculixLab => {
+                        self.center_mode = CenterMode::CalculixLab;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                        self.status_toast = "CalculiX & 360-Grad Toleranz-Lab geoeffnet".into();
+                    }
                 }
+            }
+            CenterMode::Metrology => {
+                let datum_a_hint = self
+                    .dimxpert
+                    .datums
+                    .iter()
+                    .find(|d| d.label.eq_ignore_ascii_case("A"))
+                    .and_then(|d| d.face_id);
+                let mut met_act = MetrologyAction::None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        met_act = crate::workspaces::metrology::ui_metrology_lab(
+                            &mut self.workspaces.metrology,
+                            ui,
+                            &self.ctrl,
+                            datum_a_hint,
+                            self.show_mesh_wireframe,
+                            &mut self.status_toast,
+                        );
+                    });
+                });
+                match met_act {
+                    MetrologyAction::None => {}
+                    MetrologyAction::BackTo3D => {
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                    }
+                    MetrologyAction::SwitchMode(m) => {
+                        self.center_mode = m;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                    }
+                    MetrologyAction::OpenOptimizeForBalance { axis, rpm, grade } => {
+                        self.workspaces.optimize.balance_cfg.axis = axis;
+                        self.workspaces.optimize.balance_cfg.rpm = rpm;
+                        self.workspaces.optimize.balance_cfg.target_grade = grade;
+                        self.center_mode = CenterMode::Optimize;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                        self.status_toast = format!(
+                            "Bauteil-Optimierer bereit fuer Auto-Auswuchten ({}, {:.0} 1/min, Achse {})",
+                            grade.label(),
+                            rpm,
+                            axis.label()
+                        );
+                    }
+                    MetrologyAction::HighlightFace(fid) => {
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                        self.selection.clear();
+                        self.selected_plane = None;
+                        self.selection.selected_faces.push(fid);
+                        self.status_toast =
+                            format!("Messlabor: Flaeche #{fid} im 3D-Viewport markiert");
+                    }
+                    MetrologyAction::SetMeshQuality(preset) => {
+                        self.handle_ribbon_action(ctx, RibbonAction::SetMeshQuality(preset));
+                    }
+                    MetrologyAction::ToggleMeshWireframe => {
+                        self.handle_ribbon_action(ctx, RibbonAction::ToggleMeshWireframe);
+                    }
+                }
+            }
+            CenterMode::CalculixLab => {
+                let asm_ctx =
+                    (!self.workspaces.assembly.assembly.components.is_empty()).then_some((
+                        &self.workspaces.assembly.assembly,
+                        self.workspaces.assembly.assembly_out.as_ref(),
+                    ));
+                let mut ccx_act = CalculixLabAction::None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ccx_act = crate::workspaces::calculix_lab::ui_calculix_lab(
+                            &mut self.workspaces.calculix_lab,
+                            ui,
+                            &self.ctrl.doc,
+                            self.ctrl.solid.is_some(),
+                            asm_ctx,
+                            &mut self.status_toast,
+                        );
+                    });
+                });
+                match ccx_act {
+                    CalculixLabAction::None => {}
+                    CalculixLabAction::BackTo3D => {
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                    }
+                    CalculixLabAction::SwitchMode(m) => {
+                        self.center_mode = m;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                    }
+                    CalculixLabAction::ApplyTolerancesInOptimizer => {
+                        self.center_mode = CenterMode::Optimize;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                        self.status_toast =
+                            "Toleranz-Empfehlungen bereit im Bauteil-Optimierer (Karte 2)".into();
+                    }
+                }
+            }
+            CenterMode::OpenFoamLab => {
+                let linked_gap = self.workspaces.calculix_lab.latest_joint_gap_um();
+                let mut of_act = OpenFoamLabAction::None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        of_act = crate::workspaces::openfoam_lab::ui_openfoam_lab(
+                            &mut self.workspaces.openfoam_lab,
+                            ui,
+                            &self.ctrl.doc,
+                            self.ctrl.solid.is_some(),
+                            linked_gap,
+                            &mut self.status_toast,
+                        );
+                    });
+                });
+                match of_act {
+                    OpenFoamLabAction::None => {}
+                    OpenFoamLabAction::BackTo3D => {
+                        self.center_mode = CenterMode::Viewport3D;
+                        self.ribbon_tab = RibbonTab::Features;
+                    }
+                    OpenFoamLabAction::SwitchMode(m) => {
+                        self.center_mode = m;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                    }
+                    OpenFoamLabAction::OpenOptimizeForKss {
+                        count,
+                        dia_mm,
+                        depth_mm,
+                        outer_dia_mm,
+                    } => {
+                        self.workspaces.optimize.kss_count = count;
+                        self.workspaces.optimize.kss_dia_mm = dia_mm;
+                        self.workspaces.optimize.kss_depth_mm = depth_mm;
+                        if outer_dia_mm.is_finite() && outer_dia_mm > 20.0 {
+                            self.workspaces.optimize.kss_bcd_mm = (outer_dia_mm * 0.68)
+                                .clamp(12.0, outer_dia_mm - 12.0)
+                                .round();
+                        }
+                        self.center_mode = CenterMode::Optimize;
+                        self.ribbon_tab = RibbonTab::Engineering;
+                        self.status_toast = format!(
+                            "Bauteil-Optimierer bereit fuer {count}x D{dia_mm:.1} mm KSS-Spuelkanaele"
+                        );
+                    }
+                }
+            }
+            CenterMode::Optimize => {
+                let mut opt_act = OptimizeAction::None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        opt_act = crate::workspaces::optimize::ui_optimize_lab(
+                            &mut self.workspaces.optimize,
+                            ui,
+                            &self.ctrl,
+                            self.workspaces.calculix_lab.scan_report.as_ref(),
+                        );
+                    });
+                });
+                self.handle_optimize_action(ctx, opt_act);
             }
             CenterMode::Cam => {
                 let mut open_3d_cam = false;
@@ -8047,5 +8399,121 @@ mod tests {
         assert_eq!(app.dimxpert.datums.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn separated_engineering_studio_labs_and_closed_loop_optimizer_with_undo() {
+        let mut doc = PartDocument::sample_hainbuch_flange();
+        doc.material = hainbuch_core::MaterialKind::AlloySteel42CrMo4;
+        let mut app = HainbuchCadApp::new_headless_for_test(doc);
+        let ctx = egui::Context::default();
+
+        // 1. Render all 4 separated studio labs headlessly in Engineering ribbon tab
+        app.ribbon_tab = RibbonTab::Engineering;
+        for mode in [
+            CenterMode::Metrology,
+            CenterMode::CalculixLab,
+            CenterMode::OpenFoamLab,
+            CenterMode::Optimize,
+        ] {
+            app.center_mode = mode;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let _ = draw_command_ribbon(
+                    ctx,
+                    &mut app.ctrl,
+                    &mut app.ribbon_tab,
+                    &mut app.center_mode,
+                    &mut app.panels,
+                    &app.camera,
+                    &mut app.display_mode,
+                    &mut app.show_mesh_wireframe,
+                    &mut app.show_planes,
+                    &mut app.show_plane_labels,
+                    &mut app.show_grid,
+                    app.active_sketch_id,
+                    app.workspaces.sketch.tool,
+                    app.pending_sketch_tool,
+                    app.tree_state.selected_feature,
+                    app.awaiting_sketch_plane,
+                    app.selected_plane,
+                    app.tool,
+                    &mut app.selection,
+                    &mut app.section,
+                    app.workspaces.sketch.can_undo(),
+                    app.workspaces.sketch.can_redo(),
+                );
+                egui::CentralPanel::default().show(ctx, |ui| match mode {
+                    CenterMode::Metrology => {
+                        let _ = crate::workspaces::metrology::ui_metrology_lab(
+                            &mut app.workspaces.metrology,
+                            ui,
+                            &app.ctrl,
+                            None,
+                            app.show_mesh_wireframe,
+                            &mut app.status_toast,
+                        );
+                    }
+                    CenterMode::CalculixLab => {
+                        let _ = crate::workspaces::calculix_lab::ui_calculix_lab(
+                            &mut app.workspaces.calculix_lab,
+                            ui,
+                            &app.ctrl.doc,
+                            app.ctrl.solid.is_some(),
+                            None,
+                            &mut app.status_toast,
+                        );
+                    }
+                    CenterMode::OpenFoamLab => {
+                        let _ = crate::workspaces::openfoam_lab::ui_openfoam_lab(
+                            &mut app.workspaces.openfoam_lab,
+                            ui,
+                            &app.ctrl.doc,
+                            app.ctrl.solid.is_some(),
+                            app.workspaces.calculix_lab.latest_joint_gap_um(),
+                            &mut app.status_toast,
+                        );
+                    }
+                    CenterMode::Optimize => {
+                        let _ = crate::workspaces::optimize::ui_optimize_lab(
+                            &mut app.workspaces.optimize,
+                            ui,
+                            &app.ctrl,
+                            app.workspaces.calculix_lab.scan_report.as_ref(),
+                        );
+                    }
+                    _ => {}
+                });
+            });
+        }
+
+        // 2. Closed-loop Optimize: RefreshSnapshot -> ApplyTolerances -> Material change -> UndoLast
+        app.handle_optimize_action(&ctx, OptimizeAction::RefreshSnapshot);
+        assert!(app.workspaces.optimize.current_snapshot.is_some());
+
+        let pmi_before = app.ctrl.doc.pmi_gdt.len();
+        app.handle_optimize_action(&ctx, OptimizeAction::RunApplyTolerances);
+        assert!(app.ctrl.doc.pmi_gdt.len() > pmi_before);
+        assert_eq!(app.dimxpert.annotations.len(), app.ctrl.doc.pmi_gdt.len());
+        assert!(app.ctrl.undo.can_undo());
+
+        // Material tuning via Optimize lab pushes an undo step and reduces mass
+        let mass_before = app.ctrl.mass_grams;
+        app.workspaces.optimize.selected_material = hainbuch_core::MaterialKind::TitaniumTi6Al4V;
+        app.handle_optimize_action(&ctx, OptimizeAction::RunMaterialAndParams);
+        assert_eq!(
+            app.ctrl.doc.material,
+            hainbuch_core::MaterialKind::TitaniumTi6Al4V
+        );
+        assert!(app.ctrl.mass_grams < mass_before);
+        assert!(app.ctrl.inertia_tensor.is_some());
+        assert!(app.ctrl.mesh_quality.is_some());
+
+        // UndoLast cleanly restores AlloySteel42CrMo4 and refreshes snapshot
+        app.handle_optimize_action(&ctx, OptimizeAction::UndoLast);
+        assert_eq!(
+            app.ctrl.doc.material,
+            hainbuch_core::MaterialKind::AlloySteel42CrMo4
+        );
+        assert!((app.ctrl.mass_grams - mass_before).abs() < 1e-3);
     }
 }

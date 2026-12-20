@@ -2,10 +2,11 @@
 //! with 3D Viewport Face-Selection Binding for Fixed & Load Boundary Conditions.
 
 use crate::ui::i18n::{active_unit_system, t};
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
+};
 use crate::viewport::SelectionEngine;
-use egui::{Color32, RichText};
-use hainbuch_core::assembly::{AssemblyBuildOutput, AssemblyDocument};
+use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use hainbuch_core::fem::{
     find_gmsh_binary, BoundarySide, FemConfig, FemMesherKind, FemResult, FemStatus,
     MeshConvergenceReport, ModalAnalysisResult,
@@ -14,70 +15,9 @@ use hainbuch_core::fem_physics::{
     BucklingAnalysisResult, ElastoplasticResult, NlgeomResult, ThermalAnalysisResult,
     ThermoMechanicalResult,
 };
-use hainbuch_core::tolerance_scan::{
-    default_chuck_tolerance_specs, defeature_for_simulation, export_calculix_inp,
-    infer_scan_params_from_assembly, run_assembly_tolerance_scan, CalculixExportConfig,
-    CalculixExportReport, DefeatureConfig, DefeatureReport, ScanLoadCase, ToleranceParameterSpec,
-    ToleranceScanReport, TrafficLight,
-};
 use hainbuch_core::PartDocument;
 use hainbuch_kernel::RenderMesh;
 use std::sync::Arc;
-
-/// Persistent UI state for the 360-degree "Angst-Toleranzen" Scan, Auto-Defeaturing, and CalculiX Export panel.
-#[derive(Debug, Clone)]
-pub struct ToleranceScanPanelState {
-    pub defeature_cfg: DefeatureConfig,
-    pub defeature_report: Option<DefeatureReport>,
-    pub load_case: ScanLoadCase,
-    pub tol_specs: Vec<ToleranceParameterSpec>,
-    pub sample_count: usize,
-    pub auto_infer_from_assembly: bool,
-    pub scan_report: Option<ToleranceScanReport>,
-    pub ccx_cfg: CalculixExportConfig,
-    pub last_ccx_report: Option<CalculixExportReport>,
-    pub last_ccx_error: Option<String>,
-}
-
-impl Default for ToleranceScanPanelState {
-    fn default() -> Self {
-        Self {
-            defeature_cfg: DefeatureConfig::default(),
-            defeature_report: None,
-            load_case: ScanLoadCase::default(),
-            tol_specs: default_chuck_tolerance_specs(),
-            sample_count: 128,
-            auto_infer_from_assembly: true,
-            scan_report: None,
-            ccx_cfg: CalculixExportConfig::default(),
-            last_ccx_report: None,
-            last_ccx_error: None,
-        }
-    }
-}
-
-/// Maps a `TrafficLight` tolerance verdict to a crisp German badge label and color (strictly ASCII).
-pub fn traffic_light_badge(tl: TrafficLight) -> (&'static str, Color32) {
-    match tl {
-        TrafficLight::GreenLoosen => ("GRUEN (Aufweiten)", CAD_GREEN),
-        TrafficLight::YellowControlDirection => ("GELB (Richtung)", CAD_AMBER),
-        TrafficLight::RedKeepTight => ("ROT (Eng halten)", HAINBUCH_RED),
-        TrafficLight::RedOverconstrained => ("ROT (Doppelpassung)", HAINBUCH_RED),
-    }
-}
-
-/// Merges assembly-inferred physical geometry (segments, bore, cone length, bolts) into a user's
-/// `ScanLoadCase` while keeping the user's edited load, speed, angle, friction, and target TIR intact.
-pub fn merge_assembly_geometry_into_load_case(user_lc: &mut ScanLoadCase, inferred: &ScanLoadCase) {
-    user_lc.segment_count = inferred.segment_count;
-    user_lc.segment_mass_kg = inferred.segment_mass_kg;
-    user_lc.segment_cg_radius_mm = inferred.segment_cg_radius_mm;
-    user_lc.cone_contact_length_mm = inferred.cone_contact_length_mm;
-    user_lc.workpiece_dia_mm = inferred.workpiece_dia_mm;
-    if !inferred.bolts.is_empty() {
-        user_lc.bolts = inferred.bolts.clone();
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FemPhysicsMode {
@@ -125,6 +65,7 @@ pub enum FemAction {
     RunBuckling,
     CancelWorker,
     OpenHeatmapIn3D,
+    OpenCalculixLab,
 }
 
 pub struct FemWorkspaceState {
@@ -150,7 +91,6 @@ pub struct FemWorkspaceState {
     pub cached_vertex_stress: Option<Arc<Vec<f32>>>,
     pub cached_overlay_max: f32,
     pub overlay_revision: u64,
-    pub tolerance_scan: ToleranceScanPanelState,
     gmsh_cached: Option<bool>,
 }
 
@@ -179,7 +119,6 @@ impl Default for FemWorkspaceState {
             cached_vertex_stress: None,
             cached_overlay_max: 1.0,
             overlay_revision: 0,
-            tolerance_scan: ToleranceScanPanelState::default(),
             gmsh_cached: None,
         }
     }
@@ -238,10 +177,6 @@ impl FemWorkspaceState {
         self.cached_vertex_stress = None;
         self.cached_overlay_max = 1.0;
         self.overlay_revision = self.overlay_revision.wrapping_add(1);
-        self.tolerance_scan.defeature_report = None;
-        self.tolerance_scan.scan_report = None;
-        self.tolerance_scan.last_ccx_report = None;
-        self.tolerance_scan.last_ccx_error = None;
     }
 
     pub fn select_modal_mode_overlay(&mut self, idx: usize) {
@@ -291,7 +226,6 @@ pub fn ui_fem(
     has_solid: bool,
     mesh: &RenderMesh,
     selection: &SelectionEngine,
-    assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
     worker_busy: bool,
     worker_label: Option<&str>,
     status_toast: &mut String,
@@ -1095,528 +1029,31 @@ pub fn ui_fem(
 
     ui.add_space(10.0);
     ui.separator();
-    draw_tolerance_scan_section(
-        &mut state.tolerance_scan,
-        ui,
-        "fem",
-        doc,
-        has_solid,
-        assembly_ctx,
-        false,
-        status_toast,
-    );
-    action
-}
-
-/// Reusable collapsible panel for Auto-Defeaturing, 360-degree Elastic Tolerance Scan
-/// ("Angst-Toleranzen" Traffic-Light Ranking), and CalculiX `.inp` Nonlinear Contact Export.
-/// Accessible from both the FEM workspace and the Assembly workspace.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tolerance_scan_section(
-    ts: &mut ToleranceScanPanelState,
-    ui: &mut egui::Ui,
-    id_prefix: &str,
-    doc: &PartDocument,
-    has_solid: bool,
-    assembly_ctx: Option<(&AssemblyDocument, Option<&AssemblyBuildOutput>)>,
-    prefer_assembly_mode: bool,
-    status_toast: &mut String,
-) {
-    egui::CollapsingHeader::new(
-        RichText::new("Toleranz-Scan (Angst-Toleranzen) & CalculiX-Export")
-            .strong()
-            .size(14.0)
-            .color(HAINBUCH_RED),
-    )
-    .id_salt(format!("{id_prefix}_tol_scan_header_v12"))
-    .default_open(true)
-    .show(ui, |ui| {
-        ui.label(
-            RichText::new(
-                "360-Grad Elastische Mittelung vs. Starrkoerper-Worst-Case, Doppelpassungs-Erkennung, Auto-Defeaturing & CalculiX (.inp) Export",
-            )
-            .small()
-            .color(CAD_MUTED),
-        );
-        ui.add_space(4.0);
-
-        // ------------------------------------------------------------------
-        // A. Auto-Defeaturing Vorschau (non-destructive)
-        // ------------------------------------------------------------------
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(
-                RichText::new("1. Auto-Defeaturing fuer Simulation (Vorschau, aendert CAD-Modell nicht)")
-                    .color(CAD_NAVY),
-            );
+    Frame::NONE
+        .fill(SW_SURFACE_WHITE)
+        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut ts.defeature_cfg.suppress_engravings, "Gravuren");
-                ui.checkbox(&mut ts.defeature_cfg.suppress_threads, "Gewinde");
-                ui.checkbox(&mut ts.defeature_cfg.suppress_knurls, "Raendel");
-                ui.label("Max. Fase/Verrundung:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.defeature_cfg.max_chamfer_fillet_mm)
-                        .speed(0.1)
-                        .range(0.0..=10.0)
-                        .suffix(" mm"),
-                );
-                if ui
-                    .add_enabled(
-                        has_solid,
-                        egui::Button::new(
-                            RichText::new("Auto-Defeaturing Vorschau")
-                                .strong()
-                                .color(CAD_BLUE),
-                        ),
-                    )
-                    .on_hover_text(
-                        "Klont das aktive Bauteil, unterdrueckt kosmetische Features und misst die Dreiecks-Reduktion",
-                    )
-                    .clicked()
-                {
-                    let (_defeatured, rep) = defeature_for_simulation(doc, &ts.defeature_cfg, true);
-                    let red = rep.triangle_reduction_pct.unwrap_or(0.0);
-                    *status_toast = format!(
-                        "Auto-Defeaturing Vorschau: {} Features unterdrueckt | Dreiecks-Reduktion {:.1}%",
-                        rep.suppressed_feature_ids.len(),
-                        red
-                    );
-                    ts.defeature_report = Some(rep);
-                }
-            });
-            if let Some(ref rep) = ts.defeature_report {
-                let red_str = match (
-                    rep.triangle_count_before,
-                    rep.triangle_count_after,
-                    rep.triangle_reduction_pct,
-                ) {
-                    (Some(b), Some(a), Some(pct)) => {
-                        format!("{b} -> {a} Dreiecke ({pct:+.1}% Reduktion)")
-                    }
-                    _ => "nicht gemessen".to_string(),
-                };
-                ui.colored_label(
-                    CAD_GREEN,
-                    format!(
-                        "Unterdrueckt: {}/{} Features (Funktions-Features geschuetzt: {}) | Mesh: {red_str}",
-                        rep.suppressed_feature_ids.len(),
-                        rep.original_feature_count,
-                        rep.preserved_functional_features
-                    ),
-                );
-                if !rep.suppressed_names.is_empty() {
-                    ui.label(
-                        RichText::new(format!(
-                            "Unterdrueckte Features: {}",
-                            rep.suppressed_names.join(", ")
-                        ))
+                ui.label(
+                    RichText::new("Fuer 360-Grad Angst-Toleranzen & CalculiX ccx:")
                         .small()
                         .color(CAD_MUTED),
-                    );
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // ------------------------------------------------------------------
-        // B. 360-Grad Elastischer Toleranz-Scan (Angst-Toleranzen)
-        // ------------------------------------------------------------------
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(
-                    RichText::new("2. 360-Grad Elastischer Toleranz-Scan (Angst-Toleranzen)")
-                        .color(CAD_NAVY),
                 );
-                if let Some((asm, build_opt)) = assembly_ctx {
-                    ui.separator();
-                    ui.colored_label(
-                        CAD_BLUE,
-                        RichText::new(format!(
-                            "Baugruppe: {} ({} Komp.)",
-                            asm.name,
-                            asm.components.len()
-                        ))
-                        .small()
-                        .strong(),
-                    );
-                    ui.checkbox(
-                        &mut ts.auto_infer_from_assembly,
-                        "Baugruppen-Geometrie nutzen",
-                    );
-                    if ui
-                        .small_button("Aus Baugruppe ableiten")
-                        .on_hover_text(
-                            "Leitet Spannsegment-Masse, Werkstueck-Durchmesser, Kegellaenge & Lochkreis aus der Baugruppe ab",
-                        )
-                        .clicked()
-                    {
-                        let (inferred_lc, inferred_specs) =
-                            infer_scan_params_from_assembly(asm, build_opt);
-                        ts.load_case = inferred_lc;
-                        ts.tol_specs = inferred_specs;
-                        *status_toast = format!(
-                            "Scan-Parameter aus Baugruppe '{}' abgeleitet (D={:.1} mm, {} Segmente)",
-                            asm.name, ts.load_case.workpiece_dia_mm, ts.load_case.segment_count
-                        );
-                    }
-                } else {
-                    ui.separator();
-                    ui.label(
-                        RichText::new("Standard-Vorlage: 65 mm Spannfutter")
-                            .small()
-                            .color(CAD_MUTED),
-                    );
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                let mut draw_kn = ts.load_case.axial_draw_force_n / 1000.0;
-                ui.label("Einzugskraft:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut draw_kn)
-                            .speed(0.5)
-                            .range(1.0..=200.0)
-                            .suffix(" kN"),
-                    )
-                    .changed()
-                {
-                    ts.load_case.axial_draw_force_n = draw_kn * 1000.0;
-                }
-                ui.label("Drehzahl:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.load_case.spindle_rpm)
-                        .speed(100.0)
-                        .range(0.0..=25_000.0)
-                        .suffix(" 1/min"),
-                );
-                ui.label("Kegelwinkel:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.load_case.cone_half_angle_deg)
-                        .speed(0.1)
-                        .range(1.0..=30.0)
-                        .fixed_decimals(2)
-                        .suffix(" deg"),
-                );
-                ui.label("Reibwert mu:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.load_case.cone_friction_mu)
-                        .speed(0.005)
-                        .range(0.01..=0.45)
-                        .fixed_decimals(3),
-                );
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Radial-Schnittkraft:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.load_case.radial_cutting_force_n)
-                        .speed(50.0)
-                        .range(0.0..=50_000.0)
-                        .suffix(" N"),
-                );
-                ui.label("Ziel-Rundlauf:");
-                ui.add(
-                    egui::DragValue::new(&mut ts.load_case.target_max_runout_um)
-                        .speed(0.5)
-                        .range(1.0..=100.0)
-                        .suffix(" um"),
-                );
-                ui.label("Samples:");
-                ui.add(egui::Slider::new(&mut ts.sample_count, 32..=256));
                 if ui
                     .button(
-                        RichText::new("360-Grad Scan starten")
+                        RichText::new("CalculiX-Lab oeffnen ->")
                             .strong()
                             .color(HAINBUCH_RED),
                     )
                     .clicked()
                 {
-                    let asm_name = if let Some((asm, build_opt)) = assembly_ctx {
-                        if prefer_assembly_mode || ts.auto_infer_from_assembly {
-                            let (inferred_lc, _) =
-                                infer_scan_params_from_assembly(asm, build_opt);
-                            merge_assembly_geometry_into_load_case(
-                                &mut ts.load_case,
-                                &inferred_lc,
-                            );
-                            asm.name.clone()
-                        } else {
-                            format!("{} (65mm Spannfutter-Vorlage)", doc.name)
-                        }
-                    } else {
-                        format!("{} (65mm Spannfutter-Vorlage)", doc.name)
-                    };
-                    if ts.tol_specs.is_empty() {
-                        ts.tol_specs = default_chuck_tolerance_specs();
-                    }
-                    let report = run_assembly_tolerance_scan(
-                        &asm_name,
-                        &ts.load_case,
-                        &ts.tol_specs,
-                        ts.sample_count,
-                    );
-                    *status_toast = format!(
-                        "360-Grad Scan fertig: Elastisch P99 TIR {:.2} um vs. Starr {:.2} um (Gewinn {:.1}%, Sparpotenzial {:.0}%)",
-                        report.elastic_p99_runout_um,
-                        report.rigid_worst_case_runout_um,
-                        report.elastic_averaging_gain_pct,
-                        report.total_safe_cost_saving_pct
-                    );
-                    ts.scan_report = Some(report);
+                    action = FemAction::OpenCalculixLab;
                 }
             });
-
-            if let Some(ref rep) = ts.scan_report {
-                ui.add_space(6.0);
-
-                // Alert banners: Overconstraint ("Doppelpassung") & Chip/Coolant Gap Ingress
-                if rep.overconstraint_detected {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(254, 240, 240))
-                        .stroke(egui::Stroke::new(1.2_f32, HAINBUCH_RED))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.colored_label(
-                                HAINBUCH_RED,
-                                RichText::new(format!(
-                                    "UEBERBESTIMMUNG (DOPPELPASSUNG) ERKANNT: Aufweiten der engen Hinterfuehrung verbessert P99-Rundlauf um {:.2} um!",
-                                    rep.overconstraint_relief_um
-                                ))
-                                .strong(),
-                            );
-                        });
-                    ui.add_space(4.0);
-                }
-                if rep.chip_coolant_ingress_risk {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(255, 244, 229))
-                        .stroke(egui::Stroke::new(1.2_f32, CAD_AMBER))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.colored_label(
-                                HAINBUCH_RED,
-                                RichText::new(format!(
-                                    "WARNUNG SPAENE/KSS-RISIKO: Fugenklaffen {:.2} um > Grenzwert {:.1} um (Schrauben-SF {:.2}x)!",
-                                    rep.max_joint_gap_opening_um,
-                                    ts.load_case.max_allowed_gap_um,
-                                    rep.bolt_lift_off_safety_factor
-                                ))
-                                .strong(),
-                            );
-                        });
-                    ui.add_space(4.0);
-                }
-
-                // Key Metrics Summary Grid
-                egui::Grid::new(format!("{id_prefix}_tol_scan_metrics_grid"))
-                    .striped(true)
-                    .spacing([12.0, 3.0])
-                    .show(ui, |ui| {
-                        ui.strong("Starr Worst-Case vs. Elastisch P99 TIR:");
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.2} um vs. {:.2} um (Ausmittel-Gewinn: {:.1}%, Mittel {:.2} um)",
-                                rep.rigid_worst_case_runout_um,
-                                rep.elastic_p99_runout_um,
-                                rep.elastic_averaging_gain_pct,
-                                rep.elastic_mean_runout_um
-                            ))
-                            .strong()
-                            .color(CAD_BLUE),
-                        );
-                        ui.end_row();
-
-                        ui.strong("Eff. Spannkraft / Fliehkraftverlust:");
-                        ui.label(format!(
-                            "{:.1} kN radial | Verlust: {:.2} kN ({} Samples, {})",
-                            rep.effective_radial_clamping_force_n * 1e-3,
-                            rep.centrifugal_loss_n * 1e-3,
-                            rep.sample_count,
-                            rep.assembly_name
-                        ));
-                        ui.end_row();
-
-                        ui.strong("Kegel-Traganteil / Verschleiss:");
-                        let bear_col = if rep.cone_edge_loading_risk {
-                            HAINBUCH_RED
-                        } else {
-                            CAD_GREEN
-                        };
-                        ui.colored_label(
-                            bear_col,
-                            format!(
-                                "{:.1}% {} | Reibarbeit: {:.0} mJ/Zyklus",
-                                rep.cone_contact_bearing_pct,
-                                if rep.cone_edge_loading_risk {
-                                    "(WARN: Kantentragen)"
-                                } else {
-                                    "(OK)"
-                                },
-                                rep.cone_wear_work_mj_per_cycle
-                            ),
-                        );
-                        ui.end_row();
-
-                        ui.strong("Fugenklaffen / Schrauben-SF:");
-                        let gap_col = if rep.chip_coolant_ingress_risk {
-                            HAINBUCH_RED
-                        } else {
-                            CAD_GREEN
-                        };
-                        ui.colored_label(
-                            gap_col,
-                            format!(
-                                "{:.2} um {} | Abheb-Sicherheit: {:.2}x | Sichere Kostenersparnis: {:.0}%",
-                                rep.max_joint_gap_opening_um,
-                                if rep.chip_coolant_ingress_risk {
-                                    "[Spaene/KSS-Risiko]"
-                                } else {
-                                    "[Dicht OK]"
-                                },
-                                rep.bolt_lift_off_safety_factor,
-                                rep.total_safe_cost_saving_pct
-                            ),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.add_space(6.0);
-                ui.strong(
-                    RichText::new("Ampel-Ranking (GRUEN / GELB / ROT) - Toleranz-Sensitivitaet:")
-                        .color(CAD_NAVY),
-                );
-                egui::Grid::new(format!("{id_prefix}_tol_scan_ranking_grid"))
-                    .striped(true)
-                    .spacing([10.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.strong("Ampel");
-                        ui.strong("Toleranzparameter");
-                        ui.strong("Ist -> Neu");
-                        ui.strong("dTIR [um]");
-                        ui.strong("Kosten");
-                        ui.strong("Empfehlung (Hover: Begruendung)");
-                        ui.end_row();
-
-                        for item in &rep.items {
-                            let (badge_txt, badge_col) = traffic_light_badge(item.traffic_light);
-                            ui.colored_label(badge_col, RichText::new(badge_txt).strong().small());
-                            ui.label(RichText::new(&item.name).small().strong())
-                                .on_hover_text(&item.engineering_reason_de);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} -> {} {}",
-                                    item.current_tol, item.candidate_wider_tol, item.unit
-                                ))
-                                .small(),
-                            );
-                            let dtir_col = if item.delta_runout_um < -0.2 {
-                                CAD_GREEN
-                            } else if item.delta_runout_um <= 0.6 {
-                                CAD_BLUE
-                            } else {
-                                HAINBUCH_RED
-                            };
-                            ui.colored_label(
-                                dtir_col,
-                                RichText::new(format!("{:+.2}", item.delta_runout_um))
-                                    .small()
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(format!("-{:.0}%", item.estimated_cost_saving_pct))
-                                    .small()
-                                    .color(CAD_GREEN),
-                            );
-                            ui.label(RichText::new(&item.recommendation_de).small())
-                                .on_hover_text(&item.engineering_reason_de);
-                            ui.end_row();
-                        }
-                    });
-            }
         });
-
-        ui.add_space(6.0);
-
-        // ------------------------------------------------------------------
-        // C. CalculiX (.inp) Nonlinear Contact + Bolt Pretension Export
-        // ------------------------------------------------------------------
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(
-                RichText::new("3. CalculiX (.inp) Nichtlinearer Kontakt- & Vorspannungs-Export")
-                    .color(CAD_NAVY),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut ts.ccx_cfg.auto_defeature, "Auto-Defeaturing");
-                ui.checkbox(
-                    &mut ts.ccx_cfg.include_bolt_pretension,
-                    "*PRE-TENSION SECTION",
-                );
-                ui.checkbox(&mut ts.ccx_cfg.include_contact_pair, "*CONTACT PAIR");
-                ui.checkbox(&mut ts.ccx_cfg.include_centrifugal, "Fliehkraft (CENTRIF)");
-                ui.label("Gitter:");
-                ui.add(egui::Slider::new(&mut ts.ccx_cfg.grid_resolution, 4..=16));
-                if ui
-                    .add_enabled(
-                        has_solid,
-                        egui::Button::new(
-                            RichText::new("CalculiX .inp exportieren...")
-                                .strong()
-                                .color(CAD_GREEN),
-                        ),
-                    )
-                    .clicked()
-                {
-                    ts.ccx_cfg.defeature_config = ts.defeature_cfg.clone();
-                    let default_fname = format!("{}_ccx.inp", doc.name);
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name(&default_fname)
-                        .add_filter("CalculiX Input Deck", &["inp"])
-                        .save_file()
-                    {
-                        match export_calculix_inp(doc, &ts.load_case, &ts.ccx_cfg, &path) {
-                            Ok(rep) => {
-                                *status_toast = format!(
-                                    "CalculiX .inp exportiert: {} Knoten, {} C3D4-Elemente, {} *PRE-TENSION SECTION(s) ({})",
-                                    rep.node_count,
-                                    rep.element_count,
-                                    rep.bolt_pretension_sections,
-                                    rep.output_path
-                                );
-                                ts.last_ccx_report = Some(rep);
-                                ts.last_ccx_error = None;
-                            }
-                            Err(e) => {
-                                let msg = format!("CalculiX .inp Export fehlgeschlagen: {e}");
-                                *status_toast = msg.clone();
-                                ts.last_ccx_error = Some(msg);
-                            }
-                        }
-                    }
-                }
-            });
-            if let Some(ref rep) = ts.last_ccx_report {
-                ui.colored_label(
-                    CAD_GREEN,
-                    RichText::new(format!(
-                        "OK: {} | {} Knoten, {} C3D4-Elemente, {} *PRE-TENSION SECTION(s) | Mesher: {} ({:.1} KB)",
-                        rep.output_path,
-                        rep.node_count,
-                        rep.element_count,
-                        rep.bolt_pretension_sections,
-                        rep.mesher_used,
-                        rep.file_size_bytes as f64 / 1024.0
-                    ))
-                    .small(),
-                );
-            }
-            if let Some(ref err) = ts.last_ccx_error {
-                ui.colored_label(HAINBUCH_RED, RichText::new(err).small());
-            }
-        });
-    });
+    action
 }
 
 #[cfg(test)]
@@ -1624,59 +1061,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tolerance_scan_badges_merge_and_headless_ui_smoke() {
-        for tl in [
-            TrafficLight::GreenLoosen,
-            TrafficLight::YellowControlDirection,
-            TrafficLight::RedKeepTight,
-            TrafficLight::RedOverconstrained,
-        ] {
-            let (lbl, _) = traffic_light_badge(tl);
-            assert!(lbl.is_ascii());
-        }
-
-        let mut user_lc = ScanLoadCase {
-            axial_draw_force_n: 55_000.0,
-            spindle_rpm: 8_000.0,
-            target_max_runout_um: 6.0,
-            ..Default::default()
-        };
-
-        let inferred = ScanLoadCase {
-            axial_draw_force_n: 40_000.0,
-            segment_count: 6,
-            workpiece_dia_mm: 52.0,
-            cone_contact_length_mm: 48.0,
-            ..Default::default()
-        };
-
-        merge_assembly_geometry_into_load_case(&mut user_lc, &inferred);
-        // Preserves user's load/speed/target while taking assembly geometry
-        assert!((user_lc.axial_draw_force_n - 55_000.0).abs() < 1e-9);
-        assert!((user_lc.spindle_rpm - 8_000.0).abs() < 1e-9);
-        assert!((user_lc.target_max_runout_um - 6.0).abs() < 1e-9);
-        assert_eq!(user_lc.segment_count, 6);
-        assert!((user_lc.workpiece_dia_mm - 52.0).abs() < 1e-9);
-        assert!((user_lc.cone_contact_length_mm - 48.0).abs() < 1e-9);
-
+    fn fem_workspace_headless_smoke_is_decluttered() {
         let doc = PartDocument::sample_hainbuch_flange();
-        let mut ts = ToleranceScanPanelState::default();
-        let (_def, def_rep) = defeature_for_simulation(&doc, &ts.defeature_cfg, false);
-        ts.defeature_report = Some(def_rep);
-        ts.scan_report = Some(run_assembly_tolerance_scan(
-            "TestChuck",
-            &ts.load_case,
-            &ts.tol_specs,
-            64,
-        ));
-
+        let mut state = FemWorkspaceState::default();
+        let mesh = RenderMesh::default();
+        let sel = SelectionEngine::default();
         let ctx = egui::Context::default();
         let mut toast = String::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                draw_tolerance_scan_section(
-                    &mut ts, ui, "test", &doc, true, None, false, &mut toast,
+                let act = ui_fem(
+                    &mut state, ui, &doc, true, &mesh, &sel, false, None, &mut toast,
                 );
+                assert_eq!(act, FemAction::None);
             });
         });
     }

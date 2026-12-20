@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [v13.0.0] - 2026-12-20
+
+### Neu in v13.0.0 — Getrenntes Engineering-Studio (4 fokussierte Labs ohne Ueberladung), Echter Multi-Body CalculiX (`ccx`) Kontakt-Solver & Bundling (Gmsh + CalculiX integriert), OpenFOAM CFD (KSS/Spaene/Windage) & Closed-Loop Bauteil-Optimierer
+- **Echter CalculiX (`ccx`) Einzelteil- & Mehrkoerper-Baugruppen-Solver (`crates/hainbuch-core/src/tolerance_scan.rs`)**:
+  - **100 % solver-konforme `.inp`-Decks (live gegen natives `ccx_2.23` bis Exit-Code `0` & `0` Warnungen verifiziert)**: Exakte `C3D4`-Aussenflaechen (`*SURFACE, TYPE=ELEMENT` mit `S1..S4`), echte 1D-`B31`-Schraubenelemente mit `*PRE-TENSION SECTION, ELEMENT=..., NODE=...`, gueltige 2-Wert-`*FRICTION`-Karten (`mu, lambda`), eingebauter strenger Deck-Validator (`validate_calculix_inp`) und **echter Mehrkoerper-Baugruppen-Export (`export_assembly_calculix_inp`)** mit 2-Koerper-`*CONTACT PAIR, TYPE=SURFACE TO SURFACE` zwischen Master-/Slave-Elementflaechen.
+  - **Live-`ccx`-Ausfuehrung & `.frd`/`.dat`-Parser (`find_calculix_binary`, `run_calculix_solver`)**: Erkennt gebuendeltes `ccx` direkt neben der App-Binary (sowie `PATH` / Homebrew) und liest reale Verschiebungen, Radial-Rundlauf `TIR [µm]`, Von-Mises-Spannung `[MPa]`, Kontaktpressung `CSTR [MPa]` und Fugenklaffen `CDIS [µm]` direkt nach Hainbuch CAD zurueck.
+- **OpenFOAM CFD — KSS, Spaeneabfuhr, Spalt-Leckage & Windage (`crates/hainbuch-core/src/openfoam.rs`)**:
+  - Automatische Geometrie- & Spuelbohrungs-Erkennung aus dem B-Rep (`infer_openfoam_config_from_part`), exakte Rohrstroemung (`Re`, Haaland/Blasius-Druckverlust, Strahlgeschwindigkeit, Durchfluss `[l/min]`), kubisches Poiseuille-Spaltleckage-Gesetz (`∝ h³`), rotierende Hochdrehzahl-Windage-Verlustleistung `[W]` / Drehmoment `[Nm]`, Spaene-Ausspuel-Score (`0..100`), vollstaendiger **15-Datei-OpenFOAM-Case-Export (`export_openfoam_case`)** (`0/U..nut`, `constant/MRFProperties`, `constant/triSurface/*.stl`, `system/blockMeshDict`, `snappyHexMeshDict`, `controlDict`, `Allrun`) sowie Live-Solver-Runner (`run_openfoam_case`).
+- **Closed-Loop Bauteil-Optimierer (`crates/hainbuch-core/src/optimizer.rs`)**:
+  - Direktes parametrisches Aendern & Verbessern des aktiven `.hcad`-Modells mit vollem Undo & Vorher/Nachher-Scorecard: **Auto-Auswuchten (`apply_auto_balance_hole`)** (3-Pass-Sekanten-Kalibrierung ueber inkrementellen OCCT-`RebuildCache` — bringt z. B. den realen `TOPlus mini 65`-Futterkoerper von `G 100` [`61,5 mm/s`] auf **`G 0.4` [`0,000004 mm/s`]**!), **Angst-Toleranzen-Uebernahme (`apply_tolerance_optimizations`)** in `pmi_gdt`, **symmetrische KSS-Spuelkanaele (`apply_kss_flush_channels`)** und **Werkstoff-/Parameter-Tuning (`apply_material_and_parameters`)**.
+- **Aufgeraeumtes, getrenntes Desktop-Engineering-Studio (`hainbuch-app`)**:
+  - `FEM (Intern)` und `Baugruppe` wieder schlank und fokussiert; **4 sauber getrennte `CenterMode`-Arbeitsbereiche** mit ruhigem 2-Spalten-Layout und 1-Klick-Rueckkehr zum 3D-Modell: **`Messlabor & Wuchten`** (`workspaces/metrology.rs`), **`CalculiX & 360°-Toleranz`** (`workspaces/calculix_lab.rs`), **`OpenFOAM CFD (KSS)`** (`workspaces/openfoam_lab.rs`) und **`Bauteil-Optimierer`** (`workspaces/optimize.rs`).
+- **36 MCP-Tools, CLI & Cross-Platform-Bundling von Gmsh + CalculiX (`hainbuch-agent`, `.github/workflows/build-windows.yml`, `THIRD_PARTY_NOTICES.md`)**:
+  - Neue MCP-Tools **#35 `cad_openfoam_cfd`** & **#36 `cad_optimize_part`**, erweitertes **`cad_tolerance_scan`** (`run_calculix` + Mehrkoerper-Export) sowie CLI-Befehle `hainbuch-cli openfoam`, `hainbuch-cli optimize` und `hainbuch-cli tolerance-scan --run-ccx`.
+  - Release-Pakete fuer Windows (`.exe`/`.zip`), macOS (`.app`/`.dmg`) und Linux (`.deb`/`.tar.gz`) buendeln nun **sowohl `Gmsh` als auch `CalculiX (ccx)`** direkt im Paket (inkl. GPL-2.0-Lizenzhinweis in `THIRD_PARTY_NOTICES.md`).
+
 ## [v12.0.0] - 2026-12-20
 
 ### Neu in v12.0.0 — Industrielle Mesh-Engine, Exakter OCCT-Traegheitstensor, ISO 1940-1 Wuchtguete, 3D-B-Rep-Rundlauf (TIR) & GD&T-Pruefer, ISO 2768 + 1D-Toleranzkette, 360°-„Angst-Toleranzen“-Scanner, Auto-Defeaturing & CalculiX-`.inp`-Export

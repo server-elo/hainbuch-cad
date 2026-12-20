@@ -1752,8 +1752,12 @@ fn mcp_cad_tolerance_scan_runs_360_scan_defeature_and_sandboxed_calculix_export(
     assert!(inp_text.contains("*NODE"));
     assert!(inp_text.contains("*ELEMENT, TYPE=C3D4"));
     assert!(inp_text.contains("*PRE-TENSION SECTION"));
-    assert!(inp_text.contains("*CONTACT PAIR"));
+    assert!(inp_text.contains("*SURFACE, TYPE=ELEMENT"));
     assert!(inp_text.contains("CENTRIF"));
+    assert!(
+        hainbuch_core::tolerance_scan::validate_calculix_inp(&inp_text).is_empty(),
+        "single-part CalculiX .inp must pass validation"
+    );
 
     // 4. Assembly inference from sandboxed .hcasm file
     let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
@@ -2026,4 +2030,465 @@ fn mcp_cad_measure_supports_mesh_quality_balancing_gdt_and_stackup() {
         gltf_res.payload
     );
     assert!(ws.join("part_fine.gltf").is_file());
+}
+
+#[test]
+fn mcp_cad_openfoam_cfd_analyzes_exports_case_and_enforces_sandbox() {
+    let base = PrivateTempDir::new("openfoam_cfd_v13").expect("temp dir");
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+    assert!(AgentSession::is_known_tool("cad_openfoam_cfd"));
+
+    // 1. Default analyze mode (5% KSS emulsion)
+    let an_default = sess.call_tool("cad_openfoam_cfd", &json!({}));
+    assert!(
+        !an_default.is_error,
+        "cad_openfoam_cfd default analyze failed: {}",
+        an_default.payload
+    );
+    assert_eq!(an_default.payload["mode"], "analyze");
+    assert!(an_default.payload["openfoam_installed"].is_boolean());
+    assert!(
+        an_default.payload["jet_velocity_m_s"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 10.0
+    );
+    assert!(
+        an_default.payload["total_flow_l_min"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 5.0
+    );
+    assert!(
+        an_default.payload["windage_power_loss_w"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+
+    // 2. Analyze mode with fluid/pressure/rpm/gap overrides
+    let an_gap = sess.call_tool(
+        "cad_openfoam_cfd",
+        &json!({
+            "mode": "analyze",
+            "fluid": "oil",
+            "supply_pressure_bar": 60.0,
+            "spindle_rpm": 8000.0,
+            "flush_bore_count": 6,
+            "flush_bore_dia_mm": 5.0,
+            "flush_bore_length_mm": 60.0,
+            "joint_gap_um": 25.0,
+            "gap_seal_length_mm": 12.0
+        }),
+    );
+    assert!(
+        !an_gap.is_error,
+        "cad_openfoam_cfd override analyze failed: {}",
+        an_gap.payload
+    );
+    assert_eq!(an_gap.payload["supply_pressure_bar"], 60.0);
+    assert_eq!(an_gap.payload["spindle_rpm"], 8000.0);
+    assert_eq!(an_gap.payload["chip_ingress_risk"], true);
+    assert!(an_gap.payload["gap_leakage_ml_min"].as_f64().unwrap_or(0.0) > 1.0);
+
+    // 3. Export complete OpenFOAM case tree + binary STL inside workspace
+    let exp_res = sess.call_tool(
+        "cad_openfoam_cfd",
+        &json!({
+            "mode": "export_case",
+            "fluid": "emulsion",
+            "supply_pressure_bar": 50.0,
+            "spindle_rpm": 6000.0,
+            "output_dir": "cfd/flange_kss"
+        }),
+    );
+    assert!(
+        !exp_res.is_error,
+        "cad_openfoam_cfd export_case failed: {}",
+        exp_res.payload
+    );
+    assert_eq!(exp_res.payload["mode"], "export_case");
+    assert!(exp_res.payload["stl_triangle_count"].as_u64().unwrap_or(0) > 10);
+    let case_root = ws.join("cfd/flange_kss");
+    for rel in [
+        "0/U",
+        "0/p",
+        "0/k",
+        "0/omega",
+        "0/nut",
+        "constant/transportProperties",
+        "constant/turbulenceProperties",
+        "constant/MRFProperties",
+        "system/blockMeshDict",
+        "system/snappyHexMeshDict",
+        "system/controlDict",
+        "system/fvSchemes",
+        "system/fvSolution",
+        "Allrun",
+    ] {
+        assert!(
+            case_root.join(rel).is_file(),
+            "missing OpenFOAM case file {rel}"
+        );
+    }
+    let stl_path = PathBuf::from(exp_res.payload["stl_path"].as_str().expect("stl_path"));
+    assert!(stl_path.is_file(), "exported STL must exist");
+
+    // 4. Security: reject path traversal outside workspace root
+    let bad_trav = sess.call_tool(
+        "cad_openfoam_cfd",
+        &json!({
+            "mode": "export_case",
+            "output_dir": "../outside/pwned_cfd"
+        }),
+    );
+    assert!(
+        bad_trav.is_error,
+        "path traversal outside workspace root must be rejected"
+    );
+    assert!(!outside.join("pwned_cfd").exists());
+
+    // 5. Security: reject symlink target dir and pre-existing symlink inside existing dir
+    #[cfg(unix)]
+    {
+        let sym_dir = ws.join("escaped_cfd_link");
+        std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+        let bad_sym = sess.call_tool(
+            "cad_openfoam_cfd",
+            &json!({
+                "mode": "export_case",
+                "output_dir": "escaped_cfd_link"
+            }),
+        );
+        assert!(
+            bad_sym.is_error,
+            "symlink output_dir escaping workspace must be rejected"
+        );
+
+        let poisoned = ws.join("poisoned_case");
+        std::fs::create_dir_all(poisoned.join("0")).unwrap();
+        std::os::unix::fs::symlink(outside.join("stolen_U"), poisoned.join("0/U")).unwrap();
+        let bad_inner = sess.call_tool(
+            "cad_openfoam_cfd",
+            &json!({
+                "mode": "export_case",
+                "output_dir": "poisoned_case"
+            }),
+        );
+        assert!(
+            bad_inner.is_error,
+            "pre-existing symlink inside output_dir must be rejected"
+        );
+        assert!(!outside.join("stolen_U").exists());
+    }
+
+    // 6. run_solver returns structured hint when OpenFOAM is not installed
+    if hainbuch_core::openfoam::find_openfoam_binary().is_none() {
+        let run_res = sess.call_tool(
+            "cad_openfoam_cfd",
+            &json!({
+                "mode": "run_solver",
+                "output_dir": "cfd/run_hint_case"
+            }),
+        );
+        assert!(run_res.is_error);
+        assert_eq!(run_res.payload["details"]["openfoam_installed"], false);
+        assert!(
+            run_res.payload["details"]["export_report"]["stl_triangle_count"]
+                .as_u64()
+                .unwrap_or(0)
+                > 10
+        );
+    }
+}
+
+#[test]
+fn mcp_cad_optimize_part_auto_balances_and_supports_dry_run_and_undo() {
+    let mut sess = AgentSession::new_sample_flange();
+    assert!(AgentSession::is_known_tool("cad_optimize_part"));
+
+    // 1. Capture baseline snapshot of sample_hainbuch_flange (asymmetric keyway causes unbalance)
+    let snap = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "snapshot",
+            "rpm": 6000.0,
+            "axis": "Y",
+            "target_grade": "G2_5"
+        }),
+    );
+    assert!(!snap.is_error, "snapshot failed: {}", snap.payload);
+    let initial_g = snap.payload["balancing_g_mm_s"].as_f64().unwrap_or(0.0);
+    assert!(
+        initial_g > 2.5,
+        "sample_hainbuch_flange should start unbalanced (> 2.5 mm/s) at 6000 rpm, got G={initial_g}"
+    );
+
+    let feat_count_before = sess.doc.features.len();
+    assert!(!sess.history.can_undo());
+
+    // 2. dry_run: true evaluates balancing hole without mutating doc or undo history
+    let dry = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "auto_balance",
+            "dry_run": true,
+            "rpm": 6000.0,
+            "axis": "Y",
+            "target_grade": "G2_5"
+        }),
+    );
+    assert!(
+        !dry.is_error,
+        "auto_balance dry_run failed: {}",
+        dry.payload
+    );
+    assert_eq!(dry.payload["dry_run"], true);
+    assert_eq!(dry.payload["committed"], false);
+    assert_eq!(dry.payload["applied"], true);
+    assert!(
+        dry.payload["after"]["balancing_g_mm_s"]
+            .as_f64()
+            .unwrap_or(999.0)
+            < 2.5,
+        "dry_run preview must achieve G < 2.5 mm/s: {}",
+        dry.payload
+    );
+    assert_eq!(
+        sess.doc.features.len(),
+        feat_count_before,
+        "dry_run must leave document feature tree untouched"
+    );
+    assert!(
+        !sess.history.can_undo(),
+        "dry_run must not push onto Undo history"
+    );
+
+    // 3. Live auto_balance commits balancing hole and drops G below 2.5 mm/s
+    let live = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "auto_balance",
+            "dry_run": false,
+            "rpm": 6000.0,
+            "axis": "Y",
+            "target_grade": "G2_5"
+        }),
+    );
+    assert!(!live.is_error, "live auto_balance failed: {}", live.payload);
+    assert_eq!(live.payload["dry_run"], false);
+    assert_eq!(live.payload["committed"], true);
+    assert_eq!(live.payload["applied"], true);
+    assert!(live.payload["feature_id_added"].as_u64().is_some());
+    let after_g = live.payload["after"]["balancing_g_mm_s"]
+        .as_f64()
+        .unwrap_or(999.0);
+    assert!(
+        after_g < 2.5,
+        "live auto_balance must drop G below 2.5 mm/s, got {after_g} ({})",
+        live.payload["summary_de"]
+    );
+    assert_eq!(sess.doc.features.len(), feat_count_before + 1);
+    assert!(sess.history.can_undo());
+
+    // 4. Undo cleanly reverts the balancing hole
+    let undo = sess.call_tool("cad_undo_redo", &json!({ "action": "undo" }));
+    assert!(!undo.is_error, "undo failed: {}", undo.payload);
+    assert_eq!(
+        sess.doc.features.len(),
+        feat_count_before,
+        "undo must cleanly remove the balancing hole feature"
+    );
+    let snap_after_undo = sess.call_tool(
+        "cad_optimize_part",
+        &json!({ "action": "snapshot", "rpm": 6000.0, "axis": "Y", "target_grade": "G2_5" }),
+    );
+    assert!(
+        (snap_after_undo.payload["balancing_g_mm_s"]
+            .as_f64()
+            .unwrap_or(0.0)
+            - initial_g)
+            .abs()
+            < 1e-3,
+        "balance G after undo must match initial G"
+    );
+
+    // 5. Verify apply_tolerances, add_kss_channels, and tune_parameters actions
+    let tol_res = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "apply_tolerances",
+            "rpm": 6000.0,
+            "sample_count": 64
+        }),
+    );
+    assert!(
+        !tol_res.is_error,
+        "apply_tolerances failed: {}",
+        tol_res.payload
+    );
+    assert_eq!(tol_res.payload["applied"], true);
+    assert!(
+        tol_res.payload["after"]["pmi_gdt_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > tol_res.payload["before"]["pmi_gdt_count"]
+                .as_u64()
+                .unwrap_or(0)
+    );
+
+    let kss_res = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "add_kss_channels",
+            "count": 6,
+            "dia_mm": 5.0,
+            "bcd_mm": 50.0,
+            "depth_mm": 25.0
+        }),
+    );
+    assert!(
+        !kss_res.is_error,
+        "add_kss_channels failed: {}",
+        kss_res.payload
+    );
+    assert_eq!(kss_res.payload["applied"], true);
+    assert!(kss_res.payload["feature_id_added"].as_u64().is_some());
+
+    let tune_res = sess.call_tool(
+        "cad_optimize_part",
+        &json!({
+            "action": "tune_parameters",
+            "material": "Ti6Al4V",
+            "parameters": { "Flansch_H": 20.0 }
+        }),
+    );
+    assert!(
+        !tune_res.is_error,
+        "tune_parameters failed: {}",
+        tune_res.payload
+    );
+    assert_eq!(tune_res.payload["applied"], true);
+    assert_eq!(sess.doc.material, MaterialKind::TitaniumTi6Al4V);
+}
+
+#[test]
+fn mcp_cad_tolerance_scan_runs_live_ccx_when_installed() {
+    let base = PrivateTempDir::new("tol_scan_ccx_v13").expect("temp dir");
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut sess = AgentSession::new_sample_flange().with_workspace_root(Some(ws.clone()));
+
+    // 1. Multi-body assembly .inp export + syntax validation
+    let asm = AssemblyDocument::sample_hainbuch_chuck_assembly();
+    let asm_path = ws.join("sample_chuck.hcasm");
+    asm.save_to_file(&asm_path).unwrap();
+
+    let mb_exp = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "export_calculix",
+            "assembly_path": "sample_chuck.hcasm",
+            "multi_body": true,
+            "grid_resolution": 4,
+            "output_path": "fem/multibody_chuck.inp"
+        }),
+    );
+    assert!(
+        !mb_exp.is_error,
+        "multi-body export_calculix failed: {}",
+        mb_exp.payload
+    );
+    assert_eq!(mb_exp.payload["multi_body_assembly"], true);
+    assert_eq!(mb_exp.payload["deck_valid"], true);
+    assert_eq!(
+        mb_exp.payload["validation_errors"]
+            .as_array()
+            .map(|a| a.len()),
+        Some(0),
+        "multi-body deck must have zero validation errors: {}",
+        mb_exp.payload
+    );
+    assert!(ws.join("fem/multibody_chuck.inp").is_file());
+    let mb_text = std::fs::read_to_string(ws.join("fem/multibody_chuck.inp")).unwrap();
+    assert!(mb_text.contains("*CONTACT PAIR"));
+    assert!(mb_text.contains("*SURFACE, TYPE=ELEMENT"));
+    assert!(mb_text.contains("*FRICTION"));
+
+    // 2. Reject path traversal on run_calculix output_path
+    let bad_run = sess.call_tool(
+        "cad_tolerance_scan",
+        &json!({
+            "mode": "run_calculix",
+            "output_path": "../outside/pwned_run.inp",
+            "grid_resolution": 4
+        }),
+    );
+    assert!(
+        bad_run.is_error,
+        "run_calculix output_path traversal outside workspace must be rejected"
+    );
+    assert!(!outside.join("pwned_run.inp").exists());
+
+    // 3. Live ccx solve when CalculiX binary is installed
+    if hainbuch_core::tolerance_scan::find_calculix_binary().is_some() {
+        let solve = sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({
+                "mode": "run_calculix",
+                "grid_resolution": 4,
+                "timeout_secs": 120
+            }),
+        );
+        assert!(
+            !solve.is_error,
+            "mode='run_calculix' failed with installed ccx: {}",
+            solve.payload
+        );
+        assert_eq!(solve.payload["mode"], "run_calculix");
+        assert_eq!(solve.payload["converged"], true);
+        assert_eq!(solve.payload["exit_code"], 0);
+        assert_eq!(solve.payload["solve_result"]["converged"], true);
+        assert_eq!(solve.payload["solve_result"]["exit_code"], 0);
+        assert_eq!(
+            solve.payload["validation_errors"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(0)
+        );
+        assert!(
+            solve.payload["export_report"]["element_count"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+
+        // Also test mode='full' with run_solver=true writing to sandboxed output_path
+        let full_solve = sess.call_tool(
+            "cad_tolerance_scan",
+            &json!({
+                "mode": "full",
+                "run_solver": true,
+                "grid_resolution": 4,
+                "sample_count": 32,
+                "output_path": "fem/live_full.inp"
+            }),
+        );
+        assert!(
+            !full_solve.is_error,
+            "mode='full' with run_solver=true failed: {}",
+            full_solve.payload
+        );
+        assert_eq!(full_solve.payload["solve_result"]["converged"], true);
+        assert_eq!(full_solve.payload["solve_result"]["exit_code"], 0);
+        assert!(ws.join("fem/live_full.inp").is_file());
+    }
 }

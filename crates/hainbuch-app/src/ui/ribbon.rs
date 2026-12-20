@@ -953,9 +953,15 @@ pub fn draw_command_ribbon(
                             RibbonTab::Engineering => {
                                 if !matches!(
                                     *center_mode,
-                                    CenterMode::Parameters | CenterMode::Fem | CenterMode::Cam
+                                    CenterMode::Parameters
+                                        | CenterMode::Fem
+                                        | CenterMode::Metrology
+                                        | CenterMode::CalculixLab
+                                        | CenterMode::OpenFoamLab
+                                        | CenterMode::Optimize
+                                        | CenterMode::Cam
                                 ) {
-                                    *center_mode = CenterMode::Parameters;
+                                    *center_mode = CenterMode::Fem;
                                 }
                             }
                             _ => {
@@ -1880,6 +1886,23 @@ pub fn draw_command_ribbon(
                             section.enabled = !section.enabled;
                         }
                         ui.separator();
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Tolerance,
+                            "Messlabor & Wuchten ->",
+                            *center_mode == CenterMode::Metrology,
+                            true,
+                            true,
+                        )
+                        .on_hover_text(
+                            "Oeffnet das separate Messlabor (ISO 1940-1 Wuchten, 3D-TIR, Mesh-Audit, ISO 2768 & Toleranzkette)",
+                        )
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Metrology;
+                            *ribbon_tab = RibbonTab::Engineering;
+                        }
+                        ui.separator();
                         ui.label(RichText::new("Filter:").small().color(CAD_MUTED));
                         for f in [
                             SelectionFilter::All,
@@ -2079,54 +2102,111 @@ pub fn draw_command_ribbon(
                     }
 
                     RibbonTab::Engineering => {
-                        ui.label(RichText::new("Module:").small().color(CAD_MUTED));
-                        if draw_icon_button(
-                            ui,
-                            CadIcon::Parameters,
-                            "Globale Parameter & Gleichungen",
-                            *center_mode == CenterMode::Parameters,
-                            false,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            *center_mode = CenterMode::Parameters;
-                        }
+                        ui.label(RichText::new("Simulation & Labore:").small().color(CAD_MUTED));
                         if draw_icon_button(
                             ui,
                             CadIcon::Fem,
-                            "Simulation (FEM)",
+                            "FEM (Intern)",
                             *center_mode == CenterMode::Fem,
                             false,
                             true,
                         )
+                        .on_hover_text("Interne 3D-FEM: Statik, Modal, Thermik, J2-Plastizitaet, NLGEOM & Beulen")
                         .clicked()
                         {
                             *center_mode = CenterMode::Fem;
                         }
                         if draw_icon_button(
                             ui,
+                            CadIcon::MassProps,
+                            "Messlabor & Wuchten",
+                            *center_mode == CenterMode::Metrology,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Wuchtguete ISO 1940-1, Traegheitstensor, 3D-Rundlauf (TIR), Mesh-Audit & ISO 2768")
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Metrology;
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Tolerance,
+                            "CalculiX & Toleranz",
+                            *center_mode == CenterMode::CalculixLab,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("360-Grad Angst-Toleranzen, Auto-Defeaturing, CalculiX .inp Export & Live-ccx-Solver")
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::CalculixLab;
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Modal,
+                            "OpenFOAM CFD (KSS)",
+                            *center_mode == CenterMode::OpenFoamLab,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("KSS-Spuelanalyse, Poiseuille Spalt-Leckage (h^3), Windage & OpenFOAM Case-Export")
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::OpenFoamLab;
+                        }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::DeepHeal,
+                            "Bauteil-Optimierer",
+                            *center_mode == CenterMode::Optimize,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Closed-Loop Bauteil aendern & verbessern: Auto-Wuchtbohrung, PMI, KSS-Kanaele, Werkstoff & Parameter")
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Optimize;
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Fertigung & Daten:").small().color(CAD_MUTED));
+                        if draw_icon_button(
+                            ui,
                             CadIcon::Cam,
-                            "Fertigung (CAM / G-Code)",
+                            "CAM",
                             *center_mode == CenterMode::Cam,
                             false,
                             true,
                         )
+                        .on_hover_text("CNC Fertigung (CAM / G-Code)")
                         .clicked()
                         {
                             *center_mode = CenterMode::Cam;
                         }
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::Parameters,
+                            "Parameter",
+                            *center_mode == CenterMode::Parameters,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Globale Parameter & Gleichungen")
+                        .clicked()
+                        {
+                            *center_mode = CenterMode::Parameters;
+                        }
                         ui.separator();
-                        if *center_mode != CenterMode::Viewport3D
-                            && draw_icon_button(
-                                ui,
-                                CadIcon::PartRoot,
-                                "Zurueck zum 3D-Viewport",
-                                false,
-                                false,
-                                true,
-                            )
-                            .clicked()
+                        if draw_icon_button(
+                            ui,
+                            CadIcon::PartRoot,
+                            "3D-Modell",
+                            *center_mode == CenterMode::Viewport3D,
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Zurueck zum 3D-Viewport")
+                        .clicked()
                         {
                             *center_mode = CenterMode::Viewport3D;
                             *ribbon_tab = RibbonTab::Features;

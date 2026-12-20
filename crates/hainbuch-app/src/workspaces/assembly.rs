@@ -5,13 +5,14 @@
 //! - Interactive 3D projected viewport of solved assembly components + Explosion lines + Collision highlight + BOM
 
 use crate::ui::i18n::{active_unit_system, t};
-use crate::ui::theme::{CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED};
+use crate::ui::theme::{
+    CAD_AMBER, CAD_BLUE, CAD_GREEN, CAD_MUTED, CAD_NAVY, HAINBUCH_RED, SW_BORDER, SW_SURFACE_WHITE,
+};
 use crate::viewport::{
     build_culled_lod_assembly_batches, CadViewportCallback, DisplayMode, InstancedMeshBatch,
     InstancingStats, OrbitCamera, STUDIO_BG_BOTTOM, STUDIO_BG_TOP,
 };
-use crate::workspaces::fem::{draw_tolerance_scan_section, ToleranceScanPanelState};
-use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 use glam::{Mat4, Vec3, Vec4};
 use hainbuch_core::assembly::{
     bom_to_csv, infer_mate_from_picked_faces, run_motion_study, AssemblyBuildOutput,
@@ -255,14 +256,19 @@ impl AssemblyWorkspaceState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyUiAction {
+    None,
+    OpenCalculixLabFromAssembly,
+}
+
 pub fn ui_assembly(
     state: &mut AssemblyWorkspaceState,
     ui: &mut egui::Ui,
     active_part: &PartDocument,
-    active_part_has_solid: bool,
-    tolerance_scan: &mut ToleranceScanPanelState,
     status_toast: &mut String,
-) {
+) -> AssemblyUiAction {
+    let mut ui_action = AssemblyUiAction::None;
     let mut need_solve = state.assembly_out.is_none();
     let mut user_mutated = false;
 
@@ -1714,23 +1720,43 @@ pub fn ui_assembly(
         user_mutated = true;
     }
 
-    // 360-degree Elastic Tolerance Scan ("Angst-Toleranzen") & CalculiX Export directly from Assembly Workspace
+    // Clean 1-click handoff card to the dedicated CalculiX & 360-Degree Tolerance Studio Lab
     ui.add_space(6.0);
     ui.separator();
-    draw_tolerance_scan_section(
-        tolerance_scan,
-        ui,
-        "asm",
-        active_part,
-        active_part_has_solid,
-        Some((&state.assembly, state.assembly_out.as_ref())),
-        true,
-        status_toast,
-    );
+    Frame::NONE
+        .fill(SW_SURFACE_WHITE)
+        .stroke(Stroke::new(1.0_f32, SW_BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "360-Grad Elastische Toleranzen (Angst-Toleranzen) & Mehrkoerper-CalculiX (.inp / ccx) sind jetzt im eigenen Studio-Lab:",
+                    )
+                    .small()
+                    .color(CAD_MUTED),
+                );
+                if ui
+                    .button(
+                        RichText::new("360-Grad Toleranz & CalculiX-Lab oeffnen ->")
+                            .strong()
+                            .color(HAINBUCH_RED),
+                    )
+                    .on_hover_text(
+                        "Uebernimmt die Geometrie der aktiven Baugruppe automatisch ins CalculiX & Toleranz-Lab",
+                    )
+                    .clicked()
+                {
+                    ui_action = AssemblyUiAction::OpenCalculixLabFromAssembly;
+                }
+            });
+        });
 
     if user_mutated {
         state.revision = state.revision.saturating_add(1);
     }
+    ui_action
 }
 
 fn component_pose_mat4(translation_mm: [f64; 3], rotation_deg: [f64; 3]) -> Mat4 {

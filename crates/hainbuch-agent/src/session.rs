@@ -1,4 +1,4 @@
-//! Stateful transactional CAD session providing 34 typed, schema-driven tools for AI agents
+//! Stateful transactional CAD session providing 36 typed, schema-driven tools for AI agents
 //! (via MCP `hainbuch-mcp` or headless JSON CLI `hainbuch-cli`).
 
 use crate::render::{encode_base64, render_part_png_detailed, RenderOptions, RenderViewPreset};
@@ -24,6 +24,14 @@ use hainbuch_core::metrology::{
     iso2768_linear_limit_mm, iso2768_perpendicularity_mm, iso2768_runout_mm, iso2768_symmetry_mm,
     BalancingAxis, Iso1940Grade, Iso2768GeomClass, Iso2768LinearClass, ToleranceChainLink,
 };
+use hainbuch_core::openfoam::{
+    compute_kss_windage_analysis, export_openfoam_case, find_openfoam_binary,
+    infer_openfoam_config_from_part, run_openfoam_case, CoolantFluid, OpenFoamConfig,
+};
+use hainbuch_core::optimizer::{
+    apply_auto_balance_hole, apply_kss_flush_channels, apply_material_and_parameters,
+    apply_tolerance_optimizations, capture_engineering_snapshot, AutoBalanceConfig,
+};
 use hainbuch_core::project::ProjectPackage;
 use hainbuch_core::sheet_metal::{
     compute_flat_pattern, export_flat_pattern_dxf, export_flat_pattern_svg, BendDirection,
@@ -31,9 +39,10 @@ use hainbuch_core::sheet_metal::{
     SheetMetalPart,
 };
 use hainbuch_core::tolerance_scan::{
-    default_chuck_tolerance_specs, defeature_for_simulation, export_calculix_inp,
-    infer_scan_params_from_assembly, run_assembly_tolerance_scan, CalculixExportConfig,
-    DefeatureConfig, ScanLoadCase, ToleranceParameterSpec,
+    default_chuck_tolerance_specs, defeature_for_simulation, export_assembly_calculix_inp,
+    export_calculix_inp, find_calculix_binary, infer_scan_params_from_assembly,
+    run_assembly_tolerance_scan, run_calculix_solver, validate_calculix_inp, CalculixExportConfig,
+    CalculixExportReport, DefeatureConfig, ScanLoadCase, ToleranceParameterSpec,
 };
 use hainbuch_core::toolbox::{generate_toolbox_part_document, list_toolbox_catalog, ToolboxSpec};
 use hainbuch_core::{
@@ -251,7 +260,11 @@ fn resolve_within_single_root(
     Ok(cur)
 }
 
-fn validate_existing_dir_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> Result<(), String> {
+fn validate_existing_dir_no_escaping_symlinks(
+    dir: &Path,
+    canon_root: &Path,
+    dir_label: &str,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("Failed to inspect directory '{}': {e}", dir.display()))?;
     for entry_res in entries {
@@ -263,19 +276,19 @@ fn validate_existing_dir_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> 
         if meta.file_type().is_symlink() {
             let target = std::fs::canonicalize(&entry_path).map_err(|_| {
                 format!(
-                    "Symlink '{}' is dangling or unreadable inside companion output directory",
+                    "Symlink '{}' is dangling or unreadable inside {dir_label}",
                     entry_path.display()
                 )
             })?;
             if !target.starts_with(canon_root) {
                 return Err(format!(
-                    "Symlink '{}' inside companion directory escapes workspace root '{}'",
+                    "Symlink '{}' inside {dir_label} escapes workspace root '{}'",
                     entry_path.display(),
                     canon_root.display()
                 ));
             }
             return Err(format!(
-                "Symlink '{}' is not permitted inside URDF companion meshes directory",
+                "Symlink '{}' is not permitted inside {dir_label}",
                 entry_path.display()
             ));
         }
@@ -293,7 +306,7 @@ fn validate_existing_dir_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> 
                     canon_root.display()
                 ));
             }
-            validate_existing_dir_no_escaping_symlinks(&canon_sub, canon_root)?;
+            validate_existing_dir_no_escaping_symlinks(&canon_sub, canon_root, dir_label)?;
         }
     }
     Ok(())
@@ -425,7 +438,7 @@ impl AgentSession {
         self.workspace_root = root;
     }
 
-    /// Returns `true` if `name` is one of the 34 official Hainbuch CAD agent tools.
+    /// Returns `true` if `name` is one of the 36 official Hainbuch CAD agent tools.
     pub fn is_known_tool(name: &str) -> bool {
         matches!(
             name,
@@ -448,6 +461,8 @@ impl AgentSession {
                 | "cad_plan_engineering_design"
                 | "cad_verify_engineering"
                 | "cad_tolerance_scan"
+                | "cad_openfoam_cfd"
+                | "cad_optimize_part"
                 | "cad_set_parameter"
                 | "cad_undo_redo"
                 | "cad_measure"
@@ -549,12 +564,63 @@ impl AgentSession {
                             canon_root.display()
                         ));
                     }
-                    validate_existing_dir_no_escaping_symlinks(&canon_meshes, canon_root)?;
+                    validate_existing_dir_no_escaping_symlinks(
+                        &canon_meshes,
+                        canon_root,
+                        "URDF companion meshes directory",
+                    )?;
                 }
             }
         }
 
         Ok(urdf_path)
+    }
+
+    /// Validates an output directory path strictly against `self.workspace_root` (when set),
+    /// rejecting symlinks at the target path and any pre-existing symlinks inside the directory.
+    fn validate_sandboxed_output_dir(
+        &self,
+        raw_dir: &str,
+        dir_label: &str,
+    ) -> Result<PathBuf, String> {
+        let resolved = self.resolve_sandboxed_output_path(raw_dir)?;
+        if std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Symlink '{}' is not permitted for {dir_label}",
+                resolved.display()
+            ));
+        }
+        if resolved.exists() {
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "{dir_label} '{}' exists and is not a directory",
+                    resolved.display()
+                ));
+            }
+            if let Some(ref root) = self.workspace_root {
+                let canon_root = std::fs::canonicalize(root).map_err(|e| {
+                    format!(
+                        "Workspace root '{}' cannot be resolved: {e}",
+                        root.display()
+                    )
+                })?;
+                let canon_dir = std::fs::canonicalize(&resolved).map_err(|e| {
+                    format!(
+                        "Failed to canonicalize {dir_label} '{}': {e}",
+                        resolved.display()
+                    )
+                })?;
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(format!(
+                        "{dir_label} '{}' escapes workspace root '{}'",
+                        resolved.display(),
+                        canon_root.display()
+                    ));
+                }
+                validate_existing_dir_no_escaping_symlinks(&canon_dir, &canon_root, dir_label)?;
+            }
+        }
+        Ok(resolved)
     }
 
     fn resolve_sandboxed_path_with_extra_root(
@@ -681,7 +747,7 @@ impl AgentSession {
             .rebuild_incremental(&mut self.cache, self.deflection);
     }
 
-    /// Dispatches any of the 34 official Hainbuch CAD agent tools by name.
+    /// Dispatches any of the 36 official Hainbuch CAD agent tools by name.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> ToolResult {
         match name {
             "cad_new_part" => self.tool_new_part(args),
@@ -703,6 +769,8 @@ impl AgentSession {
             "cad_plan_engineering_design" => self.tool_plan_engineering_design(args),
             "cad_verify_engineering" => self.tool_verify_engineering(args),
             "cad_tolerance_scan" => self.tool_tolerance_scan(args),
+            "cad_openfoam_cfd" => self.tool_openfoam_cfd(args),
+            "cad_optimize_part" => self.tool_optimize_part(args),
             "cad_set_parameter" => self.tool_set_parameter(args),
             "cad_undo_redo" => self.tool_undo_redo(args),
             "cad_measure" => self.tool_measure(args),
@@ -8032,11 +8100,11 @@ impl AgentSession {
 
         if !matches!(
             mode.as_str(),
-            "scan" | "defeature_preview" | "export_calculix" | "full"
+            "scan" | "defeature_preview" | "export_calculix" | "run_calculix" | "full"
         ) {
             return ToolResult::err(
                 format!("Unknown cad_tolerance_scan mode '{mode}'"),
-                json!({ "valid": ["scan", "defeature_preview", "export_calculix", "full"] }),
+                json!({ "valid": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full"] }),
             );
         }
 
@@ -8101,6 +8169,11 @@ impl AgentSession {
                 }
             }
         };
+
+        let active_asm_ref: Option<&AssemblyDocument> = loaded_asm_opt
+            .as_ref()
+            .map(|(a, _)| a)
+            .or(self.last_assembly.as_ref());
 
         // Determine baseline load case, tolerance specs, assembly name, and target PartDocument
         let (mut load_case, mut specs, assembly_name, source_label, target_part_doc): (
@@ -8266,6 +8339,20 @@ impl AgentSession {
             .and_then(|v| v.as_u64())
             .unwrap_or(8)
             .clamp(4, 20) as usize;
+        let multi_body_requested = args
+            .get("multi_body")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let use_multi_body = active_asm_ref.is_some() && multi_body_requested;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120)
+            .clamp(10, 300);
+        let run_solver = args
+            .get("run_solver")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let mut defeature_cfg = DefeatureConfig::default();
         if let Some(v) = match apply_f64("max_chamfer_fillet_mm", 0.0, 50.0) {
@@ -8302,6 +8389,68 @@ impl AgentSession {
                 .unwrap_or(true),
         };
 
+        let calculix_bin = find_calculix_binary();
+        let calculix_installed = calculix_bin.is_some();
+
+        let export_and_validate =
+            |out_p: &Path| -> Result<(CalculixExportReport, Vec<String>), ToolResult> {
+                let rep = if use_multi_body {
+                    let asm = active_asm_ref.expect("checked active assembly");
+                    export_assembly_calculix_inp(asm, &load_case, &ccx_cfg, out_p)
+                } else {
+                    export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p)
+                }
+                .map_err(|e| {
+                    ToolResult::err(
+                        format!("CalculiX .inp export failed: {e}"),
+                        json!({
+                            "output_path": out_p.to_string_lossy(),
+                            "multi_body_assembly": use_multi_body
+                        }),
+                    )
+                })?;
+                let deck_text = std::fs::read_to_string(out_p).map_err(|e| {
+                    ToolResult::err(
+                        format!("Failed to read exported CalculiX .inp deck for validation: {e}"),
+                        json!({ "output_path": out_p.to_string_lossy() }),
+                    )
+                })?;
+                let validation_errors = validate_calculix_inp(&deck_text);
+                Ok((rep, validation_errors))
+            };
+
+        let validate_solve_inp_target = |inp_p: &Path| -> Result<(), ToolResult> {
+            let has_inp_ext = inp_p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("inp"));
+            if !has_inp_ext {
+                return Err(ToolResult::err(
+                    "CalculiX solver 'output_path' must end with '.inp'",
+                    json!({ "output_path": inp_p.to_string_lossy() }),
+                ));
+            }
+            if let (Some(parent), Some(stem)) = (inp_p.parent(), inp_p.file_stem()) {
+                for ext in ["frd", "dat", "sta", "cvg", "12d", "rout"] {
+                    let mut sibling_name = stem.to_os_string();
+                    sibling_name.push(".");
+                    sibling_name.push(ext);
+                    let sibling = parent.join(sibling_name);
+                    if std::fs::symlink_metadata(&sibling).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err(ToolResult::err(
+                            format!(
+                                "CalculiX solver companion file '{}' cannot be a symlink",
+                                sibling.display()
+                            ),
+                            json!({ "output_path": inp_p.to_string_lossy() }),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+
         match mode.as_str() {
             "defeature_preview" => {
                 let (_def_doc, report) =
@@ -8312,56 +8461,150 @@ impl AgentSession {
                     obj.insert("mode".into(), json!("defeature_preview"));
                     obj.insert("part_name".into(), json!(target_part_doc.name));
                     obj.insert("source".into(), json!(source_label));
+                    obj.insert("calculix_installed".into(), json!(calculix_installed));
                 }
                 ToolResult::ok(payload)
             }
             "export_calculix" => {
                 let out_p = validated_out_path.expect("checked above");
-                match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, &out_p) {
-                    Ok(report) => {
-                        let mut payload = serde_json::to_value(&report).unwrap_or_default();
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.insert("ok".into(), json!(true));
-                            obj.insert("mode".into(), json!("export_calculix"));
-                            obj.insert("part_name".into(), json!(target_part_doc.name));
-                            obj.insert("source".into(), json!(source_label));
-                            obj.insert("load_case".into(), json!(load_case));
-                        }
-                        ToolResult::ok(payload)
-                    }
-                    Err(e) => ToolResult::err(
-                        format!("CalculiX .inp export failed: {e}"),
-                        json!({ "output_path": out_p.to_string_lossy() }),
-                    ),
+                let (report, validation_errors) = match export_and_validate(&out_p) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let deck_valid = validation_errors.is_empty();
+                let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("export_calculix"));
+                    obj.insert("part_name".into(), json!(target_part_doc.name));
+                    obj.insert("source".into(), json!(source_label));
+                    obj.insert("multi_body_assembly".into(), json!(use_multi_body));
+                    obj.insert("calculix_installed".into(), json!(calculix_installed));
+                    obj.insert("deck_valid".into(), json!(deck_valid));
+                    obj.insert("validation_errors".into(), json!(validation_errors));
+                    obj.insert("load_case".into(), json!(load_case));
                 }
+                ToolResult::ok(payload)
+            }
+            "run_calculix" => {
+                let _temp_dir: Option<PrivateTempDir>;
+                let inp_path = if let Some(out_p) = validated_out_path {
+                    if let Err(e) = validate_solve_inp_target(&out_p) {
+                        return e;
+                    }
+                    _temp_dir = None;
+                    out_p
+                } else {
+                    let td = match PrivateTempDir::new("ccx_solve") {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!("Failed to create private temp directory for CalculiX solve: {e}"),
+                                json!({}),
+                            );
+                        }
+                    };
+                    let p = td.path().join("hainbuch_solve.inp");
+                    _temp_dir = Some(td);
+                    p
+                };
+
+                let (export_report, validation_errors) = match export_and_validate(&inp_path) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                if !validation_errors.is_empty() {
+                    return ToolResult::err(
+                        "Exported CalculiX .inp deck failed syntax validation before solve",
+                        json!({
+                            "mode": "run_calculix",
+                            "multi_body_assembly": use_multi_body,
+                            "calculix_installed": calculix_installed,
+                            "validation_errors": validation_errors,
+                            "export_report": export_report,
+                        }),
+                    );
+                }
+                if !calculix_installed {
+                    return ToolResult::err(
+                        "CalculiX (ccx) solver binary not found. Install CalculiX (e.g. `brew install calculix-ccx`) or set `HAINBUCH_CCX_BIN`.",
+                        json!({
+                            "mode": "run_calculix",
+                            "multi_body_assembly": use_multi_body,
+                            "calculix_installed": false,
+                            "validation_errors": validation_errors,
+                            "export_report": export_report,
+                        }),
+                    );
+                }
+                let solve_result = match run_calculix_solver(&inp_path, timeout_secs) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("CalculiX solver execution failed: {e}"),
+                            json!({
+                                "mode": "run_calculix",
+                                "multi_body_assembly": use_multi_body,
+                                "calculix_installed": true,
+                                "validation_errors": validation_errors,
+                                "export_report": export_report,
+                            }),
+                        );
+                    }
+                };
+                let mut payload = serde_json::to_value(&solve_result).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("run_calculix"));
+                    obj.insert("source".into(), json!(source_label));
+                    obj.insert("part_name".into(), json!(target_part_doc.name));
+                    obj.insert("multi_body_assembly".into(), json!(use_multi_body));
+                    obj.insert("calculix_installed".into(), json!(true));
+                    obj.insert("load_case".into(), json!(load_case));
+                    obj.insert("validation_errors".into(), json!(validation_errors));
+                    obj.insert(
+                        "export_report".into(),
+                        serde_json::to_value(&export_report).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "calculix_export".into(),
+                        serde_json::to_value(&export_report).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "solve_result".into(),
+                        serde_json::to_value(&solve_result).unwrap_or_default(),
+                    );
+                }
+                ToolResult::ok(payload)
             }
             "scan" => {
                 let scan_report =
                     run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
-                let calculix_export = if let Some(ref out_p) = validated_out_path {
-                    match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p) {
-                        Ok(rep) => Some(rep),
-                        Err(e) => {
-                            return ToolResult::err(
-                                format!("CalculiX .inp export failed: {e}"),
-                                json!({ "output_path": out_p.to_string_lossy() }),
-                            );
+                let (calculix_export, validation_errors) =
+                    if let Some(ref out_p) = validated_out_path {
+                        match export_and_validate(out_p) {
+                            Ok((rep, errs)) => (Some(rep), Some(errs)),
+                            Err(e) => return e,
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        (None, None)
+                    };
                 let mut payload = serde_json::to_value(&scan_report).unwrap_or_default();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("mode".into(), json!("scan"));
                     obj.insert("source".into(), json!(source_label));
+                    obj.insert("multi_body_assembly".into(), json!(use_multi_body));
+                    obj.insert("calculix_installed".into(), json!(calculix_installed));
                     obj.insert("load_case".into(), json!(load_case));
                     if let Some(ccx) = calculix_export {
                         obj.insert(
                             "calculix_export".into(),
                             serde_json::to_value(&ccx).unwrap_or_default(),
                         );
+                    }
+                    if let Some(errs) = validation_errors {
+                        obj.insert("validation_errors".into(), json!(errs));
                     }
                 }
                 ToolResult::ok(payload)
@@ -8371,32 +8614,870 @@ impl AgentSession {
                     defeature_for_simulation(target_part_doc, &defeature_cfg, true);
                 let scan_report =
                     run_assembly_tolerance_scan(&assembly_name, &load_case, &specs, sample_count);
-                let calculix_export = if let Some(ref out_p) = validated_out_path {
-                    match export_calculix_inp(target_part_doc, &load_case, &ccx_cfg, out_p) {
-                        Ok(rep) => Some(rep),
-                        Err(e) => {
+
+                let _temp_dir: Option<PrivateTempDir>;
+                let (calculix_export, validation_errors, solve_result) = if validated_out_path
+                    .is_some()
+                    || run_solver
+                {
+                    let inp_path = if let Some(out_p) = validated_out_path {
+                        if run_solver {
+                            if let Err(e) = validate_solve_inp_target(&out_p) {
+                                return e;
+                            }
+                        }
+                        _temp_dir = None;
+                        out_p
+                    } else {
+                        let td = match PrivateTempDir::new("ccx_solve_full") {
+                            Ok(d) => d,
+                            Err(e) => {
+                                return ToolResult::err(
+                                        format!(
+                                            "Failed to create private temp directory for CalculiX solve: {e}"
+                                        ),
+                                        json!({}),
+                                    );
+                            }
+                        };
+                        let p = td.path().join("hainbuch_solve.inp");
+                        _temp_dir = Some(td);
+                        p
+                    };
+
+                    let (rep, errs) = match export_and_validate(&inp_path) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+
+                    let solve_res = if run_solver {
+                        if !errs.is_empty() {
                             return ToolResult::err(
-                                format!("CalculiX .inp export failed: {e}"),
-                                json!({ "output_path": out_p.to_string_lossy() }),
+                                "Exported CalculiX .inp deck failed syntax validation before solve",
+                                json!({
+                                    "mode": "full",
+                                    "multi_body_assembly": use_multi_body,
+                                    "calculix_installed": calculix_installed,
+                                    "defeature_report": defeature_report,
+                                    "scan_report": scan_report,
+                                    "export_report": rep,
+                                    "validation_errors": errs,
+                                }),
                             );
                         }
-                    }
+                        if !calculix_installed {
+                            return ToolResult::err(
+                                    "CalculiX (ccx) solver binary not found. Install CalculiX (e.g. `brew install calculix-ccx`) or set `HAINBUCH_CCX_BIN`.",
+                                    json!({
+                                        "mode": "full",
+                                        "multi_body_assembly": use_multi_body,
+                                        "calculix_installed": false,
+                                        "defeature_report": defeature_report,
+                                        "scan_report": scan_report,
+                                        "export_report": rep,
+                                        "validation_errors": errs,
+                                    }),
+                                );
+                        }
+                        match run_calculix_solver(&inp_path, timeout_secs) {
+                            Ok(sr) => Some(sr),
+                            Err(e) => {
+                                return ToolResult::err(
+                                    format!("CalculiX solver execution failed: {e}"),
+                                    json!({
+                                        "mode": "full",
+                                        "multi_body_assembly": use_multi_body,
+                                        "calculix_installed": true,
+                                        "defeature_report": defeature_report,
+                                        "scan_report": scan_report,
+                                        "export_report": rep,
+                                        "validation_errors": errs,
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (Some(rep), Some(errs), solve_res)
                 } else {
-                    None
+                    _temp_dir = None;
+                    (None, None, None)
                 };
+
                 ToolResult::ok(json!({
                     "ok": true,
                     "mode": "full",
                     "source": source_label,
                     "part_name": target_part_doc.name,
+                    "multi_body_assembly": use_multi_body,
+                    "calculix_installed": calculix_installed,
                     "load_case": load_case,
                     "defeature_report": defeature_report,
                     "scan_report": scan_report,
                     "calculix_export": calculix_export,
+                    "export_report": calculix_export,
+                    "validation_errors": validation_errors,
+                    "solve_result": solve_result,
                 }))
             }
             _ => unreachable!(),
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 35: cad_openfoam_cfd
+    // -------------------------------------------------------------------------
+    fn tool_openfoam_cfd(&self, args: &Value) -> ToolResult {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("analyze")
+            .trim()
+            .to_ascii_lowercase();
+
+        if !matches!(mode.as_str(), "analyze" | "export_case" | "run_solver") {
+            return ToolResult::err(
+                format!("Unknown cad_openfoam_cfd mode '{mode}'"),
+                json!({ "valid": ["analyze", "export_case", "run_solver"] }),
+            );
+        }
+
+        // Security: validate output_dir strictly through workspace sandbox + symlink guard
+        let validated_out_dir: Option<PathBuf> = match args.get("output_dir") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(raw_dir) = v.as_str() else {
+                    return ToolResult::err("'output_dir' must be a string", json!({}));
+                };
+                match self.validate_sandboxed_output_dir(raw_dir, "OpenFOAM output directory") {
+                    Ok(p) => Some(p),
+                    Err(e) => return ToolResult::err(e, json!({ "output_dir": raw_dir })),
+                }
+            }
+        };
+
+        if mode == "export_case" && validated_out_dir.is_none() {
+            return ToolResult::err(
+                "cad_openfoam_cfd mode='export_case' requires 'output_dir'",
+                json!({}),
+            );
+        }
+
+        let mut cfg: OpenFoamConfig = infer_openfoam_config_from_part(
+            &self.doc,
+            if self.last_build.solid.is_some() {
+                Some(&self.last_build)
+            } else {
+                None
+            },
+        );
+
+        let parse_f64_opt = |key: &str, min: f64, max: f64| -> Result<Option<f64>, ToolResult> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() && n >= min && n <= max => Ok(Some(n)),
+                    _ => Err(ToolResult::err(
+                        format!("Parameter '{key}' must be a finite number in [{min}, {max}]"),
+                        json!({ "parameter": key }),
+                    )),
+                },
+            }
+        };
+
+        if let Some(fluid_val) = args.get("fluid") {
+            if !fluid_val.is_null() {
+                let Some(raw_fluid) = fluid_val.as_str() else {
+                    return ToolResult::err(
+                        "'fluid' must be a string ('emulsion', 'oil', or 'air')",
+                        json!({}),
+                    );
+                };
+                cfg.fluid = match raw_fluid.trim().to_ascii_lowercase().as_str() {
+                    "emulsion" | "emulsion5pct" | "kss" | "water" => CoolantFluid::Emulsion5Pct,
+                    "oil" | "neat_oil" | "cutting_oil" | "neatcuttingoil" => {
+                        CoolantFluid::NeatCuttingOil
+                    }
+                    "air" | "compressed_air" | "compressedair" => CoolantFluid::CompressedAir,
+                    other => {
+                        return ToolResult::err(
+                            format!("Unknown coolant fluid '{other}'"),
+                            json!({ "valid": ["emulsion", "oil", "air"] }),
+                        );
+                    }
+                };
+            }
+        }
+        if let Some(v) = match parse_f64_opt("supply_pressure_bar", 0.0, 1_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.supply_pressure_bar = v;
+        }
+        if let Some(v) = match parse_f64_opt("spindle_rpm", 0.0, 200_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.spindle_rpm = v;
+        }
+        if let Some(cnt_val) = args.get("flush_bore_count") {
+            if !cnt_val.is_null() {
+                let Some(cnt) = cnt_val.as_u64().filter(|&n| n <= 256) else {
+                    return ToolResult::err(
+                        "'flush_bore_count' must be an integer in [0, 256]",
+                        json!({}),
+                    );
+                };
+                cfg.flush_bore_count = cnt as u32;
+            }
+        }
+        if let Some(v) = match parse_f64_opt("flush_bore_dia_mm", 0.5, 200.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.flush_bore_dia_mm = v;
+        }
+        if let Some(v) = match parse_f64_opt("flush_bore_length_mm", 1.0, 2_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.flush_bore_length_mm = v;
+        }
+        if let Some(v) = match parse_f64_opt("joint_gap_um", 0.0, 5_000.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.joint_gap_um = v;
+        }
+        if let Some(v) = match parse_f64_opt("gap_seal_length_mm", 0.5, 500.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.gap_seal_length_mm = v;
+        }
+        if let Some(v) = match parse_f64_opt("domain_padding_factor", 1.15, 5.0) {
+            Ok(v) => v,
+            Err(e) => return e,
+        } {
+            cfg.domain_padding_factor = v;
+        }
+        if let Some(iters) = args.get("end_time_iters").and_then(|v| v.as_u64()) {
+            cfg.end_time_iters = iters.clamp(10, 50_000) as u32;
+        }
+        if let Some(b) = args.get("auto_defeature").and_then(|v| v.as_bool()) {
+            cfg.auto_defeature = b;
+        }
+        if let Some(name) = args
+            .get("case_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            cfg.case_name = name.trim().to_string();
+        }
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(300)
+            .clamp(10, 3600);
+
+        let openfoam_bin = find_openfoam_binary();
+        let openfoam_installed = openfoam_bin.is_some();
+
+        match mode.as_str() {
+            "analyze" => {
+                let quick = compute_kss_windage_analysis(&cfg);
+                let mut payload = serde_json::to_value(&quick).unwrap_or_default();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("mode".into(), json!("analyze"));
+                    obj.insert("part_name".into(), json!(self.doc.name));
+                    obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                    if let Some(ref bin) = openfoam_bin {
+                        obj.insert(
+                            "openfoam_binary".into(),
+                            json!(bin.to_string_lossy().to_string()),
+                        );
+                    }
+                    obj.insert(
+                        "config".into(),
+                        serde_json::to_value(&cfg).unwrap_or_default(),
+                    );
+                }
+                ToolResult::ok(payload)
+            }
+            "export_case" => {
+                let out_dir = validated_out_dir.expect("checked above");
+                match export_openfoam_case(&self.doc, &cfg, &out_dir) {
+                    Ok(report) => {
+                        let mut payload = serde_json::to_value(&report).unwrap_or_default();
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("mode".into(), json!("export_case"));
+                            obj.insert("part_name".into(), json!(self.doc.name));
+                            obj.insert("openfoam_installed".into(), json!(openfoam_installed));
+                            obj.insert(
+                                "config".into(),
+                                serde_json::to_value(&cfg).unwrap_or_default(),
+                            );
+                        }
+                        ToolResult::ok(payload)
+                    }
+                    Err(e) => ToolResult::err(
+                        format!("OpenFOAM case export failed: {e}"),
+                        json!({ "output_dir": out_dir.to_string_lossy() }),
+                    ),
+                }
+            }
+            "run_solver" => {
+                let _temp_dir: Option<PrivateTempDir>;
+                let case_dir = if let Some(out_dir) = validated_out_dir {
+                    _temp_dir = None;
+                    out_dir
+                } else {
+                    let td = match PrivateTempDir::new("openfoam_case") {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return ToolResult::err(
+                                format!(
+                                    "Failed to create private temp directory for OpenFOAM case: {e}"
+                                ),
+                                json!({}),
+                            );
+                        }
+                    };
+                    let p = td.path().to_path_buf();
+                    _temp_dir = Some(td);
+                    p
+                };
+
+                let export_report = match export_openfoam_case(&self.doc, &cfg, &case_dir) {
+                    Ok(rep) => rep,
+                    Err(e) => {
+                        return ToolResult::err(
+                            format!("OpenFOAM case export failed before solve: {e}"),
+                            json!({ "case_dir": case_dir.to_string_lossy() }),
+                        );
+                    }
+                };
+
+                if !openfoam_installed {
+                    return ToolResult::err(
+                        "OpenFOAM solver (simpleFoam / foamRun) is not installed. Exported case is ready for OpenFOAM v2312 / OpenFOAM-11 (`./Allrun`) or Docker (`opencfd/openfoam-default`).",
+                        json!({
+                            "mode": "run_solver",
+                            "openfoam_installed": false,
+                            "hint": "Install OpenFOAM v2312 / OpenFOAM-11, set HAINBUCH_OPENFOAM_BIN=/path/to/simpleFoam, or run `./Allrun` inside the exported case directory.",
+                            "export_report": export_report,
+                            "config": cfg,
+                        }),
+                    );
+                }
+
+                match run_openfoam_case(&case_dir, timeout_secs) {
+                    Ok(solve_res) => {
+                        let mut payload = serde_json::to_value(&solve_res).unwrap_or_default();
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ok".into(), json!(true));
+                            obj.insert("mode".into(), json!("run_solver"));
+                            obj.insert("part_name".into(), json!(self.doc.name));
+                            obj.insert("openfoam_installed".into(), json!(true));
+                            obj.insert(
+                                "config".into(),
+                                serde_json::to_value(&cfg).unwrap_or_default(),
+                            );
+                            obj.insert(
+                                "export_report".into(),
+                                serde_json::to_value(&export_report).unwrap_or_default(),
+                            );
+                            obj.insert(
+                                "solve_result".into(),
+                                serde_json::to_value(&solve_res).unwrap_or_default(),
+                            );
+                        }
+                        ToolResult::ok(payload)
+                    }
+                    Err(e) => ToolResult::err(
+                        format!("OpenFOAM solver execution failed: {e}"),
+                        json!({
+                            "mode": "run_solver",
+                            "openfoam_installed": true,
+                            "export_report": export_report,
+                            "config": cfg,
+                        }),
+                    ),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 36: cad_optimize_part
+    // -------------------------------------------------------------------------
+    fn tool_optimize_part(&mut self, args: &Value) -> ToolResult {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("snapshot")
+            .trim()
+            .to_ascii_lowercase();
+
+        if !matches!(
+            action.as_str(),
+            "snapshot"
+                | "auto_balance"
+                | "apply_tolerances"
+                | "add_kss_channels"
+                | "tune_parameters"
+        ) {
+            return ToolResult::err(
+                format!("Unknown cad_optimize_part action '{action}'"),
+                json!({
+                    "valid": [
+                        "snapshot",
+                        "auto_balance",
+                        "apply_tolerances",
+                        "add_kss_channels",
+                        "tune_parameters"
+                    ]
+                }),
+            );
+        }
+
+        let dry_run = args
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_rollback = args
+            .get("auto_rollback_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let parse_f64_opt = |key: &str, min: f64, max: f64| -> Result<Option<f64>, ToolResult> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() && n >= min && n <= max => Ok(Some(n)),
+                    _ => Err(ToolResult::err(
+                        format!("Parameter '{key}' must be a finite number in [{min}, {max}]"),
+                        json!({ "parameter": key }),
+                    )),
+                },
+            }
+        };
+
+        let rpm = match args.get("rpm").or_else(|| args.get("spindle_rpm")) {
+            None | Some(Value::Null) => 6000.0,
+            Some(v) => match v.as_f64() {
+                Some(n) if n.is_finite() && (0.0..=200_000.0).contains(&n) => n,
+                _ => {
+                    return ToolResult::err(
+                        "Parameter 'rpm' must be a finite number in [0, 200000]",
+                        json!({}),
+                    );
+                }
+            },
+        };
+
+        let axis = match args.get("axis") {
+            None | Some(Value::Null) => BalancingAxis::Y,
+            Some(v) => match v.as_str().and_then(parse_balancing_axis) {
+                Some(a) => a,
+                None => {
+                    return ToolResult::err(
+                        "Invalid 'axis' (expected 'X', 'Y', or 'Z')",
+                        json!({ "valid": ["X", "Y", "Z"] }),
+                    );
+                }
+            },
+        };
+
+        let target_grade = match args.get("target_grade") {
+            None | Some(Value::Null) => Iso1940Grade::G2_5,
+            Some(v) => match v.as_str().and_then(parse_iso1940_grade) {
+                Some(g) => g,
+                None => {
+                    return ToolResult::err(
+                        "Invalid 'target_grade' (expected G0_4, G1_0, G2_5, G6_3, G16, or G40)",
+                        json!({ "valid": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"] }),
+                    );
+                }
+            },
+        };
+
+        if action == "snapshot" {
+            return match capture_engineering_snapshot(&self.doc, rpm, axis, target_grade) {
+                Ok(snap) => {
+                    let mut payload = serde_json::to_value(&snap).unwrap_or_default();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("ok".into(), json!(true));
+                        obj.insert("action".into(), json!("snapshot"));
+                        obj.insert("part_name".into(), json!(self.doc.name));
+                        obj.insert(
+                            "snapshot".into(),
+                            serde_json::to_value(&snap).unwrap_or_default(),
+                        );
+                    }
+                    ToolResult::ok(payload)
+                }
+                Err(e) => ToolResult::err(
+                    format!("Failed to capture engineering snapshot: {e}"),
+                    json!({ "action": "snapshot" }),
+                ),
+            };
+        }
+
+        let prev_doc = self.doc.clone();
+        let prev_err_count = self
+            .last_build
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let mut working = self.doc.clone();
+
+        let opt_res = match action.as_str() {
+            "auto_balance" => {
+                let mut cfg = AutoBalanceConfig {
+                    rpm,
+                    axis,
+                    target_grade,
+                    ..AutoBalanceConfig::default()
+                };
+                if let Some(b) = args.get("drill_from_top").and_then(|v| v.as_bool()) {
+                    cfg.drill_from_top = b;
+                }
+                if let Some(v) = match parse_f64_opt("max_hole_dia_mm", 4.0, 100.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    cfg.max_hole_dia_mm = v;
+                }
+                if let Some(v) = match parse_f64_opt("max_hole_depth_mm", 3.0, 500.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    cfg.max_hole_depth_mm = v;
+                }
+                if let Some(v) = match parse_f64_opt("min_wall_margin_mm", 1.0, 100.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    cfg.min_wall_margin_mm = v;
+                }
+                apply_auto_balance_hole(&mut working, &cfg)
+            }
+            "apply_tolerances" => {
+                // Optionally infer scan parameters from sandboxed assembly_path or active assembly
+                let loaded_asm_opt: Option<AssemblyDocument> = match args.get("assembly_path") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(raw_asm) = v.as_str() else {
+                            return ToolResult::err("'assembly_path' must be a string", json!({}));
+                        };
+                        if raw_asm.trim().is_empty() {
+                            None
+                        } else {
+                            let resolved_asm = match self.resolve_sandboxed_path(raw_asm) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return ToolResult::err(e, json!({ "assembly_path": raw_asm }));
+                                }
+                            };
+                            let mut asm = match AssemblyDocument::load_from_file(&resolved_asm) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    return ToolResult::err(
+                                        format!("Failed to load assembly '{raw_asm}': {e}"),
+                                        json!({ "assembly_path": raw_asm }),
+                                    );
+                                }
+                            };
+                            if let Err(e) =
+                                self.canonicalize_assembly_paths_in_place(&mut asm, None)
+                            {
+                                return ToolResult::err(e, json!({ "assembly_path": raw_asm }));
+                            }
+                            Some(asm)
+                        }
+                    }
+                };
+
+                let (mut load_case, specs, asm_name) = if let Some(ref asm) = loaded_asm_opt {
+                    let build = asm.solve_and_build(self.deflection.max(0.2));
+                    let (lc, sp) = infer_scan_params_from_assembly(asm, Some(&build));
+                    (lc, sp, asm.name.clone())
+                } else if let Some(ref asm) = self.last_assembly {
+                    let (lc, sp) =
+                        infer_scan_params_from_assembly(asm, self.last_assembly_build.as_ref());
+                    (lc, sp, asm.name.clone())
+                } else {
+                    (
+                        ScanLoadCase::default(),
+                        default_chuck_tolerance_specs(),
+                        working.name.clone(),
+                    )
+                };
+
+                load_case.spindle_rpm = rpm;
+                if let Some(v) = match parse_f64_opt("axial_draw_force_n", 0.0, 1_000_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.axial_draw_force_n = v;
+                }
+                if let Some(v) = match parse_f64_opt("cone_half_angle_deg", 0.5, 60.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.cone_half_angle_deg = v;
+                }
+                if let Some(v) = match parse_f64_opt("cone_friction_mu", 0.0, 1.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.cone_friction_mu = v;
+                }
+                if let Some(v) = match parse_f64_opt("radial_cutting_force_n", 0.0, 500_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.radial_cutting_force_n = v;
+                }
+                if let Some(v) = match parse_f64_opt("axial_cutting_force_n", 0.0, 500_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.axial_cutting_force_n = v;
+                }
+                if let Some(v) = match parse_f64_opt("cutting_overhang_mm", 0.0, 2_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.cutting_overhang_mm = v;
+                }
+                if let Some(v) = match parse_f64_opt("target_max_runout_um", 0.1, 1_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.target_max_runout_um = v;
+                }
+                if let Some(v) = match parse_f64_opt("max_allowed_gap_um", 0.0, 1_000.0) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                } {
+                    load_case.max_allowed_gap_um = v;
+                }
+                let sample_count = args
+                    .get("sample_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(128)
+                    .clamp(32, 512) as usize;
+                let scan_report =
+                    run_assembly_tolerance_scan(&asm_name, &load_case, &specs, sample_count);
+                apply_tolerance_optimizations(&mut working, &scan_report, rpm, axis, target_grade)
+            }
+            "add_kss_channels" => {
+                let count = match args.get("count") {
+                    None | Some(Value::Null) => 6_u32,
+                    Some(v) => match v.as_u64().filter(|&n| (1..=64).contains(&n)) {
+                        Some(n) => n as u32,
+                        None => {
+                            return ToolResult::err(
+                                "'count' must be an integer in [1, 64]",
+                                json!({}),
+                            );
+                        }
+                    },
+                };
+                let dia_mm = match parse_f64_opt("dia_mm", 0.5, 100.0) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => 5.0,
+                    Err(e) => return e,
+                };
+                let default_bcd = {
+                    let mp = &self.last_build.mass_props;
+                    let outer_d = (mp.bbox_max[0] - mp.bbox_min[0])
+                        .abs()
+                        .max((mp.bbox_max[2] - mp.bbox_min[2]).abs());
+                    if outer_d.is_finite() && outer_d > 20.0 {
+                        let max_safe = (outer_d - 2.0 * dia_mm - 4.0).max(12.0);
+                        (outer_d * 0.62).clamp(12.0, max_safe)
+                    } else {
+                        95.0
+                    }
+                };
+                let bcd_mm = match parse_f64_opt("bcd_mm", 0.0, 2_000.0) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => default_bcd,
+                    Err(e) => return e,
+                };
+                let depth_mm = match parse_f64_opt("depth_mm", 0.5, 1_000.0) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => 25.0,
+                    Err(e) => return e,
+                };
+                let drill_from_top = args
+                    .get("drill_from_top")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                apply_kss_flush_channels(
+                    &mut working,
+                    count,
+                    dia_mm,
+                    bcd_mm,
+                    depth_mm,
+                    drill_from_top,
+                    rpm,
+                    axis,
+                    target_grade,
+                )
+            }
+            "tune_parameters" => {
+                let material_opt = match args.get("material") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(mat_str) = v.as_str() else {
+                            return ToolResult::err("'material' must be a string", json!({}));
+                        };
+                        match parse_material(mat_str) {
+                            Some(m) => Some(m),
+                            None => {
+                                return ToolResult::err(
+                                    format!("Unknown material '{mat_str}'"),
+                                    json!({ "material": mat_str }),
+                                );
+                            }
+                        }
+                    }
+                };
+                let mut param_updates: Vec<(String, f64)> = Vec::new();
+                if let Some(params_val) = args.get("parameters") {
+                    if !params_val.is_null() {
+                        let Some(map) = params_val.as_object() else {
+                            return ToolResult::err(
+                                "'parameters' must be a JSON object mapping parameter name -> finite number",
+                                json!({}),
+                            );
+                        };
+                        let mut keys: Vec<&String> = map.keys().collect();
+                        keys.sort();
+                        for k in keys {
+                            let val = &map[k];
+                            let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+                                return ToolResult::err(
+                                    format!("Parameter '{k}' must have a finite numeric value"),
+                                    json!({ "parameter": k }),
+                                );
+                            };
+                            param_updates.push((k.clone(), num));
+                        }
+                    }
+                }
+                apply_material_and_parameters(
+                    &mut working,
+                    material_opt,
+                    &param_updates,
+                    rpm,
+                    axis,
+                    target_grade,
+                )
+            }
+            _ => unreachable!(),
+        };
+
+        let opt_res = match opt_res {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolResult::err(
+                    format!("Part optimization '{action}' failed: {e}"),
+                    json!({ "action": action, "rolled_back": true }),
+                );
+            }
+        };
+
+        if dry_run {
+            let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("action".into(), json!(action));
+                obj.insert("dry_run".into(), json!(true));
+                obj.insert("committed".into(), json!(false));
+                obj.insert("rolled_back".into(), json!(false));
+                obj.insert("can_undo".into(), json!(self.history.can_undo()));
+            }
+            return ToolResult::ok(payload);
+        }
+
+        if !opt_res.applied {
+            let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("action".into(), json!(action));
+                obj.insert("dry_run".into(), json!(false));
+                obj.insert("committed".into(), json!(false));
+                obj.insert("rolled_back".into(), json!(false));
+                obj.insert("can_undo".into(), json!(self.history.can_undo()));
+            }
+            return ToolResult::ok(payload);
+        }
+
+        if let Some(fid) = opt_res.feature_id_added {
+            working.auto_bind_tnp_for_feature(fid, &self.last_build.tnp_registry);
+        }
+        if let Err(msg) = self.canonicalize_part_paths_in_place(
+            &mut working,
+            self.hcproj_temp_dir.as_ref().map(|d| d.path()),
+        ) {
+            return ToolResult::err(msg, json!({ "action": action, "rolled_back": true }));
+        }
+
+        let test_out = working.rebuild_incremental(&mut self.cache, self.deflection);
+        let new_err_count = test_out
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let new_feature_failed = opt_res
+            .feature_id_added
+            .map(|fid| {
+                test_out
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.feature_id == fid && d.severity == Severity::Error)
+            })
+            .unwrap_or(false);
+        let failed =
+            test_out.solid.is_none() || new_feature_failed || new_err_count > prev_err_count;
+
+        if failed && auto_rollback {
+            self.cache.clear();
+            return ToolResult::err(
+                "Optimization produced CAD rebuild errors and was automatically rolled back",
+                json!({
+                    "action": action,
+                    "rolled_back": true,
+                    "attempted_feature_id": opt_res.feature_id_added,
+                    "diagnostics": Self::diagnostics_json(&test_out),
+                }),
+            );
+        }
+
+        self.history.push(prev_doc);
+        self.doc = working;
+        self.last_build = test_out;
+
+        let mut payload = serde_json::to_value(&opt_res).unwrap_or_default();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ok".into(), json!(!failed));
+            obj.insert("action".into(), json!(action));
+            obj.insert("dry_run".into(), json!(false));
+            obj.insert("committed".into(), json!(true));
+            obj.insert("rolled_back".into(), json!(false));
+            obj.insert("can_undo".into(), json!(self.history.can_undo()));
+        }
+        ToolResult::ok(payload)
     }
 
     // -------------------------------------------------------------------------

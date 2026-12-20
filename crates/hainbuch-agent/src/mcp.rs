@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio.
 //!
 //! Designed for multimodal AI coding & engineering agents (Antigravity, Claude Code/Desktop,
-//! Cursor, Codex, OpenCode): exposes 34 full-lifecycle typed CAD/Blech/Normteile/DFM/Verify/Metrology/Tolerance-Scan/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
+//! Cursor, Codex, OpenCode): exposes 36 full-lifecycle typed CAD/Blech/Normteile/DFM/Verify/Metrology/Tolerance-Scan/OpenFOAM-CFD/Optimizer/Feature-Erkennung/FEM/Modal/CAM/Assembly/Motion/Drawing tools,
 //! live resources, transactional dry-run/auto-rollback safety, and compressed inline `image/png`
 //! rendered 3D viewport feedback with optional Face ID visual badges.
 
@@ -45,7 +45,7 @@ const AGENT_GUIDE_TEXT: &str = r#"# Hainbuch CAD MCP Agent Quick Guide
    By default `auto_rollback_on_error: true` guarantees a failed feature never corrupts the solid.
    Use `cad_edit_sketch(auto_repair: true)` for Skizzen-Diagnose repair and `convert_face_id` for Convert Entities.
    Use `cad_add_feature(type: "library_item", item_id: "...")` for DIN/ISO norm features.
-5. Verify dimensions, metrology, balancing & dynamics with `cad_measure` (inertia/ISO 1940-1 balancing, mesh quality, GD&T runout, ISO 2768, tolerance stack-up), `cad_verify_engineering`, `cad_tolerance_scan` (360° elastic Angst-Toleranzen scan, auto-defeaturing & CalculiX `.inp` export), `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
+5. Verify dimensions, metrology, balancing, CFD & dynamics with `cad_measure` (inertia/ISO 1940-1 balancing, mesh quality, GD&T runout, ISO 2768, tolerance stack-up), `cad_verify_engineering`, `cad_tolerance_scan` (360° elastic Angst-Toleranzen scan, auto-defeaturing, multi-body CalculiX `.inp` export & live `ccx` solver), `cad_openfoam_cfd` (KSS coolant jet, gap leakage, windage & OpenFOAM case export/solve), `cad_optimize_part` (closed-loop ISO 1940-1 auto-balance, PMI GD&T tolerance loosening, KSS channels & parameter tuning), `cad_dfm_check`, `cad_featureworks`, `cad_run_fem`, `cad_modal_analysis`, and `cad_cam_generate`.
 6. Manage variant families via `cad_design_table` (CSV export/import/activate), build & verify multi-part assemblies via `cad_assembly_run`, and sweep collisions with `cad_motion_study`.
 7. Annotate engineering drawings via `cad_drawing_annotate`, export SVG/PDF/DXF via `cad_generate_drawing`,
    and save/export manufacturing files via `cad_save` (`.hcproj`) & `cad_export` (`.step`/`.iges`/`.stl`/`.brep`/`.obj`/`.gltf`).
@@ -186,6 +186,7 @@ impl McpServer {
         &mut self,
         tool_name: &str,
         arguments: &Value,
+        payload: &Value,
         is_error: bool,
         had_assembly_before: bool,
     ) {
@@ -279,6 +280,15 @@ impl McpServer {
                 .and_then(|v| v.as_str())
                 .map(|a| a.eq_ignore_ascii_case("create_part"))
                 .unwrap_or(false);
+        let optimize_part_committed = tool_name == "cad_optimize_part"
+            && !arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.eq_ignore_ascii_case("snapshot"))
+            && payload
+                .get("committed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let mutates_doc = matches!(
             tool_name,
             "cad_new_part"
@@ -294,6 +304,7 @@ impl McpServer {
                 | "cad_set_parameter"
                 | "cad_undo_redo"
         ) || toolbox_create_part
+            || optimize_part_committed
             || (tool_name == "cad_design_table"
                 && matches!(
                     arguments.get("action").and_then(|v| v.as_str()),
@@ -473,6 +484,7 @@ impl McpServer {
                 self.publish_live_sync_after_tool(
                     tool_name,
                     &arguments,
+                    &res.payload,
                     res.is_error,
                     had_assembly_before,
                 );
@@ -807,7 +819,7 @@ fn add_feature_schema_properties() -> Value {
     Value::Object(props)
 }
 
-/// Complete JSON Schema catalog for all 34 Hainbuch CAD MCP tools.
+/// Complete JSON Schema catalog for all 36 Hainbuch CAD MCP tools.
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -1726,17 +1738,20 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "cad_tolerance_scan",
-            "description": "360° elastic vs. rigid assembly tolerance sensitivity ('Angst-Toleranzen') scanner, automatic simulation defeaturing preview, and CalculiX (.inp) nonlinear contact + bolt pretension FEM deck exporter. Quantifies elastic averaging under draw force, cone bearing & wear work, bolted-joint lift-off ('Klaffen'), static overconstraint ('Doppelpassung') relief, and traffic-light cost-saving recommendations.",
+            "description": "360° elastic vs. rigid assembly tolerance sensitivity ('Angst-Toleranzen') scanner, automatic simulation defeaturing preview, single-part & multi-body CalculiX (.inp) nonlinear contact + bolt pretension FEM deck exporter with syntax validation, and live CalculiX (`ccx`) solver execution. Quantifies elastic averaging under draw force, cone bearing & wear work, bolted-joint lift-off ('Klaffen'), static overconstraint ('Doppelpassung') relief, and traffic-light cost-saving recommendations.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["scan", "defeature_preview", "export_calculix", "full"],
+                        "enum": ["scan", "defeature_preview", "export_calculix", "run_calculix", "full"],
                         "default": "scan",
-                        "description": "'scan' (360° Angst-Toleranzen sensitivity scan), 'defeature_preview' (auto-defeature active part & report triangle reduction), 'export_calculix' (export CalculiX .inp deck to output_path), or 'full' (defeature preview + 360° scan + optional CalculiX export)"
+                        "description": "'scan' (360° Angst-Toleranzen sensitivity scan), 'defeature_preview' (auto-defeature active part & report triangle reduction), 'export_calculix' (export & validate single-part or multi-body CalculiX .inp deck to output_path), 'run_calculix' (export, validate & execute live CalculiX ccx solver), or 'full' (defeature preview + 360° scan + optional CalculiX export + optional live solve)"
                     },
-                    "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters" },
+                    "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm assembly file path from which to infer geometry & bolt ring parameters (and export multi-body CalculiX decks)" },
+                    "multi_body": { "type": "boolean", "default": true, "description": "When an assembly (assembly_path or active assembly) is present, export a full multi-body surface-to-surface CalculiX .inp deck (default: true; set false to force single-part export)" },
+                    "run_solver": { "type": "boolean", "default": false, "description": "In mode='full', also execute the live CalculiX (ccx) solver after exporting and validating the .inp deck" },
+                    "timeout_secs": { "type": "integer", "default": 120, "minimum": 10, "maximum": 300, "description": "Wall-clock timeout in seconds for live CalculiX (ccx) solver execution (clamped 10..300)" },
                     "axial_draw_force_n": { "type": "number", "default": 40000.0, "description": "Axial draw-tube clamping force in N" },
                     "spindle_rpm": { "type": "number", "default": 6000.0, "description": "Spindle rotation speed in RPM" },
                     "cone_half_angle_deg": { "type": "number", "default": 6.8428, "description": "Clamping cone half-angle in degrees" },
@@ -1771,7 +1786,78 @@ pub fn tool_definitions() -> Value {
                     "include_bolt_pretension": { "type": "boolean", "default": true, "description": "Include *PRE-TENSION SECTION cards in CalculiX .inp export" },
                     "include_contact_pair": { "type": "boolean", "default": true, "description": "Include nonlinear frictional *CONTACT PAIR in CalculiX .inp export" },
                     "include_centrifugal": { "type": "boolean", "default": true, "description": "Include *DLOAD CENTRIF rotational inertia load step in CalculiX .inp export" },
-                    "output_path": { "type": "string", "description": "Sandbox-validated output .inp file path for CalculiX export (required for mode='export_calculix', optional for mode='full' or 'scan')" }
+                    "output_path": { "type": "string", "description": "Sandbox-validated output .inp file path for CalculiX export (required for mode='export_calculix', optional for mode='run_calculix', 'full', or 'scan')" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_openfoam_cfd",
+            "description": "High-speed rotating chuck KSS coolant jet, annular flange gap leakage (Poiseuille h^3), and aerodynamic windage CFD analyzer, complete OpenFOAM (v2312 / OpenFOAM-11) steady-state simpleFoam + MRF + snappyHexMesh case exporter with binary STL geometry, and live OpenFOAM solver runner.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["analyze", "export_case", "run_solver"],
+                        "default": "analyze",
+                        "description": "'analyze' (instant KSS pipe flow, gap leakage & windage physics from active part geometry), 'export_case' (export full OpenFOAM case tree + binary STL to sandboxed output_dir), or 'run_solver' (export case & execute OpenFOAM Allrun when installed)"
+                    },
+                    "fluid": {
+                        "type": "string",
+                        "enum": ["emulsion", "oil", "air"],
+                        "default": "emulsion",
+                        "description": "Working fluid: 'emulsion' (5% CNC cooling emulsion), 'oil' (neat cutting oil), or 'air' (compressed air purge)"
+                    },
+                    "supply_pressure_bar": { "type": "number", "default": 40.0, "description": "KSS coolant supply pressure in bar" },
+                    "spindle_rpm": { "type": "number", "default": 6000.0, "description": "Spindle rotational speed in RPM" },
+                    "flush_bore_count": { "type": "integer", "minimum": 0, "maximum": 256, "description": "Override number of internal KSS flushing bores (inferred automatically from active part B-Rep when omitted)" },
+                    "flush_bore_dia_mm": { "type": "number", "description": "Override KSS flushing bore diameter in mm" },
+                    "flush_bore_length_mm": { "type": "number", "description": "Override KSS flushing bore length in mm" },
+                    "joint_gap_um": { "type": "number", "default": 5.0, "description": "Bolted flange / clamping joint gap opening in micrometers" },
+                    "gap_seal_length_mm": { "type": "number", "default": 18.0, "description": "Radial sealing land length along flange joint in mm" },
+                    "case_name": { "type": "string", "description": "Optional OpenFOAM case / STL identifier" },
+                    "domain_padding_factor": { "type": "number", "default": 1.6, "description": "CFD far-field bounding box padding factor (1.15..5.0)" },
+                    "end_time_iters": { "type": "integer", "default": 300, "minimum": 10, "maximum": 50000, "description": "Steady-state SIMPLE solver iteration count" },
+                    "auto_defeature": { "type": "boolean", "default": true, "description": "Suppress cosmetic engravings/threads before STL export" },
+                    "timeout_secs": { "type": "integer", "default": 300, "minimum": 10, "maximum": 3600, "description": "Wall-clock timeout in seconds for mode='run_solver'" },
+                    "output_dir": { "type": "string", "description": "Sandbox-validated target directory for OpenFOAM case tree export (required for mode='export_case', optional for mode='run_solver')" }
+                }
+            }
+        }),
+        json!({
+            "name": "cad_optimize_part",
+            "description": "Closed-loop parametric CAD part optimizer with full transactional safety (dry_run preview, auto_rollback_on_error, Undo history, Live-Sync publish): capture multi-physics engineering snapshots, insert empirically calibrated ISO 1940-1 dynamic balance holes, apply 360° Angst-Toleranzen PMI GD&T improvements, add symmetric KSS flushing channels, or tune material & global parameters with Before/After quantification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["snapshot", "auto_balance", "apply_tolerances", "add_kss_channels", "tune_parameters"],
+                        "default": "snapshot",
+                        "description": "'snapshot' (quantified multi-physics scorecard without mutation), 'auto_balance' (closed-loop ISO 1940-1 balancing hole insertion), 'apply_tolerances' (apply GreenLoosen/RedOverconstrained 360° scan findings to doc.pmi_gdt), 'add_kss_channels' (insert symmetric KSS circular flushing hole pattern), or 'tune_parameters' (update material and/or global parameters)"
+                    },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Evaluate optimization and return exact Before/After engineering scorecard without mutating the active document" },
+                    "auto_rollback_on_error": { "type": "boolean", "default": true, "description": "Automatically roll back document if rebuilt part produces CAD errors (default: true)" },
+                    "rpm": { "type": "number", "default": 6000.0, "description": "Operating spindle speed in RPM for ISO 1940-1 balancing & KSS windage evaluation" },
+                    "axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "Y", "description": "Spin axis for ISO 1940-1 dynamic balancing" },
+                    "target_grade": { "type": "string", "enum": ["G0_4", "G1_0", "G2_5", "G6_3", "G16", "G40"], "default": "G2_5", "description": "ISO 1940-1 target balance quality grade" },
+                    "drill_from_top": { "type": "boolean", "default": false, "description": "Drill balance hole or KSS channels from top face (-Y) instead of bottom spindle face (+Y)" },
+                    "max_hole_dia_mm": { "type": "number", "default": 16.0, "description": "Maximum allowed balancing hole diameter in mm (action='auto_balance')" },
+                    "max_hole_depth_mm": { "type": "number", "default": 30.0, "description": "Maximum allowed balancing hole depth in mm (action='auto_balance')" },
+                    "min_wall_margin_mm": { "type": "number", "default": 6.0, "description": "Minimum radial wall margin around balancing hole in mm (action='auto_balance')" },
+                    "count": { "type": "integer", "default": 6, "minimum": 1, "maximum": 64, "description": "Number of symmetric KSS flushing bores (action='add_kss_channels')" },
+                    "dia_mm": { "type": "number", "default": 5.0, "description": "KSS flushing bore diameter in mm (action='add_kss_channels')" },
+                    "bcd_mm": { "type": "number", "description": "Bolt circle diameter in mm for KSS flushing bores (action='add_kss_channels'; auto-inferred when omitted)" },
+                    "depth_mm": { "type": "number", "default": 25.0, "description": "KSS flushing bore depth in mm (action='add_kss_channels')" },
+                    "material": { "type": "string", "description": "Target engineering material alias (e.g. '42CrMo4', '6061', 'Ti6Al4V') for action='tune_parameters'" },
+                    "parameters": {
+                        "type": "object",
+                        "description": "Map of global parameter name -> finite numeric value for action='tune_parameters'",
+                        "additionalProperties": { "type": "number" }
+                    },
+                    "assembly_path": { "type": "string", "description": "Optional sandbox-validated .hcasm file for action='apply_tolerances'" },
+                    "axial_draw_force_n": { "type": "number", "description": "Optional axial draw force override in N for action='apply_tolerances'" },
+                    "sample_count": { "type": "integer", "default": 128, "minimum": 32, "maximum": 512, "description": "Halton QMC sample count for action='apply_tolerances'" }
                 }
             }
         }),
@@ -1805,7 +1891,7 @@ mod tests {
                 "params": {}
             }))
             .expect("tools/list");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 34);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
 
         // 2. Create new empty part
         let r = srv
@@ -2029,7 +2115,7 @@ mod tests {
     fn mcp_e2e_wave1_tools_sketch_edit_measure_dfm_assembly_cam_drawing_and_annotated_render() {
         let mut srv = McpServer::default();
 
-        // 1. Verify all 34 unique tools in tools/list
+        // 1. Verify all 36 unique tools in tools/list
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -2039,10 +2125,10 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 34, "all 34 tool names must be unique");
+        assert_eq!(names.len(), 36, "all 36 tool names must be unique");
         for expected in [
             "cad_edit_sketch",
             "cad_measure",
@@ -3107,7 +3193,7 @@ mod tests {
     fn mcp_e2e_v42_featureworks_design_table_modal_motion_sketchxpert_and_library() {
         let mut srv = McpServer::default();
 
-        // 0. Confirm tools/list exposes all 34 tools including v5/v6/v12 engineering tools
+        // 0. Confirm tools/list exposes all 36 tools including v5/v6/v12/v13 engineering tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3117,7 +3203,7 @@ mod tests {
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         for req_name in [
             "cad_featureworks",
             "cad_design_table",
@@ -3426,7 +3512,7 @@ DN140_Big,140,24,Aluminum6061
     fn mcp_v44_direct_edit_move_split_delete_and_deep_heal() {
         let mut srv = McpServer::default();
 
-        // Verify 34 MCP tools including cad_direct_edit
+        // Verify 36 MCP tools including cad_direct_edit
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -3436,7 +3522,7 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         assert!(tools.iter().any(|t| t["name"] == "cad_direct_edit"));
 
         // 1. Build 40x40x20 box + offset Ø8 through-hole at (10, 0)
@@ -4060,7 +4146,7 @@ DN140_Big,140,24,Aluminum6061
         std::fs::create_dir_all(&tmp_dir).unwrap();
         srv.session.set_workspace_root(Some(tmp_dir.clone()));
 
-        // 1. Verify all 34 unique MCP tools including v12 tolerance scan tool
+        // 1. Verify all 36 unique MCP tools including v12/v13 engineering tools
         let list = srv
             .handle_message(&json!({
                 "jsonrpc": "2.0",
@@ -4070,10 +4156,10 @@ DN140_Big,140,24,Aluminum6061
             }))
             .expect("tools/list");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 34);
+        assert_eq!(names.len(), 36);
         assert!(names.contains("cad_sheet_metal"));
         assert!(names.contains("cad_toolbox"));
         assert!(names.contains("cad_iso286_fit"));
@@ -4082,6 +4168,8 @@ DN140_Big,140,24,Aluminum6061
         assert!(names.contains("cad_plan_engineering_design"));
         assert!(names.contains("cad_verify_engineering"));
         assert!(names.contains("cad_tolerance_scan"));
+        assert!(names.contains("cad_openfoam_cfd"));
+        assert!(names.contains("cad_optimize_part"));
 
         // 2. cad_sheet_metal with 2 flanges, 2 holes, and Laser-DXF export inside workspace sandbox
         let dxf_path = tmp_dir.join("bracket_flat.dxf");
@@ -4406,6 +4494,56 @@ DN140_Big,140,24,Aluminum6061
             after_mot_env.assembly.as_ref().map(|a| a.name.as_str()),
             Some("MotionSyncedAsm")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_v13_optimize_part_publishes_live_sync_only_on_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "hainbuch_mcp_v13_opt_sync_{}_{}",
+            std::process::id(),
+            live_sync::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sync_path = dir.join("live.json");
+
+        let mut srv = McpServer::new(AgentSession::new_sample_flange())
+            .with_live_sync(sync_path.clone(), false);
+        let seq_initial = live_sync::read_from(&sync_path).unwrap().seq;
+
+        // 1. snapshot must NOT publish live_sync
+        let (r_snap, _) = call_json(
+            &mut srv,
+            1,
+            "cad_optimize_part",
+            json!({ "action": "snapshot", "rpm": 6000.0 }),
+        );
+        assert_eq!(r_snap["result"]["isError"], false);
+        assert_eq!(live_sync::read_from(&sync_path).unwrap().seq, seq_initial);
+
+        // 2. dry_run: true must NOT publish live_sync
+        let (r_dry, _) = call_json(
+            &mut srv,
+            2,
+            "cad_optimize_part",
+            json!({ "action": "apply_tolerances", "dry_run": true, "sample_count": 48 }),
+        );
+        assert_eq!(r_dry["result"]["isError"], false);
+        assert_eq!(live_sync::read_from(&sync_path).unwrap().seq, seq_initial);
+
+        // 3. Committed optimization MUST publish live_sync
+        let (r_live, p_live) = call_json(
+            &mut srv,
+            3,
+            "cad_optimize_part",
+            json!({ "action": "apply_tolerances", "dry_run": false, "sample_count": 48 }),
+        );
+        assert_eq!(r_live["result"]["isError"], false);
+        assert_eq!(p_live["committed"], true);
+        let env_after = live_sync::read_from(&sync_path).unwrap();
+        assert!(env_after.seq > seq_initial);
+        assert_eq!(env_after.event, "cad_optimize_part:apply_tolerances");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
