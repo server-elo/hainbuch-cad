@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_SERIE_RevC",
+  "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_ULTRA",
   "material": "AlloySteel42CrMo4",
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Spindelflansch_AP140_DIN509_D124H6_D82H8",
+      "name": "Skizze_Spindelflansch_AP140_UltraPrecision",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -164,7 +164,7 @@
                 "Point": {
                   "id": 17,
                   "x": 82.5,
-                  "y": 41.0,
+                  "y": 41.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -172,7 +172,7 @@
               {
                 "Point": {
                   "id": 18,
-                  "x": 81.5,
+                  "x": 82.0,
                   "y": 42.0,
                   "fixed": false,
                   "construction": false
@@ -181,7 +181,7 @@
               {
                 "Point": {
                   "id": 19,
-                  "x": 62.01,
+                  "x": 62.02,
                   "y": 42.0,
                   "fixed": false,
                   "construction": false
@@ -190,7 +190,7 @@
               {
                 "Point": {
                   "id": 20,
-                  "x": 62.01,
+                  "x": 62.02,
                   "y": 38.6,
                   "fixed": false,
                   "construction": false
@@ -1011,13 +1011,13 @@
       }
     },
     {
-      "id": 12,
-      "name": "EVO_Leichtbautaschen_4xD14x20_LK126",
+      "id": 8,
+      "name": "EVO_Leichtbautaschen_4xD14x24_LK126",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
           "sketch_id": 7,
-          "depth_mm": 20.0,
+          "depth_mm": 24.0,
           "through_all": false,
           "symmetric": false,
           "reverse": false
@@ -1025,14 +1025,14 @@
       }
     },
     {
-      "id": 8,
-      "name": "Skizze_8x_M8_Flanschgewinde_LK146",
+      "id": 17,
+      "name": "Skizze_2x_EVO_Leichtbautaschen_D14_LK146",
       "suppressed": false,
       "kind": {
         "Sketch": {
           "plane": {
             "base": "Top",
-            "offset_mm": 42.0,
+            "offset_mm": 5.0,
             "angle_deg": 0.0
           },
           "sketch": {
@@ -1040,8 +1040,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 67.4432,
-                  "y": 27.9359,
+                  "x": 73.0,
+                  "y": 0.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -1050,15 +1050,15 @@
                 "Circle": {
                   "id": 2,
                   "center": 1,
-                  "radius": 3.4,
+                  "radius": 7.0,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 3,
-                  "x": 27.9359,
-                  "y": 67.4432,
+                  "x": -73.0,
+                  "y": 0.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -1067,136 +1067,54 @@
                 "Circle": {
                   "id": 4,
                   "center": 3,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 5,
-                  "x": -27.9359,
-                  "y": 67.4432,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 6,
-                  "center": 5,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 7,
-                  "x": -67.4432,
-                  "y": 27.9359,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 8,
-                  "center": 7,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 9,
-                  "x": -67.4432,
-                  "y": -27.9359,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 10,
-                  "center": 9,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 11,
-                  "x": -27.9359,
-                  "y": -67.4432,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 12,
-                  "center": 11,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 13,
-                  "x": 27.9359,
-                  "y": -67.4432,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 14,
-                  "center": 13,
-                  "radius": 3.4,
-                  "construction": false
-                }
-              },
-              {
-                "Point": {
-                  "id": 15,
-                  "x": 67.4432,
-                  "y": -27.9359,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 16,
-                  "center": 15,
-                  "radius": 3.4,
+                  "radius": 7.0,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 17,
+            "next_entity_id": 5,
             "next_constraint_id": 1
           }
         }
       }
     },
     {
-      "id": 9,
-      "name": "Flanschgewinde_8x_M8x16_LK146",
+      "id": 18,
+      "name": "EVO_Leichtbautaschen_2xD14x20_LK146",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
-          "sketch_id": 8,
-          "depth_mm": 16.0,
+          "sketch_id": 17,
+          "depth_mm": 20.0,
           "through_all": false,
           "symmetric": false,
-          "reverse": true
+          "reverse": false
         }
       }
     },
     {
-      "id": 10,
+      "id": 9,
+      "name": "Flanschgewinde_8x_M8x16_LK148",
+      "suppressed": false,
+      "kind": {
+        "CircularHolePattern": {
+          "plane": {
+            "base": "Bottom",
+            "offset_mm": -42.0,
+            "angle_deg": 0.0
+          },
+          "bolt_circle_dia_mm": 148.0,
+          "hole_dia_mm": 6.8,
+          "count": 8,
+          "start_angle_deg": 22.5,
+          "depth_mm": 16.0,
+          "through_all": false
+        }
+      }
+    },
+    {
+      "id": 11,
       "name": "Verdrehsicherung_Passstift_D6H7_Vorne",
       "suppressed": false,
       "kind": {
@@ -1220,7 +1138,7 @@
       }
     },
     {
-      "id": 11,
+      "id": 12,
       "name": "Verdrehsicherung_Passstift_D6H7_Hinten",
       "suppressed": false,
       "kind": {
@@ -1238,6 +1156,106 @@
           "counterbore_dia_mm": 0.0,
           "counterbore_depth_mm": 0.0,
           "countersink_dia_mm": 7.0,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 13,
+      "name": "Feinausrichtung_M5_0deg",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Left",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 39.2,
+          "diameter_mm": 4.2,
+          "depth_mm": 21.2,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M5",
+          "countersink_dia_mm": 4.4,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "Feinausrichtung_M5_180deg",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Right",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 39.2,
+          "diameter_mm": 4.2,
+          "depth_mm": 21.2,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M5",
+          "countersink_dia_mm": 4.4,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 15,
+      "name": "Feinausrichtung_M5_90deg",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 39.2,
+          "diameter_mm": 4.2,
+          "depth_mm": 21.2,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M5",
+          "countersink_dia_mm": 4.4,
+          "countersink_angle_deg": 90.0,
+          "modeled_thread_3d": false
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "Feinausrichtung_M5_270deg",
+      "suppressed": false,
+      "kind": {
+        "HoleWizard": {
+          "plane": {
+            "base": "Back",
+            "offset_mm": -82.5,
+            "angle_deg": 0.0
+          },
+          "x_mm": 0.0,
+          "y_mm": 39.2,
+          "diameter_mm": 4.2,
+          "depth_mm": 21.2,
+          "through_all": false,
+          "counterbore_dia_mm": 0.0,
+          "counterbore_depth_mm": 0.0,
+          "thread_designation": "M5",
+          "countersink_dia_mm": 4.4,
           "countersink_angle_deg": 90.0,
           "modeled_thread_3d": false
         }
@@ -1271,14 +1289,14 @@
   ],
   "pmi_gdt": [
     {
-      "symbol": "Concentricity",
-      "tolerance_mm": 0.005,
+      "symbol": "Runout",
+      "tolerance_mm": 0.002,
       "datum": "A",
-      "note": "Futter-Zentrieraufnahme \u00d8124 H6 zu AP140 \u00d8140 H6"
+      "note": "Futter-Zentrieraufnahme \u00d8124 H5 zu AP140 \u00d8140 H5 (Ra 0,2)"
     },
     {
       "symbol": "Perpendicularity",
-      "tolerance_mm": 0.005,
+      "tolerance_mm": 0.002,
       "datum": "A",
       "note": "Spindel-Anlage Y=0 & Flansch-Trennebene Y=42"
     },
@@ -1286,8 +1304,8 @@
       "symbol": "Concentricity",
       "tolerance_mm": 0.045,
       "datum": "A",
-      "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend)"
+      "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend, keine Doppelpassung)"
     }
   ],
-  "next_id": 13
+  "next_id": 19
 }

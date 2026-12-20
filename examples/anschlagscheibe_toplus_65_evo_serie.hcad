@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "name": "Anschlagscheibe_TOPlus_65_EVO_SERIE_Messing_6xKSS_RevC",
+  "name": "Anschlagscheibe_TOPlus_65_EVO_ULTRA_6xKSS",
   "material": "BrassCuZn39Pb3",
   "features": [
     {
@@ -408,13 +408,13 @@
   "pmi_gdt": [
     {
       "symbol": "Parallelism",
-      "tolerance_mm": 0.005,
+      "tolerance_mm": 0.002,
       "datum": "A",
-      "note": "Plananschlagbund \u00d830 (E=54 mm) parallel zu A"
+      "note": "Plananschlagbund \u00d830 (E=54 mm, Ra 0,4) parallel zu A"
     },
     {
       "symbol": "Perpendicularity",
-      "tolerance_mm": 0.01,
+      "tolerance_mm": 0.005,
       "datum": "A",
       "note": "Anschlaggewinde BG=M12 rechtwinklig zu A"
     }

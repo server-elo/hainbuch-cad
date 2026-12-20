@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
-  "name": "Hainbuch_TOPlus_mini_65_EVO_SERIE_4Teile_RevC",
+  "name": "Hainbuch_TOPlus_mini_65_EVO_ULTRA_4Teile",
   "components": [
     {
       "id": 1,
-      "name": "Pos1_Spindelflansch_AP140_RevC",
+      "name": "Pos1_Spindelflansch_AP140_ULTRA",
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_SERIE_RevC",
+          "name": "Spindelflansch_AP140_TOPlus_mini_65_EVO_ULTRA",
           "material": "AlloySteel42CrMo4",
           "features": [
             {
               "id": 1,
-              "name": "Skizze_Spindelflansch_AP140_DIN509_D124H6_D82H8",
+              "name": "Skizze_Spindelflansch_AP140_UltraPrecision",
               "suppressed": false,
               "kind": {
                 "Sketch": {
@@ -172,7 +172,7 @@
                         "Point": {
                           "id": 17,
                           "x": 82.5,
-                          "y": 41.0,
+                          "y": 41.5,
                           "fixed": false,
                           "construction": false
                         }
@@ -180,7 +180,7 @@
                       {
                         "Point": {
                           "id": 18,
-                          "x": 81.5,
+                          "x": 82.0,
                           "y": 42.0,
                           "fixed": false,
                           "construction": false
@@ -189,7 +189,7 @@
                       {
                         "Point": {
                           "id": 19,
-                          "x": 62.01,
+                          "x": 62.02,
                           "y": 42.0,
                           "fixed": false,
                           "construction": false
@@ -198,7 +198,7 @@
                       {
                         "Point": {
                           "id": 20,
-                          "x": 62.01,
+                          "x": 62.02,
                           "y": 38.6,
                           "fixed": false,
                           "construction": false
@@ -1019,13 +1019,13 @@
               }
             },
             {
-              "id": 12,
-              "name": "EVO_Leichtbautaschen_4xD14x20_LK126",
+              "id": 8,
+              "name": "EVO_Leichtbautaschen_4xD14x24_LK126",
               "suppressed": false,
               "kind": {
                 "ExtrudeCut": {
                   "sketch_id": 7,
-                  "depth_mm": 20.0,
+                  "depth_mm": 24.0,
                   "through_all": false,
                   "symmetric": false,
                   "reverse": false
@@ -1033,14 +1033,14 @@
               }
             },
             {
-              "id": 8,
-              "name": "Skizze_8x_M8_Flanschgewinde_LK146",
+              "id": 17,
+              "name": "Skizze_2x_EVO_Leichtbautaschen_D14_LK146",
               "suppressed": false,
               "kind": {
                 "Sketch": {
                   "plane": {
                     "base": "Top",
-                    "offset_mm": 42.0,
+                    "offset_mm": 5.0,
                     "angle_deg": 0.0
                   },
                   "sketch": {
@@ -1048,8 +1048,8 @@
                       {
                         "Point": {
                           "id": 1,
-                          "x": 67.4432,
-                          "y": 27.9359,
+                          "x": 73.0,
+                          "y": 0.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -1058,15 +1058,15 @@
                         "Circle": {
                           "id": 2,
                           "center": 1,
-                          "radius": 3.4,
+                          "radius": 7.0,
                           "construction": false
                         }
                       },
                       {
                         "Point": {
                           "id": 3,
-                          "x": 27.9359,
-                          "y": 67.4432,
+                          "x": -73.0,
+                          "y": 0.0,
                           "fixed": false,
                           "construction": false
                         }
@@ -1075,136 +1075,54 @@
                         "Circle": {
                           "id": 4,
                           "center": 3,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 5,
-                          "x": -27.9359,
-                          "y": 67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 6,
-                          "center": 5,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 7,
-                          "x": -67.4432,
-                          "y": 27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 8,
-                          "center": 7,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 9,
-                          "x": -67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 10,
-                          "center": 9,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 11,
-                          "x": -27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 12,
-                          "center": 11,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 13,
-                          "x": 27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 14,
-                          "center": 13,
-                          "radius": 3.4,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 15,
-                          "x": 67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 16,
-                          "center": 15,
-                          "radius": 3.4,
+                          "radius": 7.0,
                           "construction": false
                         }
                       }
                     ],
                     "constraints": [],
-                    "next_entity_id": 17,
+                    "next_entity_id": 5,
                     "next_constraint_id": 1
                   }
                 }
               }
             },
             {
-              "id": 9,
-              "name": "Flanschgewinde_8x_M8x16_LK146",
+              "id": 18,
+              "name": "EVO_Leichtbautaschen_2xD14x20_LK146",
               "suppressed": false,
               "kind": {
                 "ExtrudeCut": {
-                  "sketch_id": 8,
-                  "depth_mm": 16.0,
+                  "sketch_id": 17,
+                  "depth_mm": 20.0,
                   "through_all": false,
                   "symmetric": false,
-                  "reverse": true
+                  "reverse": false
                 }
               }
             },
             {
-              "id": 10,
+              "id": 9,
+              "name": "Flanschgewinde_8x_M8x16_LK148",
+              "suppressed": false,
+              "kind": {
+                "CircularHolePattern": {
+                  "plane": {
+                    "base": "Bottom",
+                    "offset_mm": -42.0,
+                    "angle_deg": 0.0
+                  },
+                  "bolt_circle_dia_mm": 148.0,
+                  "hole_dia_mm": 6.8,
+                  "count": 8,
+                  "start_angle_deg": 22.5,
+                  "depth_mm": 16.0,
+                  "through_all": false
+                }
+              }
+            },
+            {
+              "id": 11,
               "name": "Verdrehsicherung_Passstift_D6H7_Vorne",
               "suppressed": false,
               "kind": {
@@ -1228,7 +1146,7 @@
               }
             },
             {
-              "id": 11,
+              "id": 12,
               "name": "Verdrehsicherung_Passstift_D6H7_Hinten",
               "suppressed": false,
               "kind": {
@@ -1246,6 +1164,106 @@
                   "counterbore_dia_mm": 0.0,
                   "counterbore_depth_mm": 0.0,
                   "countersink_dia_mm": 7.0,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
+                }
+              }
+            },
+            {
+              "id": 13,
+              "name": "Feinausrichtung_M5_0deg",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Left",
+                    "offset_mm": -82.5,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 0.0,
+                  "y_mm": 39.2,
+                  "diameter_mm": 4.2,
+                  "depth_mm": 21.2,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "thread_designation": "M5",
+                  "countersink_dia_mm": 4.4,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
+                }
+              }
+            },
+            {
+              "id": 14,
+              "name": "Feinausrichtung_M5_180deg",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Right",
+                    "offset_mm": -82.5,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 0.0,
+                  "y_mm": 39.2,
+                  "diameter_mm": 4.2,
+                  "depth_mm": 21.2,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "thread_designation": "M5",
+                  "countersink_dia_mm": 4.4,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
+                }
+              }
+            },
+            {
+              "id": 15,
+              "name": "Feinausrichtung_M5_90deg",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Front",
+                    "offset_mm": -82.5,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 0.0,
+                  "y_mm": 39.2,
+                  "diameter_mm": 4.2,
+                  "depth_mm": 21.2,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "thread_designation": "M5",
+                  "countersink_dia_mm": 4.4,
+                  "countersink_angle_deg": 90.0,
+                  "modeled_thread_3d": false
+                }
+              }
+            },
+            {
+              "id": 16,
+              "name": "Feinausrichtung_M5_270deg",
+              "suppressed": false,
+              "kind": {
+                "HoleWizard": {
+                  "plane": {
+                    "base": "Back",
+                    "offset_mm": -82.5,
+                    "angle_deg": 0.0
+                  },
+                  "x_mm": 0.0,
+                  "y_mm": 39.2,
+                  "diameter_mm": 4.2,
+                  "depth_mm": 21.2,
+                  "through_all": false,
+                  "counterbore_dia_mm": 0.0,
+                  "counterbore_depth_mm": 0.0,
+                  "thread_designation": "M5",
+                  "countersink_dia_mm": 4.4,
                   "countersink_angle_deg": 90.0,
                   "modeled_thread_3d": false
                 }
@@ -1279,14 +1297,14 @@
           ],
           "pmi_gdt": [
             {
-              "symbol": "Concentricity",
-              "tolerance_mm": 0.005,
+              "symbol": "Runout",
+              "tolerance_mm": 0.002,
               "datum": "A",
-              "note": "Futter-Zentrieraufnahme \u00d8124 H6 zu AP140 \u00d8140 H6"
+              "note": "Futter-Zentrieraufnahme \u00d8124 H5 zu AP140 \u00d8140 H5 (Ra 0,2)"
             },
             {
               "symbol": "Perpendicularity",
-              "tolerance_mm": 0.005,
+              "tolerance_mm": 0.002,
               "datum": "A",
               "note": "Spindel-Anlage Y=0 & Flansch-Trennebene Y=42"
             },
@@ -1294,10 +1312,10 @@
               "symbol": "Concentricity",
               "tolerance_mm": 0.045,
               "datum": "A",
-              "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend)"
+              "note": "Zugkolben-Zylinder \u00d882 H8 (schwimmend, keine Doppelpassung)"
             }
           ],
-          "next_id": 13
+          "next_id": 19
         }
       },
       "translation_mm": [
@@ -1322,16 +1340,16 @@
     },
     {
       "id": 2,
-      "name": "Pos2_Futterkoerper_Vorderteil_RevC",
+      "name": "Pos2_Futterkoerper_Vorderteil_D148_ULTRA",
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Futterkoerper_Vorderteil_TOPlus_65_EVO_SERIE_RevC",
+          "name": "Futterkoerper_Vorderteil_TOPlus_65_EVO_ULTRA",
           "material": "AlloySteel42CrMo4",
           "features": [
             {
               "id": 1,
-              "name": "Skizze_Futterkoerper_Vorderteil_DIN509_D124g6_D132",
+              "name": "Skizze_Futterkoerper_Vorderteil_D148_UltraStiff",
               "suppressed": false,
               "kind": {
                 "Sketch": {
@@ -1354,7 +1372,7 @@
                       {
                         "Point": {
                           "id": 2,
-                          "x": 61.49,
+                          "x": 61.48,
                           "y": 0.2,
                           "fixed": false,
                           "construction": false
@@ -1363,7 +1381,7 @@
                       {
                         "Point": {
                           "id": 3,
-                          "x": 61.99,
+                          "x": 61.98,
                           "y": 0.7,
                           "fixed": false,
                           "construction": false
@@ -1372,7 +1390,7 @@
                       {
                         "Point": {
                           "id": 4,
-                          "x": 61.99,
+                          "x": 61.98,
                           "y": 3.3,
                           "fixed": false,
                           "construction": false
@@ -1453,7 +1471,7 @@
                       {
                         "Point": {
                           "id": 13,
-                          "x": 66.0,
+                          "x": 74.0,
                           "y": 24.0,
                           "fixed": false,
                           "construction": false
@@ -1462,6 +1480,15 @@
                       {
                         "Point": {
                           "id": 14,
+                          "x": 74.0,
+                          "y": 30.0,
+                          "fixed": false,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Point": {
+                          "id": 15,
                           "x": 64.5,
                           "y": 52.0,
                           "fixed": false,
@@ -1470,7 +1497,7 @@
                       },
                       {
                         "Point": {
-                          "id": 15,
+                          "id": 16,
                           "x": 64.1,
                           "y": 52.4,
                           "fixed": false,
@@ -1479,7 +1506,7 @@
                       },
                       {
                         "Point": {
-                          "id": 16,
+                          "id": 17,
                           "x": 64.1,
                           "y": 53.2,
                           "fixed": false,
@@ -1488,7 +1515,7 @@
                       },
                       {
                         "Point": {
-                          "id": 17,
+                          "id": 18,
                           "x": 64.5,
                           "y": 53.6,
                           "fixed": false,
@@ -1497,7 +1524,7 @@
                       },
                       {
                         "Point": {
-                          "id": 18,
+                          "id": 19,
                           "x": 64.5,
                           "y": 71.5,
                           "fixed": false,
@@ -1506,7 +1533,7 @@
                       },
                       {
                         "Point": {
-                          "id": 19,
+                          "id": 20,
                           "x": 63.0,
                           "y": 73.0,
                           "fixed": false,
@@ -1515,7 +1542,7 @@
                       },
                       {
                         "Point": {
-                          "id": 20,
+                          "id": 21,
                           "x": 41.025,
                           "y": 73.0,
                           "fixed": false,
@@ -1524,7 +1551,7 @@
                       },
                       {
                         "Line": {
-                          "id": 21,
+                          "id": 22,
                           "start": 1,
                           "end": 2,
                           "construction": false
@@ -1532,7 +1559,7 @@
                       },
                       {
                         "Line": {
-                          "id": 22,
+                          "id": 23,
                           "start": 2,
                           "end": 3,
                           "construction": false
@@ -1540,7 +1567,7 @@
                       },
                       {
                         "Line": {
-                          "id": 23,
+                          "id": 24,
                           "start": 3,
                           "end": 4,
                           "construction": false
@@ -1548,7 +1575,7 @@
                       },
                       {
                         "Line": {
-                          "id": 24,
+                          "id": 25,
                           "start": 4,
                           "end": 5,
                           "construction": false
@@ -1556,7 +1583,7 @@
                       },
                       {
                         "Line": {
-                          "id": 25,
+                          "id": 26,
                           "start": 5,
                           "end": 6,
                           "construction": false
@@ -1564,7 +1591,7 @@
                       },
                       {
                         "Line": {
-                          "id": 26,
+                          "id": 27,
                           "start": 6,
                           "end": 7,
                           "construction": false
@@ -1572,7 +1599,7 @@
                       },
                       {
                         "Line": {
-                          "id": 27,
+                          "id": 28,
                           "start": 7,
                           "end": 8,
                           "construction": false
@@ -1580,7 +1607,7 @@
                       },
                       {
                         "Line": {
-                          "id": 28,
+                          "id": 29,
                           "start": 8,
                           "end": 9,
                           "construction": false
@@ -1588,7 +1615,7 @@
                       },
                       {
                         "Line": {
-                          "id": 29,
+                          "id": 30,
                           "start": 9,
                           "end": 10,
                           "construction": false
@@ -1596,7 +1623,7 @@
                       },
                       {
                         "Line": {
-                          "id": 30,
+                          "id": 31,
                           "start": 10,
                           "end": 11,
                           "construction": false
@@ -1604,7 +1631,7 @@
                       },
                       {
                         "Line": {
-                          "id": 31,
+                          "id": 32,
                           "start": 11,
                           "end": 12,
                           "construction": false
@@ -1612,7 +1639,7 @@
                       },
                       {
                         "Line": {
-                          "id": 32,
+                          "id": 33,
                           "start": 12,
                           "end": 13,
                           "construction": false
@@ -1620,7 +1647,7 @@
                       },
                       {
                         "Line": {
-                          "id": 33,
+                          "id": 34,
                           "start": 13,
                           "end": 14,
                           "construction": false
@@ -1628,7 +1655,7 @@
                       },
                       {
                         "Line": {
-                          "id": 34,
+                          "id": 35,
                           "start": 14,
                           "end": 15,
                           "construction": false
@@ -1636,7 +1663,7 @@
                       },
                       {
                         "Line": {
-                          "id": 35,
+                          "id": 36,
                           "start": 15,
                           "end": 16,
                           "construction": false
@@ -1644,7 +1671,7 @@
                       },
                       {
                         "Line": {
-                          "id": 36,
+                          "id": 37,
                           "start": 16,
                           "end": 17,
                           "construction": false
@@ -1652,7 +1679,7 @@
                       },
                       {
                         "Line": {
-                          "id": 37,
+                          "id": 38,
                           "start": 17,
                           "end": 18,
                           "construction": false
@@ -1660,7 +1687,7 @@
                       },
                       {
                         "Line": {
-                          "id": 38,
+                          "id": 39,
                           "start": 18,
                           "end": 19,
                           "construction": false
@@ -1668,7 +1695,7 @@
                       },
                       {
                         "Line": {
-                          "id": 39,
+                          "id": 40,
                           "start": 19,
                           "end": 20,
                           "construction": false
@@ -1676,15 +1703,23 @@
                       },
                       {
                         "Line": {
-                          "id": 40,
+                          "id": 41,
                           "start": 20,
+                          "end": 21,
+                          "construction": false
+                        }
+                      },
+                      {
+                        "Line": {
+                          "id": 42,
+                          "start": 21,
                           "end": 1,
                           "construction": false
                         }
                       }
                     ],
                     "constraints": [],
-                    "next_entity_id": 41,
+                    "next_entity_id": 43,
                     "next_constraint_id": 1
                   }
                 }
@@ -2557,343 +2592,41 @@
             },
             {
               "id": 15,
-              "name": "Skizze_8x_DIN912_M8_Senkung_D13_5_LK146",
+              "name": "Flansch_8x_DIN912_Freitaschen_D14_LK148",
               "suppressed": false,
               "kind": {
-                "Sketch": {
+                "CircularHolePattern": {
                   "plane": {
-                    "base": "Top",
-                    "offset_mm": 24.5,
+                    "base": "Bottom",
+                    "offset_mm": -60.0,
                     "angle_deg": 0.0
                   },
-                  "sketch": {
-                    "entities": [
-                      {
-                        "Point": {
-                          "id": 1,
-                          "x": 67.4432,
-                          "y": 27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 2,
-                          "center": 1,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 3,
-                          "x": 27.9359,
-                          "y": 67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 4,
-                          "center": 3,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 5,
-                          "x": -27.9359,
-                          "y": 67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 6,
-                          "center": 5,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 7,
-                          "x": -67.4432,
-                          "y": 27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 8,
-                          "center": 7,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 9,
-                          "x": -67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 10,
-                          "center": 9,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 11,
-                          "x": -27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 12,
-                          "center": 11,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 13,
-                          "x": 27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 14,
-                          "center": 13,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 15,
-                          "x": 67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 16,
-                          "center": 15,
-                          "radius": 6.75,
-                          "construction": false
-                        }
-                      }
-                    ],
-                    "constraints": [],
-                    "next_entity_id": 17,
-                    "next_constraint_id": 1
-                  }
+                  "bolt_circle_dia_mm": 148.0,
+                  "hole_dia_mm": 14.0,
+                  "count": 8,
+                  "start_angle_deg": 22.5,
+                  "depth_mm": 46.0,
+                  "through_all": false
                 }
               }
             },
             {
               "id": 16,
-              "name": "Flansch_8x_DIN912_Senkungen_Frei",
+              "name": "Flansch_8x_M8_Durchgangsbohrungen_D9_LK148",
               "suppressed": false,
               "kind": {
-                "ExtrudeCut": {
-                  "sketch_id": 15,
-                  "depth_mm": 10.5,
-                  "through_all": false,
-                  "symmetric": false,
-                  "reverse": true
-                }
-              }
-            },
-            {
-              "id": 17,
-              "name": "Skizze_8x_M8_Durchgang_D9_LK146",
-              "suppressed": false,
-              "kind": {
-                "Sketch": {
+                "CircularHolePattern": {
                   "plane": {
-                    "base": "Top",
-                    "offset_mm": 14.5,
+                    "base": "Bottom",
+                    "offset_mm": -14.5,
                     "angle_deg": 0.0
                   },
-                  "sketch": {
-                    "entities": [
-                      {
-                        "Point": {
-                          "id": 1,
-                          "x": 67.4432,
-                          "y": 27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 2,
-                          "center": 1,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 3,
-                          "x": 27.9359,
-                          "y": 67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 4,
-                          "center": 3,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 5,
-                          "x": -27.9359,
-                          "y": 67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 6,
-                          "center": 5,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 7,
-                          "x": -67.4432,
-                          "y": 27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 8,
-                          "center": 7,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 9,
-                          "x": -67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 10,
-                          "center": 9,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 11,
-                          "x": -27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 12,
-                          "center": 11,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 13,
-                          "x": 27.9359,
-                          "y": -67.4432,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 14,
-                          "center": 13,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Point": {
-                          "id": 15,
-                          "x": 67.4432,
-                          "y": -27.9359,
-                          "fixed": false,
-                          "construction": false
-                        }
-                      },
-                      {
-                        "Circle": {
-                          "id": 16,
-                          "center": 15,
-                          "radius": 4.5,
-                          "construction": false
-                        }
-                      }
-                    ],
-                    "constraints": [],
-                    "next_entity_id": 17,
-                    "next_constraint_id": 1
-                  }
-                }
-              }
-            },
-            {
-              "id": 18,
-              "name": "Flansch_8x_M8_Durchgangsbohrungen",
-              "suppressed": false,
-              "kind": {
-                "ExtrudeCut": {
-                  "sketch_id": 17,
+                  "bolt_circle_dia_mm": 148.0,
+                  "hole_dia_mm": 9.0,
+                  "count": 8,
+                  "start_angle_deg": 22.5,
                   "depth_mm": 11.5,
-                  "through_all": false,
-                  "symmetric": false,
-                  "reverse": true
+                  "through_all": false
                 }
               }
             },
@@ -3123,19 +2856,19 @@
           "pmi_gdt": [
             {
               "symbol": "Runout",
-              "tolerance_mm": 0.01,
+              "tolerance_mm": 0.002,
               "datum": "A-B",
-              "note": "TOPlus 6-Kant-Kegel zu Zentrierbund \u00d8124 g6"
+              "note": "TOPlus 6-Kant-Kegel zu \u00d8124 g5 (Ra 0,2, \u00b10,5', eine Aufspannung!)"
             },
             {
               "symbol": "Concentricity",
-              "tolerance_mm": 0.008,
+              "tolerance_mm": 0.004,
               "datum": "A-B",
-              "note": "Frontanschlag-Zentriersitz \u00d8129 f7"
+              "note": "Frontanschlag-Zentriersitz \u00d8129 f6"
             },
             {
               "symbol": "Flatness",
-              "tolerance_mm": 0.005,
+              "tolerance_mm": 0.002,
               "datum": "",
               "note": "Flansch-Anlage Y=4 & Front Y=73"
             },
@@ -3171,11 +2904,11 @@
     },
     {
       "id": 3,
-      "name": "Pos3_Zugkolben_D82f7_D68H7_RevC",
+      "name": "Pos3_Zugkolben_D82f7_D68H7_ULTRA",
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Zugkolben_TOPlus_65_EVO_SERIE_42CrMo4_RevC",
+          "name": "Zugkolben_TOPlus_65_EVO_ULTRA",
           "material": "AlloySteel42CrMo4",
           "features": [
             {
@@ -4177,11 +3910,11 @@
     },
     {
       "id": 4,
-      "name": "Pos4_Anschlagscheibe_D68f7_6xKSS_RevC",
+      "name": "Pos4_Anschlagscheibe_D68f7_6xKSS_ULTRA",
       "source": {
         "EmbeddedPart": {
           "schema_version": 2,
-          "name": "Anschlagscheibe_TOPlus_65_EVO_SERIE_Messing_6xKSS_RevC",
+          "name": "Anschlagscheibe_TOPlus_65_EVO_ULTRA_6xKSS",
           "material": "BrassCuZn39Pb3",
           "features": [
             {
@@ -4589,13 +4322,13 @@
           "pmi_gdt": [
             {
               "symbol": "Parallelism",
-              "tolerance_mm": 0.005,
+              "tolerance_mm": 0.002,
               "datum": "A",
-              "note": "Plananschlagbund \u00d830 (E=54 mm) parallel zu A"
+              "note": "Plananschlagbund \u00d830 (E=54 mm, Ra 0,4) parallel zu A"
             },
             {
               "symbol": "Perpendicularity",
-              "tolerance_mm": 0.01,
+              "tolerance_mm": 0.005,
               "datum": "A",
               "note": "Anschlaggewinde BG=M12 rechtwinklig zu A"
             }
@@ -4627,7 +4360,7 @@
   "mates": [
     {
       "id": 1,
-      "name": "Flansch_Vorderteil_Zentrierung_D124_H6g6",
+      "name": "Flansch_Vorderteil_Zentrierung_D124_H5g5_M5Justage",
       "comp_a": 1,
       "comp_b": 2,
       "kind": {
