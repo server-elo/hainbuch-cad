@@ -1,0 +1,291 @@
+{
+  "schema_version": 2,
+  "name": "Zugkolben_TOPlus_65_Axzug",
+  "material": "AlloySteel42CrMo4",
+  "features": [
+    {
+      "id": 1,
+      "name": "Skizze_Zugkolben_Axzug_Querschnitt",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Front",
+            "offset_mm": 0.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 33.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 2,
+                  "x": 44.2,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 45.0,
+                  "y": 0.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 45.0,
+                  "y": 30.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 41.5,
+                  "y": 33.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 25.0,
+                  "y": 33.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 25.0,
+                  "y": 38.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 29.0,
+                  "y": 38.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 29.0,
+                  "y": 41.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 21.0,
+                  "y": 41.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 21.0,
+                  "y": 30.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 12,
+                  "x": 40.0,
+                  "y": 30.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 13,
+                  "x": 40.0,
+                  "y": 16.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 14,
+                  "x": 33.0,
+                  "y": 16.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 17,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 18,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 19,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 20,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 21,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 22,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 23,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 24,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 25,
+                  "start": 11,
+                  "end": 12,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 26,
+                  "start": 12,
+                  "end": 13,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 27,
+                  "start": 13,
+                  "end": 14,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 28,
+                  "start": 14,
+                  "end": 1,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 29,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Zugkolben_Axzug_Huelse_Revolve",
+      "suppressed": false,
+      "kind": {
+        "RevolveBoss": {
+          "sketch_id": 1,
+          "angle_deg": 360.0
+        }
+      }
+    }
+  ],
+  "rollback_count": null,
+  "configurations": [],
+  "active_configuration": null,
+  "parameters": [],
+  "parameter_bindings": [],
+  "standard_plane_visibility": [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false
+  ],
+  "next_id": 3
+}

@@ -1,16 +1,16 @@
 {
   "schema_version": 2,
-  "name": "Anschlagscheibe_TOPlus_65_BG_M12",
-  "material": "AlloySteel42CrMo4",
+  "name": "Grundanschlag_TOPlus_65_BG_M12",
+  "material": "BrassCuZn39Pb3",
   "features": [
     {
       "id": 1,
-      "name": "Skizze_Anschlagscheibe_D88",
+      "name": "Skizze_Grundanschlag_D76_Klemmnut",
       "suppressed": false,
       "kind": {
         "Sketch": {
           "plane": {
-            "base": "Top",
+            "base": "Front",
             "offset_mm": 0.0,
             "angle_deg": 0.0
           },
@@ -19,23 +19,193 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 0.0,
+                  "x": 5.1,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
                 }
               },
               {
-                "Circle": {
+                "Point": {
                   "id": 2,
-                  "center": 1,
-                  "radius": 44.0,
+                  "x": 37.2,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": 38.0,
+                  "y": 0.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 4,
+                  "x": 38.0,
+                  "y": 3.2,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 36.2,
+                  "y": 5.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 6,
+                  "x": 38.0,
+                  "y": 6.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": 38.0,
+                  "y": 7.8,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 8,
+                  "x": 37.2,
+                  "y": 8.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": 18.5,
+                  "y": 8.5,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 10,
+                  "x": 18.0,
+                  "y": 10.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 5.1,
+                  "y": 10.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 12,
+                  "start": 1,
+                  "end": 2,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 13,
+                  "start": 2,
+                  "end": 3,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 14,
+                  "start": 3,
+                  "end": 4,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 15,
+                  "start": 4,
+                  "end": 5,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 16,
+                  "start": 5,
+                  "end": 6,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 17,
+                  "start": 6,
+                  "end": 7,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 18,
+                  "start": 7,
+                  "end": 8,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 19,
+                  "start": 8,
+                  "end": 9,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 20,
+                  "start": 9,
+                  "end": 10,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 21,
+                  "start": 10,
+                  "end": 11,
+                  "construction": false
+                }
+              },
+              {
+                "Line": {
+                  "id": 22,
+                  "start": 11,
+                  "end": 1,
                   "construction": false
                 }
               }
             ],
             "constraints": [],
-            "next_entity_id": 3,
+            "next_entity_id": 23,
             "next_constraint_id": 1
           }
         }
@@ -43,83 +213,30 @@
     },
     {
       "id": 2,
-      "name": "Scheibenkoerper_D88x7",
+      "name": "Grundanschlag_Koerper_V_Klemmnut",
       "suppressed": false,
       "kind": {
-        "ExtrudeBoss": {
+        "RevolveBoss": {
           "sketch_id": 1,
-          "depth_mm": 7.0,
-          "symmetric": false,
-          "reverse": false
+          "angle_deg": 360.0
         }
       }
     },
     {
       "id": 3,
-      "name": "Skizze_Plananschlagbund_D36",
-      "suppressed": false,
-      "kind": {
-        "Sketch": {
-          "plane": {
-            "base": "Top",
-            "offset_mm": 7.0,
-            "angle_deg": 0.0
-          },
-          "sketch": {
-            "entities": [
-              {
-                "Point": {
-                  "id": 1,
-                  "x": 0.0,
-                  "y": 0.0,
-                  "fixed": false,
-                  "construction": false
-                }
-              },
-              {
-                "Circle": {
-                  "id": 2,
-                  "center": 1,
-                  "radius": 18.0,
-                  "construction": false
-                }
-              }
-            ],
-            "constraints": [],
-            "next_entity_id": 3,
-            "next_constraint_id": 1
-          }
-        }
-      }
-    },
-    {
-      "id": 4,
-      "name": "Plananschlagbund_E54_D36x1",
-      "suppressed": false,
-      "kind": {
-        "ExtrudeBoss": {
-          "sketch_id": 3,
-          "depth_mm": 1.0,
-          "symmetric": false,
-          "reverse": false
-        }
-      }
-    },
-    {
-      "id": 5,
       "name": "Anschlaggewinde_BG_M12",
       "suppressed": false,
       "kind": {
         "HoleWizard": {
           "plane": {
-            "base": "Top",
-            "offset_mm": 8.0,
+            "base": "Bottom",
+            "offset_mm": -10.0,
             "angle_deg": 0.0
           },
           "x_mm": 0.0,
           "y_mm": 0.0,
           "diameter_mm": 10.2,
-          "depth_mm": 10.0,
+          "depth_mm": 11.0,
           "through_all": true,
           "counterbore_dia_mm": 0.0,
           "counterbore_depth_mm": 0.0,
@@ -131,14 +248,14 @@
       }
     },
     {
-      "id": 6,
-      "name": "Skizze_Spuelbohrungen_3xD12_LK56",
+      "id": 4,
+      "name": "Skizze_Spuelbohrungen_3xD9_LK52",
       "suppressed": false,
       "kind": {
         "Sketch": {
           "plane": {
             "base": "Top",
-            "offset_mm": 7.0,
+            "offset_mm": 8.5,
             "angle_deg": 0.0
           },
           "sketch": {
@@ -146,7 +263,7 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 28.0,
+                  "x": 26.0,
                   "y": 0.0,
                   "fixed": false,
                   "construction": false
@@ -156,15 +273,15 @@
                 "Circle": {
                   "id": 2,
                   "center": 1,
-                  "radius": 6.0,
+                  "radius": 4.5,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 3,
-                  "x": -14.0,
-                  "y": 24.2487,
+                  "x": -13.0,
+                  "y": 22.5167,
                   "fixed": false,
                   "construction": false
                 }
@@ -173,15 +290,15 @@
                 "Circle": {
                   "id": 4,
                   "center": 3,
-                  "radius": 6.0,
+                  "radius": 4.5,
                   "construction": false
                 }
               },
               {
                 "Point": {
                   "id": 5,
-                  "x": -14.0,
-                  "y": -24.2487,
+                  "x": -13.0,
+                  "y": -22.5167,
                   "fixed": false,
                   "construction": false
                 }
@@ -190,7 +307,7 @@
                 "Circle": {
                   "id": 6,
                   "center": 5,
-                  "radius": 6.0,
+                  "radius": 4.5,
                   "construction": false
                 }
               }
@@ -203,13 +320,13 @@
       }
     },
     {
-      "id": 7,
-      "name": "Kuehlmittel_Spuelbohrungen_3xD12",
+      "id": 5,
+      "name": "Kuehlmittel_Spuelbohrungen_3xD9",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
-          "sketch_id": 6,
-          "depth_mm": 8.0,
+          "sketch_id": 4,
+          "depth_mm": 9.0,
           "through_all": true,
           "symmetric": false,
           "reverse": true
@@ -230,7 +347,7 @@
     true,
     false
   ],
-  "next_id": 8,
+  "next_id": 6,
   "pmi_datums": [
     {
       "letter": "A",

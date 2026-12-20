@@ -471,8 +471,8 @@
       }
     },
     {
-      "id": 13,
-      "name": "Skizze_6x_Vulkanisationsbohrung_D5",
+      "id": 12,
+      "name": "Skizze_6x_Vulkanisationsbohrung_Flankenmitte_D5",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -486,8 +486,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 24.5,
-                  "y": 0.0,
+                  "x": 0.0,
+                  "y": 24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -503,8 +503,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": -24.5,
-                  "y": 0.0,
+                  "x": 0.0,
+                  "y": -24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -520,8 +520,8 @@
               {
                 "Point": {
                   "id": 5,
-                  "x": 12.25,
-                  "y": 21.2176,
+                  "x": 21.2176,
+                  "y": 12.25,
                   "fixed": false,
                   "construction": false
                 }
@@ -537,8 +537,8 @@
               {
                 "Point": {
                   "id": 7,
-                  "x": -12.25,
-                  "y": -21.2176,
+                  "x": -21.2176,
+                  "y": -12.25,
                   "fixed": false,
                   "construction": false
                 }
@@ -554,8 +554,8 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": -12.25,
-                  "y": 21.2176,
+                  "x": -21.2176,
+                  "y": 12.25,
                   "fixed": false,
                   "construction": false
                 }
@@ -571,8 +571,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": 12.25,
-                  "y": -21.2176,
+                  "x": 21.2176,
+                  "y": -12.25,
                   "fixed": false,
                   "construction": false
                 }
@@ -594,12 +594,12 @@
       }
     },
     {
-      "id": 14,
+      "id": 13,
       "name": "Vulkanisations_Entlastungsbohrungen_6xD5",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
-          "sketch_id": 13,
+          "sketch_id": 12,
           "depth_mm": 40.0,
           "through_all": false,
           "symmetric": false,
@@ -608,8 +608,8 @@
       }
     },
     {
-      "id": 15,
-      "name": "Skizze_6x_Segmentschlitze_2_4mm",
+      "id": 14,
+      "name": "Skizze_6x_Vulkanisationsschlitze_Flankenmitte_2_4mm",
       "suppressed": false,
       "kind": {
         "Sketch": {
@@ -623,8 +623,8 @@
               {
                 "Point": {
                   "id": 1,
-                  "x": 24.5,
-                  "y": -1.2,
+                  "x": -1.2,
+                  "y": 24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -632,8 +632,8 @@
               {
                 "Point": {
                   "id": 2,
-                  "x": 60.0,
-                  "y": -1.2,
+                  "x": 1.2,
+                  "y": 24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -641,8 +641,8 @@
               {
                 "Point": {
                   "id": 3,
-                  "x": 60.0,
-                  "y": 1.2,
+                  "x": 1.2,
+                  "y": 55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -650,8 +650,8 @@
               {
                 "Point": {
                   "id": 4,
-                  "x": 24.5,
-                  "y": 1.2,
+                  "x": -1.2,
+                  "y": 55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -691,8 +691,8 @@
               {
                 "Point": {
                   "id": 9,
-                  "x": -24.5,
-                  "y": 1.2,
+                  "x": 1.2,
+                  "y": -24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -700,8 +700,8 @@
               {
                 "Point": {
                   "id": 10,
-                  "x": -60.0,
-                  "y": 1.2,
+                  "x": -1.2,
+                  "y": -24.5,
                   "fixed": false,
                   "construction": false
                 }
@@ -709,8 +709,8 @@
               {
                 "Point": {
                   "id": 11,
-                  "x": -60.0,
-                  "y": -1.2,
+                  "x": -1.2,
+                  "y": -55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -718,8 +718,8 @@
               {
                 "Point": {
                   "id": 12,
-                  "x": -24.5,
-                  "y": -1.2,
+                  "x": 1.2,
+                  "y": -55.0,
                   "fixed": false,
                   "construction": false
                 }
@@ -759,8 +759,8 @@
               {
                 "Point": {
                   "id": 17,
-                  "x": 13.2892,
-                  "y": 20.6176,
+                  "x": 21.8176,
+                  "y": 11.2108,
                   "fixed": false,
                   "construction": false
                 }
@@ -768,8 +768,8 @@
               {
                 "Point": {
                   "id": 18,
-                  "x": 31.0392,
-                  "y": 51.3615,
+                  "x": 48.2314,
+                  "y": 26.4608,
                   "fixed": false,
                   "construction": false
                 }
@@ -777,8 +777,8 @@
               {
                 "Point": {
                   "id": 19,
-                  "x": 28.9608,
-                  "y": 52.5615,
+                  "x": 47.0314,
+                  "y": 28.5392,
                   "fixed": false,
                   "construction": false
                 }
@@ -786,8 +786,8 @@
               {
                 "Point": {
                   "id": 20,
-                  "x": 11.2108,
-                  "y": 21.8176,
+                  "x": 20.6176,
+                  "y": 13.2892,
                   "fixed": false,
                   "construction": false
                 }
@@ -827,8 +827,8 @@
               {
                 "Point": {
                   "id": 25,
-                  "x": -13.2892,
-                  "y": -20.6176,
+                  "x": -21.8176,
+                  "y": -11.2108,
                   "fixed": false,
                   "construction": false
                 }
@@ -836,8 +836,8 @@
               {
                 "Point": {
                   "id": 26,
-                  "x": -31.0392,
-                  "y": -51.3615,
+                  "x": -48.2314,
+                  "y": -26.4608,
                   "fixed": false,
                   "construction": false
                 }
@@ -845,8 +845,8 @@
               {
                 "Point": {
                   "id": 27,
-                  "x": -28.9608,
-                  "y": -52.5615,
+                  "x": -47.0314,
+                  "y": -28.5392,
                   "fixed": false,
                   "construction": false
                 }
@@ -854,8 +854,8 @@
               {
                 "Point": {
                   "id": 28,
-                  "x": -11.2108,
-                  "y": -21.8176,
+                  "x": -20.6176,
+                  "y": -13.2892,
                   "fixed": false,
                   "construction": false
                 }
@@ -895,8 +895,8 @@
               {
                 "Point": {
                   "id": 33,
-                  "x": -11.2108,
-                  "y": 21.8176,
+                  "x": -21.8176,
+                  "y": 11.2108,
                   "fixed": false,
                   "construction": false
                 }
@@ -904,8 +904,8 @@
               {
                 "Point": {
                   "id": 34,
-                  "x": -28.9608,
-                  "y": 52.5615,
+                  "x": -48.2314,
+                  "y": 26.4608,
                   "fixed": false,
                   "construction": false
                 }
@@ -913,8 +913,8 @@
               {
                 "Point": {
                   "id": 35,
-                  "x": -31.0392,
-                  "y": 51.3615,
+                  "x": -47.0314,
+                  "y": 28.5392,
                   "fixed": false,
                   "construction": false
                 }
@@ -922,8 +922,8 @@
               {
                 "Point": {
                   "id": 36,
-                  "x": -13.2892,
-                  "y": 20.6176,
+                  "x": -20.6176,
+                  "y": 13.2892,
                   "fixed": false,
                   "construction": false
                 }
@@ -963,8 +963,8 @@
               {
                 "Point": {
                   "id": 41,
-                  "x": 11.2108,
-                  "y": -21.8176,
+                  "x": 21.8176,
+                  "y": -11.2108,
                   "fixed": false,
                   "construction": false
                 }
@@ -972,8 +972,8 @@
               {
                 "Point": {
                   "id": 42,
-                  "x": 28.9608,
-                  "y": -52.5615,
+                  "x": 48.2314,
+                  "y": -26.4608,
                   "fixed": false,
                   "construction": false
                 }
@@ -981,8 +981,8 @@
               {
                 "Point": {
                   "id": 43,
-                  "x": 31.0392,
-                  "y": -51.3615,
+                  "x": 47.0314,
+                  "y": -28.5392,
                   "fixed": false,
                   "construction": false
                 }
@@ -990,8 +990,8 @@
               {
                 "Point": {
                   "id": 44,
-                  "x": 13.2892,
-                  "y": -20.6176,
+                  "x": 20.6176,
+                  "y": -13.2892,
                   "fixed": false,
                   "construction": false
                 }
@@ -1037,13 +1037,150 @@
       }
     },
     {
-      "id": 16,
-      "name": "TOPlus_6_Segmentschlitze_Vulkanisiert",
+      "id": 15,
+      "name": "TOPlus_6_Vulkanisationsschlitze_Flankenmitte",
       "suppressed": false,
       "kind": {
         "ExtrudeCut": {
-          "sketch_id": 15,
+          "sketch_id": 14,
           "depth_mm": 40.0,
+          "through_all": false,
+          "symmetric": false,
+          "reverse": true
+        }
+      }
+    },
+    {
+      "id": 16,
+      "name": "Skizze_6x_Wechselvorrichtung_Bohrungen_D9_Ecken",
+      "suppressed": false,
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "base": "Top",
+            "offset_mm": 49.0,
+            "angle_deg": 0.0
+          },
+          "sketch": {
+            "entities": [
+              {
+                "Point": {
+                  "id": 1,
+                  "x": 39.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 2,
+                  "center": 1,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 3,
+                  "x": -39.0,
+                  "y": 0.0,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 4,
+                  "center": 3,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 5,
+                  "x": 19.5,
+                  "y": 33.775,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 6,
+                  "center": 5,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 7,
+                  "x": -19.5,
+                  "y": -33.775,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 8,
+                  "center": 7,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 9,
+                  "x": -19.5,
+                  "y": 33.775,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 10,
+                  "center": 9,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              },
+              {
+                "Point": {
+                  "id": 11,
+                  "x": 19.5,
+                  "y": -33.775,
+                  "fixed": false,
+                  "construction": false
+                }
+              },
+              {
+                "Circle": {
+                  "id": 12,
+                  "center": 11,
+                  "radius": 4.5,
+                  "construction": false
+                }
+              }
+            ],
+            "constraints": [],
+            "next_entity_id": 13,
+            "next_constraint_id": 1
+          }
+        }
+      }
+    },
+    {
+      "id": 17,
+      "name": "Wechselvorrichtung_Aufnahmebohrungen_6xD9",
+      "suppressed": false,
+      "kind": {
+        "ExtrudeCut": {
+          "sketch_id": 16,
+          "depth_mm": 16.0,
           "through_all": false,
           "symmetric": false,
           "reverse": true
@@ -1064,7 +1201,7 @@
     true,
     false
   ],
-  "next_id": 17,
+  "next_id": 18,
   "pmi_datums": [
     {
       "letter": "A",
